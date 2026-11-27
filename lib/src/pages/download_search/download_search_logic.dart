@@ -25,6 +25,7 @@ import '../../setting/preference_setting.dart';
 import '../../setting/read_setting.dart';
 import '../../utils/date_util.dart';
 import '../../utils/process_util.dart';
+import '../../utils/read_page_info_util.dart';
 import '../../utils/route_util.dart';
 import '../../utils/table.dart' as t;
 import '../../widget/eh_alert_dialog.dart';
@@ -259,6 +260,8 @@ class DownloadSearchLogic extends GetxController with UpdateGlobalGalleryStatusL
       /// Ensure image list is resident before entering read page.
       await galleryDownloadService.galleryDownloadInfos[gallery.gid]!.ensureImagesLoaded();
 
+      ReadDirection? readDirection = isWebtoonGalleryFromTagDataList(gallery.tags) ? ReadDirection.top2bottomList : null;
+
       toRoute(
         Routes.read,
         arguments: ReadPageInfo(
@@ -271,6 +274,8 @@ class DownloadSearchLogic extends GetxController with UpdateGlobalGalleryStatusL
           readProgressRecordStorageKey: gallery.gid.toString(),
           pageCount: gallery.pageCount,
           useSuperResolution: superResolutionService.get(gallery.gid, SuperResolutionType.gallery) != null,
+          readDirection: readDirection,
+          adjacentGalleryFinder: (bool next) => findAdjacentDownloadedGallery(gallery.gid, next),
         ),
       );
     }
@@ -290,6 +295,8 @@ class DownloadSearchLogic extends GetxController with UpdateGlobalGalleryStatusL
 
       List<GalleryImage> images = await archiveDownloadService.getUnpackedImages(archive.gid);
 
+      ReadDirection? readDirection = isWebtoonGalleryFromTagDataList(archive.tags) ? ReadDirection.top2bottomList : null;
+
       toRoute(
         Routes.read,
         arguments: ReadPageInfo(
@@ -303,6 +310,8 @@ class DownloadSearchLogic extends GetxController with UpdateGlobalGalleryStatusL
           readProgressRecordStorageKey: archive.gid.toString(),
           images: images,
           useSuperResolution: superResolutionService.get(archive.gid, SuperResolutionType.archive) != null,
+          readDirection: readDirection,
+          adjacentGalleryFinder: (bool next) => findAdjacentArchive(archive.gid, next),
         ),
       );
     }

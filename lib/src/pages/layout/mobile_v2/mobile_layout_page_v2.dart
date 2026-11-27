@@ -17,6 +17,7 @@ import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
 import 'package:jhentai/src/utils/route_util.dart';
+import 'package:jhentai/src/widget/horizontal_safe_area.dart';
 import 'package:jhentai/src/widget/will_pop_interceptor.dart';
 import 'package:jhentai/src/widget/eh_apple_content_shift_drawer.dart';
 
@@ -62,16 +63,15 @@ class MobileLayoutPageV2 extends StatelessWidget {
               ? 0
               : preferenceSetting.drawerGestureEdgeWidth.value.toDouble(),
           drawer: ThemeConfig.isApple ? null : buildLeftDrawer(context),
-          drawerEnableOpenDragGesture:
-              ThemeConfig.isApple
-                  ? false
-                  : preferenceSetting.enableLeftMenuDrawerGesture.isTrue,
+          drawerEnableOpenDragGesture: ThemeConfig.isApple
+              ? false
+              : preferenceSetting.enableLeftMenuDrawerGesture.isTrue,
           endDrawer: buildRightDrawer(),
           endDrawerEnableOpenDragGesture:
               preferenceSetting.enableQuickSearchDrawerGesture.isTrue,
           body: ThemeConfig.isApple
               ? _buildAppleBody(context)
-              : buildBody(),
+              : HorizontalSafeArea(child: buildBody()),
           bottomNavigationBar: ThemeConfig.isApple
               ? null
               : (preferenceSetting.effectiveHideBottomBar
@@ -190,12 +190,16 @@ class MobileLayoutPageV2 extends StatelessWidget {
       content: Stack(
         fit: StackFit.expand,
         children: [
-          buildBody(),
+          HorizontalSafeArea(child: buildBody()),
           // Hide the floating nav while the on-screen keyboard is up so it
           // never sits on top of the keyboard (e.g. quick-search typing).
           if (!preferenceSetting.effectiveHideBottomBar &&
               MediaQuery.viewInsetsOf(context).bottom == 0)
-            buildLiquidGlassBottomNavigationBar(context),
+            SafeArea(
+              top: false,
+              bottom: false,
+              child: buildLiquidGlassBottomNavigationBar(context),
+            ),
         ],
       ),
     );
@@ -367,7 +371,8 @@ class EHUserAvatar extends StatelessWidget {
               toRoute(Routes.login);
               return;
             }
-            bool? result = await Get.dialog( EHDialog(title: '${'logout'.tr} ?'));
+            bool? result =
+                await Get.dialog(EHDialog(title: '${'logout'.tr} ?'));
             if (result == true) {
               await ehRequest.requestLogout();
             }

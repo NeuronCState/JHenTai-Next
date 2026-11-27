@@ -10,6 +10,7 @@ import 'package:jhentai/src/mixin/scroll_status_listener_state.dart';
 import 'package:jhentai/src/mixin/window_widget_mixin.dart';
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
+import 'package:jhentai/src/model/tap_zone_config.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_list/horizontal_list_layout.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_page/horizontal_page_layout.dart';
 import 'package:jhentai/src/pages/read/read_page_logic.dart';
@@ -20,6 +21,7 @@ import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_mouse_button_listener.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:jhentai/src/widget/tap_zone_guide_overlay.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -44,17 +46,80 @@ import 'layout/vertical_list/vertical_list_layout.dart';
 /// Actions offered by the read-page top-right translate button dropdown.
 enum _ImageTranslationMenuAction { start, retranslate, settings, toggleOverlay }
 
+/// Hosts the read page of one gallery, and replaces it with the one of another gallery when user switches to the previous or next
+/// gallery, so that the route is kept and there is no page transition.
 class ReadPage extends StatefulWidget {
   const ReadPage({super.key});
 
   @override
-  State<ReadPage> createState() => _ReadPageState();
+  State<ReadPage> createState() => _ReadPageHostState();
 }
 
-class _ReadPageState extends State<ReadPage>
+class _ReadPageHostState extends State<ReadPage> {
+  /// Null while switching gallery
+  ReadPageInfo? readPageInfo = Get.arguments;
+
+  /// [ReadPageLogic] and layout logics are singletons, so dispose those of the old gallery in one frame, and create new ones in the
+  /// next frame.
+  void switchGallery(ReadPageInfo newReadPageInfo) {
+    setState(() => readPageInfo = null);
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        setState(() => readPageInfo = newReadPageInfo);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (readPageInfo == null) {
+      return const ColoredBox(color: Colors.black, child: SizedBox.expand());
+    }
+
+    return _ReadPageBody(
+        key: ObjectKey(readPageInfo),
+        readPageInfo: readPageInfo!,
+        onSwitchGallery: switchGallery);
+  }
+}
+
+class _ReadPageBody extends StatefulWidget {
+  final ReadPageInfo readPageInfo;
+  final ValueChanged<ReadPageInfo> onSwitchGallery;
+
+  const _ReadPageBody(
+      {super.key, required this.readPageInfo, required this.onSwitchGallery});
+
+  @override
+  State<_ReadPageBody> createState() => _ReadPageBodyState();
+}
+
+class _ReadPageBodyState extends State<_ReadPageBody>
     with ScrollStatusListener, WindowListener, WindowWidgetMixin {
-  final ReadPageLogic logic = Get.put<ReadPageLogic>(ReadPageLogic());
-  final ReadPageState state = Get.find<ReadPageLogic>().state;
+  late final ReadPageLogic logic;
+  late final ReadPageState state;
+
+  @override
+  void initState() {
+    logic = Get.put<ReadPageLogic>(
+        ReadPageLogic(readPageInfo: widget.readPageInfo));
+    logic.switchGalleryHandler = widget.onSwitchGallery;
+    state = logic.state;
+
+    super.initState();
+  }
+
+  @override
+  void dispose() {
+    /// Normally [ReadPageLogic] is deleted by GetX when the route is disposed. But the route is kept when switching gallery, delete
+    /// it now to make room for the one of the new gallery.
+    if (logic.isSwitchingGallery) {
+      Get.delete<ReadPageLogic>(force: true);
+    }
+
+    super.dispose();
+  }
 
   /// Anchors the image-translation dropdown menu below the top-right button.
   final GlobalKey _imageTranslationMenuKey = GlobalKey();
@@ -77,6 +142,7 @@ class _ReadPageState extends State<ReadPage>
       value: const SystemUiOverlayStyle(
         systemNavigationBarColor: Colors.transparent,
         systemNavigationBarDividerColor: Colors.transparent,
+        systemNavigationBarContrastEnforced: false,
         statusBarColor: Colors.transparent,
         systemNavigationBarIconBrightness: Brightness.light,
         statusBarIconBrightness: Brightness.light,
@@ -113,18 +179,29 @@ class _ReadPageState extends State<ReadPage>
             },
             child: DefaultTextStyle(
               style: DefaultTextStyle.of(context).style.copyWith(
-                color: UIConfig.readPageForeGroundColor,
-                fontSize: 12,
-                decoration: TextDecoration.none,
-              ),
+                    color: UIConfig.readPageForeGroundColor,
+                    fontSize: 12,
+                    decoration: TextDecoration.none,
+                  ),
               child: Container(
                 color: Colors.black,
                 child: Stack(
                   children: [
                     EHReadPageStack(
-                      children: [buildGestureRegion(), buildLayout()],
+                      children: [
+                        buildGestureRegion(),
+                        buildLayout(),
+                        GetBuilder<ReadPageLogic>(
+                          id: logic.guideOverlayId,
+                          builder: (_) => state.showTapZoneGuide
+                              ? TapZoneGuideOverlay(
+                                  onDismiss: logic.dismissTapZoneGuide)
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
                     ),
                     buildRightBottomInfo(context),
+                    buildSwitchGalleryHint(context),
                     buildTopMenu(context),
                     buildTranslationProgress(context),
                     buildBottomMenu(context),
@@ -155,10 +232,10 @@ class _ReadPageState extends State<ReadPage>
     return GetPlatform.isWindows
         ? buildWindowsTitle(child)
         : GetPlatform.isLinux
-        ? buildLinuxTitle(child)
-        : GetPlatform.isMacOS
-        ? buildMaxOSTitle(child)
-        : child;
+            ? buildLinuxTitle(child)
+            : GetPlatform.isMacOS
+                ? buildMaxOSTitle(child)
+                : child;
   }
 
   /// Main region to display images
@@ -189,7 +266,94 @@ class _ReadPageState extends State<ReadPage>
       },
     );
 
-    return wrapScrollListener(child);
+    return NotificationListener<ScrollNotification>(
+      onNotification: (notification) {
+        logic.handleScrollNotification(notification);
+        return false;
+      },
+      child: wrapScrollListener(child),
+    );
+  }
+
+  /// Tell user which gallery will be opened when turning page beyond the first or last page
+  Widget buildSwitchGalleryHint(BuildContext context) {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: max(MediaQuery.of(context).viewPadding.bottom,
+              UIConfig.readPageBottomSpacingHeight) +
+          56,
+      child: IgnorePointer(
+        child: GetBuilder<ReadPageLogic>(
+          id: logic.switchGalleryHintId,
+          builder: (_) {
+            SwitchGalleryHint? hint = state.switchGalleryHint;
+
+            return AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              child: hint == null
+                  ? const SizedBox.shrink()
+                  : _buildSwitchGalleryHintCard(hint),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSwitchGalleryHintCard(SwitchGalleryHint hint) {
+    String boundaryText =
+        hint.next ? 'alreadyLastPage'.tr : 'alreadyFirstPage'.tr;
+    String actionText = hint.gallery == null
+        ? (hint.next ? 'noNextGallery'.tr : 'noPrevGallery'.tr)
+        : (hint.next
+            ? 'turnPageAgainToReadNextGallery'.tr
+            : 'turnPageAgainToReadPrevGallery'.tr);
+
+    return Center(
+      key: ValueKey('${hint.next}::${hint.gallery?.title}'),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 420),
+        margin: const EdgeInsets.symmetric(horizontal: 24),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: Colors.black.withOpacity(0.85),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white24),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              hint.gallery == null
+                  ? Icons.block
+                  : (hint.next ? Icons.skip_next : Icons.skip_previous),
+              color: UIConfig.readPageForeGroundColor,
+              size: 28,
+            ),
+            const SizedBox(width: 12),
+            Flexible(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('$boundaryText · $actionText',
+                      style: const TextStyle(
+                          fontSize: 13, fontWeight: FontWeight.w600)),
+                  if (hint.gallery != null)
+                    Text(
+                      hint.gallery!.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, height: 1.4),
+                    ).marginOnly(top: 4),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// right-bottom info
@@ -201,47 +365,48 @@ class _ReadPageState extends State<ReadPage>
         stream: readSetting.showStatusInfo.stream,
         initialData: readSetting.showStatusInfo.value,
         builder: (_, snapshot) {
-        if (snapshot.data != true) {
-          return const SizedBox();
-        }
+          if (snapshot.data != true) {
+            return const SizedBox();
+          }
 
-        Widget child = DefaultTextStyle(
-          style: DefaultTextStyle.of(context).style.copyWith(
-            color: UIConfig.readPageForeGroundColor,
-            fontSize: 11,
-            fontWeight: FontWeight.w500,
-            decoration: TextDecoration.none,
-          ),
-          child: Container(
-            decoration: BoxDecoration(
-              color: UIConfig.readPageRightBottomRegionColor,
-              borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(8),
+          Widget child = DefaultTextStyle(
+            style: DefaultTextStyle.of(context).style.copyWith(
+                  color: UIConfig.readPageForeGroundColor,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  decoration: TextDecoration.none,
+                ),
+            child: Container(
+              decoration: BoxDecoration(
+                color: UIConfig.readPageRightBottomRegionColor,
+                borderRadius:
+                    const BorderRadius.only(topLeft: Radius.circular(8)),
+              ),
+              alignment: Alignment.center,
+              padding: EdgeInsets.only(
+                right: readSetting.enableImmersiveMode.isTrue
+                    ? 32
+                    : max(32, MediaQuery.paddingOf(context).right + 8),
+                bottom: 1,
+                top: 3,
+                left: 6,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  _buildPageNoInfo().marginOnly(right: 10),
+                  _buildCurrentTime().marginOnly(right: 10),
+                  if (!GetPlatform.isDesktop) _buildBatteryLevel(),
+                ],
               ),
             ),
-            alignment: Alignment.center,
-            padding: const EdgeInsets.only(
-              right: 32,
-              bottom: 1,
-              top: 3,
-              left: 6,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                _buildPageNoInfo().marginOnly(right: 10),
-                _buildCurrentTime().marginOnly(right: 10),
-                if (!GetPlatform.isDesktop) _buildBatteryLevel(),
-              ],
-            ),
-          ),
-        );
+          );
 
-        return GetBuilder<ReadPageLogic>(
-          id: logic.rightBottomInfoId,
-          builder: (_) => state.isMenuOpen ? child.fadeOut() : child.fadeIn(),
-        );
+          return GetBuilder<ReadPageLogic>(
+            id: logic.rightBottomInfoId,
+            builder: (_) => state.isMenuOpen ? child.fadeOut() : child.fadeIn(),
+          );
         },
       ),
     );
@@ -250,10 +415,9 @@ class _ReadPageState extends State<ReadPage>
   Widget _buildPageNoInfo() {
     return GetBuilder<ReadPageLogic>(
       id: logic.pageNoId,
-      builder:
-          (_) => Text(
-            '${state.readPageInfo.currentImageIndex + 1}/${state.readPageInfo.pageCount}',
-          ),
+      builder: (_) => Text(
+        '${state.readPageInfo.currentImageIndex + 1}/${state.readPageInfo.pageCount}',
+      ),
     );
   }
 
@@ -273,35 +437,42 @@ class _ReadPageState extends State<ReadPage>
 
   /// gesture for turn page and pop menu
   Widget buildGestureRegion() {
-    return Row(
-      children: [
-        /// left region
-        Expanded(
-          flex: (100 - readSetting.gestureRegionWidthRatio.value) ~/ 2,
-          child: GestureDetector(
-            onTap: logic.tapLeftRegion,
-            behavior: HitTestBehavior.opaque,
-          ),
-        ),
+    return GetBuilder<ReadPageLogic>(
+      id: logic.tapZoneId,
+      builder: (_) {
+        TapZoneConfig config = readSetting.tapZoneConfig;
+        List<int> columnFlex = [
+          config.leftColumnWidthRatio,
+          config.middleColumnWidthRatio,
+          config.rightColumnWidthRatio,
+        ];
+        List<int> rowFlex = [
+          config.topRowHeightRatio,
+          config.middleRowHeightRatio,
+          config.bottomRowHeightRatio,
+        ];
+        Widget buildCell(int index) => Expanded(
+              flex: columnFlex[index % 3],
+              child: GestureDetector(
+                onTap: () => logic.handleTapZone(index),
+                behavior: HitTestBehavior.opaque,
+              ),
+            );
 
-        /// center region
-        Expanded(
-          flex: readSetting.gestureRegionWidthRatio.value,
-          child: GestureDetector(
-            onTap: logic.tapCenterRegion,
-            behavior: HitTestBehavior.opaque,
-          ),
-        ),
-
-        /// right region: toRight
-        Expanded(
-          flex: (100 - readSetting.gestureRegionWidthRatio.value) ~/ 2,
-          child: GestureDetector(
-            onTap: logic.tapRightRegion,
-            behavior: HitTestBehavior.opaque,
-          ),
-        ),
-      ],
+        return Column(
+          children: [
+            for (int row = 0; row < 3; row++)
+              Expanded(
+                flex: rowFlex[row],
+                child: Row(
+                  children: [
+                    for (int col = 0; col < 3; col++) buildCell(row * 3 + col),
+                  ],
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -331,20 +502,17 @@ class _ReadPageState extends State<ReadPage>
             // The AppBar forces the leading slot to exactly `leadingWidth`
             // (56 by default), so on macOS widen it and inset the back button
             // to clear the traffic-light window buttons.
-            leadingWidth:
-                GetPlatform.isMacOS && ThemeConfig.isApple
-                    ? UIConfig.desktopMacOSTrafficLightLeftInset +
-                        kToolbarHeight
-                    : null,
-            leading:
-                GetPlatform.isMacOS && ThemeConfig.isApple
-                    ? const Padding(
-                      padding: EdgeInsets.only(
-                        left: UIConfig.desktopMacOSTrafficLightLeftInset,
-                      ),
-                      child: BackButton(color: UIConfig.readPageButtonColor),
-                    )
-                    : const BackButton(color: UIConfig.readPageButtonColor),
+            leadingWidth: GetPlatform.isMacOS && ThemeConfig.isApple
+                ? UIConfig.desktopMacOSTrafficLightLeftInset + kToolbarHeight
+                : null,
+            leading: GetPlatform.isMacOS && ThemeConfig.isApple
+                ? const Padding(
+                    padding: EdgeInsets.only(
+                      left: UIConfig.desktopMacOSTrafficLightLeftInset,
+                    ),
+                    child: BackButton(color: UIConfig.readPageButtonColor),
+                  )
+                : const BackButton(color: UIConfig.readPageButtonColor),
             actions: [
               if (GetPlatform.isDesktop &&
                   state.readPageInfo.gid != null &&
@@ -357,21 +525,18 @@ class _ReadPageState extends State<ReadPage>
                   ),
                   child: EHAppleTextButton(
                     child: GetBuilder<SuperResolutionService>(
-                      id:
-                          '${SuperResolutionService.superResolutionId}::${state.readPageInfo.gid}',
-                      builder:
-                          (_) => Text(
-                            'AI' + logic.getSuperResolutionProgress(),
-                            style: TextStyle(
-                              fontSize: 18,
-                              color:
-                                  state.useSuperResolution
-                                      ? UIConfig.readPageActiveButtonColor(
-                                        context,
-                                      )
-                                      : UIConfig.readPageButtonColor,
-                            ),
-                          ),
+                      id: '${SuperResolutionService.superResolutionId}::${state.readPageInfo.gid}',
+                      builder: (_) => Text(
+                        'AI' + logic.getSuperResolutionProgress(),
+                        style: TextStyle(
+                          fontSize: 18,
+                          color: state.useSuperResolution
+                              ? UIConfig.readPageActiveButtonColor(
+                                  context,
+                                )
+                              : UIConfig.readPageButtonColor,
+                        ),
+                      ),
                     ),
                     onPressed: logic.handleTapSuperResolutionButton,
                     style: TextButton.styleFrom(
@@ -389,10 +554,9 @@ class _ReadPageState extends State<ReadPage>
                       Icons.looks_one,
                       // ElevatedButton M3 default iconSize (18) shrinks a bare child Icon; pin size explicitly
                       size: 24,
-                      color:
-                          state.displayFirstPageAlone
-                              ? UIConfig.readPageActiveButtonColor(context)
-                              : UIConfig.readPageButtonColor,
+                      color: state.displayFirstPageAlone
+                          ? UIConfig.readPageActiveButtonColor(context)
+                          : UIConfig.readPageButtonColor,
                     ),
                     onPressed: logic.toggleDisplayFirstPageAlone,
                     style: ElevatedButton.styleFrom(
@@ -407,31 +571,29 @@ class _ReadPageState extends State<ReadPage>
                 ),
               GetBuilder<ReadPageLogic>(
                 id: logic.autoModeId,
-                builder:
-                    (_) => Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: UIConfig.readPageTopMenuActionHPadding,
-                      ),
-                      child: EHAppleElevatedButton(
-                        child: Icon(
-                          Icons.schedule,
-                          size: 24,
-                          color:
-                              state.autoMode
-                                  ? UIConfig.readPageActiveButtonColor(context)
-                                  : UIConfig.readPageButtonColor,
-                        ),
-                        onPressed: logic.toggleAutoMode,
-                        style: ElevatedButton.styleFrom(
-                          elevation: 0,
-                          padding: const EdgeInsets.all(0),
-                          surfaceTintColor: Colors.transparent,
-                          backgroundColor: Colors.transparent,
-                          shadowColor: Colors.transparent,
-                          minimumSize: const Size(40, 40),
-                        ),
-                      ),
+                builder: (_) => Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: UIConfig.readPageTopMenuActionHPadding,
+                  ),
+                  child: EHAppleElevatedButton(
+                    child: Icon(
+                      Icons.schedule,
+                      size: 24,
+                      color: state.autoMode
+                          ? UIConfig.readPageActiveButtonColor(context)
+                          : UIConfig.readPageButtonColor,
                     ),
+                    onPressed: logic.toggleAutoMode,
+                    style: ElevatedButton.styleFrom(
+                      elevation: 0,
+                      padding: const EdgeInsets.all(0),
+                      surfaceTintColor: Colors.transparent,
+                      backgroundColor: Colors.transparent,
+                      shadowColor: Colors.transparent,
+                      minimumSize: const Size(40, 40),
+                    ),
+                  ),
+                ),
               ),
               GetBuilder<ReadPageLogic>(
                 id: logic.translationMenuId,
@@ -443,86 +605,18 @@ class _ReadPageState extends State<ReadPage>
                     ),
                     child: Tooltip(
                       message: 'imageTextTranslation'.tr,
-                      child:
-                          ThemeConfig.isApple
-                              ? EHGlassMenu(
-                                triggerBuilder:
-                                    (context, toggle) => EHAppleElevatedButton(
-                                      key: _imageTranslationMenuKey,
-                                      child: const Icon(
-                                        Icons.translate,
-                                        size: 24,
-                                        color: UIConfig.readPageButtonColor,
-                                      ),
-                                      // GlassMenu's own gesture opens the menu.
-                                      onPressed: toggle,
-                                      style: ElevatedButton.styleFrom(
-                                        elevation: 0,
-                                        padding: const EdgeInsets.all(0),
-                                        surfaceTintColor: Colors.transparent,
-                                        backgroundColor: Colors.transparent,
-                                        shadowColor: Colors.transparent,
-                                        minimumSize: const Size(40, 40),
-                                      ),
-                                    ),
-                                items: [
-                                  GlassMenuItem(
-                                    title: 'imageTranslationStart'.tr,
-                                    icon: const Icon(Icons.play_arrow),
-                                    onTap:
-                                        () => _handleImageTranslationMenuAction(
-                                          context,
-                                          _ImageTranslationMenuAction.start,
-                                        ),
-                                  ),
-                                  GlassMenuItem(
-                                    title: 'imageTranslationRetranslate'.tr,
-                                    icon: const Icon(Icons.refresh),
-                                    onTap:
-                                        () => _handleImageTranslationMenuAction(
-                                          context,
-                                          _ImageTranslationMenuAction
-                                              .retranslate,
-                                        ),
-                                  ),
-                                  GlassMenuItem(
-                                    title: 'imageTranslationSettings'.tr,
-                                    icon: const Icon(Icons.settings),
-                                    onTap:
-                                        () => _handleImageTranslationMenuAction(
-                                          context,
-                                          _ImageTranslationMenuAction.settings,
-                                        ),
-                                  ),
-                                  GlassMenuItem(
-                                    title:
-                                        (overlayVisible
-                                                ? 'imageTranslationHide'
-                                                : 'imageTranslationShow')
-                                            .tr,
-                                    icon: Icon(
-                                      overlayVisible
-                                          ? Icons.visibility_off
-                                          : Icons.visibility,
-                                    ),
-                                    onTap:
-                                        () => _handleImageTranslationMenuAction(
-                                          context,
-                                          _ImageTranslationMenuAction
-                                              .toggleOverlay,
-                                        ),
-                                  ),
-                                ],
-                              )
-                              : EHAppleElevatedButton(
+                      child: ThemeConfig.isApple
+                          ? EHGlassMenu(
+                              triggerBuilder: (context, toggle) =>
+                                  EHAppleElevatedButton(
                                 key: _imageTranslationMenuKey,
                                 child: const Icon(
                                   Icons.translate,
                                   size: 24,
                                   color: UIConfig.readPageButtonColor,
                                 ),
-                                onPressed:
-                                    () => _showImageTranslationMenu(context),
+                                // GlassMenu's own gesture opens the menu.
+                                onPressed: toggle,
                                 style: ElevatedButton.styleFrom(
                                   elevation: 0,
                                   padding: const EdgeInsets.all(0),
@@ -532,6 +626,70 @@ class _ReadPageState extends State<ReadPage>
                                   minimumSize: const Size(40, 40),
                                 ),
                               ),
+                              items: [
+                                GlassMenuItem(
+                                  title: 'imageTranslationStart'.tr,
+                                  icon: const Icon(Icons.play_arrow),
+                                  onTap: () =>
+                                      _handleImageTranslationMenuAction(
+                                    context,
+                                    _ImageTranslationMenuAction.start,
+                                  ),
+                                ),
+                                GlassMenuItem(
+                                  title: 'imageTranslationRetranslate'.tr,
+                                  icon: const Icon(Icons.refresh),
+                                  onTap: () =>
+                                      _handleImageTranslationMenuAction(
+                                    context,
+                                    _ImageTranslationMenuAction.retranslate,
+                                  ),
+                                ),
+                                GlassMenuItem(
+                                  title: 'imageTranslationSettings'.tr,
+                                  icon: const Icon(Icons.settings),
+                                  onTap: () =>
+                                      _handleImageTranslationMenuAction(
+                                    context,
+                                    _ImageTranslationMenuAction.settings,
+                                  ),
+                                ),
+                                GlassMenuItem(
+                                  title: (overlayVisible
+                                          ? 'imageTranslationHide'
+                                          : 'imageTranslationShow')
+                                      .tr,
+                                  icon: Icon(
+                                    overlayVisible
+                                        ? Icons.visibility_off
+                                        : Icons.visibility,
+                                  ),
+                                  onTap: () =>
+                                      _handleImageTranslationMenuAction(
+                                    context,
+                                    _ImageTranslationMenuAction.toggleOverlay,
+                                  ),
+                                ),
+                              ],
+                            )
+                          : EHAppleElevatedButton(
+                              key: _imageTranslationMenuKey,
+                              child: const Icon(
+                                Icons.translate,
+                                size: 24,
+                                color: UIConfig.readPageButtonColor,
+                              ),
+                              onPressed: () =>
+                                  _showImageTranslationMenu(context),
+                              style: ElevatedButton.styleFrom(
+                                elevation: 0,
+                                padding: const EdgeInsets.all(0),
+                                surfaceTintColor: Colors.transparent,
+                                backgroundColor: Colors.transparent,
+                                shadowColor: Colors.transparent,
+                                minimumSize: const Size(40, 40),
+                              ),
+                            ),
                     ),
                   );
                 },
@@ -573,46 +731,45 @@ class _ReadPageState extends State<ReadPage>
   /// not misplaced when the read page sits in a nested Navigator (desktop
   /// detail panel).
   Future<void> _showImageTranslationMenu(BuildContext context) async {
-    final RenderBox buttonBox =
-        _imageTranslationMenuKey.currentContext!.findRenderObject()!
-            as RenderBox;
+    final RenderBox buttonBox = _imageTranslationMenuKey.currentContext!
+        .findRenderObject()! as RenderBox;
     final Rect buttonRect =
         buttonBox.localToGlobal(Offset.zero) & buttonBox.size;
     final bool overlayVisible = state.showImageTranslationOverlay;
 
     final _ImageTranslationMenuAction? selected =
         await showMenu<_ImageTranslationMenuAction>(
-          context: context,
-          useRootNavigator: true,
-          position: RelativeRect.fromRect(
-            buttonRect,
-            Offset.zero & MediaQuery.sizeOf(context),
-          ),
-          items: [
-            _translationMenuItem(
-              _ImageTranslationMenuAction.start,
-              Icons.play_arrow,
-              'imageTranslationStart'.tr,
-            ),
-            _translationMenuItem(
-              _ImageTranslationMenuAction.retranslate,
-              Icons.refresh,
-              'imageTranslationRetranslate'.tr,
-            ),
-            _translationMenuItem(
-              _ImageTranslationMenuAction.settings,
-              Icons.settings,
-              'imageTranslationSettings'.tr,
-            ),
-            _translationMenuItem(
-              _ImageTranslationMenuAction.toggleOverlay,
-              overlayVisible ? Icons.visibility_off : Icons.visibility,
-              overlayVisible
-                  ? 'imageTranslationHide'.tr
-                  : 'imageTranslationShow'.tr,
-            ),
-          ],
-        );
+      context: context,
+      useRootNavigator: true,
+      position: RelativeRect.fromRect(
+        buttonRect,
+        Offset.zero & MediaQuery.sizeOf(context),
+      ),
+      items: [
+        _translationMenuItem(
+          _ImageTranslationMenuAction.start,
+          Icons.play_arrow,
+          'imageTranslationStart'.tr,
+        ),
+        _translationMenuItem(
+          _ImageTranslationMenuAction.retranslate,
+          Icons.refresh,
+          'imageTranslationRetranslate'.tr,
+        ),
+        _translationMenuItem(
+          _ImageTranslationMenuAction.settings,
+          Icons.settings,
+          'imageTranslationSettings'.tr,
+        ),
+        _translationMenuItem(
+          _ImageTranslationMenuAction.toggleOverlay,
+          overlayVisible ? Icons.visibility_off : Icons.visibility,
+          overlayVisible
+              ? 'imageTranslationHide'.tr
+              : 'imageTranslationShow'.tr,
+        ),
+      ],
+    );
     if (selected == null) {
       return;
     }
@@ -683,16 +840,15 @@ class _ReadPageState extends State<ReadPage>
                     SizedBox(
                       width: 12,
                       height: 12,
-                      child:
-                          ThemeConfig.isApple
-                              ? GlassProgressIndicator.circular(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              )
-                              : const CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
+                      child: ThemeConfig.isApple
+                          ? GlassProgressIndicator.circular(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            )
+                          : const CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
                     ),
                     const SizedBox(width: 8),
                     Text(
@@ -727,39 +883,34 @@ class _ReadPageState extends State<ReadPage>
   Widget buildFloatingTranslationBall(BuildContext context) {
     if (GetPlatform.isDesktop) return const SizedBox.shrink();
     return Obx(
-      () =>
-          readSetting.enableTranslationFloatingBall.isFalse
-              ? const SizedBox.shrink()
-              : GetBuilder<ImageTranslationService>(
-                id: ImageTranslationService.batchProgressId,
-                builder:
-                    (_) => ReaderFloatingTranslationBall(
-                      isTranslating: imageTranslationService.isBatchTranslating,
-                      positionStore: logic.readerFloatingBallPositionStore,
-                      onTap: () => logic.toggleFloatingTranslation(context),
-                    ),
+      () => readSetting.enableTranslationFloatingBall.isFalse
+          ? const SizedBox.shrink()
+          : GetBuilder<ImageTranslationService>(
+              id: ImageTranslationService.batchProgressId,
+              builder: (_) => ReaderFloatingTranslationBall(
+                isTranslating: imageTranslationService.isBatchTranslating,
+                positionStore: logic.readerFloatingBallPositionStore,
+                onTap: () => logic.toggleFloatingTranslation(context),
               ),
+            ),
     );
   }
 
   Widget buildFloatingBookmarkBall(BuildContext context) {
     if (GetPlatform.isDesktop) return const SizedBox.shrink();
     return Obx(
-      () =>
-          readSetting.enableBookmarkFloatingBall.isFalse
-              ? const SizedBox.shrink()
-              : GetBuilder<ReadPageLogic>(
-                id: logic.readerBookmarkFloatingBallId,
-                builder:
-                    (_) => ReaderFloatingTranslationBall(
-                      isTranslating: false,
-                      icon: Icons.bookmark,
-                      semanticLabel: 'bookmarkNavigation'.tr,
-                      positionStore:
-                          logic.readerBookmarkFloatingBallPositionStore,
-                      onTap: logic.jumpToNextBookmark,
-                    ),
+      () => readSetting.enableBookmarkFloatingBall.isFalse
+          ? const SizedBox.shrink()
+          : GetBuilder<ReadPageLogic>(
+              id: logic.readerBookmarkFloatingBallId,
+              builder: (_) => ReaderFloatingTranslationBall(
+                isTranslating: false,
+                icon: Icons.bookmark,
+                semanticLabel: 'bookmarkNavigation'.tr,
+                positionStore: logic.readerBookmarkFloatingBallPositionStore,
+                onTap: logic.jumpToNextBookmark,
               ),
+            ),
     );
   }
 
@@ -786,61 +937,57 @@ class _ReadPageState extends State<ReadPage>
   Widget buildBottomMenu(BuildContext context) {
     return GetBuilder<ReadPageLogic>(
       id: logic.bottomMenuId,
-      builder:
-          (_) => StreamBuilder<bool>(
-            stream: readSetting.showThumbnails.stream,
-            initialData: readSetting.showThumbnails.value,
-            builder: (_, thumbnailsSnapshot) => StreamBuilder<bool>(
-              stream: readSetting.enableBottomMenu.stream,
-              initialData: readSetting.enableBottomMenu.value,
-              builder: (_, bottomMenuSnapshot) => AnimatedPositioned(
-              duration: const Duration(milliseconds: 200),
-              curve: Curves.ease,
-              bottom:
-                  state.isMenuOpen
-                      ? 0
-                      : (thumbnailsSnapshot.data == true
-                              ? -UIConfig.readPageBottomThumbnailsRegionHeight
-                              : 0) -
-                          UIConfig.readPageBottomSliderHeight -
-                          (bottomMenuSnapshot.data == true
-                              ? UIConfig.readPageBottomActionHeight
-                              : 0) -
-                          max(
-                            MediaQuery.of(context).viewPadding.bottom,
-                            UIConfig.readPageBottomSpacingHeight,
-                          ),
-              child: ColoredBox(
-                color: UIConfig.readPageMenuColor,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (thumbnailsSnapshot.data == true)
-                      Offstage(
+      builder: (_) => Obx(
+        () => AnimatedPositioned(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.ease,
+          bottom: state.isMenuOpen
+              ? 0
+              : (readSetting.showThumbnails.isTrue
+                      ? -UIConfig.readPageBottomThumbnailsRegionHeight
+                      : 0) -
+                  UIConfig.readPageBottomSliderHeight -
+                  (readSetting.enableBottomMenu.isTrue
+                      ? UIConfig.readPageBottomActionHeight
+                      : 0) -
+                  max(MediaQuery.of(context).viewPadding.bottom,
+                      UIConfig.readPageBottomSpacingHeight),
+          left: 0,
+          right: 0,
+          child: ColoredBox(
+            color: UIConfig.readPageMenuColor,
+
+            /// menu background stays edge-to-edge, while its content avoids the left and right system insets,
+            /// except in immersive mode, where the status bar is hidden and the menu takes the full width
+            child: SafeArea(
+              top: false,
+              bottom: false,
+              left: readSetting.enableImmersiveMode.isFalse,
+              right: readSetting.enableImmersiveMode.isFalse,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (readSetting.showThumbnails.isTrue)
+                    Offstage(
                         offstage: !state.isMenuOpen,
-                        child: _buildThumbnails(context),
-                      ),
-                    _buildSlider(),
-                    if (bottomMenuSnapshot.data == true)
-                      _buildBottomAction(),
-                    SizedBox(
-                      height: max(
-                        MediaQuery.of(context).viewPadding.bottom,
-                        UIConfig.readPageBottomSpacingHeight,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+                        child: _buildThumbnails(context)),
+                  _buildSlider(),
+                  if (readSetting.enableBottomMenu.isTrue) _buildBottomAction(),
+                  SizedBox(
+                      height: max(MediaQuery.of(context).viewPadding.bottom,
+                          UIConfig.readPageBottomSpacingHeight)),
+                ],
               ),
             ),
           ),
+        ),
+      ),
     );
   }
 
   Widget _buildThumbnails(BuildContext context) {
     return SizedBox(
-      width: fullScreenWidth,
+      width: double.infinity,
       height: UIConfig.readPageBottomThumbnailsRegionHeight,
       child: EHWheelSpeedControllerForReadPage(
         scrollOffsetController: state.thumbnailsScrollOffsetController,
@@ -855,74 +1002,64 @@ class _ReadPageState extends State<ReadPage>
           itemScrollController: state.thumbnailsScrollController,
           itemPositionsListener: state.thumbnailPositionsListener,
           scrollOffsetController: state.thumbnailsScrollOffsetController,
-          itemBuilder:
-              (_, index) => GetBuilder<ReadPageLogic>(
-                id: logic.thumbnailItemId(index),
-                builder:
-                    (_) => Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const SizedBox(height: 6),
-                        ReaderThumbnailFrame(
-                          height: UIConfig.readPageThumbnailHeight,
-                          imageWidth: _thumbnailImageWidth(index),
-                          imageHeight: _thumbnailImageHeight(index),
-                          image: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () => logic.jump2ImageIndex(index),
-                            child:
-                                state.readPageInfo.mode == ReadMode.online
-                                    ? _buildThumbnailInOnlineMode(
-                                      context,
-                                      index,
-                                    )
-                                    : _buildThumbnailInLocalMode(
-                                      context,
-                                      index,
-                                    ),
+          itemBuilder: (_, index) => GetBuilder<ReadPageLogic>(
+            id: logic.thumbnailItemId(index),
+            builder: (_) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: 6),
+                ReaderThumbnailFrame(
+                  height: UIConfig.readPageThumbnailHeight,
+                  imageWidth: _thumbnailImageWidth(index),
+                  imageHeight: _thumbnailImageHeight(index),
+                  image: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => logic.jump2ImageIndex(index),
+                    child: state.readPageInfo.mode == ReadMode.online
+                        ? _buildThumbnailInOnlineMode(
+                            context,
+                            index,
+                          )
+                        : _buildThumbnailInLocalMode(
+                            context,
+                            index,
                           ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                GetBuilder<ReadPageLogic>(
+                  builder: (_) => Center(
+                    child: Container(
+                      width: 24,
+                      decoration: BoxDecoration(
+                        color: state.readPageInfo.currentImageIndex == index
+                            ? UIConfig
+                                .readPageBottomCurrentImageHighlightBackgroundColor(
+                                context,
+                              )
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        (index + 1).toString(),
+                        style: TextStyle(
+                          fontSize: 9,
+                          color: state.readPageInfo.currentImageIndex == index
+                              ? UIConfig
+                                  .readPageBottomCurrentImageHighlightForegroundColor(
+                                  context,
+                                )
+                              : null,
                         ),
-                        const SizedBox(height: 4),
-                        GetBuilder<ReadPageLogic>(
-                          builder:
-                              (_) => Center(
-                                child: Container(
-                                  width: 24,
-                                  decoration: BoxDecoration(
-                                    color:
-                                        state
-                                                    .readPageInfo
-                                                    .currentImageIndex ==
-                                                index
-                                            ? UIConfig.readPageBottomCurrentImageHighlightBackgroundColor(
-                                              context,
-                                            )
-                                            : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    (index + 1).toString(),
-                                    style: TextStyle(
-                                      fontSize: 9,
-                                      color:
-                                          state
-                                                      .readPageInfo
-                                                      .currentImageIndex ==
-                                                  index
-                                              ? UIConfig.readPageBottomCurrentImageHighlightForegroundColor(
-                                                context,
-                                              )
-                                              : null,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                        ),
-                        const Expanded(child: SizedBox()),
-                      ],
+                      ),
                     ),
-              ),
+                  ),
+                ),
+                const Expanded(child: SizedBox()),
+              ],
+            ),
+          ),
           separatorBuilder: (_, __) => const SizedBox(width: 6),
         ),
       ).enableMouseDrag(withScrollBar: false),
@@ -956,13 +1093,12 @@ class _ReadPageState extends State<ReadPage>
         }
 
         return LayoutBuilder(
-          builder:
-              (_, constraints) => EHThumbnail(
-                thumbnail: state.thumbnails[index]!,
-                containerHeight: constraints.maxHeight,
-                containerWidth: constraints.maxWidth,
-                borderRadius: BorderRadius.circular(8),
-              ),
+          builder: (_, constraints) => EHThumbnail(
+            thumbnail: state.thumbnails[index]!,
+            containerHeight: constraints.maxHeight,
+            containerWidth: constraints.maxWidth,
+            borderRadius: BorderRadius.circular(8),
+          ),
         );
       },
     );
@@ -970,22 +1106,20 @@ class _ReadPageState extends State<ReadPage>
 
   Widget _buildThumbnailInLocalMode(BuildContext context, int index) {
     return GetBuilder<GalleryDownloadService>(
-      id:
-          '${galleryDownloadService.downloadImageId}::${state.readPageInfo.gid}::$index',
+      id: '${galleryDownloadService.downloadImageId}::${state.readPageInfo.gid}::$index',
       builder: (_) {
         if (state.images[index]?.downloadStatus != DownloadStatus.downloaded) {
           return Center(child: UIConfig.loadingAnimation(context));
         }
         return LayoutBuilder(
-          builder:
-              (_, constraints) => EHImage(
-                galleryImage: state.images[index]!,
-                containerHeight: constraints.maxHeight,
-                containerWidth: constraints.maxWidth,
-                borderRadius: BorderRadius.circular(8),
-                maxBytes: 1024 * 50,
-                disableAnimation: true,
-              ),
+          builder: (_, constraints) => EHImage(
+            galleryImage: state.images[index]!,
+            containerHeight: constraints.maxHeight,
+            containerWidth: constraints.maxWidth,
+            borderRadius: BorderRadius.circular(8),
+            maxBytes: 1024 * 50,
+            disableAnimation: true,
+          ),
         );
       },
     );
@@ -994,133 +1128,121 @@ class _ReadPageState extends State<ReadPage>
   Widget _buildSlider() {
     return GetBuilder<ReadPageLogic>(
       id: logic.sliderId,
-      builder:
-          (_) => SizedBox(
-            height: UIConfig.readPageBottomSliderHeight,
-            width: fullScreenWidth,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Text(
-                  logic.isInRight2LeftDirection
-                      ? state.readPageInfo.pageCount.toString()
-                      : (state.readPageInfo.currentImageIndex + 1).toString(),
-                ).marginOnly(left: 36, right: 4),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      ExcludeFocus(
-                        child: LayoutBuilder(
-                          builder: (context, constraints) {
-                            final bool reverse = logic.isInRight2LeftDirection;
-                            // Keep the bookmark hit target centered on the same
-                            // track as the slider thumb. The old 12px target was
-                            // especially hard to hit on desktop.
-                            const double bookmarkMarkerSize = 28;
-                            final double usableWidth = max(
-                              1,
-                              constraints.maxWidth - bookmarkMarkerSize,
-                            );
-                            final bookmarks =
-                                state.readerBookmarks
-                                    .where(
-                                      (bookmark) =>
-                                          !bookmark.isDeleted &&
-                                          bookmark.pageIndex >= 0 &&
-                                          bookmark.pageIndex <
-                                              state.readPageInfo.pageCount,
-                                    )
-                                    .toList()
-                                  ..sort(
-                                    (a, b) =>
-                                        a.pageIndex.compareTo(b.pageIndex),
-                                  );
-                            return Stack(
-                              children: [
-                                Material(
-                                  color: Colors.transparent,
-                                  child: RotatedBox(
-                                    quarterTurns: reverse ? 2 : 0,
-                                    child: EHAppleSlider(
-                                      min: 1,
-                                      max:
-                                          state.readPageInfo.pageCount
-                                              .toDouble(),
-                                      value:
-                                          state.readPageInfo.currentImageIndex +
-                                          1.0,
-                                      thumbColor:
-                                          UIConfig.readPageForeGroundColor,
-                                      onChanged: logic.handleSlide,
-                                      onChangeEnd: logic.handleSlideEnd,
-                                    ),
-                                  ),
+      builder: (_) => SizedBox(
+        height: UIConfig.readPageBottomSliderHeight,
+        width: double.infinity,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Text(
+              logic.isInRight2LeftDirection
+                  ? state.readPageInfo.pageCount.toString()
+                  : (state.readPageInfo.currentImageIndex + 1).toString(),
+            ).marginOnly(left: 36, right: 4),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  ExcludeFocus(
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final bool reverse = logic.isInRight2LeftDirection;
+                        // Keep the bookmark hit target centered on the same
+                        // track as the slider thumb. The old 12px target was
+                        // especially hard to hit on desktop.
+                        const double bookmarkMarkerSize = 28;
+                        final double usableWidth = max(
+                          1,
+                          constraints.maxWidth - bookmarkMarkerSize,
+                        );
+                        final bookmarks = state.readerBookmarks
+                            .where(
+                              (bookmark) =>
+                                  !bookmark.isDeleted &&
+                                  bookmark.pageIndex >= 0 &&
+                                  bookmark.pageIndex <
+                                      state.readPageInfo.pageCount,
+                            )
+                            .toList()
+                          ..sort(
+                            (a, b) => a.pageIndex.compareTo(b.pageIndex),
+                          );
+                        return Stack(
+                          children: [
+                            Material(
+                              color: Colors.transparent,
+                              child: RotatedBox(
+                                quarterTurns: reverse ? 2 : 0,
+                                child: EHAppleSlider(
+                                  min: 1,
+                                  max: state.readPageInfo.pageCount.toDouble(),
+                                  value: state.readPageInfo.currentImageIndex +
+                                      1.0,
+                                  thumbColor: UIConfig.readPageForeGroundColor,
+                                  onChanged: logic.handleSlide,
+                                  onChangeEnd: logic.handleSlideEnd,
                                 ),
-                                for (final bookmark in bookmarks)
-                                  Positioned(
-                                    left:
-                                        (reverse
-                                            ? 1 -
-                                                bookmark.pageIndex /
-                                                    max(
-                                                      1,
-                                                      state
-                                                              .readPageInfo
-                                                              .pageCount -
-                                                          1,
-                                                    )
-                                            : bookmark.pageIndex /
+                              ),
+                            ),
+                            for (final bookmark in bookmarks)
+                              Positioned(
+                                left: (reverse
+                                        ? 1 -
+                                            bookmark.pageIndex /
                                                 max(
                                                   1,
                                                   state.readPageInfo.pageCount -
                                                       1,
-                                                )) *
-                                        usableWidth,
-                                    top: -2,
-                                    child: Tooltip(
-                                      message: '${bookmark.pageIndex + 1}',
-                                      child: GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onTap:
-                                            () => logic.jumpToBookmark(
-                                              bookmark.pageIndex,
-                                            ),
-                                        child: const SizedBox(
-                                          width: bookmarkMarkerSize,
-                                          height: bookmarkMarkerSize,
-                                          child: Center(
-                                            child: DecoratedBox(
-                                              decoration: BoxDecoration(
-                                                color: Colors.amber,
-                                                shape: BoxShape.circle,
-                                              ),
-                                              child: SizedBox(
-                                                width: 8,
-                                                height: 8,
-                                              ),
-                                            ),
+                                                )
+                                        : bookmark.pageIndex /
+                                            max(
+                                              1,
+                                              state.readPageInfo.pageCount - 1,
+                                            )) *
+                                    usableWidth,
+                                top: -2,
+                                child: Tooltip(
+                                  message: '${bookmark.pageIndex + 1}',
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () => logic.jumpToBookmark(
+                                      bookmark.pageIndex,
+                                    ),
+                                    child: const SizedBox(
+                                      width: bookmarkMarkerSize,
+                                      height: bookmarkMarkerSize,
+                                      child: Center(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            color: Colors.amber,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: SizedBox(
+                                            width: 8,
+                                            height: 8,
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                              ],
-                            );
-                          },
-                        ),
-                      ),
-                    ],
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
                   ),
-                ),
-                Text(
-                  logic.isInRight2LeftDirection
-                      ? (state.readPageInfo.currentImageIndex + 1).toString()
-                      : state.readPageInfo.pageCount.toString(),
-                ).marginOnly(right: 36, left: 4),
-              ],
+                ],
+              ),
             ),
-          ),
+            Text(
+              logic.isInRight2LeftDirection
+                  ? (state.readPageInfo.currentImageIndex + 1).toString()
+                  : state.readPageInfo.pageCount.toString(),
+            ).marginOnly(right: 36, left: 4),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1129,127 +1251,120 @@ class _ReadPageState extends State<ReadPage>
 
     return SizedBox(
       height: UIConfig.readPageBottomActionHeight,
-      width: fullScreenWidth,
+      width: double.infinity,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
         children: [
           GetBuilder<ReadPageLogic>(
             id: logic.readerBookmarkId,
-            builder:
-                (_) => IconButton(
-                  tooltip:
-                      logic.isPageBookmarked(
-                            state.readPageInfo.currentImageIndex,
-                          )
-                          ? 'removeBookmark'.tr
-                          : 'addBookmark'.tr,
-                  icon: Icon(
-                    logic.isPageBookmarked(state.readPageInfo.currentImageIndex)
-                        ? Icons.bookmark
-                        : Icons.bookmark_border,
-                    color: UIConfig.readPageButtonColor,
-                  ),
-                  onPressed: logic.toggleCurrentPageBookmark,
-                ),
+            builder: (_) => IconButton(
+              tooltip: logic.isPageBookmarked(
+                state.readPageInfo.currentImageIndex,
+              )
+                  ? 'removeBookmark'.tr
+                  : 'addBookmark'.tr,
+              icon: Icon(
+                logic.isPageBookmarked(state.readPageInfo.currentImageIndex)
+                    ? Icons.bookmark
+                    : Icons.bookmark_border,
+                color: UIConfig.readPageButtonColor,
+              ),
+              onPressed: logic.toggleCurrentPageBookmark,
+            ),
           ),
           ThemeConfig.isApple
               ? EHGlassMenu(
-                trigger: const Icon(
-                  Icons.height,
-                  color: UIConfig.readPageButtonColor,
-                ),
-                items: [
-                  for (final e in ReadDirection.values)
-                    GlassMenuItem(
-                      title: e.name.tr,
-                      onTap: () => logic.saveReadDirection(e),
-                    ),
-                ],
-              )
-              : Material(
-                color: Colors.transparent,
-                child: PopupMenuButton<ReadDirection>(
-                  initialValue: effectiveDirection,
-                  icon: const Icon(
+                  trigger: const Icon(
                     Icons.height,
                     color: UIConfig.readPageButtonColor,
                   ),
-                  itemBuilder:
-                      (_) =>
-                          ReadDirection.values
-                              .map(
-                                (e) => PopupMenuItem<ReadDirection>(
-                                  child: Text(e.name.tr),
-                                  value: e,
-                                ),
-                              )
-                              .toList(),
-                  onSelected:
-                      (ReadDirection value) => logic.saveReadDirection(value),
+                  items: [
+                    for (final e in ReadDirection.values)
+                      GlassMenuItem(
+                        title: e.name.tr,
+                        onTap: () => logic.saveReadDirection(e),
+                      ),
+                  ],
+                )
+              : Material(
+                  color: Colors.transparent,
+                  child: PopupMenuButton<ReadDirection>(
+                    initialValue: effectiveDirection,
+                    icon: const Icon(
+                      Icons.height,
+                      color: UIConfig.readPageButtonColor,
+                    ),
+                    itemBuilder: (_) => ReadDirection.values
+                        .map(
+                          (e) => PopupMenuItem<ReadDirection>(
+                            child: Text(e.name.tr),
+                            value: e,
+                          ),
+                        )
+                        .toList(),
+                    onSelected: (ReadDirection value) =>
+                        logic.saveReadDirection(value),
+                  ),
                 ),
-              ),
           ThemeConfig.isApple
               ? EHGlassMenu(
-                trigger: const Icon(
-                  Icons.screen_rotation,
-                  color: UIConfig.readPageButtonColor,
-                ),
-                items: [
-                  for (final e in DeviceDirection.values)
-                    GlassMenuItem(
-                      title: e.name.tr,
-                      onTap: () {
-                        readSetting.saveDeviceDirection(e);
-                        logic.onEffectiveSettingChanged();
-                      },
-                    ),
-                ],
-              )
-              : Material(
-                color: Colors.transparent,
-                child: PopupMenuButton<DeviceDirection>(
-                  initialValue: readSetting.deviceDirection.value,
-                  icon: const Icon(
+                  trigger: const Icon(
                     Icons.screen_rotation,
                     color: UIConfig.readPageButtonColor,
                   ),
-                  itemBuilder:
-                      (_) =>
-                          DeviceDirection.values
-                              .map(
-                                (e) => PopupMenuItem<DeviceDirection>(
-                                  child: Text(e.name.tr),
-                                  value: e,
-                                ),
-                              )
-                              .toList(),
-                  onSelected: (DeviceDirection value) {
-                    readSetting.saveDeviceDirection(value);
-                    logic.onEffectiveSettingChanged();
-                  },
+                  items: [
+                    for (final e in DeviceDirection.values)
+                      GlassMenuItem(
+                        title: e.name.tr,
+                        onTap: () {
+                          readSetting.saveDeviceDirection(e);
+                          logic.onEffectiveSettingChanged();
+                        },
+                      ),
+                  ],
+                )
+              : Material(
+                  color: Colors.transparent,
+                  child: PopupMenuButton<DeviceDirection>(
+                    initialValue: readSetting.deviceDirection.value,
+                    icon: const Icon(
+                      Icons.screen_rotation,
+                      color: UIConfig.readPageButtonColor,
+                    ),
+                    itemBuilder: (_) => DeviceDirection.values
+                        .map(
+                          (e) => PopupMenuItem<DeviceDirection>(
+                            child: Text(e.name.tr),
+                            value: e,
+                          ),
+                        )
+                        .toList(),
+                    onSelected: (DeviceDirection value) {
+                      readSetting.saveDeviceDirection(value);
+                      logic.onEffectiveSettingChanged();
+                    },
+                  ),
                 ),
-              ),
           GestureDetector(
             child: AbsorbPointer(
-              child:
-                  ThemeConfig.isApple
-                      ? EHGlassMenu(
-                        trigger: const Icon(
+              child: ThemeConfig.isApple
+                  ? EHGlassMenu(
+                      trigger: const Icon(
+                        Icons.settings,
+                        color: UIConfig.readPageButtonColor,
+                      ),
+                      items: [],
+                    )
+                  : Material(
+                      color: Colors.transparent,
+                      child: PopupMenuButton(
+                        icon: const Icon(
                           Icons.settings,
                           color: UIConfig.readPageButtonColor,
                         ),
-                        items: [],
-                      )
-                      : Material(
-                        color: Colors.transparent,
-                        child: PopupMenuButton(
-                          icon: const Icon(
-                            Icons.settings,
-                            color: UIConfig.readPageButtonColor,
-                          ),
-                          itemBuilder: (_) => [],
-                        ),
+                        itemBuilder: (_) => [],
                       ),
+                    ),
             ),
             onTap: () => logic.openReadSetting(context),
           ),

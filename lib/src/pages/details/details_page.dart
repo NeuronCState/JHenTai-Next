@@ -49,6 +49,7 @@ import 'details_page_state.dart';
 
 class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
   final String tag = newUUID();
+  final bool enableLocalTitleBlocking;
 
   late final DetailsPageLogic logic;
   late final DetailsPageState state;
@@ -59,12 +60,12 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
   @override
   Scroll2TopStateMixin get scroll2TopState => state;
 
-  DetailsPage({super.key}) {
+  DetailsPage({super.key}) : enableLocalTitleBlocking = true {
     logic = Get.put(DetailsPageLogic(), tag: tag);
     state = logic.state;
   }
 
-  DetailsPage.preview({super.key});
+  DetailsPage.preview({super.key}) : enableLocalTitleBlocking = false;
 
   @override
   Widget build(BuildContext context) {
@@ -73,7 +74,16 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
       init: logic,
       builder: (_) => Scaffold(
         appBar: buildAppBar(context),
-        body: buildBody(context),
+
+        /// The content extends under iPhone Duo's vertical bar while the app bar and the floating button keep avoiding it, see
+        /// [EHPage.extendIntoVerticalBar]. Builder reads the padding below Scaffold, which has removed the top inset for the body.
+        body: Builder(
+          builder: (context) => MediaQuery.removePadding(
+              context: context,
+              removeLeft: true,
+              removeRight: true,
+              child: buildBody(context)),
+        ),
         floatingActionButton: buildFloatingActionButton(),
       ),
     );
@@ -150,7 +160,8 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
                             ),
                           ),
                         if (state.galleryDetails?.parentGalleryUrl != null ||
-                            (state.galleryDetails?.childrenGalleries?.isNotEmpty ??
+                            (state.galleryDetails?.childrenGalleries
+                                    ?.isNotEmpty ??
                                 false))
                           GlassMenuItem(
                             title: 'history'.tr,
@@ -172,108 +183,122 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
                     )
                   : PopupMenuButton(
                       itemBuilder: (context) {
-                  return [
-                    if (state.galleryDetails != null)
-                      PopupMenuItem(
-                        value: 0,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('jump'.tr),
-                            Icon(Icons.send, size: 20)
-                          ],
-                        ),
-                      ),
-                    PopupMenuItem(
-                      value: 1,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [Text('share'.tr), const Icon(Icons.share)],
-                      ),
-                    ),
-                    if (state.galleryDetails != null)
-                      PopupMenuItem(
-                        value: 2,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('addTag'.tr),
-                            const Icon(Icons.bookmark_border)
-                          ],
-                        ),
-                      ),
-                    if (containGallery || containArchive)
-                      PopupMenuItem(
-                        value: 3,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('delete'.tr),
-                            const Icon(Icons.delete)
-                          ],
-                        ),
-                      ),
-                    if (state.galleryDetails?.parentGalleryUrl != null || (state.galleryDetails?.childrenGalleries?.isNotEmpty ?? false))
-                      PopupMenuItem(
-                        value: 4,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('history'.tr),
-                            const Icon(Icons.history)
-                          ],
-                        ),
-                      ),
-                    if (state.galleryDetails != null)
-                      PopupMenuItem(
-                        value: 5,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [Text('block'.tr), const Icon(Icons.block)],
-                        ),
-                      ),
-                    PopupMenuItem(
-                      value: 6,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text('resetReadProgress'.tr),
-                          const Icon(Icons.restore)
-                        ],
-                      ),
-                    ),
-                  ];
-                },
-                onSelected: (value) {
-                  if (value == 0) {
-                    logic.handleTapJumpButton();
-                  }
-                  if (value == 1) {
-                    logic.shareGallery();
-                  }
-                  if (value == 2) {
-                    logic.handleAddTag(context);
-                  }
-                  if (value == 3) {
-                    logic.handleTapDeleteDownload(
-                      context,
-                      state.galleryUrl.gid,
-                      containGallery
-                          ? DownloadPageGalleryType.download
-                          : DownloadPageGalleryType.archive,
+                        return [
+                          if (state.galleryDetails != null)
+                            PopupMenuItem(
+                              value: 0,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text('jump'.tr),
+                                  Icon(Icons.send, size: 20)
+                                ],
+                              ),
+                            ),
+                          PopupMenuItem(
+                            value: 1,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text('share'.tr),
+                                const Icon(Icons.share)
+                              ],
+                            ),
+                          ),
+                          if (state.galleryDetails != null)
+                            PopupMenuItem(
+                              value: 2,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text('addTag'.tr),
+                                  const Icon(Icons.bookmark_border)
+                                ],
+                              ),
+                            ),
+                          if (containGallery || containArchive)
+                            PopupMenuItem(
+                              value: 3,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text('delete'.tr),
+                                  const Icon(Icons.delete)
+                                ],
+                              ),
+                            ),
+                          if (state.galleryDetails?.parentGalleryUrl != null ||
+                              (state.galleryDetails?.childrenGalleries
+                                      ?.isNotEmpty ??
+                                  false))
+                            PopupMenuItem(
+                              value: 4,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text('history'.tr),
+                                  const Icon(Icons.history)
+                                ],
+                              ),
+                            ),
+                          if (state.galleryDetails != null)
+                            PopupMenuItem(
+                              value: 5,
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text('blockThisGallery'.tr),
+                                  const Icon(Icons.block)
+                                ],
+                              ),
+                            ),
+                          PopupMenuItem(
+                            value: 6,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text('resetReadProgress'.tr),
+                                const Icon(Icons.restore)
+                              ],
+                            ),
+                          ),
+                        ];
+                      },
+                      onSelected: (value) {
+                        if (value == 0) {
+                          logic.handleTapJumpButton();
+                        }
+                        if (value == 1) {
+                          logic.shareGallery();
+                        }
+                        if (value == 2) {
+                          logic.handleAddTag(context);
+                        }
+                        if (value == 3) {
+                          logic.handleTapDeleteDownload(
+                            context,
+                            state.galleryUrl.gid,
+                            containGallery
+                                ? DownloadPageGalleryType.download
+                                : DownloadPageGalleryType.archive,
+                          );
+                        }
+                        if (value == 4) {
+                          logic.handleTapHistoryButton(context);
+                        }
+                        if (value == 5) {
+                          logic.blockGallery();
+                        }
+                        if (value == 6) {
+                          logic.handleResetReadProgress();
+                        }
+                      },
                     );
-                  }
-                  if (value == 4) {
-                    logic.handleTapHistoryButton(context);
-                  }
-                  if (value == 5) {
-                    logic.blockGallery();
-                  }
-                  if (value == 6) {
-                    logic.handleResetReadProgress();
-                  }
-                },
-              );
             },
           ),
         );
@@ -291,7 +316,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
               parent: AlwaysScrollableScrollPhysics()),
           scrollBehavior: UIConfig.scrollBehaviourWithScrollBarWithMouse,
           controller: state.scrollController,
-          scrollCacheExtent: ScrollCacheExtent.pixels(5000),
+          scrollCacheExtent: const ScrollCacheExtent.pixels(250),
           slivers: [
             CupertinoSliverRefreshControl(onRefresh: logic.handleRefresh),
             if (preferenceSetting.showAllGalleryTitles.isTrue)
@@ -303,7 +328,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
             buildCopyRightRemovedHint(),
             buildLoadingDetailsIndicator(),
             buildTags(),
-            if (preferenceSetting.showComments.isTrue) buildComments(),
+            buildComments(),
             buildThumbnails(),
             buildLoadingThumbnailIndicator(context),
           ],
@@ -414,24 +439,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
               anchors: editableTextState.contextMenuAnchors,
             );
 
-            if (!editableTextState
-                .currentTextEditingValue.selection.isCollapsed) {
-              toolbar.buttonItems?.add(
-                ContextMenuButtonItem(
-                  label: 'search'.tr,
-                  onPressed: () {
-                    ContextMenuController.removeAny();
-                    newSearch(
-                      keyword: editableTextState
-                          .currentTextEditingValue.selection
-                          .textInside(
-                              editableTextState.currentTextEditingValue.text),
-                      forceNewRoute: true,
-                    );
-                  },
-                ),
-              );
-            }
+            _appendTitleContextMenuItems(toolbar, editableTextState);
 
             return toolbar;
           },
@@ -498,24 +506,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
                     anchors: editableTextState.contextMenuAnchors,
                   );
 
-                  if (!editableTextState
-                      .currentTextEditingValue.selection.isCollapsed) {
-                    toolbar.buttonItems?.add(
-                      ContextMenuButtonItem(
-                        label: 'search'.tr,
-                        onPressed: () {
-                          ContextMenuController.removeAny();
-                          newSearch(
-                            keyword: editableTextState
-                                .currentTextEditingValue.selection
-                                .textInside(editableTextState
-                                    .currentTextEditingValue.text),
-                            forceNewRoute: true,
-                          );
-                        },
-                      ),
-                    );
-                  }
+                  _appendTitleContextMenuItems(toolbar, editableTextState);
 
                   return toolbar;
                 },
@@ -523,6 +514,43 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
             );
           },
         ),
+      ),
+    );
+  }
+
+  void _appendTitleContextMenuItems(
+    AdaptiveTextSelectionToolbar toolbar,
+    EditableTextState editableTextState,
+  ) {
+    TextEditingValue editingValue = editableTextState.currentTextEditingValue;
+    if (editingValue.selection.isCollapsed) {
+      return;
+    }
+
+    String rawSelectedText =
+        editingValue.selection.textInside(editingValue.text);
+    toolbar.buttonItems?.add(
+      ContextMenuButtonItem(
+        label: 'search'.tr,
+        onPressed: () {
+          ContextMenuController.removeAny();
+          newSearch(keyword: rawSelectedText, forceNewRoute: true);
+        },
+      ),
+    );
+
+    String selectedText = rawSelectedText.trim();
+    if (!enableLocalTitleBlocking || selectedText.isEmpty) {
+      return;
+    }
+
+    toolbar.buttonItems?.add(
+      ContextMenuButtonItem(
+        label: 'blockTitleLocally'.tr,
+        onPressed: () {
+          ContextMenuController.removeAny();
+          logic.blockTitle(selectedText);
+        },
       ),
     );
   }
@@ -1634,7 +1662,8 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
                   ),
                 ),
               ),
-              if (state.galleryDetails!.comments.isNotEmpty)
+              if (preferenceSetting.showComments.isTrue &&
+                  state.galleryDetails!.comments.isNotEmpty)
                 GestureDetector(
                   onTap: () => toRoute(Routes.comment,
                       arguments: state.galleryDetails!.comments),
@@ -1697,7 +1726,9 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
                         });
                       }
 
-                      GalleryImage? downloadedImage = galleryDownloadService.galleryDownloadInfos[state.galleryUrl.gid]?.imageAtSync(index);
+                      GalleryImage? downloadedImage = galleryDownloadService
+                          .galleryDownloadInfos[state.galleryUrl.gid]
+                          ?.imageAtSync(index);
 
                       return Column(
                         children: [
@@ -1717,6 +1748,7 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
                                           borderRadius:
                                               BorderRadius.circular(8),
                                           maxBytes: 128 * 1024,
+                                          disableAnimation: true,
                                         )
                                       : EHThumbnail(
                                           thumbnail: state.galleryDetails!

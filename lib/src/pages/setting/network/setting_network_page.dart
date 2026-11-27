@@ -1,3 +1,4 @@
+import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -29,15 +30,8 @@ import '../../../utils/text_input_formatter.dart';
 import '../../../utils/toast_util.dart';
 
 class SettingNetworkPage extends StatelessWidget {
-  final TextEditingController proxyAddressController = TextEditingController(
-    text: networkSetting.proxyAddress.value,
-  );
-  final TextEditingController connectTimeoutController = TextEditingController(
-    text: networkSetting.connectTimeout.value.toString(),
-  );
-  final TextEditingController receiveTimeoutController = TextEditingController(
-    text: networkSetting.receiveTimeout.value.toString(),
-  );
+  final TextEditingController proxyAddressController =
+      TextEditingController(text: networkSetting.proxyAddress.value);
 
   SettingNetworkPage({Key? key}) : super(key: key);
 
@@ -65,8 +59,16 @@ class SettingNetworkPage extends StatelessWidget {
                     _buildMoveCacheToServer(context),
                   ],
                 ),
-                _buildConnectTimeout(context),
-                _buildReceiveTimeout(context),
+                _buildTimeoutTile(
+                    context: context,
+                    title: 'connectTimeout'.tr,
+                    value: networkSetting.connectTimeout,
+                    onSave: networkSetting.saveConnectTimeout),
+                _buildTimeoutTile(
+                    context: context,
+                    title: 'receiveTimeout'.tr,
+                    value: networkSetting.receiveTimeout,
+                    onSave: networkSetting.saveReceiveTimeout),
               ],
             ),
           ],
@@ -100,9 +102,8 @@ class SettingNetworkPage extends StatelessWidget {
         value: networkSetting.smartCacheRetention.value,
         elevation: 4,
         alignment: AlignmentDirectional.centerEnd,
-        onChanged:
-            (Duration? newValue) =>
-                networkSetting.saveSmartCacheRetention(newValue!),
+        onChanged: (Duration? newValue) =>
+            networkSetting.saveSmartCacheRetention(newValue!),
         items: [
           DropdownMenuItem(child: Text('unlimited'.tr), value: Duration.zero),
           DropdownMenuItem(
@@ -134,9 +135,8 @@ class SettingNetworkPage extends StatelessWidget {
         value: networkSetting.smartCacheMaxSizeMB.value,
         elevation: 4,
         alignment: AlignmentDirectional.centerEnd,
-        onChanged:
-            (int? newValue) =>
-                networkSetting.saveSmartCacheMaxSizeMB(newValue ?? 0),
+        onChanged: (int? newValue) =>
+            networkSetting.saveSmartCacheMaxSizeMB(newValue ?? 0),
         items: [
           DropdownMenuItem(child: Text('unlimited'.tr), value: 0),
           const DropdownMenuItem(child: Text('512MB'), value: 512),
@@ -157,11 +157,10 @@ class SettingNetworkPage extends StatelessWidget {
         value: networkSetting.smartCacheEvictPolicy.value,
         elevation: 4,
         alignment: AlignmentDirectional.centerEnd,
-        onChanged:
-            (SmartCacheEvictPolicy? newValue) =>
-                networkSetting.saveSmartCacheEvictPolicy(
-                  newValue ?? SmartCacheEvictPolicy.addedDate,
-                ),
+        onChanged: (SmartCacheEvictPolicy? newValue) =>
+            networkSetting.saveSmartCacheEvictPolicy(
+          newValue ?? SmartCacheEvictPolicy.addedDate,
+        ),
         items: [
           DropdownMenuItem(
             child: Text('smartCacheEvictByAddedDate'.tr),
@@ -200,100 +199,39 @@ class SettingNetworkPage extends StatelessWidget {
   }
 
   Future<void> _moveCacheToServer() async {
-    final int uploaded = await lanSharingRuntime
-        .pushIndexedImageCacheToServer();
+    final int uploaded =
+        await lanSharingRuntime.pushIndexedImageCacheToServer();
     toast('moveCacheToServerDone'.trParams({'count': '$uploaded'}));
   }
 
-  Widget _buildConnectTimeout(BuildContext context) {
-    return ListTile(
-      title: Text('connectTimeout'.tr),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 90,
-            child: EHAppleTextField(
-              controller: connectTimeoutController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                isDense: true,
-                labelStyle: TextStyle(fontSize: 12),
-              ),
-              textAlign: TextAlign.center,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                IntRangeTextInputFormatter(minValue: 0),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            'ms',
-            style: UIConfig.settingPageListTileTrailingTextStyle(context),
-          ),
-          const SizedBox(width: 8),
-          EHAppleIconButton(
-            onPressed: () {
-              int? value = int.tryParse(connectTimeoutController.value.text);
-              if (value == null) {
-                return;
-              }
-              networkSetting.saveConnectTimeout(value);
-              toast('saveSuccess'.tr);
-            },
-            icon: Icon(
-              Icons.check,
-              color: UIConfig.resumePauseButtonColor(context),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildReceiveTimeout(BuildContext context) {
-    return ListTile(
-      title: Text('receiveTimeout'.tr),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 90,
-            child: EHAppleTextField(
-              controller: receiveTimeoutController,
-              decoration: const InputDecoration(
-                isDense: true,
-                labelStyle: TextStyle(fontSize: 12),
-              ),
-              textAlign: TextAlign.center,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                IntRangeTextInputFormatter(minValue: 0),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            'ms',
-            style: UIConfig.settingPageListTileTrailingTextStyle(context),
-          ),
-          const SizedBox(width: 8),
-          EHAppleIconButton(
-            onPressed: () {
-              int? value = int.tryParse(receiveTimeoutController.value.text);
-              if (value == null) {
-                return;
-              }
-              networkSetting.saveReceiveTimeout(value);
-              toast('saveSuccess'.tr);
-            },
-            icon: Icon(
-              Icons.check,
-              color: UIConfig.resumePauseButtonColor(context),
-            ),
-          ),
-        ],
+  Widget _buildTimeoutTile({
+    required BuildContext context,
+    required String title,
+    required RxInt value,
+    required Future<void> Function(int) onSave,
+  }) {
+    return Obx(
+      () => ListTile(
+        title: Text(title),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('${value.value} ms',
+                style: UIConfig.settingPageListTileTrailingTextStyle(context)),
+            const Icon(Icons.keyboard_arrow_right).marginOnly(left: 4),
+          ],
+        ),
+        onTap: () async {
+          int? result = await showDialog<int>(
+            context: context,
+            builder: (context) =>
+                _TimeoutSettingDialog(title: title, initialValue: value.value),
+          );
+          if (result != null) {
+            await onSave(result);
+            toast('saveSuccess'.tr);
+          }
+        },
       ),
     );
   }
@@ -365,13 +303,10 @@ class _CacheSizeTileState extends State<_CacheSizeTile> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          EHAppleIconButton(
-              onPressed: _load,
-              icon: const Icon(Icons.refresh)),
+          EHAppleIconButton(onPressed: _load, icon: const Icon(Icons.refresh)),
           const SizedBox(width: 8),
           EHAppleIconButton(
-              onPressed: _clear,
-              icon: const Icon(Icons.delete_outline)),
+              onPressed: _clear, icon: const Icon(Icons.delete_outline)),
         ],
       ),
     );
@@ -393,7 +328,130 @@ int _computeImageCacheSize(String dirPath) {
     return 0;
   }
   return dir.listSync().fold<int>(
-    0,
-    (previousValue, element) => previousValue + (element as File).lengthSync(),
-  );
+        0,
+        (previousValue, element) =>
+            previousValue + (element as File).lengthSync(),
+      );
+}
+
+class _TimeoutSettingDialog extends StatefulWidget {
+  final String title;
+  final int initialValue;
+
+  const _TimeoutSettingDialog(
+      {Key? key, required this.title, required this.initialValue})
+      : super(key: key);
+
+  @override
+  State<_TimeoutSettingDialog> createState() => _TimeoutSettingDialogState();
+}
+
+class _TimeoutSettingDialogState extends State<_TimeoutSettingDialog> {
+  static const int min = 0;
+  static const int max = 60000;
+  static const int step = 500;
+
+  late int value;
+  late final TextEditingController controller;
+
+  @override
+  void initState() {
+    super.initState();
+    value = widget.initialValue.clamp(min, max);
+    controller = TextEditingController(text: value.toString());
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      contentPadding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: [
+                Text('$value',
+                    style: const TextStyle(
+                        fontSize: 28, fontWeight: FontWeight.bold)),
+                const SizedBox(width: 4),
+                Text('ms',
+                    style: TextStyle(
+                        fontSize: 14, color: Theme.of(context).hintColor)),
+              ],
+            ),
+            EHAppleSlider(
+              value: value.toDouble(),
+              min: min.toDouble(),
+              max: max.toDouble(),
+              divisions: (max - min) ~/ step,
+              label: '$value ms',
+              onChanged: (double v) => _setValue(v.round()),
+            ),
+            EHAppleTextField(
+              controller: controller,
+              keyboardType: TextInputType.number,
+              textAlign: TextAlign.center,
+              inputFormatters: [
+                FilteringTextInputFormatter.digitsOnly,
+                IntRangeTextInputFormatter(minValue: min, maxValue: max),
+              ],
+              decoration: InputDecoration(
+                isDense: true,
+                suffixText: 'ms',
+                errorText: _hasError() ? 'invalid'.tr : null,
+              ),
+              onSubmitted: (String text) => _confirm(),
+              onChanged: (String text) {
+                int? parsed = _parse();
+                if (parsed != null) {
+                  setState(() => value = parsed);
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        EHAppleTextButton(onPressed: backRoute, child: Text('cancel'.tr)),
+        EHAppleTextButton(onPressed: _confirm, child: Text('OK'.tr)),
+      ],
+    );
+  }
+
+  int? _parse() {
+    int? parsed = int.tryParse(controller.text);
+    if (parsed == null || parsed < min || parsed > max) {
+      return null;
+    }
+    return parsed;
+  }
+
+  bool _hasError() => controller.text.isNotEmpty && _parse() == null;
+
+  void _setValue(int newValue) {
+    setState(() {
+      value = newValue;
+      controller.text = newValue.toString();
+    });
+  }
+
+  void _confirm() {
+    int? parsed = _parse();
+    if (parsed == null) {
+      return;
+    }
+    backRoute(result: parsed);
+  }
 }

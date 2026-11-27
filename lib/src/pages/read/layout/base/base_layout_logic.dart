@@ -14,7 +14,6 @@ import 'package:get/get_navigation/get_navigation.dart';
 import 'package:get/get_rx/get_rx.dart';
 import 'package:get/get_state_manager/get_state_manager.dart';
 import 'package:get/get_utils/get_utils.dart';
-import 'package:jhentai/src/widget/eh_action_sheet_text.dart';
 import 'package:jhentai/src/consts/eh_consts.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/network/eh_request.dart';
@@ -33,8 +32,10 @@ import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:jhentai/src/utils/permission_util.dart';
 import 'package:jhentai/src/utils/string_uril.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:jhentai/src/widget/eh_action_sheet_text.dart';
 import 'package:pasteboard/pasteboard.dart';
 import 'package:path/path.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:photo_view/photo_view.dart';
 import 'package:saver_gallery/saver_gallery.dart';
 import 'package:share_plus/share_plus.dart';
@@ -723,7 +724,11 @@ abstract class BaseLayoutLogic extends GetxController
 
   /// Mobile bottom action sheet for downloaded-mode images.
   void showDownloadedMobileBottomMenu(int index, BuildContext context) {
-    if (galleryDownloadService.galleryDownloadInfos[readPageState.readPageInfo.gid]?.imageAtSync(index)?.downloadStatus != DownloadStatus.downloaded) {
+    if (galleryDownloadService
+            .galleryDownloadInfos[readPageState.readPageInfo.gid]
+            ?.imageAtSync(index)
+            ?.downloadStatus !=
+        DownloadStatus.downloaded) {
       return;
     }
 
@@ -861,7 +866,11 @@ abstract class BaseLayoutLogic extends GetxController
     required BuildContext context,
     required Offset position,
   }) async {
-    if (galleryDownloadService.galleryDownloadInfos[readPageState.readPageInfo.gid]?.imageAtSync(index)?.downloadStatus != DownloadStatus.downloaded) {
+    if (galleryDownloadService
+            .galleryDownloadInfos[readPageState.readPageInfo.gid]
+            ?.imageAtSync(index)
+            ?.downloadStatus !=
+        DownloadStatus.downloaded) {
       return;
     }
 
@@ -1150,17 +1159,22 @@ abstract class BaseLayoutLogic extends GetxController
         return;
       }
     } else {
-      File file = File(join(downloadSetting.tempDownloadPath.value, fileName));
+      Directory? saveDirectory;
       try {
-        await file.create(recursive: true);
+        Directory tempDirectory = Directory(
+          downloadSetting.tempDownloadPath.value,
+        );
+        await tempDirectory.create(recursive: true);
+        saveDirectory = await tempDirectory.createTemp('save-image-');
+        File file = File(join(saveDirectory.path, fileName));
         await file.writeAsBytes(data);
         bool success = await _saveFile2Album(file.path, fileName);
         toast(success ? 'saveSuccess'.tr : 'saveFailed'.tr);
       } catch (e) {
         log.error('Save online image failed: $e');
         toast('saveFailed'.tr);
-        file.delete().ignore();
-        return;
+      } finally {
+        saveDirectory?.delete(recursive: true).ignore();
       }
     }
   }
@@ -1259,29 +1273,14 @@ abstract class BaseLayoutLogic extends GetxController
   }
 
   /// Save a downloaded-mode image file to the gallery/album or designated save path.
-  void saveDownloadedImageFile(int index) {
-    String filePath = _getDownloadedImageAbsolutePath(index);
-    File image = File(filePath);
-
-    String fileName = basename(image.path);
-    if (readPageState.readPageInfo.gid != null &&
-        readPageState.readPageInfo.token != null) {
-      fileName =
-          '${readPageState.readPageInfo.gid!}_${readPageState.readPageInfo.token!}_$index${extension(image.path)}';
-    }
-
-    if (GetPlatform.isDesktop) {
-      image
-          .copy(join(downloadSetting.singleImageSavePath.value, fileName))
-          .then((_) => toast('success'.tr));
-    } else {
-      _saveFile2Album(filePath, fileName).then((_) => toast('success'.tr));
-    }
-  }
+  Future<void> saveDownloadedImageFile(int index) =>
+      _saveLocalImageFile(_getDownloadedImageAbsolutePath(index), index);
 
   /// Save an archive-mode image file to the gallery/album or designated save path.
-  void saveArchiveImageFile(int index) {
-    String filePath = _getArchiveImageAbsolutePath(index);
+  Future<void> saveArchiveImageFile(int index) =>
+      _saveLocalImageFile(_getArchiveImageAbsolutePath(index), index);
+
+  Future<void> _saveLocalImageFile(String filePath, int index) async {
     File image = File(filePath);
 
     String fileName = basename(image.path);
@@ -1291,12 +1290,19 @@ abstract class BaseLayoutLogic extends GetxController
           '${readPageState.readPageInfo.gid!}_${readPageState.readPageInfo.token!}_$index${extension(image.path)}';
     }
 
-    if (GetPlatform.isDesktop) {
-      image
-          .copy(join(downloadSetting.singleImageSavePath.value, fileName))
-          .then((_) => toast('success'.tr));
-    } else {
-      _saveFile2Album(filePath, fileName).then((_) => toast('success'.tr));
+    try {
+      if (GetPlatform.isDesktop) {
+        await image.copy(
+          join(downloadSetting.singleImageSavePath.value, fileName),
+        );
+        toast('saveSuccess'.tr);
+      } else {
+        bool success = await _saveFile2Album(filePath, fileName);
+        toast(success ? 'saveSuccess'.tr : 'saveFailed'.tr);
+      }
+    } catch (e) {
+      log.error('Save image failed: $e');
+      toast('saveFailed'.tr);
     }
   }
 
@@ -1352,29 +1358,58 @@ abstract class BaseLayoutLogic extends GetxController
     );
   }
 
-  Future<bool> _saveImage2Album(Uint8List imageData, String fileName) async {
-    await requestAlbumPermission();
+  Future<bool> _ensureSave2AlbumPermission() async {
+    PermissionStatus status = await requestAlbumPermission();
 
-    SaveResult saveResult = await SaverGallery.saveImage(
-      imageData,
-      name: fileName,
-      androidRelativePath: "Pictures/JHenTai",
-      androidExistNotSave: false,
+    if (status.isGranted) {
+      return true;
+    }
+
+    log.warning(
+      'Save image to album failed: permission denied, status: $status',
     );
 
-    log.info('Save image to album: $saveResult');
+    if (status.isPermanentlyDenied || status.isLimited) {
+      await _showPermissionPermanentlyDeniedDialog();
+    }
 
-    return saveResult.isSuccess;
+    return false;
+  }
+
+  Future<void> _showPermissionPermanentlyDeniedDialog() async {
+    bool? result = await Get.dialog<bool>(
+      AlertDialog(
+        title: Text('permissionPermanentlyDenied'.tr),
+        content: Text('permissionPermanentlyDeniedHint'.tr),
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(result: false),
+            child: Text('cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Get.back(result: true),
+            child: Text('goToSetting'.tr),
+          ),
+        ],
+        actionsPadding: const EdgeInsets.only(left: 24, right: 24, bottom: 12),
+      ),
+    );
+
+    if (result == true) {
+      await openAppSettings();
+    }
   }
 
   Future<bool> _saveFile2Album(String filePath, String fileName) async {
-    await requestAlbumPermission();
+    if (!await _ensureSave2AlbumPermission()) {
+      return false;
+    }
 
     SaveResult saveResult = await SaverGallery.saveFile(
-      file: filePath,
-      name: fileName,
-      androidRelativePath: "Pictures/JHenTai",
-      androidExistNotSave: false,
+      filePath: filePath,
+      fileName: fileName,
+      albumPath: "JHenTai",
+      skipIfExists: false,
     );
 
     log.info('Save image to album: $saveResult');

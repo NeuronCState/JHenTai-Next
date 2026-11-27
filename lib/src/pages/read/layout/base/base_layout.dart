@@ -672,7 +672,7 @@ abstract class BaseLayout extends StatelessWidget {
                     fit: BoxFit.fill,
                     gaplessPlayback: true,
                     filterQuality: FilterQuality.medium,
-                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                    errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
                   ),
                 ),
               ),

@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/pages/setting/keyboard_shortcuts/setting_keyboard_shortcuts_page.dart';
+import 'package:jhentai/src/pages/setting/read/tap_zone/setting_tap_zone_page.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
@@ -24,24 +25,20 @@ import '../../home_page.dart';
 class SettingReadPage extends StatelessWidget {
   final TextEditingController imageRegionWidthRatioController =
       TextEditingController(
-        text: readSetting.imageRegionWidthRatio.value.toString(),
-      );
+    text: readSetting.imageRegionWidthRatio.value.toString(),
+  );
   final TextEditingController portraitImageRegionWidthRatioController =
       TextEditingController(
-        text: readSetting.portraitImageRegionWidthRatio.value.toString(),
-      );
+    text: readSetting.portraitImageRegionWidthRatio.value.toString(),
+  );
   final TextEditingController landscapeImageRegionWidthRatioController =
       TextEditingController(
-        text: readSetting.landscapeImageRegionWidthRatio.value.toString(),
-      );
-  final TextEditingController gestureRegionWidthRatioController =
-      TextEditingController(
-        text: readSetting.gestureRegionWidthRatio.value.toString(),
-      );
+    text: readSetting.landscapeImageRegionWidthRatio.value.toString(),
+  );
   final TextEditingController imageMaxKilobytesController =
       TextEditingController(
-        text: readSetting.maxImageKilobyte.value.toString(),
-      );
+    text: readSetting.maxImageKilobyte.value.toString(),
+  );
 
   SettingReadPage({Key? key}) : super(key: key);
 
@@ -78,15 +75,14 @@ class SettingReadPage extends StatelessWidget {
                 _buildEnableDoubleTapToScaleUp().center(),
                 _buildEnableTapDragToScaleUp().center(),
                 _buildEnableBottomMenu().center(),
-                _buildReverseTurnPageDirection().center(),
-                _buildDisableTurnPageOnTap().center(),
+                _buildEnableAutoSwitchGallery().center(),
+                _buildTapZoneStyle(context).center(),
                 EHAppleExpandableSwitchListTile(
                   title: Text('enableImageMaxKilobytes'.tr),
                   value: readSetting.enableMaxImageKilobyte.value,
                   onChanged: readSetting.saveEnableMaxImageKilobyte,
                   children: [_buildImageMaxKilobytes(context)],
                 ).center(),
-                _buildGestureRegionWidthRatio(context).center(),
                 if (GetPlatform.isDesktop)
                   EHAppleExpandableSwitchListTile(
                     title: Text('useThirdPartyViewer'.tr),
@@ -103,10 +99,8 @@ class SettingReadPage extends StatelessWidget {
                     subtitle: Text(
                       'enableOrientationSpecificReadDirectionHint'.tr,
                     ),
-                    value:
-                        readSetting
-                            .enableOrientationSpecificReadDirection
-                            .value,
+                    value: readSetting
+                        .enableOrientationSpecificReadDirection.value,
                     onChanged:
                         readSetting.saveEnableOrientationSpecificReadDirection,
                     children: [
@@ -123,10 +117,10 @@ class SettingReadPage extends StatelessWidget {
                 if (!GetPlatform.isMobile ||
                     readSetting.enableOrientationSpecificReadDirection.isFalse)
                   _buildReadDirection().center(),
+                _buildAutoDetectWebtoon().center(),
                 if (GetPlatform.isMobile &&
                         readSetting
-                            .enableOrientationSpecificReadDirection
-                            .isTrue
+                            .enableOrientationSpecificReadDirection.isTrue
                     ? (readSetting.portraitReadDirection.value ==
                             ReadDirection.top2bottomList ||
                         readSetting.landscapeReadDirection.value ==
@@ -139,6 +133,10 @@ class SettingReadPage extends StatelessWidget {
                   if (readSetting.readDirection.value ==
                       ReadDirection.top2bottomList)
                     _buildImageRegionWidthRatio(context).center(),
+                if (readSetting.isInListReadDirection)
+                  _buildPreloadDistanceInOnlineMode(context).center(),
+                if (readSetting.isInListReadDirection)
+                  _buildPreloadDistanceInLocalMode(context).center(),
                 if (!readSetting.isEveryInListReadDirection)
                   _buildPreloadPageCount()
                       .fadeIn(const Key('preloadPageCount'))
@@ -151,8 +149,7 @@ class SettingReadPage extends StatelessWidget {
                 _buildImageTimeoutRetry().center(),
                 if (GetPlatform.isMobile &&
                     readSetting
-                        .enableOrientationSpecificReadDirection
-                        .isTrue) ...[
+                        .enableOrientationSpecificReadDirection.isTrue) ...[
                   if (readSetting.portraitReadDirection.value ==
                           ReadDirection.left2rightDoubleColumn ||
                       readSetting.portraitReadDirection.value ==
@@ -194,10 +191,9 @@ class SettingReadPage extends StatelessWidget {
   Widget _buildEnableImmersiveMode() {
     return EHAppleSwitchListTile(
       title: Text('enableImmersiveMode'.tr),
-      subtitle:
-          GetPlatform.isMobile
-              ? Text('enableImmersiveHint'.tr)
-              : Text('enableImmersiveHint4Windows'.tr),
+      subtitle: GetPlatform.isMobile
+          ? Text('enableImmersiveHint'.tr)
+          : Text('enableImmersiveHint4Windows'.tr),
       value: readSetting.enableImmersiveMode.value,
       onChanged: readSetting.saveEnableImmersiveMode,
     );
@@ -237,9 +233,8 @@ class SettingReadPage extends StatelessWidget {
         Expanded(
           child: EHAppleSlider(
             value: readSetting.customBrightness.value.toDouble(),
-            onChanged:
-                (double value) =>
-                    readSetting.saveCustomBrightness(value.toInt()),
+            onChanged: (double value) =>
+                readSetting.saveCustomBrightness(value.toInt()),
             min: 0,
             max: 100,
           ),
@@ -338,19 +333,55 @@ class SettingReadPage extends StatelessWidget {
     );
   }
 
-  Widget _buildReverseTurnPageDirection() {
-    return EHAppleSwitchListTile(
-      title: Text('reverseTurnPageDirection'.tr),
-      value: readSetting.reverseTurnPageDirection.value,
-      onChanged: readSetting.saveReverseTurnPageDirection,
+  Widget _buildEnableAutoSwitchGallery() {
+    return SwitchListTile(
+      title: Text('enableAutoSwitchGallery'.tr),
+      subtitle: Text('enableAutoSwitchGalleryHint'.tr),
+      value: readSetting.enableAutoSwitchGallery.value,
+      onChanged: readSetting.saveEnableAutoSwitchGallery,
     );
   }
 
-  Widget _buildDisableTurnPageOnTap() {
-    return EHAppleSwitchListTile(
-      title: Text('disablePageTurningOnTap'.tr),
-      value: readSetting.disablePageTurningOnTap.value,
-      onChanged: readSetting.saveDisablePageTurningOnTap,
+  Widget _buildTapZoneStyle(BuildContext context) {
+    return ListTile(
+      title: Text('tapZoneStyle'.tr),
+      subtitle: Text('tapZoneStyleHint'.tr),
+      trailing: const Icon(Icons.keyboard_arrow_right),
+      onTap: () {
+        final rootNav = Navigator.of(context, rootNavigator: true);
+        final nearestNav = Navigator.of(context);
+        if (rootNav != nearestNav &&
+            nearestNav.widget.key != Get.keys[left] &&
+            nearestNav.widget.key != Get.keys[right] &&
+            nearestNav.widget.key != Get.keys[leftV2] &&
+            nearestNav.widget.key != Get.keys[rightV2]) {
+          nearestNav.push(
+            PageRouteBuilder(
+                pageBuilder: (context, animation, secondaryAnimation) =>
+                    const SettingTapZonePage(),
+                transitionsBuilder:
+                    preferenceSetting.enableSwipeBackGesture.isTrue &&
+                            styleSetting.isInMobileLayout
+                        ? (context, animation, secondaryAnimation, child) =>
+                            SlideTransition(
+                              position: Tween<Offset>(
+                                begin: const Offset(1, 0),
+                                end: Offset.zero,
+                              ).animate(CurvedAnimation(
+                                parent: animation,
+                                curve: Curves.easeInOut,
+                              )),
+                              child: child,
+                            )
+                        : (context, animation, secondaryAnimation, child) =>
+                            FadeTransition(opacity: animation, child: child),
+                transitionDuration:
+                    UIConfig.defaultPageRouteTransitionDuration),
+          );
+        } else {
+          toRoute(Routes.settingTapZoneStyle);
+        }
+      },
     );
   }
 
@@ -406,9 +437,8 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<DeviceDirection>(
         value: readSetting.deviceDirection.value,
         elevation: 4,
-        onChanged:
-            (DeviceDirection? newValue) =>
-                readSetting.saveDeviceDirection(newValue!),
+        onChanged: (DeviceDirection? newValue) =>
+            readSetting.saveDeviceDirection(newValue!),
         items: [
           DropdownMenuItem(
             child: Text('followSystem'.tr),
@@ -433,13 +463,11 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<ReadDirection>(
         value: readSetting.portraitReadDirection.value,
         elevation: 4,
-        onChanged:
-            (ReadDirection? newValue) =>
-                readSetting.savePortraitReadDirection(newValue!),
-        items:
-            ReadDirection.values
-                .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
-                .toList(),
+        onChanged: (ReadDirection? newValue) =>
+            readSetting.savePortraitReadDirection(newValue!),
+        items: ReadDirection.values
+            .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
+            .toList(),
       ).marginOnly(right: 12),
     );
   }
@@ -450,14 +478,21 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<ReadDirection>(
         value: readSetting.landscapeReadDirection.value,
         elevation: 4,
-        onChanged:
-            (ReadDirection? newValue) =>
-                readSetting.saveLandscapeReadDirection(newValue!),
-        items:
-            ReadDirection.values
-                .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
-                .toList(),
+        onChanged: (ReadDirection? newValue) =>
+            readSetting.saveLandscapeReadDirection(newValue!),
+        items: ReadDirection.values
+            .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
+            .toList(),
       ).marginOnly(right: 12),
+    );
+  }
+
+  Widget _buildAutoDetectWebtoon() {
+    return SwitchListTile(
+      title: Text('autoDetectWebtoon'.tr),
+      subtitle: Text('autoDetectWebtoonHint'.tr),
+      value: readSetting.autoDetectWebtoon.value,
+      onChanged: readSetting.saveAutoDetectWebtoon,
     );
   }
 
@@ -467,13 +502,11 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<ReadDirection>(
         value: readSetting.readDirection.value,
         elevation: 4,
-        onChanged:
-            (ReadDirection? newValue) =>
-                readSetting.saveReadDirection(newValue!),
-        items:
-            ReadDirection.values
-                .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
-                .toList(),
+        onChanged: (ReadDirection? newValue) =>
+            readSetting.saveReadDirection(newValue!),
+        items: ReadDirection.values
+            .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
+            .toList(),
       ).marginOnly(right: 12),
     );
   }
@@ -485,13 +518,11 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<FailedImageRetryScope>(
         value: readSetting.failedImageRetryScope.value,
         elevation: 4,
-        onChanged:
-            (FailedImageRetryScope? newValue) =>
-                readSetting.saveFailedImageRetryScope(newValue!),
-        items:
-            FailedImageRetryScope.values
-                .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
-                .toList(),
+        onChanged: (FailedImageRetryScope? newValue) =>
+            readSetting.saveFailedImageRetryScope(newValue!),
+        items: FailedImageRetryScope.values
+            .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
+            .toList(),
       ).marginOnly(right: 12),
     );
   }
@@ -515,8 +546,8 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<int>(
         value: readSetting.imageTimeoutRetryCount.value,
         elevation: 4,
-        onChanged:
-            (int? value) => readSetting.saveImageTimeoutRetryCount(value!),
+        onChanged: (int? value) =>
+            readSetting.saveImageTimeoutRetryCount(value!),
         items: List<DropdownMenuItem<int>>.generate(
           5,
           (int index) =>
@@ -533,17 +564,16 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<int>(
         value: readSetting.imageTimeoutRetryInterval.value,
         elevation: 4,
-        onChanged:
-            (int? value) => readSetting.saveImageTimeoutRetryInterval(value!),
-        items:
-            intervals
-                .map(
-                  (int value) => DropdownMenuItem(
-                    value: value,
-                    child: Text('${value / 1000}s'),
-                  ),
-                )
-                .toList(),
+        onChanged: (int? value) =>
+            readSetting.saveImageTimeoutRetryInterval(value!),
+        items: intervals
+            .map(
+              (int value) => DropdownMenuItem(
+                value: value,
+                child: Text('${value / 1000}s'),
+              ),
+            )
+            .toList(),
       ).marginOnly(right: 12),
     );
   }
@@ -706,63 +736,6 @@ class SettingReadPage extends StatelessWidget {
     toast('saveSuccess'.tr);
   }
 
-  Widget _buildGestureRegionWidthRatio(BuildContext context) {
-    return ListTile(
-      title: Text('gestureRegionWidthRatio'.tr),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 50,
-            child: EHAppleTextField(
-              controller: gestureRegionWidthRatioController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                isDense: true,
-                labelStyle: TextStyle(fontSize: 12),
-              ),
-              textAlign: TextAlign.center,
-              inputFormatters: [
-                FilteringTextInputFormatter.digitsOnly,
-                IntRangeTextInputFormatter(minValue: 0, maxValue: 100),
-              ],
-              onSubmitted: (_) {
-                _saveGestureRegionWidthRatio();
-              },
-            ),
-          ),
-          const SizedBox(width: 8),
-          const Text('%'),
-          const SizedBox(width: 8),
-          EHAppleIconButton(
-            onPressed: _saveGestureRegionWidthRatio,
-            icon: Icon(
-              Icons.check,
-              color: UIConfig.resumePauseButtonColor(context),
-            ),
-          ),
-        ],
-      ),
-    ).marginOnly(right: 12);
-  }
-
-  void _saveGestureRegionWidthRatio() {
-    int? value = int.tryParse(gestureRegionWidthRatioController.value.text);
-    if (value == null) {
-      return;
-    }
-
-    if (value <= 0) {
-      value = 1;
-    }
-    if (value >= 100) {
-      value = 99;
-    }
-
-    readSetting.saveGestureRegionWidthRatio(value);
-    toast('saveSuccess'.tr);
-  }
-
   Widget _buildThirdPartyViewerPath() {
     return ListTile(
       title: Text('thirdPartyViewerPath'.tr),
@@ -801,27 +774,26 @@ class SettingReadPage extends StatelessWidget {
             nearestNav.widget.key != Get.keys[rightV2]) {
           nearestNav.push(
             PageRouteBuilder(
-              pageBuilder:
-                  (context, animation, secondaryAnimation) =>
-                      const SettingKeyboardShortcutsPage(),
-              transitionsBuilder:
-                  preferenceSetting.enableSwipeBackGesture.isTrue &&
-                          styleSetting.isInMobileLayout
-                      ? (context, animation, secondaryAnimation, child) =>
-                          SlideTransition(
-                            position: Tween<Offset>(
-                              begin: const Offset(1, 0),
-                              end: Offset.zero,
-                            ).animate(
-                              CurvedAnimation(
-                                parent: animation,
-                                curve: Curves.easeInOut,
-                              ),
-                            ),
-                            child: child,
-                          )
-                      : (context, animation, secondaryAnimation, child) =>
-                          FadeTransition(opacity: animation, child: child),
+              pageBuilder: (context, animation, secondaryAnimation) =>
+                  const SettingKeyboardShortcutsPage(),
+              transitionsBuilder: preferenceSetting
+                          .enableSwipeBackGesture.isTrue &&
+                      styleSetting.isInMobileLayout
+                  ? (context, animation, secondaryAnimation, child) =>
+                      SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(1, 0),
+                          end: Offset.zero,
+                        ).animate(
+                          CurvedAnimation(
+                            parent: animation,
+                            curve: Curves.easeInOut,
+                          ),
+                        ),
+                        child: child,
+                      )
+                  : (context, animation, secondaryAnimation, child) =>
+                      FadeTransition(opacity: animation, child: child),
               transitionDuration: UIConfig.defaultPageRouteTransitionDuration,
             ),
           );
@@ -829,6 +801,66 @@ class SettingReadPage extends StatelessWidget {
           toRoute(Routes.settingKeyboardShortcuts);
         }
       },
+    );
+  }
+
+  Widget _buildPreloadDistanceInOnlineMode(BuildContext context) {
+    return ListTile(
+      title: Text('preloadDistanceInOnlineMode'.tr),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DropdownButton<int>(
+            value: readSetting.preloadDistance.value,
+            elevation: 4,
+            onChanged: (int? newValue) {
+              readSetting.savePreloadDistance(newValue!);
+            },
+            items: const [
+              DropdownMenuItem(child: Text('0'), value: 0),
+              DropdownMenuItem(child: Text('1'), value: 1),
+              DropdownMenuItem(child: Text('2'), value: 2),
+              DropdownMenuItem(child: Text('3'), value: 3),
+              DropdownMenuItem(child: Text('5'), value: 5),
+              DropdownMenuItem(child: Text('8'), value: 8),
+              DropdownMenuItem(child: Text('10'), value: 10),
+            ],
+          ),
+          Text('ScreenHeight'.tr,
+                  style: UIConfig.settingPageListTileTrailingTextStyle(context))
+              .marginSymmetric(horizontal: 12),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPreloadDistanceInLocalMode(BuildContext context) {
+    return ListTile(
+      title: Text('preloadDistanceInLocalMode'.tr),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DropdownButton<int>(
+            value: readSetting.preloadDistanceLocal.value,
+            elevation: 4,
+            onChanged: (int? newValue) {
+              readSetting.savePreloadDistanceLocal(newValue!);
+            },
+            items: const [
+              DropdownMenuItem(child: Text('0'), value: 0),
+              DropdownMenuItem(child: Text('1'), value: 1),
+              DropdownMenuItem(child: Text('2'), value: 2),
+              DropdownMenuItem(child: Text('3'), value: 3),
+              DropdownMenuItem(child: Text('5'), value: 5),
+              DropdownMenuItem(child: Text('8'), value: 8),
+              DropdownMenuItem(child: Text('10'), value: 10),
+            ],
+          ),
+          Text('ScreenHeight'.tr,
+                  style: UIConfig.settingPageListTileTrailingTextStyle(context))
+              .marginSymmetric(horizontal: 12),
+        ],
+      ),
     );
   }
 
@@ -907,9 +939,8 @@ class SettingReadPage extends StatelessWidget {
         value: readSetting.autoModeStyle.value,
         elevation: 4,
         alignment: AlignmentDirectional.centerEnd,
-        onChanged:
-            (AutoModeStyle? newValue) =>
-                readSetting.saveAutoModeStyle(newValue!),
+        onChanged: (AutoModeStyle? newValue) =>
+            readSetting.saveAutoModeStyle(newValue!),
         items: [
           DropdownMenuItem(
             child: Text('scroll'.tr),
@@ -931,8 +962,8 @@ class SettingReadPage extends StatelessWidget {
       trailing: EHCodexStyleDropdown<TurnPageMode>(
         value: readSetting.turnPageMode.value,
         elevation: 4,
-        onChanged:
-            (TurnPageMode? newValue) => readSetting.saveTurnPageMode(newValue!),
+        onChanged: (TurnPageMode? newValue) =>
+            readSetting.saveTurnPageMode(newValue!),
         items: [
           DropdownMenuItem(child: Text('image'.tr), value: TurnPageMode.image),
           DropdownMenuItem(

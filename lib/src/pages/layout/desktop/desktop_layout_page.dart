@@ -44,10 +44,9 @@ class DesktopLayoutPage extends StatelessWidget {
   Widget _layoutDivider(BuildContext context) {
     return VerticalDivider(
       width: 1,
-      color:
-          ThemeConfig.isApple
-              ? Theme.of(context).colorScheme.outline
-              : UIConfig.layoutDividerColor(context),
+      color: ThemeConfig.isApple
+          ? Theme.of(context).colorScheme.outline
+          : UIConfig.layoutDividerColor(context),
     );
   }
 
@@ -57,39 +56,42 @@ class DesktopLayoutPage extends StatelessWidget {
   }) {
     final bool isMacOS = GetPlatform.isMacOS && ThemeConfig.isApple;
     final Brightness brightness = Theme.of(context).brightness;
-    final double width =
-        isMacOS
-            ? UIConfig.desktopMacOSLeftTabBarWidth
-            : UIConfig.desktopLeftTabBarWidth;
-    final Color sideBarColor =
-        isMacOS
-            ? UIConfig.desktopSideBarColor(
-              context,
-            ).withValues(alpha: UIConfig.desktopMacOSSideBarAlpha(brightness))
-            : (ThemeConfig.isApple
-                ? UIConfig.desktopSideBarColor(context)
-                : UIConfig.backGroundColor(context));
+    final double width = isMacOS
+        ? UIConfig.desktopMacOSLeftTabBarWidth
+        : UIConfig.desktopLeftTabBarWidth;
+    final Color sideBarColor = isMacOS
+        ? UIConfig.desktopSideBarColor(
+            context,
+          ).withValues(alpha: UIConfig.desktopMacOSSideBarAlpha(brightness))
+        : (ThemeConfig.isApple
+            ? UIConfig.desktopSideBarColor(context)
+            : UIConfig.backGroundColor(context));
     Widget bar = Material(
       color: isMacOS ? Colors.transparent : null,
       child: Container(
-        width: width,
         color: isMacOS && includeTrailingDivider ? null : sideBarColor,
-        decoration:
-            isMacOS && includeTrailingDivider
-                ? BoxDecoration(
-                  color: sideBarColor,
-                  border: Border(
-                    right: BorderSide(
-                      width: 1,
-                      color: Theme.of(context).colorScheme.outline,
-                    ),
+        decoration: isMacOS && includeTrailingDivider
+            ? BoxDecoration(
+                color: sideBarColor,
+                border: Border(
+                  right: BorderSide(
+                    width: 1,
+                    color: Theme.of(context).colorScheme.outline,
                   ),
-                )
-                : null,
-        child: GetBuilder<DesktopLayoutPageLogic>(
-          id: logic.tabBarId,
-          builder:
-              (_) => Padding(
+                ),
+              )
+            : null,
+        // The sidebar touches the display edge, so protect its controls from
+        // landscape cutouts while keeping its background edge-to-edge.
+        child: SafeArea(
+          top: false,
+          bottom: false,
+          right: false,
+          child: SizedBox(
+            width: width,
+            child: GetBuilder<DesktopLayoutPageLogic>(
+              id: logic.tabBarId,
+              builder: (_) => Padding(
                 padding: EdgeInsets.only(
                   top: isMacOS ? UIConfig.desktopTitleBarHeight : 0,
                 ),
@@ -111,6 +113,8 @@ class DesktopLayoutPage extends StatelessWidget {
                   ],
                 ),
               ),
+            ),
+          ),
         ),
       ),
     );
@@ -155,14 +159,13 @@ class DesktopLayoutPage extends StatelessWidget {
         if (!service.isEnabled || service.trustedDevices.isEmpty) {
           return const SizedBox.shrink();
         }
-        final List<TrustedLanDevice> connected =
-            service.trustedDevices
-                .where(
-                  (device) =>
-                      service.connectionFor(device.deviceId).state ==
-                      LanPeerConnectionState.connected,
-                )
-                .toList();
+        final List<TrustedLanDevice> connected = service.trustedDevices
+            .where(
+              (device) =>
+                  service.connectionFor(device.deviceId).state ==
+                  LanPeerConnectionState.connected,
+            )
+            .toList();
         if (connected.isEmpty) {
           return const SizedBox.shrink();
         }
@@ -171,33 +174,32 @@ class DesktopLayoutPage extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            children:
-                connected.map((device) {
-                  return InkWell(
-                    onTap: () => toRoute(Routes.lanSharing),
-                    borderRadius: BorderRadius.circular(8),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.phone_android, size: 18, color: iconColor),
-                          const SizedBox(height: 2),
-                          SizedBox(
-                            width: 56,
-                            child: Text(
-                              device.displayName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(fontSize: 9),
-                            ),
-                          ),
-                        ],
+            children: connected.map((device) {
+              return InkWell(
+                onTap: () => toRoute(Routes.lanSharing),
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.phone_android, size: 18, color: iconColor),
+                      const SizedBox(height: 2),
+                      SizedBox(
+                        width: 56,
+                        child: Text(
+                          device.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 9),
+                        ),
                       ),
-                    ),
-                  );
-                }).toList(),
+                    ],
+                  ),
+                ),
+              );
+            }).toList(),
           ),
         );
       },
@@ -213,67 +215,60 @@ class DesktopLayoutPage extends StatelessWidget {
         children: [
           Expanded(
             child: Center(
-              child:
-                  ThemeConfig.isApple
-                      ? AnimatedContainer(
-                        duration: const Duration(milliseconds: 180),
-                        curve: Curves.easeOutCubic,
-                        width: EHAppleIconButton.defaultSize,
-                        height: EHAppleIconButton.defaultSize,
-                        // iOS selected capsule: a solid accent circle with a
-                        // contrasting icon, shown through the translucent glass.
-                        decoration: BoxDecoration(
-                          color:
-                              state.selectedTabIndex == index
-                                  ? Theme.of(context).colorScheme.primary
-                                  : (state.hoveringTabIndex == index
-                                      ? Theme.of(
-                                        context,
-                                      ).colorScheme.surfaceContainerHighest
-                                      : Colors.transparent),
-                          shape: BoxShape.circle,
-                        ),
-                        child: EHAppleIconButton(
-                          onPressed: () => logic.handleTapTabBarButton(index),
-                          icon:
-                              state.selectedTabIndex == index
-                                  ? state.icons[index].selectedIcon
-                                  : state.icons[index].unselectedIcon,
-                          color:
-                              state.selectedTabIndex == index
-                                  ? Theme.of(context).colorScheme.onPrimary
-                                  : Theme.of(
+              child: ThemeConfig.isApple
+                  ? AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      curve: Curves.easeOutCubic,
+                      width: EHAppleIconButton.defaultSize,
+                      height: EHAppleIconButton.defaultSize,
+                      // iOS selected capsule: a solid accent circle with a
+                      // contrasting icon, shown through the translucent glass.
+                      decoration: BoxDecoration(
+                        color: state.selectedTabIndex == index
+                            ? Theme.of(context).colorScheme.primary
+                            : (state.hoveringTabIndex == index
+                                ? Theme.of(
                                     context,
-                                  ).colorScheme.onSurfaceVariant,
-                          glowColor:
-                              state.selectedTabIndex == index
-                                  ? Theme.of(context).colorScheme.primary
-                                  : null,
-                        ),
-                      )
-                      : DecoratedBox(
-                        decoration: BoxDecoration(
-                          border:
-                              state.selectedTabIndex == index
-                                  ? Border(
-                                    left: BorderSide(
-                                      width: 3,
-                                      color: UIConfig.desktopLeftTabIconColor(
-                                        context,
-                                      ),
-                                    ),
-                                  )
-                                  : null,
-                        ),
-                        child: EHAppleIconButton(
-                          onPressed: () => logic.handleTapTabBarButton(index),
-                          icon:
-                              state.selectedTabIndex == index
-                                  ? state.icons[index].selectedIcon
-                                  : state.icons[index].unselectedIcon,
-                          color: UIConfig.desktopLeftTabIconColor(context),
-                        ),
+                                  ).colorScheme.surfaceContainerHighest
+                                : Colors.transparent),
+                        shape: BoxShape.circle,
                       ),
+                      child: EHAppleIconButton(
+                        onPressed: () => logic.handleTapTabBarButton(index),
+                        icon: state.selectedTabIndex == index
+                            ? state.icons[index].selectedIcon
+                            : state.icons[index].unselectedIcon,
+                        color: state.selectedTabIndex == index
+                            ? Theme.of(context).colorScheme.onPrimary
+                            : Theme.of(
+                                context,
+                              ).colorScheme.onSurfaceVariant,
+                        glowColor: state.selectedTabIndex == index
+                            ? Theme.of(context).colorScheme.primary
+                            : null,
+                      ),
+                    )
+                  : DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: state.selectedTabIndex == index
+                            ? Border(
+                                left: BorderSide(
+                                  width: 3,
+                                  color: UIConfig.desktopLeftTabIconColor(
+                                    context,
+                                  ),
+                                ),
+                              )
+                            : null,
+                      ),
+                      child: EHAppleIconButton(
+                        onPressed: () => logic.handleTapTabBarButton(index),
+                        icon: state.selectedTabIndex == index
+                            ? state.icons[index].selectedIcon
+                            : state.icons[index].unselectedIcon,
+                        color: UIConfig.desktopLeftTabIconColor(context),
+                      ),
+                    ),
             ),
           ),
           SizedBox(
@@ -281,18 +276,16 @@ class DesktopLayoutPage extends StatelessWidget {
             child: Center(
               child: AnimatedSwitcher(
                 duration: const Duration(milliseconds: 200),
-                transitionBuilder:
-                    (child, animation) =>
-                        FadeTransition(opacity: animation, child: child),
-                child:
-                    state.hoveringTabIndex != index
-                        ? null
-                        : Text(
-                          state.icons[index].name.name.tr,
-                          style: const TextStyle(fontSize: 12),
-                          maxLines: 2,
-                          overflow: TextOverflow.visible,
-                        ),
+                transitionBuilder: (child, animation) =>
+                    FadeTransition(opacity: animation, child: child),
+                child: state.hoveringTabIndex != index
+                    ? null
+                    : Text(
+                        state.icons[index].name.name.tr,
+                        style: const TextStyle(fontSize: 12),
+                        maxLines: 2,
+                        overflow: TextOverflow.visible,
+                      ),
               ),
             ),
           ),
@@ -308,13 +301,20 @@ class DesktopLayoutPage extends StatelessWidget {
         direction: Axis.horizontal,
         controller: logic.resizableController,
         children: [
+          /// same as tablet layout, each column only keeps the safe area of the screen edge it touches,
+          /// and the left column is next to the tab bar instead of the screen edge
           ResizableChild(
-            child: _leftColumn(),
+            child: MediaQuery.removePadding(
+                context: context,
+                removeLeft: true,
+                removeRight: true,
+                child: _leftColumn()),
             size: ResizableSize.ratio(windowService.leftColumnWidthRatio),
             minSize: 100,
           ),
           ResizableChild(
-            child: _rightColumn(),
+            child: MediaQuery.removePadding(
+                context: context, removeLeft: true, child: _rightColumn()),
             size: ResizableSize.ratio(1 - windowService.leftColumnWidthRatio),
             minSize: 100,
           ),
@@ -332,16 +332,15 @@ class DesktopLayoutPage extends StatelessWidget {
     return Navigator(
       key: Get.nestedKey(left),
       observers: [GetObserver(null, leftRouting)],
-      onGenerateInitialRoutes:
-          (_, __) => [
-            GetPageRoute(
-              settings: const RouteSettings(name: Routes.desktopHome),
-              page: DesktopHomePage.new,
-              popGesture: false,
-              transition: Transition.fadeIn,
-              showCupertinoParallax: false,
-            ),
-          ],
+      onGenerateInitialRoutes: (_, __) => [
+        GetPageRoute(
+          settings: const RouteSettings(name: Routes.desktopHome),
+          page: DesktopHomePage.new,
+          popGesture: false,
+          transition: Transition.fadeIn,
+          showCupertinoParallax: false,
+        ),
+      ],
       onGenerateRoute: (settings) {
         Get.routing.args = settings.arguments;
         Get.parameters = Get.routeTree.matchRoute(settings.name!).parameters;
@@ -349,12 +348,11 @@ class DesktopLayoutPage extends StatelessWidget {
           settings: settings,
 
           /// setting name may include path params
-          page:
-              Routes.pages
-                  .firstWhere(
-                    (page) => settings.name!.split('?')[0] == page.name,
-                  )
-                  .page,
+          page: Routes.pages
+              .firstWhere(
+                (page) => settings.name!.split('?')[0] == page.name,
+              )
+              .page,
 
           popGesture: preferenceSetting.enableSwipeBackGesture.isTrue,
           transition: Transition.fadeIn,
@@ -368,16 +366,15 @@ class DesktopLayoutPage extends StatelessWidget {
     return Navigator(
       key: Get.nestedKey(right),
       observers: [GetObserver(null, rightRouting)],
-      onGenerateInitialRoutes:
-          (_, __) => [
-            GetPageRoute(
-              settings: const RouteSettings(name: Routes.blank),
-              page: () => const BlankPage(),
-              popGesture: false,
-              transition: Transition.fadeIn,
-              showCupertinoParallax: false,
-            ),
-          ],
+      onGenerateInitialRoutes: (_, __) => [
+        GetPageRoute(
+          settings: const RouteSettings(name: Routes.blank),
+          page: () => const BlankPage(),
+          popGesture: false,
+          transition: Transition.fadeIn,
+          showCupertinoParallax: false,
+        ),
+      ],
       onGenerateRoute: (settings) {
         Get.routing.args = settings.arguments;
         Get.parameters = Get.routeTree.matchRoute(settings.name!).parameters;
@@ -385,12 +382,11 @@ class DesktopLayoutPage extends StatelessWidget {
           settings: settings,
 
           /// setting name may include path params
-          page:
-              Routes.pages
-                  .firstWhere(
-                    (page) => settings.name!.split('?')[0] == page.name,
-                  )
-                  .page,
+          page: Routes.pages
+              .firstWhere(
+                (page) => settings.name!.split('?')[0] == page.name,
+              )
+              .page,
 
           /// do not use swipe back in tablet layout!
           popGesture: false,

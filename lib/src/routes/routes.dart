@@ -29,6 +29,8 @@ import 'package:jhentai/src/pages/setting/download/setting_download_page.dart';
 import 'package:jhentai/src/pages/setting/eh/setting_eh_page.dart';
 import 'package:jhentai/src/pages/setting/eh/tagsets/tag_sets_page.dart';
 import 'package:jhentai/src/pages/setting/keyboard_shortcuts/setting_keyboard_shortcuts_page.dart';
+import 'package:jhentai/src/pages/setting/advanced/frame_rate/setting_frame_rate_page.dart';
+import 'package:jhentai/src/pages/setting/read/tap_zone/setting_tap_zone_page.dart';
 import 'package:jhentai/src/pages/setting/mousewheel/setting_mouse_wheel_page.dart';
 import 'package:jhentai/src/pages/setting/network/proxy/setting_proxy_page.dart';
 import 'package:jhentai/src/pages/setting/network/setting_network_page.dart';
@@ -101,6 +103,7 @@ class Routes {
   static const String settingNetwork = "/setting_network";
   static const String settingDownload = "/setting_download";
   static const String settingAdvanced = "/setting_advanced";
+  static const String settingFrameRate = "/setting_advanced/frameRate";
   static const String settingPerformance = "/setting_performance";
   static const String settingInference = "/setting_inference";
   static const String settingMouseWheel = "/setting_mouse_wheel";
@@ -109,6 +112,7 @@ class Routes {
   static const String settingAbout = "/setting_about";
   static const String settingKeyboardShortcuts =
       "/setting_read/keyboard_shortcuts";
+  static const String settingTapZoneStyle = "/setting_read/tapZoneStyle";
 
   static const String login = "/setting_account/login";
   static const String cookie = "/setting_account/cookie";
@@ -197,6 +201,7 @@ class Routes {
       name: details,
       page: () => DetailsPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
+      extendIntoVerticalBar: true,
     ),
     EHPage(
       name: imagePage,
@@ -277,19 +282,16 @@ class Routes {
     ),
     EHPage(
       name: quickSearch,
-      page:
-          () =>
-              QuickSearchPage(
-                automaticallyImplyLeading: true,
-              ).withEscOrFifthButton2BackRightRoute(),
+      page: () => QuickSearchPage(
+        automaticallyImplyLeading: true,
+      ).withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: settingAccount,
-      page:
-          () =>
-              const SettingAccountPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingAccountPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
@@ -299,8 +301,8 @@ class Routes {
     ),
     EHPage(
       name: settingStyle,
-      page:
-          () => const SettingStylePage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingStylePage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
@@ -311,6 +313,13 @@ class Routes {
     EHPage(
       name: settingKeyboardShortcuts,
       page: () => const SettingKeyboardShortcutsPage(),
+      transition: defaultTransition,
+      offAllBefore: false,
+    ),
+    EHPage(
+      name: settingTapZoneStyle,
+      page: () =>
+          const SettingTapZonePage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
@@ -326,45 +335,46 @@ class Routes {
     ),
     EHPage(
       name: lanSharing,
-      page:
-          () =>
-              const SettingLanSharingPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingLanSharingPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: settingDownload,
-      page:
-          () =>
-              const SettingDownloadPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingDownloadPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
       name: settingPerformance,
-      page:
-          () => SettingPerformancePage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          SettingPerformancePage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
       name: settingMouseWheel,
-      page:
-          () =>
-              const SettingMouseWheelPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingMouseWheelPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
       name: settingAdvanced,
-      page:
-          () =>
-              const SettingAdvancedPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingAdvancedPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
+      name: settingFrameRate,
+      page: () =>
+          const SettingFrameRatePage().withEscOrFifthButton2BackRightRoute(),
+      transition: defaultTransition,
+      offAllBefore: false,
+    ),
+    EHPage(
       name: settingCloud,
-      page:
-          () => const SettingCloudPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingCloudPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
@@ -374,15 +384,14 @@ class Routes {
     ),
     EHPage(
       name: settingSecurity,
-      page:
-          () =>
-              const SettingSecurityPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingSecurityPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
       name: settingAbout,
-      page:
-          () => const SettingAboutPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingAboutPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
     ),
     EHPage(
@@ -399,18 +408,15 @@ class Routes {
     ),
     EHPage(
       name: themeColor,
-      page:
-          () =>
-              const SettingThemeColorPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingThemeColorPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: pageListStyle,
-      page:
-          () =>
-              SettingPageListStylePage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          SettingPageListStylePage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
@@ -428,61 +434,50 @@ class Routes {
     ),
     EHPage(
       name: configureBlockingRules,
-      page:
-          () =>
-              ConfigureBlockingRulePage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          ConfigureBlockingRulePage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: proxy,
-      page:
-          () => const SettingProxyPage().withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingProxyPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: extraGalleryScanPath,
-      page:
-          () =>
-              const ExtraGalleryScanPathPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () => const ExtraGalleryScanPathPage()
+          .withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: archiveBotSettings,
-      page:
-          () =>
-              const ArchiveBotSettingsPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const ArchiveBotSettingsPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: superResolution,
-      page:
-          () =>
-              const SettingSuperResolutionPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () => const SettingSuperResolutionPage()
+          .withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: imageTranslation,
-      page:
-          () =>
-              const SettingImageTranslationPage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () => const SettingImageTranslationPage()
+          .withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),
     EHPage(
       name: inference,
-      page:
-          () =>
-              const SettingInferencePage()
-                  .withEscOrFifthButton2BackRightRoute(),
+      page: () =>
+          const SettingInferencePage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),

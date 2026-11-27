@@ -25,18 +25,17 @@ Future<void> requestStoragePermission() async {
   }
 }
 
-Future<void> requestAlbumPermission() async {
-  bool statuses;
+Future<PermissionStatus> requestAlbumPermission() async {
   if (Platform.isAndroid) {
-    final deviceInfoPlugin = DeviceInfoPlugin();
-    final deviceInfo = await deviceInfoPlugin.androidInfo;
-    final sdkInt = deviceInfo.version.sdkInt;
-    statuses = sdkInt < 29 ? await Permission.storage.request().isGranted : true;
-  } else {
-    statuses = await Permission.photosAddOnly.request().isGranted;
+    final deviceInfo = await DeviceInfoPlugin().androidInfo;
+    // MediaStore can create images without storage access on Android 10+.
+    return deviceInfo.version.sdkInt < 29 ? Permission.storage.request() : PermissionStatus.granted;
   }
-  
-  log.info('requestPermission result: $statuses');
+  if (Platform.isIOS) {
+    // Saving to a named album requires looking up and editing the collection.
+    return Permission.photos.request();
+  }
+  return PermissionStatus.denied;
 }
 
 bool checkPermissionForPath(String path) {

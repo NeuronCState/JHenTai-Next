@@ -11,11 +11,13 @@ import 'package:extended_image/extended_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/exception/eh_parse_exception.dart';
 import 'package:jhentai/src/exception/eh_site_exception.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/model/image_translation.dart';
+import 'package:jhentai/src/model/tap_zone_config.dart';
 import 'package:jhentai/src/pages/read/layout/base/base_layout_logic.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_double_column/horizontal_double_column_layout_logic.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_list/horizontal_list_layout_logic.dart';
@@ -50,6 +52,7 @@ import '../../model/gallery_thumbnail.dart';
 import '../../model/read_page_info.dart';
 import '../../network/eh_request.dart';
 import '../../routes/routes.dart';
+import '../../service/local_config_service.dart';
 import '../../service/log.dart';
 import '../../service/lan_sharing_runtime.dart';
 import '../../service/gallery_download/gallery_images_retainer.dart';
@@ -68,9 +71,11 @@ import '../../widget/loading_state_indicator.dart';
 import '../home_page.dart';
 import '../setting/advanced/image_translation/setting_image_translation_page.dart';
 import '../setting/read/setting_read_page.dart';
+import '../setting/read/tap_zone/setting_tap_zone_page.dart';
 import '../setting/keyboard_shortcuts/setting_keyboard_shortcuts_page.dart';
 
-class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryImagesRetainer {
+class ReadPageLogic extends GetxController
+    with WidgetsBindingObserver, GalleryImagesRetainer {
   final String pageId = 'pageId';
   final String layoutId = 'layoutId';
   final String onlineImageId = 'onlineImageId';
@@ -84,8 +89,8 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   final String bottomMenuId = 'bottomMenuId';
   late final ContextTranslationService _contextTranslationService =
       ContextTranslationService(
-        imageTranslationService: imageTranslationService,
-      );
+    imageTranslationService: imageTranslationService,
+  );
   final String rightBottomInfoId = 'rightBottomInfoId';
   final String pageNoId = 'pageNoId';
   final String thumbnailNoId = 'thumbnailsId';
@@ -93,8 +98,29 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   final String readerFloatingBallId = 'readerFloatingBallId';
   final String readerBookmarkFloatingBallId = 'readerBookmarkFloatingBallId';
   final String readerBookmarkId = 'readerBookmarkId';
+  final String tapZoneId = 'tapZoneId';
+  final String guideOverlayId = 'guideOverlayId';
+  final String switchGalleryHintId = 'switchGalleryHintId';
 
-  ReadPageState state = ReadPageState();
+  ReadPageState state;
+
+  /// [readPageInfo] is null if read page is opened by route, see [ReadPage]
+  ReadPageLogic({ReadPageInfo? readPageInfo})
+      : state = ReadPageState(readPageInfo ?? Get.arguments);
+
+  /// Replace the gallery in read page, set by [ReadPage]
+  void Function(ReadPageInfo readPageInfo)? switchGalleryHandler;
+
+  /// This read page is being replaced by the one of another gallery, see [switchGalleryHandler]
+  bool isSwitchingGallery = false;
+
+  bool _isLoadingAdjacentGallery = false;
+
+  Timer? _switchGalleryHintTimer;
+  DateTime? _lastTurnPageBeyondBoundaryTime;
+
+  /// Drag distance beyond the first or last page in the gesture going on
+  double _dragOverscroll = 0;
 
   String thumbnailItemId(int index) => '$thumbnailNoId::$index';
 
@@ -102,10 +128,10 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
       effectiveReadDirection == ReadDirection.top2bottomList
           ? Get.find<VerticalListLayoutLogic>()
           : isInListReadDirection
-          ? Get.find<HorizontalListLayoutLogic>()
-          : isInDoubleColumnReadDirection
-          ? Get.find<HorizontalDoubleColumnLayoutLogic>()
-          : Get.find<HorizontalPageLayoutLogic>();
+              ? Get.find<HorizontalListLayoutLogic>()
+              : isInDoubleColumnReadDirection
+                  ? Get.find<HorizontalDoubleColumnLayoutLogic>()
+                  : Get.find<HorizontalPageLayoutLogic>();
 
   late Timer refreshCurrentTimeAndBatteryLevelTimer;
   late Timer flushReadProgressTimer;
@@ -131,6 +157,8 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   late Worker landscapeImageRegionWidthRatioLister;
   late Worker portraitDisplayFirstPageAloneListener;
   late Worker landscapeDisplayFirstPageAloneListener;
+  late Worker autoDetectWebtoonListener;
+  late Worker tapZoneConfigListener;
 
   /// Tracks the last known portrait state for orientation-specific read direction
   bool? _lastIsPortrait;
@@ -180,7 +208,7 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   late final ReaderImagePrefetchQueue readerImagePrefetchQueue;
   late final ReaderFloatingBallPositionStore readerFloatingBallPositionStore;
   late final ReaderFloatingBallPositionStore
-  readerBookmarkFloatingBallPositionStore;
+      readerBookmarkFloatingBallPositionStore;
 
   bool inited = false;
   Completer<void> delayInitCompleter = Completer<void>();
@@ -224,12 +252,11 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     Iterable<int> visibleIndices, {
     required ReaderPageHydrator hydrateTranslation,
   }) {
-    final Set<int> nextVisible =
-        visibleIndices
-            .where(
-              (index) => index >= 0 && index < state.readPageInfo.pageCount,
-            )
-            .toSet();
+    final Set<int> nextVisible = visibleIndices
+        .where(
+          (index) => index >= 0 && index < state.readPageInfo.pageCount,
+        )
+        .toSet();
     final ReaderViewportDelta viewportDelta = _translationViewport.update(
       nextVisible,
     );
@@ -359,7 +386,8 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     /// keeps it resident even if the download completes mid-read (eviction
     /// is deferred to our onClose). Online / archive / local modes have no
     /// service-side list to retain — skip.
-    if (state.readPageInfo.mode == ReadMode.downloaded && state.readPageInfo.gid != null) {
+    if (state.readPageInfo.mode == ReadMode.downloaded &&
+        state.readPageInfo.gid != null) {
       retainGalleryImages(state.readPageInfo.gid!);
     }
 
@@ -448,24 +476,22 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
         onEffectiveSettingChanged();
       }
     });
-    portraitImageRegionWidthRatioLister = ever(
-      readSetting.portraitImageRegionWidthRatio,
-      (_) {
-        if (readSetting.enableOrientationSpecificReadDirection.isTrue &&
-            isPortrait) {
-          updateSafely([layoutId]);
-        }
-      },
-    );
-    landscapeImageRegionWidthRatioLister = ever(
-      readSetting.landscapeImageRegionWidthRatio,
-      (_) {
-        if (readSetting.enableOrientationSpecificReadDirection.isTrue &&
-            !isPortrait) {
-          updateSafely([layoutId]);
-        }
-      },
-    );
+    autoDetectWebtoonListener =
+        ever(readSetting.autoDetectWebtoon, (_) => onEffectiveSettingChanged());
+    portraitImageRegionWidthRatioLister =
+        ever(readSetting.portraitImageRegionWidthRatio, (_) {
+      if (readSetting.enableOrientationSpecificReadDirection.isTrue &&
+          isPortrait) {
+        updateSafely([layoutId]);
+      }
+    });
+    landscapeImageRegionWidthRatioLister =
+        ever(readSetting.landscapeImageRegionWidthRatio, (_) {
+      if (readSetting.enableOrientationSpecificReadDirection.isTrue &&
+          !isPortrait) {
+        updateSafely([layoutId]);
+      }
+    });
 
     if (!GetPlatform.isDesktop) {
       state.battery.batteryLevel.then((value) => state.batteryLevel = value);
@@ -546,16 +572,36 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
 
     _syncDisplayFirstPageAloneToState();
 
+    tapZoneConfigListener =
+        ever(readSetting.tapZoneConfigJson, (_) => updateSafely([tapZoneId]));
+
+    _maybeShowTapZoneGuide();
+
     inited = true;
     if (!delayInitCompleter.isCompleted) {
       delayInitCompleter.complete();
     }
   }
 
+  Future<void> _maybeShowTapZoneGuide() async {
+    String? shown =
+        await localConfigService.read(configKey: ConfigEnum.tapZoneGuideShown);
+    if (isClosed || shown != null) {
+      return;
+    }
+    state.showTapZoneGuide = true;
+    updateSafely([guideOverlayId]);
+  }
+
+  void dismissTapZoneGuide() {
+    state.showTapZoneGuide = false;
+    update([guideOverlayId]);
+    localConfigService.write(
+        configKey: ConfigEnum.tapZoneGuideShown, value: 'true');
+  }
+
   @override
   void onClose() {
-    super.onClose();
-
     _cancelAllOnlineImageProgressWatchdogs();
 
     readerPipelineScheduler.dispose();
@@ -581,6 +627,7 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     refreshCurrentTimeAndBatteryLevelTimer.cancel();
     toggleTurnPageByVolumeKeyLister.dispose();
     toggleCurrentImmersiveModeLister.dispose();
+    toggleDeviceOrientationLister.dispose();
     showStatusInfoLister.dispose();
     readDirectionLister.dispose();
     imageSpaceLister.dispose();
@@ -600,17 +647,25 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     landscapeImageRegionWidthRatioLister.dispose();
     portraitDisplayFirstPageAloneListener.dispose();
     landscapeDisplayFirstPageAloneListener.dispose();
+    autoDetectWebtoonListener.dispose();
+    tapZoneConfigListener.dispose();
+    _switchGalleryHintTimer?.cancel();
 
     restoreVolumeListener();
 
-    restoreImmersiveMode();
-
-    restoreDeviceOrientation();
-
     _flushReadProgress();
 
-    if (readSetting.enableCustomReadBrightness.isTrue) {
-      resetBrightness();
+    /// keep them when switching to another gallery, otherwise system bars, screen orientation and brightness would flicker
+    if (!isSwitchingGallery) {
+      restoreImmersiveMode();
+
+      restoreDeviceOrientation();
+
+      if (readSetting.enableCustomReadBrightness.isTrue) {
+        resetBrightness();
+      }
+
+      WakelockPlus.disable();
     }
 
     /// Gallery image retain released by [GalleryImagesRetainer.onClose]
@@ -625,11 +680,10 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     executor.close();
     cacheExecutor.close();
 
-    WakelockPlus.disable();
-
     /// Unpause + forget every animation gate this page created so a codec
     /// parked on a gate is not frozen forever after the page is torn down.
     EHImageAnimationGateRegistry.clear();
+    super.onClose();
   }
 
   void beginToParseImageHref(int index, {int? priority}) {
@@ -800,11 +854,10 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
         ),
         maxAttempts: 3,
         retryIf: (e) => e is DioException,
-        onRetry:
-            (e) => log.error(
-              'Get thumbnails error!',
-              (e as DioException).errorMsg,
-            ),
+        onRetry: (e) => log.error(
+          'Get thumbnails error!',
+          (e as DioException).errorMsg,
+        ),
       );
     } on DioException catch (_) {
       _markHrefPageError(requestPageIndex, 'parsePageFailed'.tr);
@@ -818,14 +871,13 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
 
     /// some gallery's [thumbnailsCountPerPage] is not equal to default setting, we need to compute and update it.
     /// For example, default setting is 40, but some galleries' thumbnails has only high quality thumbnails, which results in 20.
-    bool thumbnailsCountPerPageChanged = state.thumbnailsCountPerPage != detailPageInfo.thumbnailsCountPerPage;
+    bool thumbnailsCountPerPageChanged =
+        state.thumbnailsCountPerPage != detailPageInfo.thumbnailsCountPerPage;
     state.thumbnailsCountPerPage = detailPageInfo.thumbnailsCountPerPage;
 
-    for (
-      int i = detailPageInfo.imageNoFrom;
-      i <= detailPageInfo.imageNoTo;
-      i++
-    ) {
+    for (int i = detailPageInfo.imageNoFrom;
+        i <= detailPageInfo.imageNoTo;
+        i++) {
       state.thumbnails[i] =
           detailPageInfo.thumbnails[i - detailPageInfo.imageNoFrom];
     }
@@ -844,11 +896,9 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     }
 
     updateSafely([
-      for (
-        int i = detailPageInfo.imageNoFrom;
-        i <= detailPageInfo.imageNoTo;
-        i++
-      ) ...['$onlineImageId::$i', thumbnailItemId(i)],
+      for (int i = detailPageInfo.imageNoFrom;
+          i <= detailPageInfo.imageNoTo;
+          i++) ...['$onlineImageId::$i', thumbnailItemId(i)],
     ]);
     _saveSessionCache();
     if (performanceSetting.enableReaderEngine2.isTrue) {
@@ -995,11 +1045,10 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
         ),
         maxAttempts: 3,
         retryIf: (e) => e is DioException,
-        onRetry:
-            (e) => log.error(
-              'Parse gallery image failed, index: ${index.toString()}',
-              (e as DioException).errorMsg,
-            ),
+        onRetry: (e) => log.error(
+          'Parse gallery image failed, index: ${index.toString()}',
+          (e as DioException).errorMsg,
+        ),
       );
     } on DioException catch (_) {
       state.parseImageUrlStates[index] = LoadingState.error;
@@ -1183,7 +1232,7 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
       }
       final bool isFailed =
           state.parseImageUrlStates[i] == LoadingState.error ||
-          state.failedOnlineImageIndices.contains(i);
+              state.failedOnlineImageIndices.contains(i);
       if (i == fromIndex || isFailed) {
         targets.add(i);
       }
@@ -1307,10 +1356,9 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
 
     _lastIsPortrait = isPortrait;
 
-    final ReadDirection targetDirection =
-        isPortrait
-            ? readSetting.portraitReadDirection.value
-            : readSetting.landscapeReadDirection.value;
+    final ReadDirection targetDirection = isPortrait
+        ? readSetting.portraitReadDirection.value
+        : readSetting.landscapeReadDirection.value;
     final String directionName = targetDirection.name.tr;
     final String orientationKey = isPortrait ? 'portrait' : 'landscape';
     toast(
@@ -1343,11 +1391,16 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     if (readSetting.deviceDirection.value == DeviceDirection.landscape) {
       return false;
     }
-    final Size size = WidgetsBinding.instance.platformDispatcher.views.first.physicalSize;
+    final Size size =
+        WidgetsBinding.instance.platformDispatcher.views.first.physicalSize;
     return size.height >= size.width;
   }
 
   ReadDirection get effectiveReadDirection {
+    if (readSetting.autoDetectWebtoon.isTrue &&
+        state.readPageInfo.readDirection != null) {
+      return state.readPageInfo.readDirection!;
+    }
     if (readSetting.enableOrientationSpecificReadDirection.isFalse ||
         !GetPlatform.isMobile) {
       return readSetting.readDirection.value;
@@ -1359,6 +1412,8 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   }
 
   void saveReadDirection(ReadDirection value) {
+    state.readPageInfo.readDirection = null;
+
     if (readSetting.enableOrientationSpecificReadDirection.isTrue &&
         GetPlatform.isMobile) {
       if (isPortrait) {
@@ -1436,51 +1491,29 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     layoutLogic.closeAutoMode();
   }
 
-  void tapLeftRegion() {
+  void handleTapZone(int index) {
     if (!inited) {
       return;
     }
 
-    if (readSetting.disablePageTurningOnTap.isTrue) {
-      return;
-    }
-
     if (state.isScrolling) {
       return;
     }
 
-    if (readSetting.reverseTurnPageDirection.isTrue) {
-      toRight();
-    } else {
-      toLeft();
+    switch (readSetting.tapZoneConfig.actions[index]) {
+      case TapZoneAction.none:
+        break;
+      case TapZoneAction.toggleMenu:
+        toggleMenu();
+      case TapZoneAction.prevPage:
+        toPrev();
+      case TapZoneAction.nextPage:
+        toNext();
+      case TapZoneAction.flipLeft:
+        toLeft();
+      case TapZoneAction.flipRight:
+        toRight();
     }
-  }
-
-  void tapRightRegion() {
-    if (!inited) {
-      return;
-    }
-    if (readSetting.disablePageTurningOnTap.isTrue) {
-      return;
-    }
-
-    if (state.isScrolling) {
-      return;
-    }
-
-    if (readSetting.reverseTurnPageDirection.isTrue) {
-      toLeft();
-    } else {
-      toRight();
-    }
-  }
-
-  void tapCenterRegion() {
-    if (state.isScrolling) {
-      return;
-    }
-
-    toggleMenu();
   }
 
   /// click right arrow key
@@ -1576,8 +1609,8 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   }
 
   bool isPageBookmarked(int pageIndex) => state.readerBookmarks.any(
-    (bookmark) => bookmark.pageIndex == pageIndex && !bookmark.isDeleted,
-  );
+        (bookmark) => bookmark.pageIndex == pageIndex && !bookmark.isDeleted,
+      );
 
   Future<void> toggleCurrentPageBookmark() async {
     await togglePageBookmark(state.readPageInfo.currentImageIndex);
@@ -1605,18 +1638,17 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   }
 
   void jumpToNextBookmark() {
-    final List<int> pageIndexes =
-        state.readerBookmarks
-            .where(
-              (bookmark) =>
-                  !bookmark.isDeleted &&
-                  bookmark.pageIndex > state.readPageInfo.currentImageIndex &&
-                  bookmark.pageIndex < state.readPageInfo.pageCount,
-            )
-            .map((bookmark) => bookmark.pageIndex)
-            .toSet()
-            .toList()
-          ..sort();
+    final List<int> pageIndexes = state.readerBookmarks
+        .where(
+          (bookmark) =>
+              !bookmark.isDeleted &&
+              bookmark.pageIndex > state.readPageInfo.currentImageIndex &&
+              bookmark.pageIndex < state.readPageInfo.pageCount,
+        )
+        .map((bookmark) => bookmark.pageIndex)
+        .toSet()
+        .toList()
+      ..sort();
     if (pageIndexes.isNotEmpty) {
       jumpToBookmark(pageIndexes.first);
     }
@@ -1674,10 +1706,9 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
 
   String getSuperResolutionProgress() {
     int gid = state.readPageInfo.gid!;
-    SuperResolutionType type =
-        state.readPageInfo.mode == ReadMode.downloaded
-            ? SuperResolutionType.gallery
-            : SuperResolutionType.archive;
+    SuperResolutionType type = state.readPageInfo.mode == ReadMode.downloaded
+        ? SuperResolutionType.gallery
+        : SuperResolutionType.archive;
     SuperResolutionInfo? superResolutionInfo = superResolutionService.get(
       gid,
       type,
@@ -1707,13 +1738,11 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   /// for some reason like slow loading of some image, [ItemPositions] may be not in index order, and even some of
   /// them are not in viewport
   List<ItemPosition> filterAndSortItems(Iterable<ItemPosition> positions) {
-    positions =
-        positions
-            .where(
-              (item) =>
-                  !(item.itemTrailingEdge < 0 || item.itemLeadingEdge > 1),
-            )
-            .toList();
+    positions = positions
+        .where(
+          (item) => !(item.itemTrailingEdge < 0 || item.itemLeadingEdge > 1),
+        )
+        .toList();
     (positions as List<ItemPosition>).sort((a, b) => a.index - b.index);
     return positions;
   }
@@ -1722,12 +1751,132 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
   /// the per-page-boundary flush only touch the storage when progress moved.
   int _lastFlushedProgressIndex = -1;
 
+  bool get canSwitchGallery =>
+      readSetting.enableAutoSwitchGallery.isTrue &&
+      state.readPageInfo.adjacentGalleryFinder != null &&
+      switchGalleryHandler != null;
+
+  /// User tries to turn to the page before the first one or after the last one, e.g. by tapping, keys or mouse wheel.
+  ///
+  /// The first try only shows which gallery is the previous or next one, and trying again switches to it, so that users won't leave
+  /// current gallery by accident.
+  void handleTurnPageBeyondBoundary(bool next) {
+    if (!canSwitchGallery || _isLoadingAdjacentGallery || isSwitchingGallery) {
+      return;
+    }
+
+    /// Mouse wheel and long pressed keys trigger this continuously, only a try after a pause is regarded as a confirmation
+    DateTime now = DateTime.now();
+    bool isNewTry = _lastTurnPageBeyondBoundaryTime == null ||
+        now.difference(_lastTurnPageBeyondBoundaryTime!) >
+            const Duration(milliseconds: 400);
+    _lastTurnPageBeyondBoundaryTime = now;
+
+    SwitchGalleryHint? hint = state.switchGalleryHint;
+    if (hint != null && hint.next == next) {
+      if (isNewTry && hint.gallery != null) {
+        _switchGallery(hint.gallery!);
+      } else {
+        _hideSwitchGalleryHintLater();
+      }
+      return;
+    }
+
+    state.switchGalleryHint = SwitchGalleryHint(
+        next: next,
+        gallery: state.readPageInfo.adjacentGalleryFinder!.call(next));
+    updateSafely([switchGalleryHintId]);
+    _hideSwitchGalleryHintLater();
+  }
+
+  /// Dragging beyond the first or last page works the same as [handleTurnPageBeyondBoundary]
+  void handleScrollNotification(ScrollNotification notification) {
+    if (!canSwitchGallery) {
+      return;
+    }
+
+    /// ignore scrollables in the other axis, e.g. the one of a single image in fit width mode
+    Axis axis = effectiveReadDirection == ReadDirection.top2bottomList
+        ? Axis.vertical
+        : Axis.horizontal;
+    if (notification.metrics.axis != axis) {
+      return;
+    }
+
+    if (notification is ScrollStartNotification) {
+      _dragOverscroll = 0;
+    } else if (notification is OverscrollNotification &&
+        notification.dragDetails != null) {
+      _dragOverscroll += notification.overscroll;
+    } else if (notification is ScrollEndNotification) {
+      double dragOverscroll = _dragOverscroll;
+      _dragOverscroll = 0;
+      if (dragOverscroll.abs() >= 40) {
+        handleTurnPageBeyondBoundary(dragOverscroll > 0);
+      }
+    }
+  }
+
+  void hideSwitchGalleryHint() {
+    _switchGalleryHintTimer?.cancel();
+    if (state.switchGalleryHint != null) {
+      state.switchGalleryHint = null;
+      updateSafely([switchGalleryHintId]);
+    }
+  }
+
+  void _hideSwitchGalleryHintLater() {
+    _switchGalleryHintTimer?.cancel();
+    _switchGalleryHintTimer =
+        Timer(const Duration(seconds: 4), hideSwitchGalleryHint);
+  }
+
+  Future<void> _switchGallery(AdjacentGallery gallery) async {
+    _isLoadingAdjacentGallery = true;
+
+    ReadPageInfo? readPageInfo;
+    try {
+      readPageInfo = await gallery.loadReadPageInfo();
+    } catch (e, s) {
+      log.error('Load adjacent gallery failed: ${gallery.title}', e, s);
+    }
+
+    _isLoadingAdjacentGallery = false;
+
+    /// read page is closed while loading
+    if (isClosed) {
+      return;
+    }
+
+    if (readPageInfo == null || readPageInfo.pageCount <= 0) {
+      hideSwitchGalleryHint();
+      toast('switchGalleryFailed'.tr);
+      return;
+    }
+
+    log.info(
+        'Switch gallery in read page: ${state.readPageInfo.galleryTitle} -> ${readPageInfo.galleryTitle}');
+
+    if (state.autoMode) {
+      closeAutoMode();
+    }
+    isSwitchingGallery = true;
+    switchGalleryHandler!.call(readPageInfo);
+  }
+
   void recordReadProgress(int index) {
     /// Only react when the visible page boundary changed; the listener can
     /// fire every scroll frame with the same index.
     if (state.readPageInfo.currentImageIndex == index) {
       return;
     }
+
+    /// left the first or last page
+    if (state.switchGalleryHint != null &&
+        index != state.readPageInfo.currentImageIndex) {
+      hideSwitchGalleryHint();
+    }
+
     state.readPageInfo.currentImageIndex = index;
 
     /// The thumbnail strip is only on screen while the menu is open; skip its
@@ -1805,11 +1954,10 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
-        builder:
-            (sheetContext) => const FractionallySizedBox(
-              heightFactor: 0.92,
-              child: ImageTranslationConfigSheet(),
-            ),
+        builder: (sheetContext) => const FractionallySizedBox(
+          heightFactor: 0.92,
+          child: ImageTranslationConfigSheet(),
+        ),
       );
     }
     applyCurrentImmersiveMode();
@@ -1839,14 +1987,13 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
               return _buildDrawerRoute(
                 settings: settings,
                 useCupertino: preferenceSetting.enableSwipeBackGesture.isTrue,
-                builder:
-                    (_) => ImageTranslationConfigSheet(
-                      onClose: () => Navigator.of(dialogContext).pop(),
-                      onOpenAdvancedSettings:
-                          () => configNavigatorKey.currentState?.pushNamed(
-                            '/advanced',
-                          ),
-                    ),
+                builder: (_) => ImageTranslationConfigSheet(
+                  onClose: () => Navigator.of(dialogContext).pop(),
+                  onOpenAdvancedSettings: () =>
+                      configNavigatorKey.currentState?.pushNamed(
+                    '/advanced',
+                  ),
+                ),
               );
             }
             if (settings.name == '/advanced') {
@@ -1885,23 +2032,19 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
         imageTranslationSetting.translateSubsequentPages.value;
     final ContextBatchSize contextSize =
         imageTranslationSetting.contextBatchSize.value;
-    final bool useContext =
-        contextSize != ContextBatchSize.one &&
+    final bool useContext = contextSize != ContextBatchSize.one &&
         imageTranslationService.engineRegistry.selectedContextTranslation !=
             null;
-    final List<int> order =
-        translateSubsequent
-            ? useContext
-                ? <int>[
-                  for (
-                    int index = startIndex;
+    final List<int> order = translateSubsequent
+        ? useContext
+            ? <int>[
+                for (int index = startIndex;
                     index < state.readPageInfo.pageCount;
-                    index++
-                  )
-                    index,
-                ]
-                : await _buildTranslationOrder(startIndex)
-            : [startIndex];
+                    index++)
+                  index,
+              ]
+            : await _buildTranslationOrder(startIndex)
+        : [startIndex];
     final int generation = imageTranslationService.beginBatch(order.length);
     try {
       if (useContext) {
@@ -2005,8 +2148,8 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
             state.imageTranslationRequests[index];
         final String cacheKey = request?.cacheKey ?? _batchPageKey(index);
         if (recognized == null || request == null) {
-          final ImageTranslationResult result = imageTranslationService
-              .resultFor(cacheKey);
+          final ImageTranslationResult result =
+              imageTranslationService.resultFor(cacheKey);
           if (!result.isTerminal) {
             imageTranslationService.markOcrError(
               cacheKey,
@@ -2032,17 +2175,16 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
       if (pages.isEmpty) {
         continue;
       }
-      final String modelVersion = switch (imageTranslationSetting
-          .translatorEngine
-          .value) {
+      final String modelVersion =
+          switch (imageTranslationSetting.translatorEngine.value) {
         ImageTranslationEngine.api =>
           imageTranslationSetting.translatorModel.value,
         ImageTranslationEngine.localGguf =>
           imageTranslationSetting.localModelId.value,
         ImageTranslationEngine.appleOnDevice => 'apple-on-device',
       };
-      final ContextTranslationBatchOutcome
-      outcome = await _contextTranslationService.translateBatch(
+      final ContextTranslationBatchOutcome outcome =
+          await _contextTranslationService.translateBatch(
         ContextTranslationBatch(
           pages: pages,
           batchSize: contextSize,
@@ -2110,8 +2252,7 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     }
     for (int position = fromPosition; position < order.length; position++) {
       final int index = order[position];
-      final String cacheKey =
-          state.imageTranslationRequests[index]?.cacheKey ??
+      final String cacheKey = state.imageTranslationRequests[index]?.cacheKey ??
           _batchPageKey(index);
       imageTranslationService.markCanceled(cacheKey);
       imageTranslationService.recordBatchResult(
@@ -2131,10 +2272,9 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
       for (var i = startIndex; i < state.readPageInfo.pageCount; i++) i,
     ];
     // Resolve the disk-cache directory once for all online-mode probes.
-    final String? cacheDirectory =
-        state.readPageInfo.mode == ReadMode.online
-            ? await getExtendedImageDiskCacheDirectory()
-            : null;
+    final String? cacheDirectory = state.readPageInfo.mode == ReadMode.online
+        ? await getExtendedImageDiskCacheDirectory()
+        : null;
     final List<bool> readyFlags = await Future.wait(
       indices.map((index) => _isPageImageReady(index, cacheDirectory)),
     );
@@ -2180,8 +2320,7 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     } catch (e, stack) {
       log.warning('Image translation OCR failed for page $index: $e');
       log.trace(stack);
-      final String cacheKey =
-          state.imageTranslationRequests[index]?.cacheKey ??
+      final String cacheKey = state.imageTranslationRequests[index]?.cacheKey ??
           _batchPageKey(index);
       imageTranslationService.markOcrError(cacheKey, 'OCR_FAILED');
       return null;
@@ -2218,9 +2357,9 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     });
   }
 
+  /// The drawer covers only part of read page, so keep immersive mode. Otherwise system bars show up during its animation,
+  /// and the drawer and read page jitter because the safe area changes. Toggling immersive mode inside it still applies at once.
   Future<void> _showReadSettingDrawer(BuildContext context) async {
-    restoreImmersiveMode();
-
     await showDialog<void>(
       context: context,
       barrierDismissible: true,
@@ -2258,6 +2397,12 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
                         settings: settings,
                         useCupertino: useCupertino,
                       );
+                    }
+                    if (settings.name == '/tap_zone_style') {
+                      return _buildDrawerRoute(
+                          builder: (_) => const SettingTapZonePage(),
+                          settings: settings,
+                          useCupertino: useCupertino);
                     }
                     return null;
                   },
@@ -2299,7 +2444,6 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
       },
     );
 
-    applyCurrentImmersiveMode();
     state.focusNode.requestFocus();
   }
 
@@ -2311,24 +2455,22 @@ class ReadPageLogic extends GetxController with WidgetsBindingObserver, GalleryI
     if (useCupertino) {
       return PageRouteBuilder(
         pageBuilder: (context, __, ___) => builder(context),
-        transitionsBuilder:
-            (_, animation, __, child) => SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(
-                CurvedAnimation(parent: animation, curve: Curves.easeInOut),
-              ),
-              child: child,
-            ),
+        transitionsBuilder: (_, animation, __, child) => SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(1, 0),
+            end: Offset.zero,
+          ).animate(
+            CurvedAnimation(parent: animation, curve: Curves.easeInOut),
+          ),
+          child: child,
+        ),
         settings: settings,
       );
     }
     return PageRouteBuilder(
       pageBuilder: (context, __, ___) => builder(context),
-      transitionsBuilder:
-          (_, animation, __, child) =>
-              FadeTransition(opacity: animation, child: child),
+      transitionsBuilder: (_, animation, __, child) =>
+          FadeTransition(opacity: animation, child: child),
       settings: settings,
     );
   }

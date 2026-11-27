@@ -12,6 +12,8 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:macos_window_utils/macos_window_utils.dart';
 import 'package:jhentai/src/routes/getx_router_observer.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/utils/route_util.dart';
+import 'package:jhentai/src/pages/home_page.dart';
 import 'package:jhentai/src/service/app_update_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/built_in_blocked_user_service.dart';
@@ -124,6 +126,8 @@ List<JHLifeCircleBean> lifeCircleBeans = [
 ];
 
 void main(List<String> args) async {
+  launchArguments = args;
+
   if (GetPlatform.isDesktop && runWebViewTitleBarWidget(args)) {
     return;
   }
@@ -141,6 +145,7 @@ void main(List<String> args) async {
     const SystemUiOverlayStyle(
       systemNavigationBarColor: Colors.transparent,
       systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarContrastEnforced: false,
       statusBarColor: Colors.transparent,
     ),
   );
@@ -187,9 +192,7 @@ GlassThemeData _buildGlassTheme() {
         lightAngle: 1.5708,
         lightIntensity: isIOS ? 0.24 : 0.6,
         ambientStrength: 0,
-        specularSharpness: isIOS
-            ? GlassSpecularSharpness.soft
-            : GlassSpecularSharpness.sharp,
+        specularSharpness: isIOS ? GlassSpecularSharpness.soft : GlassSpecularSharpness.sharp,
       ),
       // Kill the GlassGlow halo ring entirely — the full edge glow users saw
       // came from the glowOpacity=1 halo (glowRadius 20), not the fresnel.
@@ -203,9 +206,7 @@ GlassThemeData _buildGlassTheme() {
         lightAngle: 1.5708,
         lightIntensity: isIOS ? 0.20 : 0.55,
         ambientStrength: 0,
-        specularSharpness: isIOS
-            ? GlassSpecularSharpness.soft
-            : GlassSpecularSharpness.sharp,
+        specularSharpness: isIOS ? GlassSpecularSharpness.soft : GlassSpecularSharpness.sharp,
       ),
       glowColors: GlassGlowColors(glowOpacity: 0),
     ),
@@ -221,9 +222,8 @@ Future<void> _initBeansInParallel(List<JHLifeCircleBean> sortedBeans) async {
   final Set<JHLifeCircleBean> initialized = <JHLifeCircleBean>{};
 
   while (remaining.isNotEmpty) {
-    final List<JHLifeCircleBean> wave = remaining
-        .where((bean) => bean.initDependencies.every(initialized.contains))
-        .toList();
+    final List<JHLifeCircleBean> wave =
+        remaining.where((bean) => bean.initDependencies.every(initialized.contains)).toList();
 
     // topologicalSort visits every dependency before its dependents, so a
     // ready wave always exists unless the graph has a cycle (which the sort
@@ -276,15 +276,19 @@ class MyApp extends StatelessWidget {
       translations: LocaleText(),
 
       getPages: Routes.pages,
-      initialRoute:
-          securitySetting.enablePasswordAuth.isTrue ||
-              securitySetting.enableBiometricAuth.isTrue
+      initialRoute: securitySetting.enablePasswordAuth.isTrue || securitySetting.enableBiometricAuth.isTrue
           ? Routes.lock
           : Routes.home,
-      navigatorObservers: [GetXRouterObserver()],
+      navigatorObservers: [GetXRouterObserver(), FullScreenPageObserver()],
       builder: (context, child) => ThemeConfig.wrapWithAppleCupertinoTheme(
         context,
-        AppManager(child: child!),
+        AnnotatedRegion<SystemUiOverlayStyle>(
+          value: SystemUiOverlayStyle(
+            systemNavigationBarIconBrightness:
+                Theme.of(context).brightness == Brightness.dark ? Brightness.light : Brightness.dark,
+          ),
+          child: AppManager(child: child!),
+        ),
       ),
 
       /// enable swipe back feature
