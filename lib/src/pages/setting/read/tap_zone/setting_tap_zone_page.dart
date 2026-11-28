@@ -3,8 +3,10 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/model/tap_zone_config.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
+import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/tap_zone_guide_overlay.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingTapZonePage extends StatefulWidget {
   const SettingTapZonePage({super.key});
 
@@ -60,7 +62,7 @@ class _SettingTapZonePageState extends State<SettingTapZonePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('tapZoneStyle'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('tapZoneStyle'.tr)),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.only(top: 16, bottom: 32),
@@ -275,7 +277,7 @@ class _SettingTapZonePageState extends State<SettingTapZonePage> {
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Text(subtitle, style: const TextStyle(fontSize: 12, color: Colors.grey)),
         ),
-        Slider(
+        EHAppleSlider(
           value: value.toDouble(),
           min: 1,
           max: max.toDouble(),

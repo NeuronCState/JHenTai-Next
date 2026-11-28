@@ -18,6 +18,7 @@ import '../../../widget/eh_thumbnail.dart';
 import '../../../widget/eh_wheel_speed_controller.dart';
 import '../../../widget/loading_state_indicator.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class ThumbnailsPage extends StatelessWidget with Scroll2TopPageMixin {
   final ThumbnailsPageLogic logic = Get.put<ThumbnailsPageLogic>(ThumbnailsPageLogic());
   final ThumbnailsPageState state = Get.find<ThumbnailsPageLogic>().state;
@@ -50,8 +51,8 @@ class ThumbnailsPage extends StatelessWidget with Scroll2TopPageMixin {
     );
   }
 
-  AppBar buildAppBar() {
-    return AppBar(
+  PreferredSizeWidget buildAppBar() {
+    return EHAppBar(
       title: Text(_mainTitleText, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
       actions: [
         EHAppleIconButton(

@@ -24,6 +24,7 @@ import '../../../../network/eh_timeout_translator.dart';
 import '../../../../service/log.dart';
 import '../../../../setting/network_setting.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class CookiePage extends StatefulWidget {
   const CookiePage({super.key});
 
@@ -38,7 +39,7 @@ class _CookiePageState extends State<CookiePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('accountSetting'.tr),
         actions: [

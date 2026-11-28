@@ -27,6 +27,7 @@ import '../../../widget/eh_apple_controls.dart';
 import '../../../widget/eh_codex_style_dropdown.dart';
 import '../../../widget/eh_download_dialog.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingDownloadPage extends StatefulWidget {
   const SettingDownloadPage({Key? key}) : super(key: key);
 
@@ -48,7 +49,7 @@ class _SettingDownloadPageState extends State<SettingDownloadPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('downloadSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('downloadSetting'.tr)),
       body: Obx(
         () => EHWheelSpeedController(
           controller: scrollController,

@@ -9,6 +9,7 @@ import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingKeyboardShortcutsPage extends StatefulWidget {
   const SettingKeyboardShortcutsPage({Key? key}) : super(key: key);
 
@@ -59,7 +60,7 @@ class _SettingKeyboardShortcutsPageState
       child: Listener(
         onPointerDown: _onPointerDown,
         child: Scaffold(
-          appBar: AppBar(
+          appBar: EHAppBar(
             centerTitle: true,
             title: Text('keyboardShortcuts'.tr),
             actions: [

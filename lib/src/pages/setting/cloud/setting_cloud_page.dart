@@ -10,6 +10,7 @@ import '../../../routes/routes.dart';
 import '../../../utils/route_util.dart';
 import '../../../widget/loading_state_indicator.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingCloudPage extends StatefulWidget {
   const SettingCloudPage({super.key});
 
@@ -40,7 +41,7 @@ class _SettingCloudPageState extends State<SettingCloudPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('cloud'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('cloud'.tr)),
       body: EHAppleSettingsListView(
         groups: [
           EHAppleSettingsGroup(

@@ -15,6 +15,7 @@ import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_image.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 /// The download page's "Local" tab content when [advancedSetting.lanLocalTabAsLan]
 /// is on: a browsable list of galleries downloaded on connected trusted LAN
 /// devices.
@@ -127,7 +128,7 @@ class _LanGalleryListPageState extends State<LanGalleryListPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         titleSpacing: 0,
         title: const DownloadPageSegmentControl(
@@ -231,7 +232,7 @@ class _LanGalleryListPageState extends State<LanGalleryListPage> {
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  IconButton(
+                  EHAppleIconButton(
                     icon: const Icon(Icons.download_outlined, size: 20),
                     tooltip: 'lanDownloadToDevice'.tr,
                     onPressed: () => _downloadToDevice(gallery),
@@ -435,7 +436,7 @@ class _LanGalleryCoverState extends State<LanGalleryCover> {
           );
     final Widget child =
         retryable
-            ? IconButton(
+            ? EHAppleIconButton(
               key: const ValueKey('lanGalleryCoverRetry'),
               tooltip: 'retry'.tr,
               onPressed: _retry,

@@ -1,6 +1,8 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
+import 'package:jhentai/src/widget/eh_apple_native_controls.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 /// Material button families and the [CupertinoButton] constructor that mirrors
@@ -155,10 +157,88 @@ class _EHAppleButtonBase extends StatelessWidget {
   final IconAlignment? iconAlignment;
   final Widget? child;
 
+  Widget? _tryBuildNativeButton(BuildContext context) {
+    if (onLongPress != null) {
+      return null;
+    }
+    final Widget? titleWidget = _isIcon ? label : child;
+    final String? text = _extractPlainText(titleWidget);
+    final IconData? iconData = _extractIconData(_isIcon ? icon : (text == null ? child : null));
+    if (_isIcon && (iconData == null || sfSymbolForIconData(iconData) == null)) {
+      return null;
+    }
+    if (text == null && (iconData == null || sfSymbolForIconData(iconData) == null)) {
+      return null;
+    }
+
+    final Color? fg = style?.foregroundColor?.resolve(<WidgetState>{});
+    final Color? bg = style?.backgroundColor?.resolve(<WidgetState>{});
+    final EHAppleNativeButtonKind nativeKind = switch (kind) {
+      _EHAppleButtonKind.text => EHAppleNativeButtonKind.text,
+      _EHAppleButtonKind.elevated => EHAppleNativeButtonKind.elevated,
+      _EHAppleButtonKind.filled => EHAppleNativeButtonKind.filled,
+      _EHAppleButtonKind.tonal => EHAppleNativeButtonKind.tonal,
+      _EHAppleButtonKind.outlined => EHAppleNativeButtonKind.outlined,
+    };
+
+    final double iconSize = _isIcon && icon is Icon
+        ? ((icon as Icon).size ?? 18.0)
+        : 18.0;
+
+    return EHAppleNativeButton(
+      kind: nativeKind,
+      title: text,
+      icon: iconData,
+      iconSize: iconSize,
+      tintColor: bg ?? Theme.of(context).colorScheme.primary,
+      foregroundColor: fg,
+      onPressed: onPressed,
+      sizeProxy: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: kind == _EHAppleButtonKind.text ? 12 : 18,
+          vertical: 10,
+        ),
+        child: _isIcon ? _buildIconRow() : (child ?? const SizedBox.shrink()),
+      ),
+    );
+  }
+
+  static String? _extractPlainText(Widget? widget) {
+    if (widget is Text) {
+      return widget.data;
+    }
+    if (widget is FittedBox) {
+      return _extractPlainText(widget.child);
+    }
+    if (widget is Padding) {
+      return _extractPlainText(widget.child);
+    }
+    if (widget is Center) {
+      return _extractPlainText(widget.child);
+    }
+    if (widget is Align) {
+      return _extractPlainText(widget.child);
+    }
+    return null;
+  }
+
+  static IconData? _extractIconData(Widget? widget) {
+    if (widget is Icon) {
+      return widget.icon;
+    }
+    return null;
+  }
+
   bool get _isIcon => icon != null && label != null;
 
   @override
   Widget build(BuildContext context) {
+    if (AppleNativeShellService.useNativeControls) {
+      final Widget? nativeButton = _tryBuildNativeButton(context);
+      if (nativeButton != null) {
+        return nativeButton;
+      }
+    }
     if (ThemeConfig.isApple) {
       return _buildGlassButton(
         context: context,

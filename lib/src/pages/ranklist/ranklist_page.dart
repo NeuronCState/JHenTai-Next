@@ -7,6 +7,7 @@ import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class RanklistPage extends BasePage {
   const RanklistPage({
     Key? key,
@@ -28,8 +29,8 @@ class RanklistPage extends BasePage {
   RanklistPageState get state => Get.find<RanklistPageLogic>().state;
 
   @override
-  AppBar? buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget? buildAppBar(BuildContext context) {
+    return EHAppBar(
       title: Text('${state.ranklistType.name.tr} ${'ranklist'.tr}'),
       centerTitle: true,
       leading: showMenuButton ? super.buildAppBarMenuButton(context) : null,

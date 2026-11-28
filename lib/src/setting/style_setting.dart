@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
@@ -224,8 +226,45 @@ class StyleSetting
     });
   }
 
+  /// Extracts the leading major OS version integer from
+  /// `Platform.operatingSystemVersion` (e.g. `"Version 26.0 (Build ...)"` -> `26`).
+  @visibleForTesting
+  static int? parseOsMajorVersion(String versionString) {
+    final RegExpMatch? match =
+        RegExp(r'(?:Version\s+)?(\d+)(?:\.\d+)?').firstMatch(versionString);
+    if (match == null) {
+      return null;
+    }
+    return int.tryParse(match.group(1)!);
+  }
+
+  /// Auto-enables Apple Visual Style on first launch for Apple OS 26+ devices
+  /// (iOS 26+, iPadOS 26+, macOS 26+).
+  @visibleForTesting
+  static bool shouldAutoEnableAppleVisualStyle({
+    bool? isWeb,
+    bool? isAppleOs,
+    String? operatingSystemVersion,
+  }) {
+    if (isWeb ?? kIsWeb) {
+      return false;
+    }
+    final bool apple = isAppleOs ?? (Platform.isIOS || Platform.isMacOS);
+    if (!apple) {
+      return false;
+    }
+    final int? major = parseOsMajorVersion(
+      operatingSystemVersion ?? Platform.operatingSystemVersion,
+    );
+    return major != null && major >= 26;
+  }
+
   @override
-  Future<void> doInitBean() async {}
+  Future<void> doInitBean() async {
+    final bool autoApple = shouldAutoEnableAppleVisualStyle();
+    appleVisualStyle.value = autoApple;
+    ThemeConfig.appleVisualStyleEnabled = autoApple;
+  }
 
   @override
   void doAfterBeanReady() {

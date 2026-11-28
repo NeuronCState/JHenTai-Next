@@ -22,6 +22,7 @@ import 'grid_download_page_logic_mixin.dart';
 import 'grid_download_page_service_mixin.dart';
 import 'grid_download_page_state_mixin.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 mixin GridBasePage on StatelessWidget implements Scroll2TopPageMixin {
   DownloadPageGalleryType get galleryType;
 
@@ -49,8 +50,8 @@ mixin GridBasePage on StatelessWidget implements Scroll2TopPageMixin {
     );
   }
 
-  AppBar buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget buildAppBar(BuildContext context) {
+    return EHAppBar(
       centerTitle: true,
       leading: styleSetting.isInV2Layout
           ? (ThemeConfig.isApple

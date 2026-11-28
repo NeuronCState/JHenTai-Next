@@ -26,6 +26,7 @@ import '../../widget/eh_gallery_category_tag.dart';
 import '../details/details_page_logic.dart';
 import 'download_search_logic.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class DownloadSearchPage extends StatelessWidget {
   DownloadSearchPage({Key? key}) : super(key: key);
 
@@ -35,7 +36,7 @@ class DownloadSearchPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('search'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('search'.tr)),
       body: Column(
         children: [
           _buildSearchField(),

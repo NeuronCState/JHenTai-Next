@@ -15,6 +15,7 @@ import '../../../download/download_base_page.dart';
 import 'blocking_rule_page_logic.dart';
 import 'blocking_rule_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class BlockingRulePage extends StatelessWidget {
   final BlockingRulePageLogic logic = Get.put<BlockingRulePageLogic>(BlockingRulePageLogic());
   final BlockingRulePageState state = Get.find<BlockingRulePageLogic>().state;
@@ -24,7 +25,7 @@ class BlockingRulePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('blockingRules'.tr),
         actions: [

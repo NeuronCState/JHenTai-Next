@@ -22,6 +22,7 @@ import '../../../widget/eh_apple_expandable_switch_list_tile.dart';
 import '../../../widget/eh_codex_style_dropdown.dart';
 import '../../home_page.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingReadPage extends StatelessWidget {
   final TextEditingController imageRegionWidthRatioController =
       TextEditingController(
@@ -45,7 +46,7 @@ class SettingReadPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('readSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('readSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           safeArea: true,
@@ -334,7 +335,7 @@ class SettingReadPage extends StatelessWidget {
   }
 
   Widget _buildEnableAutoSwitchGallery() {
-    return SwitchListTile(
+    return EHAppleSwitchListTile(
       title: Text('enableAutoSwitchGallery'.tr),
       subtitle: Text('enableAutoSwitchGalleryHint'.tr),
       value: readSetting.enableAutoSwitchGallery.value,
@@ -488,7 +489,7 @@ class SettingReadPage extends StatelessWidget {
   }
 
   Widget _buildAutoDetectWebtoon() {
-    return SwitchListTile(
+    return EHAppleSwitchListTile(
       title: Text('autoDetectWebtoon'.tr),
       subtitle: Text('autoDetectWebtoonHint'.tr),
       value: readSetting.autoDetectWebtoon.value,

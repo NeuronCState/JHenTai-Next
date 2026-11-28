@@ -4,6 +4,7 @@ import 'package:jhentai/src/pages/gallery_image/gallery_image_page_logic.dart';
 import 'package:jhentai/src/pages/gallery_image/gallery_image_page_state.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class GalleryImagePage extends StatelessWidget {
   final GalleryImagePageLogic logic = Get.put(GalleryImagePageLogic());
   final GalleryImagePageState state = Get.find<GalleryImagePageLogic>().state;
@@ -13,7 +14,7 @@ class GalleryImagePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(),
+      appBar: EHAppBar(),
       body: () {
         return GetBuilder<GalleryImagePageLogic>(builder: (_) {
           return LoadingStateIndicator(

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
+import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../config/theme_config.dart';
@@ -44,6 +46,27 @@ class EHAppleGlassToolbar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppleNativeShellService.useNativeControls) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          for (int index = 0; index < items.length; index++) ...<Widget>[
+            if (index > 0) SizedBox(width: materialSpacing),
+            EHAppleIconButton(
+              icon: items[index].icon,
+              onPressed: items[index].onPressed,
+              tooltip: items[index].tooltip,
+              iconSize: items[index].iconSize,
+              color: items[index].color,
+              padding: items[index].padding,
+              visualDensity: items[index].visualDensity,
+              constraints: items[index].constraints,
+            ),
+          ],
+        ],
+      );
+    }
+
     if (ThemeConfig.isApple) {
       return GlassButtonGroup.icons(
         key: const ValueKey<String>('apple-glass-toolbar-group'),

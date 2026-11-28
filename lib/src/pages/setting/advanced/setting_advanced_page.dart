@@ -29,6 +29,7 @@ import '../../../widget/eh_apple_settings_list_view.dart';
 import '../../../widget/eh_apple_controls.dart';
 import '../../../widget/eh_apple_expandable_switch_list_tile.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingAdvancedPage extends StatefulWidget {
   const SettingAdvancedPage({Key? key}) : super(key: key);
 
@@ -63,7 +64,7 @@ class _SettingAdvancedPageState extends State<SettingAdvancedPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('advancedSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('advancedSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           groups: [

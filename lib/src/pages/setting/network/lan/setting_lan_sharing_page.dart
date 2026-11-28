@@ -17,6 +17,7 @@ import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 Future<bool?> showLanRevokeTrustConfirmationDialog(
   BuildContext context, {
   required String deviceName,
@@ -225,7 +226,7 @@ class SettingLanSharingPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('lanSharing'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('lanSharing'.tr)),
       body: GetBuilder<LanDeviceTrustService>(
         id: LanDeviceTrustService.identityChangedId,
         builder: (service) {

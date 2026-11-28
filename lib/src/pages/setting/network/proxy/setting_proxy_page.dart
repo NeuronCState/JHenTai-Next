@@ -7,6 +7,7 @@ import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 
 import '../../../../setting/network_setting.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingProxyPage extends StatefulWidget {
   const SettingProxyPage({Key? key}) : super(key: key);
 
@@ -23,7 +24,7 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('proxySetting'.tr),
         actions: [

@@ -11,6 +11,7 @@ import 'package:path/path.dart';
 import '../../../../routes/routes.dart';
 import '../../../../utils/route_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class LogListPage extends StatefulWidget {
   const LogListPage({Key? key}) : super(key: key);
 
@@ -45,7 +46,7 @@ class _LogListPageState extends State<LogListPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('logList'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('logList'.tr)),
       body: EHWheelSpeedController(
         controller: scrollController,
         child: EHAppleSettingsListView(

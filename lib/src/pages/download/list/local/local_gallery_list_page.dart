@@ -21,6 +21,7 @@ import '../../download_base_page.dart';
 import 'local_gallery_list_page_logic.dart';
 import 'local_gallery_list_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class LocalGalleryListPage extends StatelessWidget with Scroll2TopPageMixin {
   LocalGalleryListPage({Key? key}) : super(key: key);
 
@@ -46,8 +47,8 @@ class LocalGalleryListPage extends StatelessWidget with Scroll2TopPageMixin {
     );
   }
 
-  AppBar buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget buildAppBar(BuildContext context) {
+    return EHAppBar(
       centerTitle: true,
       titleSpacing: 0,
       title: const DownloadPageSegmentControl(

@@ -9,6 +9,7 @@ import '../../../setting/performance_setting.dart';
 import '../../../utils/text_input_formatter.dart';
 import '../../../utils/toast_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingPerformancePage extends StatelessWidget {
   SettingPerformancePage({super.key});
 
@@ -19,7 +20,7 @@ class SettingPerformancePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('performanceSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('performanceSetting'.tr)),
       body: EHAppleSettingsListView(
         groups: [
           EHAppleSettingsGroup(

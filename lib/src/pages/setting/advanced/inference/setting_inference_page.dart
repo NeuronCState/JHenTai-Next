@@ -11,6 +11,7 @@ import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 /// OCR 与图像超分共用的 AI Core 运行后端入口。
 class SettingInferencePage extends StatelessWidget {
   const SettingInferencePage({Key? key}) : super(key: key);
@@ -18,7 +19,7 @@ class SettingInferencePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('inferenceSetting'.tr),
         actions: [

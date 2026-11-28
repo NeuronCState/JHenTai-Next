@@ -350,7 +350,7 @@ class _ImageTranslationConfigSheetState
                           onColorChanged: (color) => selected = color,
                         ),
                         actions: [
-                          TextButton(
+                          EHAppleTextButton(
                             onPressed: () => Navigator.pop(context, selected),
                             child: Text('confirm'.tr),
                           ),
@@ -376,7 +376,7 @@ class _ImageTranslationConfigSheetState
           ),
           ListTile(
             title: Text('imageTranslationBackgroundOpacity'.tr),
-            subtitle: Slider(
+            subtitle: EHAppleSlider(
               value: imageTranslationSetting.translationBackgroundOpacity.value,
               min: 0,
               max: 1,

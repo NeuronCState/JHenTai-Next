@@ -5,6 +5,7 @@ import 'package:jhentai/src/utils/cookie_util.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 typedef OnPageStartedCallback = Future<void> Function(String url, WebViewController controller);
 
 class WebviewPage extends StatefulWidget {
@@ -71,7 +72,7 @@ class _WebviewPageState extends State<WebviewPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         elevation: 1,
         title: LoadingStateIndicator(
           loadingState: loadingState,

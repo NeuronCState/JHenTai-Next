@@ -6,13 +6,14 @@ import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_app_password_setting_dialog.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingSecurityPage extends StatelessWidget {
   const SettingSecurityPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('securitySetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('securitySetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           groups: [

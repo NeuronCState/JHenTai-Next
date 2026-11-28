@@ -19,7 +19,7 @@ class DesktopSearchPageTabView extends BasePage<DesktopSearchPageTabLogic, Deskt
   DesktopSearchPageTabState get state => logic.state;
 
   @override
-  AppBar? buildAppBar(BuildContext context) => null;
+  PreferredSizeWidget? buildAppBar(BuildContext context) => null;
 
   @override
   Widget buildBody(BuildContext context) {
