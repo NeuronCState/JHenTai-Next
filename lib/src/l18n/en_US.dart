@@ -206,7 +206,7 @@ class en_US {
       '429Hints':
           'Too many download requests! You\'d better decrease your archive download concurrency.',
       'getUnpackedImagesFailedMsg':
-          'JHenTai can\'t load images of this archive, please check your local file.',
+          'JHenTai-Next can\'t load images of this archive, please check your local file.',
       'getGalleryTorrentsFailed': 'Get torrents failed',
       'chooseArchive': 'Choose Archive',
       'tagSetExceedLimit':
@@ -257,7 +257,7 @@ class en_US {
       'ehServerError':
           'An error occurred due to EH\'s server, please try again later',
       'unsupportedImagePageStyle':
-          "JHenTai doesn't support Multi-Page Viewer(MPV), please change to default style in e-hentai.org",
+          "JHenTai-Next doesn't support Multi-Page Viewer(MPV), please change to default style in e-hentai.org",
       'toNext': 'To next',
       'toPrev': 'To prev',
       'back': 'Back',
@@ -304,7 +304,7 @@ class en_US {
       'redirectAllGallery': 'Redirect all gallery to EH',
       'imDonorHint': 'If you are a donor, you can turn this on to help you access galleries in EX site',
       'profileSetting': 'Profile Setting',
-      'chooseProfileHint': 'Choose profile used in JHenTai',
+      'chooseProfileHint': 'Choose profile used in JHenTai-Next',
       'siteSetting': 'Site Setting',
       'siteSettingHint': 'Edit site setting in e-hentai',
       'showCookie': 'Cookie',
@@ -711,7 +711,7 @@ class en_US {
           'Process original image cost more time, space and performance, are you sure to continue?',
       'verityAppLinks4Android12': 'Verity App Links(Android 12+)',
       'verityAppLinks4Android12Hint':
-          'For Android 12+, you need to manually add link to verified links in order to open JHenTai in 3-rd apps',
+          'For Android 12+, you need to manually add link to verified links in order to open JHenTai-Next in 3-rd apps',
       'noImageMode': 'No Image Mode',
       'exportData': 'Export Data',
       'exportDataHint': 'Export configs, block rules and history',
@@ -926,8 +926,8 @@ class en_US {
       'reUnlock': 'Re-Unlock',
       'reUnlockHint': 'Attention! Re-unlock need to buy this archive again.',
       'downloadHelpInfo': 'If you can\'t download and find errors like table doesn\'t exist in logs, please uninstall current app and re-install.',
-      'localGalleryHelpInfo': 'Load galleries which is not downloaded by JHenTai. Add config in Download Setting -> Extra Gallery Scan Path and then refresh.',
-      'localGalleryHelpInfo4iOSAndMacOS': 'Load galleries which is not downloaded by JHenTai. Put your galleries in default download path and then refresh',
+      'localGalleryHelpInfo': 'Load galleries which is not downloaded by JHenTai-Next. Add config in Download Setting -> Extra Gallery Scan Path and then refresh.',
+      'localGalleryHelpInfo4iOSAndMacOS': 'Load galleries which is not downloaded by JHenTai-Next. Put your galleries in default download path and then refresh',
       'deleteLocalGalleryHint': 'Delete your local files',
       'priority': 'Priority',
       'highest': 'Highest',
@@ -1133,8 +1133,8 @@ class en_US {
       'parseFailed': 'Parse failed',
       'checkedIn': 'Already checked in today',
       'serverError': 'Archive bot internal error',
-      'useProxyServer': 'Use JHenTai Proxy Server',
-      'useProxyServerHint': 'Route requests through JHenTai server',
+      'useProxyServer': 'Use JHenTai-Next Proxy Server',
+      'useProxyServerHint': 'Route requests through JHenTai-Next server',
 
       /// password setting dialog
       'setPasswordHint': 'Please input your password',

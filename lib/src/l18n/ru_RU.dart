@@ -211,7 +211,7 @@ class ru_RU {
       '429Hints':
           'Слишком много запросов на загрузку! Вам лучше уменьшить количество одновременных загрузок архивов.',
       'getUnpackedImagesFailedMsg':
-          'JHenTai не может загрузить изображения этого архива, пожалуйста, проверьте локальный файл.',
+          'JHenTai-Next не может загрузить изображения этого архива, пожалуйста, проверьте локальный файл.',
       // Оставляем JHenTai
       'getGalleryTorrentsFailed': 'Не удалось получить торренты',
       'chooseArchive': 'Выбрать архив',
@@ -263,7 +263,7 @@ class ru_RU {
       'exceedImageLimits': "Превышен лимит изображений",
       'ehServerError': 'Произошла ошибка на сервере EH, попробуйте позже',
       'unsupportedImagePageStyle':
-          "JHenTai не поддерживает Multi-Page Viewer(MPV), пожалуйста, измените стиль на стандартный на e-hentai.org",
+          "JHenTai-Next не поддерживает Multi-Page Viewer(MPV), пожалуйста, измените стиль на стандартный на e-hentai.org",
       // Оставляем JHenTai, MPV, e-hentai.org
       'toNext': 'К следующей',
       'toPrev': 'К предыдущей',
@@ -312,7 +312,7 @@ class ru_RU {
       'imDonorHint':
           'Если вы донор, вы можете включить это, чтобы получить доступ к галереям на сайте EX',
       'profileSetting': 'Настройка профиля',
-      'chooseProfileHint': 'Выберите профиль для использования в JHenTai',
+      'chooseProfileHint': 'Выберите профиль для использования в JHenTai-Next',
       'siteSetting': 'Настройки сайта',
       'siteSettingHint': 'Редактировать настройки сайта на e-hentai',
       'showCookie': 'Показать Cookie',
@@ -611,7 +611,7 @@ class ru_RU {
           'Обработка оригинального изображения требует больше времени, места и ресурсов. Продолжить?',
       'verityAppLinks4Android12': 'Проверка ссылок приложений (Android 12+)',
       'verityAppLinks4Android12Hint':
-          'Для Android 12+ нужно вручную добавить ссылки в проверенные, чтобы открывать JHenTai из сторонних приложений',
+          'Для Android 12+ нужно вручную добавить ссылки в проверенные, чтобы открывать JHenTai-Next из сторонних приложений',
       // Оставляем JHenTai
       'noImageMode': 'Режим без изображений',
       'exportData': 'Экспорт данных',
@@ -837,9 +837,9 @@ class ru_RU {
       'downloadHelpInfo':
           'Если вы не можете скачать и видите ошибки типа "table doesn\'t exist" в логах, удалите и переустановите приложение.',
       'localGalleryHelpInfo':
-          'Загрузка галерей, скачанных не через JHenTai. Добавьте путь в Настройки загрузки -> Доп. путь сканирования, затем обновите.',
+          'Загрузка галерей, скачанных не через JHenTai-Next. Добавьте путь в Настройки загрузки -> Доп. путь сканирования, затем обновите.',
       'localGalleryHelpInfo4iOSAndMacOS':
-          'Загрузка галерей, скачанных не через JHenTai. Поместите галереи в путь загрузки по умолчанию, затем обновите.',
+          'Загрузка галерей, скачанных не через JHenTai-Next. Поместите галереи в путь загрузки по умолчанию, затем обновите.',
       'deleteLocalGalleryHint': 'Удалить ваши локальные файлы',
       'priority': 'Приоритет',
       'highest': 'Высший',
@@ -1058,8 +1058,8 @@ class ru_RU {
       'parseFailed': 'Parse failed',
       'checkedIn': 'Already checked in today',
       'serverError': 'Archive bot internal error',
-      'useProxyServer': 'Use JHenTai Proxy Server',
-      'useProxyServerHint': 'Route requests through JHenTai server',
+      'useProxyServer': 'Use JHenTai-Next Proxy Server',
+      'useProxyServerHint': 'Route requests through JHenTai-Next server',
 
       /// password setting dialog
       'setPasswordHint': 'Пожалуйста, введите ваш пароль',

@@ -10,12 +10,18 @@ class BlankPage extends StatelessWidget {
     return Material(
       color: UIConfig.backGroundColor(context),
       child: Center(
-        child: Text(
-          ThemeConfig.isApple ? 'JHenTai' : 'J',
-          style: TextStyle(
-              color: UIConfig.jHentaiIconColor(context),
-              fontSize: 120,
-              fontWeight: FontWeight.w600),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              ThemeConfig.isApple ? 'JHenTai-Next' : 'J',
+              style: TextStyle(
+                  color: UIConfig.jHentaiIconColor(context),
+                  fontSize: ThemeConfig.isApple ? 72 : 120,
+                  fontWeight: FontWeight.w600),
+            ),
+          ),
         ),
       ),
     );

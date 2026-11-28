@@ -201,7 +201,7 @@ class ko_KR {
       '429Hints':
           'Too many download requests! You\'d better decrease your archive download concurrency.',
       'getUnpackedImagesFailedMsg':
-          'JHenTai에서 이 아카이브 이미지를 가져올 수 없습니다. 로컬 파일을 확인하세요.',
+          'JHenTai-Next에서 이 아카이브 이미지를 가져올 수 없습니다. 로컬 파일을 확인하세요.',
       'getGalleryTorrentsFailed': '토렌트 불러오기 실패',
       'chooseArchive': '아카이브 선택',
       'tagSetExceedLimit': '저장된 태그 수가 최대치에 도달해서 더 추가할 수 없습니다.',
@@ -251,7 +251,7 @@ class ko_KR {
       'ehServerError':
           'An error occurred due to EH\'s server, please try again later',
       'unsupportedImagePageStyle':
-          "JHenTai는 Multi-Page Viewer(MPV)를 지원하지 않습니다. e-hentai.org에서 기본값 스타일로 해주세요.",
+          "JHenTai-Next는 Multi-Page Viewer(MPV)를 지원하지 않습니다. e-hentai.org에서 기본값 스타일로 해주세요.",
       'toNext': '다음',
       'toPrev': '이전',
       'back': '뒤로',
@@ -298,7 +298,7 @@ class ko_KR {
       'redirectAllGallery': 'Redirect all gallery to EH',
       'imDonorHint': 'If you are a donor, you can turn this on to help you access galleries in EX site',
       'profileSetting': 'Profile Setting',
-      'chooseProfileHint': 'Choose profile used in JHenTai',
+      'chooseProfileHint': 'Choose profile used in JHenTai-Next',
       'siteSetting': '사이트 내부 설정',
       'siteSettingHint': 'Edit site setting in e-hentai',
       'showCookie': '쿠키 정보',
@@ -569,7 +569,7 @@ class ko_KR {
           '원본 이미지 처리는 더 많은 시간과 공간, 성능을 사용합니다. 계속하시겠습니까?',
       'verityAppLinks4Android12': 'Verity App Links(Android 12+)',
       'verityAppLinks4Android12Hint':
-          'For Android 12+, you need to manually add link to verified links in order to open JHenTai in 3-rd apps',
+          'For Android 12+, you need to manually add link to verified links in order to open JHenTai-Next in 3-rd apps',
       'noImageMode': 'No Image Mode',
       'exportData': 'Export Data',
       'exportDataHint': 'Export configs, block rules and history',
@@ -780,8 +780,8 @@ class ko_KR {
       'reUnlock': '다시 잠금 해제',
       'reUnlockHint': '주의! 다시 잠금 해제하려면 이 파일을 다시 구입해야 합니다.',
       'downloadHelpInfo': '다운로드 할 수 없고 로그에 DB 테이블이 없다면 앱을 삭제하고 다시 설치하세요.',
-      'localGalleryHelpInfo': 'JHenTai에서 다운로드하지 않은 갤러리를 불러옵니다. 다운로드 설정 → 추가 갤러리 스캔 경로를 추가하고 새로고침하세요.',
-      'localGalleryHelpInfo4iOSAndMacOS': 'Load galleries which is not downloaded by JHenTai. Put your galleries in default download path and then refresh',
+      'localGalleryHelpInfo': 'JHenTai-Next에서 다운로드하지 않은 갤러리를 불러옵니다. 다운로드 설정 → 추가 갤러리 스캔 경로를 추가하고 새로고침하세요.',
+      'localGalleryHelpInfo4iOSAndMacOS': 'Load galleries which is not downloaded by JHenTai-Next. Put your galleries in default download path and then refresh',
       'deleteLocalGalleryHint': '사용자의 로컬 파일을 삭제합니다.',
       'priority': '우선순위',
       'highest': '높음',
@@ -980,8 +980,8 @@ class ko_KR {
       'parseFailed': 'Parse failed',
       'checkedIn': 'Already checked in today',
       'serverError': 'Archive bot internal error',
-      'useProxyServer': 'Use JHenTai Proxy Server',
-      'useProxyServerHint': 'Route requests through JHenTai server',
+      'useProxyServer': 'Use JHenTai-Next Proxy Server',
+      'useProxyServerHint': 'Route requests through JHenTai-Next server',
 
       /// password setting dialog
       'setPasswordHint': '비밀번호를 넣어주세요.',

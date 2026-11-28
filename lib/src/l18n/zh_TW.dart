@@ -196,7 +196,7 @@ class zh_TW {
       'hasDownloaded': '已下載',
       '410Hints': '下載此歸檔次數過多，你需要重新購買、解鎖後才能繼續下載',
       '429Hints': '下載請求過多！請減小歸檔下載並發度或稍後再試。',
-      'getUnpackedImagesFailedMsg': 'JHenTai無法讀取此歸檔圖片，請檢查本機文件是否正常',
+      'getUnpackedImagesFailedMsg': 'JHenTai-Next無法讀取此歸檔圖片，請檢查本機文件是否正常',
       'getGalleryTorrentsFailed': '獲取種子失敗',
       'chooseArchive': '選擇歸檔',
       'tagSetExceedLimit': '標籤數量已達到上限',
@@ -244,7 +244,7 @@ class zh_TW {
       'exceedImageLimits': "超出圖片配額限制",
       'ehServerError': 'E站伺服器發生錯誤，請稍後重試',
       'unsupportedImagePageStyle':
-          "JHenTai目前不支援Multi-Page Viewer(MPV)多頁查看，請在e-hentai.org更換為預設風格",
+          "JHenTai-Next目前不支援Multi-Page Viewer(MPV)多頁查看，請在e-hentai.org更換為預設風格",
       'toNext': '下一頁',
       'toPrev': '上一頁',
       'back': '返回',
@@ -290,7 +290,7 @@ class zh_TW {
       'redirectAllGallery': '重新導向所有畫廊至表站',
       'imDonorHint': '如果你是贊助者，你可以打開此項來更容易進入裡站中的畫廊',
       'profileSetting': 'Profile設定',
-      'chooseProfileHint': '選擇在JHenTai中使用的Profile',
+      'chooseProfileHint': '選擇在JHenTai-Next中使用的Profile',
       'siteSetting': '站點設定',
       'siteSettingHint': '更改E站個人設定',
       'showCookie': '查看 Cookie',
@@ -645,7 +645,7 @@ class zh_TW {
       'superResolveOriginalImageHint': '處理原圖會耗費更多的時間、空間和性能，確定繼續？',
       'verityAppLinks4Android12': '驗證應用程式連結（安卓12+）',
       'verityAppLinks4Android12Hint':
-          '對於Android 12+，您需要手動新增連結到已驗證連結才能在其他程式中喚起JHenTai',
+          '對於Android 12+，您需要手動新增連結到已驗證連結才能在其他程式中喚起JHenTai-Next',
       'noImageMode': '無圖模式',
       'exportData': '匯出資料',
       'exportDataHint': '匯出設定、隱藏規則與歷史記錄',
@@ -852,9 +852,9 @@ class zh_TW {
       'reUnlockHint': '注意！重新解鎖需要重新購買此歸檔！',
       'downloadHelpInfo': '如果發現無法下載，在日誌中發現了資料庫表不存在等問題，移除目前app重裝即可。',
       'localGalleryHelpInfo':
-          '載入那些不是由JHenTai下載的畫廊(當做本機閱覽器)。在下載設定-額外的畫廊掃描路徑中設定，之後重新整理即可',
+          '載入那些不是由JHenTai-Next下載的畫廊(當做本機閱覽器)。在下載設定-額外的畫廊掃描路徑中設定，之後重新整理即可',
       'localGalleryHelpInfo4iOSAndMacOS':
-          '載入那些不是由JHenTai下載的畫廊(當做本機閱覽器)。將你的畫廊放在預設下載路徑下，之後重新整理即可',
+          '載入那些不是由JHenTai-Next下載的畫廊(當做本機閱覽器)。將你的畫廊放在預設下載路徑下，之後重新整理即可',
       'deleteLocalGalleryHint': '刪除您的本機文件',
       'priority': '優先度',
       'highest': '最高',
@@ -1056,8 +1056,8 @@ favnote：配對收藏備註
       'parseFailed': '解析失敗',
       'checkedIn': '今日已簽到',
       'serverError': '歸檔機器人內部錯誤',
-      'useProxyServer': '使用JHenTai代理伺服器',
-      'useProxyServerHint': '通過JHenTai伺服器中轉請求',
+      'useProxyServer': '使用JHenTai-Next代理伺服器',
+      'useProxyServerHint': '通過JHenTai-Next伺服器中轉請求',
 
       /// password setting dialog
       'setPasswordHint': '請輸入您的密碼',

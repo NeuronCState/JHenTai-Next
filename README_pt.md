@@ -46,11 +46,11 @@ Um cliente E-Hentai / ExHentai multiplataforma desenvolvido em Flutter, com supo
 
 Baixe a versão mais recente em [GitHub Releases](https://github.com/NeuronCState/JHenTai-Next/releases):
 
-- **Android**: Baixe `JHenTai-<version>-<abi>.apk` correspondente à arquitetura do dispositivo (`arm64-v8a` para a maioria dos aparelhos atuais, `armeabi-v7a` ou `x64`) e instale.
-- **iOS**: Baixe `JHenTai_<version>.ipa` e faça sideload/assinatura via AltStore, SideStore ou Sideloadly.
-- **macOS**: Baixe `JHenTai-<version>.dmg`, arraste para Aplicativos e permita em *Ajustes do Sistema → Privacidade e Segurança*, se solicitado.
-- **Windows**: Baixe `JHenTai_<version>_Windows.zip`, extraia e execute `jhentai.exe`.
-- **Linux**: Baixe `JHenTai-<version>-Linux-x64.deb` ou `JHenTai-<version>-Linux-arm64.deb` e instale via `apt` / `dpkg` (`webkit2gtk-4.1` pode ser necessário).
+- **Android**: Baixe `JHenTai-Next-<version>-<abi>.apk` correspondente à arquitetura do dispositivo (`arm64-v8a` para a maioria dos aparelhos atuais, `armeabi-v7a` ou `x64`) e instale.
+- **iOS**: Baixe `JHenTai-Next_<version>.ipa` e faça sideload/assinatura via AltStore, SideStore ou Sideloadly.
+- **macOS**: Baixe `JHenTai-Next-<version>.dmg`, arraste para Aplicativos e permita em *Ajustes do Sistema → Privacidade e Segurança*, se solicitado.
+- **Windows**: Baixe `JHenTai-Next_<version>_Windows.zip`, extraia e execute `jhentai.exe`.
+- **Linux**: Baixe `JHenTai-Next-<version>-Linux-x64.deb` ou `JHenTai-Next-<version>-Linux-arm64.deb` e instale via `apt` / `dpkg` (`webkit2gtk-4.1` pode ser necessário).
 
 > Se utilizar proxy, configure em **Configurações → Rede → Proxy**.
 
