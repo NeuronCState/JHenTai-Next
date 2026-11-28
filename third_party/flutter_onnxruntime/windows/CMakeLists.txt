@@ -77,7 +77,7 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
 
   # Set download URL with correct naming pattern for Windows
   set(ONNXRUNTIME_URL
-      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-win-${ONNXRUNTIME_ARCH}-${ONNXRUNTIME_VERSION}.zip"
+      "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg"
   )
 
   message(STATUS "Downloading ONNX Runtime from: ${ONNXRUNTIME_URL}")
@@ -93,17 +93,46 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
     message(STATUS "Downloading ONNX Runtime...")
     file(MAKE_DIRECTORY ${ONNXRUNTIME_DOWNLOAD_DIR})
 
-    # Download the zipfile
-    set(ONNXRUNTIME_ZIPFILE "${ONNXRUNTIME_DOWNLOAD_DIR}/onnxruntime.zip")
-    file(DOWNLOAD ${ONNXRUNTIME_URL} ${ONNXRUNTIME_ZIPFILE} SHOW_PROGRESS)
+    # Download the NuGet package (official GitHub release URLs return 404)
+    set(ONNXRUNTIME_NUPKG "${ONNXRUNTIME_DOWNLOAD_DIR}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg")
+    file(DOWNLOAD ${ONNXRUNTIME_URL} ${ONNXRUNTIME_NUPKG}
+         SHOW_PROGRESS
+         STATUS ONNXRUNTIME_DOWNLOAD_STATUS)
+    list(GET ONNXRUNTIME_DOWNLOAD_STATUS 0 ONNXRUNTIME_DOWNLOAD_CODE)
+    if(NOT ONNXRUNTIME_DOWNLOAD_CODE EQUAL 0)
+      list(GET ONNXRUNTIME_DOWNLOAD_STATUS 1 ONNXRUNTIME_DOWNLOAD_ERROR)
+      message(FATAL_ERROR "Failed to download ONNX Runtime from ${ONNXRUNTIME_URL}: ${ONNXRUNTIME_DOWNLOAD_ERROR}")
+    endif()
 
-    # Extract the zipfile
-    message(STATUS "Extracting ONNX Runtime...")
-    execute_process(COMMAND ${CMAKE_COMMAND} -E tar xf ${ONNXRUNTIME_ZIPFILE}
-                    WORKING_DIRECTORY ${ONNXRUNTIME_DOWNLOAD_DIR})
+    set(ONNXRUNTIME_NUPKG_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/nupkg-${ONNXRUNTIME_VERSION}")
+    set(ONNXRUNTIME_TARGET_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/onnxruntime-win-${ONNXRUNTIME_ARCH}-${ONNXRUNTIME_VERSION}")
+    if(ONNXRUNTIME_ARCH STREQUAL "arm64" OR ONNXRUNTIME_ARCH STREQUAL "ARM64")
+      set(ONNXRUNTIME_NUGET_RID "win-arm64")
+    else()
+      set(ONNXRUNTIME_NUGET_RID "win-${ONNXRUNTIME_ARCH}")
+    endif()
 
-    # Clean up the zipfile
-    file(REMOVE ${ONNXRUNTIME_ZIPFILE})
+    # Extract headers and target native binaries into the expected directory layout
+    message(STATUS "Extracting ONNX Runtime (${ONNXRUNTIME_NUGET_RID})...")
+    file(REMOVE_RECURSE "${ONNXRUNTIME_NUPKG_DIR}")
+    file(MAKE_DIRECTORY "${ONNXRUNTIME_NUPKG_DIR}")
+    execute_process(COMMAND ${CMAKE_COMMAND} -E tar xf ${ONNXRUNTIME_NUPKG}
+                            build/native/include
+                            runtimes/${ONNXRUNTIME_NUGET_RID}/native
+                    WORKING_DIRECTORY ${ONNXRUNTIME_NUPKG_DIR}
+                    RESULT_VARIABLE ONNXRUNTIME_EXTRACT_RESULT)
+    if(NOT ONNXRUNTIME_EXTRACT_RESULT EQUAL 0)
+      message(FATAL_ERROR "Failed to extract ONNX Runtime package ${ONNXRUNTIME_NUPKG}")
+    endif()
+
+    file(MAKE_DIRECTORY "${ONNXRUNTIME_TARGET_DIR}/include" "${ONNXRUNTIME_TARGET_DIR}/lib")
+    file(COPY "${ONNXRUNTIME_NUPKG_DIR}/build/native/include/"
+         DESTINATION "${ONNXRUNTIME_TARGET_DIR}/include")
+    file(COPY "${ONNXRUNTIME_NUPKG_DIR}/runtimes/${ONNXRUNTIME_NUGET_RID}/native/"
+         DESTINATION "${ONNXRUNTIME_TARGET_DIR}/lib")
+
+    # Clean up the temporary package and extraction directory
+    file(REMOVE_RECURSE "${ONNXRUNTIME_NUPKG_DIR}" "${ONNXRUNTIME_NUPKG}")
   endif()
 
   # Set paths to the extracted files
