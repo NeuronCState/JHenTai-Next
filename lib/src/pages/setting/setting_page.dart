@@ -10,6 +10,7 @@ import '../../utils/app_icons.dart';
 import '../../utils/route_util.dart';
 import '../layout/mobile_v2/notification/tap_menu_button_notification.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingPage extends StatelessWidget {
   final bool showMenuButton;
 
@@ -18,7 +19,7 @@ class SettingPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: !ThemeConfig.isApple,
         title: Text('setting'.tr),
         leading:

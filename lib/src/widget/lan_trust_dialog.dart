@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
+import 'package:jhentai/src/widget/eh_apple_controls.dart';
 
 /// Result of a LAN trust decision.
 class LanTrustDecision {
@@ -95,7 +96,7 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
                 },
               ),
             ),
-            SwitchListTile(
+            EHAppleSwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: Text('lanAutoConnect'.tr),
               value: _autoConnect,

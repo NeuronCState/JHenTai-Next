@@ -30,6 +30,7 @@ import '../../../utils/snack_util.dart';
 
 import '../../../model/profile.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingEHPage extends StatefulWidget {
   const SettingEHPage({Key? key}) : super(key: key);
 
@@ -68,7 +69,7 @@ class _SettingEHPageState extends State<SettingEHPage> {
       return const SizedBox();
     }
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('ehSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('ehSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           groups: [

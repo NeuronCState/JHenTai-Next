@@ -43,6 +43,7 @@ import '../../widget/loading_state_indicator.dart';
 import 'layout/horizontal_double_column/horizontal_double_column_layout.dart';
 import 'layout/vertical_list/vertical_list_layout.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 /// Actions offered by the read-page top-right translate button dropdown.
 enum _ImageTranslationMenuAction { start, retranslate, settings, toggleOverlay }
 
@@ -493,7 +494,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
           top: state.isMenuOpen ? 0 : -menuHeight,
           height: menuHeight,
           width: fullScreenWidth,
-          child: AppBar(
+          child: EHAppBar(
             backgroundColor: UIConfig.readPageMenuColor,
             title: Text(
               state.readPageInfo.galleryTitle,

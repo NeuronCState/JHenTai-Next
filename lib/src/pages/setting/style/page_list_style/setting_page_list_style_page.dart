@@ -6,6 +6,7 @@ import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 import '../../../../routes/routes.dart';
 import '../../../../setting/style_setting.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingPageListStylePage extends StatelessWidget {
   SettingPageListStylePage({Key? key}) : super(key: key);
 
@@ -24,7 +25,7 @@ class SettingPageListStylePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('pageListStyle'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('pageListStyle'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           groups: [

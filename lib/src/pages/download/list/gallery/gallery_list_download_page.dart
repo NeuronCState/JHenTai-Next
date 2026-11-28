@@ -35,6 +35,7 @@ import '../../mixin/gallery/gallery_download_page_state_mixin.dart';
 import 'gallery_list_download_page_logic.dart';
 import 'gallery_list_download_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class GalleryListDownloadPage extends StatelessWidget
     with
         Scroll2TopPageMixin,
@@ -76,8 +77,8 @@ class GalleryListDownloadPage extends StatelessWidget
     );
   }
 
-  AppBar buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget buildAppBar(BuildContext context) {
+    return EHAppBar(
       centerTitle: true,
       leading: styleSetting.isInV2Layout
           ? (ThemeConfig.isApple

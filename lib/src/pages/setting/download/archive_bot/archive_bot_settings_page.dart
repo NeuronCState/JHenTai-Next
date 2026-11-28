@@ -14,6 +14,7 @@ import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
 import '../../../../model/archive_bot_response/archive_bot_response.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class ArchiveBotSettingsPage extends StatefulWidget {
   const ArchiveBotSettingsPage({Key? key}) : super(key: key);
 
@@ -39,7 +40,7 @@ class _ArchiveBotSettingsPageState extends State<ArchiveBotSettingsPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('archiveBotSettings'.tr),
         actions: const [],

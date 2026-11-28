@@ -11,13 +11,14 @@ import '../../../../service/log.dart';
 import '../../../../utils/permission_util.dart';
 import '../../../../utils/toast_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class ExtraGalleryScanPathPage extends StatelessWidget {
   const ExtraGalleryScanPathPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('extraGalleryScanPath'.tr),
         actions: [

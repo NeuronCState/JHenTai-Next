@@ -6,6 +6,7 @@ import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/utils/search_util.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class QuickSearchPage extends StatelessWidget {
   final bool automaticallyImplyLeading;
   final ScrollController? scrollController;
@@ -15,7 +16,7 @@ class QuickSearchPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('quickSearch'.tr),
         automaticallyImplyLeading: automaticallyImplyLeading,

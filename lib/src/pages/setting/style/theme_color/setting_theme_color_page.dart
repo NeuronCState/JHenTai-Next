@@ -11,6 +11,7 @@ import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingThemeColorPage extends StatefulWidget {
   const SettingThemeColorPage({Key? key}) : super(key: key);
 
@@ -30,7 +31,7 @@ class _SettingThemeColorPageState extends State<SettingThemeColorPage> {
     return Theme(
       data: previewThemeData,
       child: Scaffold(
-        appBar: AppBar(centerTitle: true, title: Text('preview'.tr)),
+        appBar: EHAppBar(centerTitle: true, title: Text('preview'.tr)),
         body: DetailPreviewPage(),
         bottomNavigationBar: _buildBottomAppBar(),
       ),

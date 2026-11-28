@@ -14,6 +14,7 @@ import '../../../../../widget/eh_wheel_speed_controller.dart';
 import 'configure_blocking_rule_page_logic.dart';
 import 'configure_blocking_rule_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class ConfigureBlockingRulePage extends StatelessWidget {
   final ConfigureBlockingRulePageLogic logic =
       Get.put<ConfigureBlockingRulePageLogic>(ConfigureBlockingRulePageLogic());
@@ -25,7 +26,7 @@ class ConfigureBlockingRulePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('blockingRules'.tr),
         actions: [

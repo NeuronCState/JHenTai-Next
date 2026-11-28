@@ -47,6 +47,7 @@ import '../../widget/eh_gallery_category_tag.dart';
 import 'details_page_logic.dart';
 import 'details_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
   final String tag = newUUID();
   final bool enableLocalTitleBlocking;
@@ -89,8 +90,8 @@ class DetailsPage extends StatelessWidget with Scroll2TopPageMixin {
     );
   }
 
-  AppBar buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget buildAppBar(BuildContext context) {
+    return EHAppBar(
       title: GetBuilder<DetailsPageLogic>(
         id: DetailsPageLogic.galleryId,
         global: false,

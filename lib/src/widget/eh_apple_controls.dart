@@ -513,9 +513,26 @@ class EHGlassMenu extends StatelessWidget {
           trigger ?? triggerBuilder!.call(context, () {});
       final bool triggerEnabled =
           !(triggerChild is IgnorePointer && triggerChild.ignoring);
+      final List<GlassMenuItem> glassItems = items.cast<GlassMenuItem>();
+      final List<EHAppleNativeMenuEntry> nativeEntries = <EHAppleNativeMenuEntry>[
+        for (int index = 0; index < glassItems.length; index++)
+          EHAppleNativeMenuEntry(
+            index: index,
+            title: glassItems[index].title,
+            icon: glassItems[index].icon is Icon
+                ? (glassItems[index].icon as Icon).icon
+                : null,
+            selected: glassItems[index].isSelected,
+          ),
+      ];
       return EHAppleNativeMenuOverlay(
         enabled: triggerEnabled,
-        items: items.cast<GlassMenuItem>(),
+        items: nativeEntries,
+        onSelected: (int index) {
+          if (index >= 0 && index < glassItems.length) {
+            glassItems[index].onTap();
+          }
+        },
         child: triggerChild,
       );
     }
@@ -703,6 +720,31 @@ class EHAppleIconButton extends StatelessWidget {
           );
     // Fixed square box so an AppBar leading / Row with tight non-square
     // constraints cannot squash the glass circle into an oval.
+    if (AppleNativeShellService.useNativeControls && onLongPress == null) {
+      final Widget unwrapped = icon;
+      final Icon? rawIcon = unwrapped is Icon ? unwrapped : null;
+      final IconData? iconData = rawIcon?.icon;
+      final String? symbol = sfSymbolForIconData(iconData);
+      if (symbol != null) {
+        final double resolvedIconSize = iconSize ?? rawIcon?.size ?? 20;
+        final Color? resolvedColor = color ?? rawIcon?.color;
+        Widget nativeButton = EHAppleNativeButton(
+          kind: EHAppleNativeButtonKind.icon,
+          icon: iconData,
+          iconSize: resolvedIconSize,
+          compact: buttonSize < 36,
+          foregroundColor: resolvedColor,
+          width: buttonSize,
+          height: buttonSize,
+          onPressed: onPressed,
+        );
+        if (tooltip != null && tooltip!.isNotEmpty) {
+          nativeButton = Tooltip(message: tooltip!, child: nativeButton);
+        }
+        return nativeButton;
+      }
+    }
+
     Widget glass = SizedBox(
       width: buttonSize,
       height: buttonSize,

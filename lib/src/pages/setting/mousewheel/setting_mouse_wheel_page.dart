@@ -9,13 +9,14 @@ import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import '../../../utils/text_input_formatter.dart';
 import '../../../utils/toast_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingMouseWheelPage extends StatelessWidget {
   const SettingMouseWheelPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('mouseWheelSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('mouseWheelSetting'.tr)),
       body: Obx(() {
         TextEditingController wheelScrollSpeedController =
             TextEditingController(

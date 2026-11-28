@@ -16,6 +16,7 @@ import 'package:jhentai/src/setting/inference_setting.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -23,6 +24,7 @@ import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 import 'package:jhentai/src/widget/onnx_model_tile.dart';
 import 'package:jhentai/src/widget/gguf_model_manager.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class _OcrModel {
   const _OcrModel(this.code, this.label);
 
@@ -101,7 +103,7 @@ class _SettingImageTranslationPageState
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('imageTextTranslation'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('imageTextTranslation'.tr)),
       body: EHAppleSettingsListView(
         safeArea: true,
         groups: [
@@ -538,7 +540,7 @@ class _SettingImageTranslationPageState
                           onColorChanged: (Color color) => selected = color,
                         ),
                         actions: [
-                          TextButton(
+                          EHAppleTextButton(
                             onPressed: () => Navigator.pop(context, selected),
                             child: Text('confirm'.tr),
                           ),
@@ -565,7 +567,7 @@ class _SettingImageTranslationPageState
           ),
           ListTile(
             title: Text('imageTranslationBackgroundOpacity'.tr),
-            subtitle: Slider(
+            subtitle: EHAppleSlider(
               value: imageTranslationSetting.translationBackgroundOpacity.value,
               min: 0,
               max: 1,

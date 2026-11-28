@@ -10,13 +10,14 @@ import '../../../network/eh_request.dart';
 import '../../../widget/eh_apple_settings_list_view.dart';
 import '../../../widget/eh_alert_dialog.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingAccountPage extends StatelessWidget {
   const SettingAccountPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('accountSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('accountSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           padding: const EdgeInsets.only(top: 12),

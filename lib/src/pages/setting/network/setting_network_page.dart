@@ -31,13 +31,14 @@ import '../../../utils/route_util.dart';
 import '../../../utils/text_input_formatter.dart';
 import '../../../utils/toast_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingNetworkPage extends StatelessWidget {
   const SettingNetworkPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('networkSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('networkSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           groups: [

@@ -21,13 +21,14 @@ import '../../../../widget/eh_codex_style_dropdown.dart';
 import '../../../../widget/loading_state_indicator.dart';
 import '../../../../widget/onnx_model_tile.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingSuperResolutionPage extends StatelessWidget {
   const SettingSuperResolutionPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         centerTitle: true,
         title: Text('superResolution'.tr),
         actions: [

@@ -1,24 +1,202 @@
-import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
-/// Genuine UIKit `UISwitch` hosted via `UiKitView` when running on iOS with
-/// Apple visual style enabled.
+/// Resolves an SF Symbol name for common Cupertino or Material [IconData]
+/// glyphs so native UIKit buttons/menus match Flutter icon choices cleanly.
+String? sfSymbolForIconData(IconData? icon) {
+  if (icon == null) {
+    return null;
+  }
+  final String? family = icon.fontFamily;
+  if (family == 'CupertinoIcons') {
+    return _cupertinoCodePointSymbols[icon.codePoint];
+  }
+  if (family == 'MaterialIcons') {
+    return _materialCodePointSymbols[icon.codePoint];
+  }
+  return _cupertinoCodePointSymbols[icon.codePoint] ??
+      _materialCodePointSymbols[icon.codePoint];
+}
+
+final Map<int, String> _cupertinoCodePointSymbols = <int, String>{
+  CupertinoIcons.back.codePoint: 'chevron.backward',
+  CupertinoIcons.chevron_back.codePoint: 'chevron.backward',
+  CupertinoIcons.chevron_left.codePoint: 'chevron.backward',
+  CupertinoIcons.forward.codePoint: 'chevron.forward',
+  CupertinoIcons.chevron_forward.codePoint: 'chevron.forward',
+  CupertinoIcons.chevron_right.codePoint: 'chevron.forward',
+  CupertinoIcons.chevron_up.codePoint: 'chevron.up',
+  CupertinoIcons.chevron_down.codePoint: 'chevron.down',
+  CupertinoIcons.bars.codePoint: 'line.3.horizontal',
+  CupertinoIcons.ellipsis.codePoint: 'ellipsis',
+  CupertinoIcons.ellipsis_circle.codePoint: 'ellipsis.circle',
+  CupertinoIcons.clear.codePoint: 'xmark',
+  CupertinoIcons.xmark.codePoint: 'xmark',
+  CupertinoIcons.xmark_circle.codePoint: 'xmark.circle',
+  CupertinoIcons.check_mark.codePoint: 'checkmark',
+  CupertinoIcons.checkmark_alt.codePoint: 'checkmark',
+  CupertinoIcons.add.codePoint: 'plus',
+  CupertinoIcons.minus.codePoint: 'minus',
+  CupertinoIcons.delete.codePoint: 'trash',
+  CupertinoIcons.trash.codePoint: 'trash',
+  CupertinoIcons.pencil.codePoint: 'pencil',
+  CupertinoIcons.refresh.codePoint: 'arrow.clockwise',
+  CupertinoIcons.search.codePoint: 'magnifyingglass',
+  CupertinoIcons.settings.codePoint: 'gearshape',
+  CupertinoIcons.gear.codePoint: 'gearshape',
+  CupertinoIcons.home.codePoint: 'house',
+  CupertinoIcons.arrow_down_circle.codePoint: 'arrow.down.circle',
+  CupertinoIcons.cloud_download.codePoint: 'icloud.and.arrow.down',
+  CupertinoIcons.cloud_upload.codePoint: 'icloud.and.arrow.up',
+  CupertinoIcons.share.codePoint: 'square.and.arrow.up',
+  CupertinoIcons.doc_on_doc.codePoint: 'doc.on.doc',
+  CupertinoIcons.heart.codePoint: 'heart',
+  CupertinoIcons.heart_fill.codePoint: 'heart.fill',
+  CupertinoIcons.star.codePoint: 'star',
+  CupertinoIcons.star_fill.codePoint: 'star.fill',
+  CupertinoIcons.bookmark.codePoint: 'bookmark',
+  CupertinoIcons.bookmark_fill.codePoint: 'bookmark.fill',
+  CupertinoIcons.info.codePoint: 'info.circle',
+  CupertinoIcons.question_circle.codePoint: 'questionmark.circle',
+  CupertinoIcons.slider_horizontal_3.codePoint: 'slider.horizontal.3',
+  CupertinoIcons.arrow_up_arrow_down.codePoint: 'arrow.up.arrow.down',
+  CupertinoIcons.play_fill.codePoint: 'play.fill',
+  CupertinoIcons.pause_fill.codePoint: 'pause.fill',
+  CupertinoIcons.folder.codePoint: 'folder',
+  CupertinoIcons.photo.codePoint: 'photo',
+  CupertinoIcons.eye.codePoint: 'eye',
+  CupertinoIcons.eye_slash.codePoint: 'eye.slash',
+  CupertinoIcons.qrcode.codePoint: 'qrcode',
+  CupertinoIcons.wifi.codePoint: 'wifi',
+  CupertinoIcons.clock.codePoint: 'clock',
+  CupertinoIcons.square_grid_2x2.codePoint: 'square.grid.2x2',
+  CupertinoIcons.list_bullet.codePoint: 'list.bullet',
+  CupertinoIcons.book.codePoint: 'book',
+  CupertinoIcons.link.codePoint: 'link',
+  CupertinoIcons.tag.codePoint: 'tag',
+  CupertinoIcons.arrow_up.codePoint: 'arrow.up',
+  CupertinoIcons.arrow_down.codePoint: 'arrow.down',
+  CupertinoIcons.arrow_down_to_line.codePoint: 'arrow.down.to.line',
+  CupertinoIcons.flame.codePoint: 'flame',
+  CupertinoIcons.chart_bar.codePoint: 'chart.bar',
+  CupertinoIcons.wand_stars.codePoint: 'wand.and.stars',
+};
+
+final Map<int, String> _materialCodePointSymbols = <int, String>{
+  Icons.arrow_back.codePoint: 'chevron.backward',
+  Icons.arrow_back_ios.codePoint: 'chevron.backward',
+  Icons.arrow_back_ios_new.codePoint: 'chevron.backward',
+  Icons.arrow_forward.codePoint: 'chevron.forward',
+  Icons.arrow_forward_ios.codePoint: 'chevron.forward',
+  Icons.chevron_left.codePoint: 'chevron.backward',
+  Icons.chevron_right.codePoint: 'chevron.forward',
+  Icons.keyboard_arrow_up.codePoint: 'chevron.up',
+  Icons.keyboard_arrow_down.codePoint: 'chevron.down',
+  Icons.expand_more.codePoint: 'chevron.down',
+  Icons.expand_less.codePoint: 'chevron.up',
+  Icons.menu.codePoint: 'line.3.horizontal',
+  Icons.more_horiz.codePoint: 'ellipsis',
+  Icons.more_vert.codePoint: 'ellipsis',
+  Icons.close.codePoint: 'xmark',
+  Icons.clear.codePoint: 'xmark',
+  Icons.cancel_outlined.codePoint: 'xmark.circle',
+  Icons.check.codePoint: 'checkmark',
+  Icons.done.codePoint: 'checkmark',
+  Icons.check_circle_outline.codePoint: 'checkmark.circle',
+  Icons.add.codePoint: 'plus',
+  Icons.add_circle_outline.codePoint: 'plus.circle',
+  Icons.remove.codePoint: 'minus',
+  Icons.delete.codePoint: 'trash',
+  Icons.delete_outline.codePoint: 'trash',
+  Icons.edit.codePoint: 'pencil',
+  Icons.edit_outlined.codePoint: 'pencil',
+  Icons.refresh.codePoint: 'arrow.clockwise',
+  Icons.sync.codePoint: 'arrow.triangle.2.circlepath',
+  Icons.search.codePoint: 'magnifyingglass',
+  Icons.settings.codePoint: 'gearshape',
+  Icons.settings_outlined.codePoint: 'gearshape',
+  Icons.home.codePoint: 'house',
+  Icons.home_outlined.codePoint: 'house',
+  Icons.download.codePoint: 'arrow.down.circle',
+  Icons.file_download.codePoint: 'arrow.down.circle',
+  Icons.cloud_download.codePoint: 'icloud.and.arrow.down',
+  Icons.cloud_upload.codePoint: 'icloud.and.arrow.up',
+  Icons.upload.codePoint: 'arrow.up.circle',
+  Icons.share.codePoint: 'square.and.arrow.up',
+  Icons.ios_share.codePoint: 'square.and.arrow.up',
+  Icons.copy.codePoint: 'doc.on.doc',
+  Icons.content_copy.codePoint: 'doc.on.doc',
+  Icons.favorite.codePoint: 'heart.fill',
+  Icons.favorite_border.codePoint: 'heart',
+  Icons.star.codePoint: 'star.fill',
+  Icons.star_border.codePoint: 'star',
+  Icons.star_outline.codePoint: 'star',
+  Icons.bookmark.codePoint: 'bookmark.fill',
+  Icons.bookmark_border.codePoint: 'bookmark',
+  Icons.info.codePoint: 'info.circle',
+  Icons.info_outline.codePoint: 'info.circle',
+  Icons.help.codePoint: 'questionmark.circle',
+  Icons.help_outline.codePoint: 'questionmark.circle',
+  Icons.filter_alt.codePoint: 'line.3.horizontal.decrease.circle',
+  Icons.filter_alt_outlined.codePoint: 'line.3.horizontal.decrease.circle',
+  Icons.filter_list.codePoint: 'line.3.horizontal.decrease',
+  Icons.tune.codePoint: 'slider.horizontal.3',
+  Icons.sort.codePoint: 'arrow.up.arrow.down',
+  Icons.swap_vert.codePoint: 'arrow.up.arrow.down',
+  Icons.open_in_new.codePoint: 'arrow.up.right.square',
+  Icons.open_in_browser.codePoint: 'safari',
+  Icons.play_arrow.codePoint: 'play.fill',
+  Icons.pause.codePoint: 'pause.fill',
+  Icons.skip_next.codePoint: 'forward.end.fill',
+  Icons.skip_previous.codePoint: 'backward.end.fill',
+  Icons.folder.codePoint: 'folder',
+  Icons.folder_outlined.codePoint: 'folder',
+  Icons.image.codePoint: 'photo',
+  Icons.photo.codePoint: 'photo',
+  Icons.visibility.codePoint: 'eye',
+  Icons.visibility_off.codePoint: 'eye.slash',
+  Icons.qr_code.codePoint: 'qrcode',
+  Icons.qr_code_2.codePoint: 'qrcode',
+  Icons.qr_code_scanner.codePoint: 'qrcode.viewfinder',
+  Icons.wifi.codePoint: 'wifi',
+  Icons.translate.codePoint: 'translate',
+  Icons.history.codePoint: 'clock',
+  Icons.schedule.codePoint: 'clock',
+  Icons.grid_view.codePoint: 'square.grid.2x2',
+  Icons.view_list.codePoint: 'list.bullet',
+  Icons.list.codePoint: 'list.bullet',
+  Icons.menu_book.codePoint: 'book',
+  Icons.pageview.codePoint: 'doc.text.magnifyingglass',
+  Icons.save.codePoint: 'square.and.arrow.down',
+  Icons.save_alt.codePoint: 'square.and.arrow.down',
+  Icons.link.codePoint: 'link',
+  Icons.label_outline.codePoint: 'tag',
+  Icons.local_offer_outlined.codePoint: 'tag',
+  Icons.arrow_upward.codePoint: 'arrow.up',
+  Icons.arrow_downward.codePoint: 'arrow.down',
+  Icons.vertical_align_top.codePoint: 'arrow.up.to.line',
+  Icons.fullscreen.codePoint: 'arrow.up.left.and.arrow.down.right',
+  Icons.fullscreen_exit.codePoint: 'arrow.down.right.and.arrow.up.left',
+  Icons.comment_outlined.codePoint: 'bubble.left',
+  Icons.thumb_up_outlined.codePoint: 'hand.thumbsup',
+};
+
+/// Real UIKit [UISwitch] embedded via a Flutter PlatformView on iOS.
 class EHAppleNativeSwitch extends StatefulWidget {
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  final Color? tintColor;
+  final bool interactive;
+
   const EHAppleNativeSwitch({
     super.key,
     required this.value,
     required this.onChanged,
+    this.tintColor,
     this.interactive = true,
   });
-
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-  final bool interactive;
 
   @override
   State<EHAppleNativeSwitch> createState() => _EHAppleNativeSwitchState();
@@ -28,22 +206,32 @@ class _EHAppleNativeSwitchState extends State<EHAppleNativeSwitch> {
   static const String _viewType = 'jhentai/apple_native_switch';
   MethodChannel? _channel;
 
-  Map<String, dynamic> _buildArgs({required bool animated}) => <String, dynamic>{
-    'value': widget.value,
-    'enabled': widget.onChanged != null,
-    'interactive': widget.interactive,
-    'themeMode': AppleNativeShellService.instance.themeModeKey,
-    'animated': animated,
-  };
+  Map<String, Object?> _creationParams() => <String, Object?>{
+        'value': widget.value,
+        'enabled': widget.onChanged != null,
+        'themeMode': AppleNativeShellService.instance.themeModeKey,
+        'tintArgb': widget.tintColor?.toARGB32(),
+      };
 
   @override
   void didUpdateWidget(covariant EHAppleNativeSwitch oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.value != widget.value ||
-        (oldWidget.onChanged != null) != (widget.onChanged != null) ||
-        oldWidget.interactive != widget.interactive) {
-      _channel?.invokeMethod<void>('update', _buildArgs(animated: true));
+        oldWidget.onChanged != widget.onChanged ||
+        oldWidget.tintColor != widget.tintColor) {
+      _channel?.invokeMethod('update', _creationParams());
     }
+  }
+
+  void _onPlatformViewCreated(int viewId) {
+    final MethodChannel channel = MethodChannel('${_viewType}_$viewId');
+    _channel = channel;
+    channel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'onChanged' && call.arguments is bool) {
+        widget.onChanged?.call(call.arguments as bool);
+      }
+      return null;
+    });
   }
 
   @override
@@ -54,58 +242,49 @@ class _EHAppleNativeSwitchState extends State<EHAppleNativeSwitch> {
 
   @override
   Widget build(BuildContext context) {
-    // Sized generously enough for iOS 26 Liquid Glass UISwitch thumb stretch.
-    return SizedBox(
-      width: 64,
+    Widget switchView = SizedBox(
+      width: 52,
       height: 34,
       child: UiKitView(
         viewType: _viewType,
-        creationParams: _buildArgs(animated: false),
+        creationParams: _creationParams(),
         creationParamsCodec: const StandardMessageCodec(),
-        hitTestBehavior: widget.interactive && widget.onChanged != null
-            ? PlatformViewHitTestBehavior.opaque
-            : PlatformViewHitTestBehavior.transparent,
-        gestureRecognizers: widget.interactive && widget.onChanged != null
-            ? const <Factory<OneSequenceGestureRecognizer>>{
-                Factory<HorizontalDragGestureRecognizer>(
-                  HorizontalDragGestureRecognizer.new,
-                ),
-                Factory<TapGestureRecognizer>(TapGestureRecognizer.new),
-              }
-            : const <Factory<OneSequenceGestureRecognizer>>{},
-        onPlatformViewCreated: (int id) {
-          final MethodChannel channel = MethodChannel('${_viewType}_$id');
-          _channel = channel;
-          channel.setMethodCallHandler((MethodCall call) async {
-            if (call.method == 'onChanged' && call.arguments is bool) {
-              widget.onChanged?.call(call.arguments as bool);
-            }
-          });
-        },
+        onPlatformViewCreated: _onPlatformViewCreated,
       ),
+    );
+    if (!widget.interactive) {
+      switchView = IgnorePointer(child: switchView);
+    }
+    return Semantics(
+      toggled: widget.value,
+      enabled: widget.onChanged != null,
+      child: switchView,
     );
   }
 }
 
-/// Genuine UIKit `UISlider` hosted via `UiKitView` when running on iOS with
-/// Apple visual style enabled.
+/// Real UIKit [UISlider] embedded via a Flutter PlatformView on iOS.
 class EHAppleNativeSlider extends StatefulWidget {
-  const EHAppleNativeSlider({
-    super.key,
-    required this.value,
-    required this.onChanged,
-    this.min = 0,
-    this.max = 1,
-    this.divisions,
-    this.onChangeEnd,
-  });
-
   final double value;
-  final ValueChanged<double> onChanged;
   final double min;
   final double max;
   final int? divisions;
+  final Color? tintColor;
+  final ValueChanged<double>? onChanged;
+  final ValueChanged<double>? onChangeStart;
   final ValueChanged<double>? onChangeEnd;
+
+  const EHAppleNativeSlider({
+    super.key,
+    required this.value,
+    this.min = 0.0,
+    this.max = 1.0,
+    this.divisions,
+    this.tintColor,
+    required this.onChanged,
+    this.onChangeStart,
+    this.onChangeEnd,
+  });
 
   @override
   State<EHAppleNativeSlider> createState() => _EHAppleNativeSliderState();
@@ -115,13 +294,15 @@ class _EHAppleNativeSliderState extends State<EHAppleNativeSlider> {
   static const String _viewType = 'jhentai/apple_native_slider';
   MethodChannel? _channel;
 
-  Map<String, dynamic> _buildArgs() => <String, dynamic>{
-    'value': widget.value,
-    'min': widget.min,
-    'max': widget.max,
-    if (widget.divisions != null) 'divisions': widget.divisions,
-    'themeMode': AppleNativeShellService.instance.themeModeKey,
-  };
+  Map<String, Object?> _creationParams() => <String, Object?>{
+        'value': widget.value,
+        'min': widget.min,
+        'max': widget.max,
+        'divisions': widget.divisions ?? 0,
+        'enabled': widget.onChanged != null,
+        'themeMode': AppleNativeShellService.instance.themeModeKey,
+        'tintArgb': widget.tintColor?.toARGB32(),
+      };
 
   @override
   void didUpdateWidget(covariant EHAppleNativeSlider oldWidget) {
@@ -129,9 +310,35 @@ class _EHAppleNativeSliderState extends State<EHAppleNativeSlider> {
     if (oldWidget.value != widget.value ||
         oldWidget.min != widget.min ||
         oldWidget.max != widget.max ||
-        oldWidget.divisions != widget.divisions) {
-      _channel?.invokeMethod<void>('update', _buildArgs());
+        oldWidget.divisions != widget.divisions ||
+        oldWidget.onChanged != widget.onChanged ||
+        oldWidget.tintColor != widget.tintColor) {
+      _channel?.invokeMethod('update', _creationParams());
     }
+  }
+
+  void _onPlatformViewCreated(int viewId) {
+    final MethodChannel channel = MethodChannel('${_viewType}_$viewId');
+    _channel = channel;
+    channel.setMethodCallHandler((MethodCall call) async {
+      final Object? arg = call.arguments;
+      if (arg is! num) {
+        return null;
+      }
+      final double value = arg.toDouble();
+      switch (call.method) {
+        case 'onChangeStart':
+          widget.onChangeStart?.call(value);
+          break;
+        case 'onChanged':
+          widget.onChanged?.call(value);
+          break;
+        case 'onChangeEnd':
+          widget.onChangeEnd?.call(value);
+          break;
+      }
+      return null;
+    });
   }
 
   @override
@@ -144,51 +351,197 @@ class _EHAppleNativeSliderState extends State<EHAppleNativeSlider> {
   Widget build(BuildContext context) {
     return SizedBox(
       height: 36,
-      width: double.infinity,
       child: UiKitView(
         viewType: _viewType,
-        creationParams: _buildArgs(),
+        creationParams: _creationParams(),
         creationParamsCodec: const StandardMessageCodec(),
-        gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{
-          Factory<HorizontalDragGestureRecognizer>(
-            HorizontalDragGestureRecognizer.new,
-          ),
-          Factory<TapGestureRecognizer>(TapGestureRecognizer.new),
-        },
-        onPlatformViewCreated: (int id) {
-          final MethodChannel channel = MethodChannel('${_viewType}_$id');
-          _channel = channel;
-          channel.setMethodCallHandler((MethodCall call) async {
-            final num? raw = call.arguments as num?;
-            if (raw == null) {
-              return;
-            }
-            final double next = raw.toDouble();
-            if (call.method == 'onChanged') {
-              widget.onChanged(next);
-            } else if (call.method == 'onChangeEnd') {
-              widget.onChangeEnd?.call(next);
-            }
-          });
-        },
+        onPlatformViewCreated: _onPlatformViewCreated,
       ),
     );
   }
 }
 
-/// Transparent native `UIButton` with `showsMenuAsPrimaryAction = true` layered
-/// over a Flutter menu trigger, popping a genuine UIKit `UIMenu` on iOS.
+/// Visual role mapped onto UIKit `UIButton.Configuration` in [EHAppleNativeButton].
+enum EHAppleNativeButtonKind {
+  text,
+  elevated,
+  filled,
+  tonal,
+  outlined,
+  icon,
+}
+
+/// Real UIKit [UIButton] (`UIButton.Configuration`) embedded via a Flutter
+/// PlatformView on iOS. Uses an invisible layout proxy for exact sizing when
+/// explicit dimensions are omitted so dialogs/toolbars/rows never clip.
+class EHAppleNativeButton extends StatefulWidget {
+  final EHAppleNativeButtonKind kind;
+  final String? title;
+  final IconData? icon;
+  final double iconSize;
+  final bool compact;
+  final Color? tintColor;
+  final Color? foregroundColor;
+  final double? width;
+  final double? height;
+  final Widget? sizeProxy;
+  final VoidCallback? onPressed;
+
+  const EHAppleNativeButton({
+    super.key,
+    required this.kind,
+    this.title,
+    this.icon,
+    this.iconSize = 18.0,
+    this.compact = false,
+    this.tintColor,
+    this.foregroundColor,
+    this.width,
+    this.height,
+    this.sizeProxy,
+    required this.onPressed,
+  });
+
+  @override
+  State<EHAppleNativeButton> createState() => _EHAppleNativeButtonState();
+}
+
+class _EHAppleNativeButtonState extends State<EHAppleNativeButton> {
+  static const String _viewType = 'jhentai/apple_native_button';
+  MethodChannel? _channel;
+
+  Map<String, Object?> _creationParams() => <String, Object?>{
+        'kind': widget.kind.name,
+        'title': widget.title,
+        'symbol': sfSymbolForIconData(widget.icon),
+        'iconSize': widget.iconSize,
+        'compact': widget.compact,
+        'enabled': widget.onPressed != null,
+        'themeMode': AppleNativeShellService.instance.themeModeKey,
+        'tintArgb': widget.tintColor?.toARGB32(),
+        'foregroundArgb': widget.foregroundColor?.toARGB32(),
+      };
+
+  @override
+  void didUpdateWidget(covariant EHAppleNativeButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.kind != widget.kind ||
+        oldWidget.title != widget.title ||
+        oldWidget.icon != widget.icon ||
+        oldWidget.iconSize != widget.iconSize ||
+        oldWidget.compact != widget.compact ||
+        oldWidget.onPressed != widget.onPressed ||
+        oldWidget.tintColor != widget.tintColor ||
+        oldWidget.foregroundColor != widget.foregroundColor) {
+      _channel?.invokeMethod('update', _creationParams());
+    }
+  }
+
+  void _onPlatformViewCreated(int viewId) {
+    final MethodChannel channel = MethodChannel('${_viewType}_$viewId');
+    _channel = channel;
+    channel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'pressed') {
+        widget.onPressed?.call();
+      }
+      return null;
+    });
+  }
+
+  @override
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget nativeView = UiKitView(
+      viewType: _viewType,
+      creationParams: _creationParams(),
+      creationParamsCodec: const StandardMessageCodec(),
+      onPlatformViewCreated: _onPlatformViewCreated,
+    );
+
+    final Widget body;
+    if (widget.width != null && widget.height != null) {
+      body = SizedBox(
+        width: widget.width,
+        height: widget.height,
+        child: nativeView,
+      );
+    } else if (widget.sizeProxy != null) {
+      body = Stack(
+        alignment: Alignment.center,
+        children: <Widget>[
+          Visibility(
+            visible: false,
+            maintainSize: true,
+            maintainAnimation: true,
+            maintainState: true,
+            child: IgnorePointer(child: widget.sizeProxy!),
+          ),
+          Positioned.fill(child: nativeView),
+        ],
+      );
+    } else {
+      final double minHeight = widget.kind == EHAppleNativeButtonKind.icon ? 40 : 40;
+      final double minWidth = widget.kind == EHAppleNativeButtonKind.icon ? 40 : 68;
+      body = ConstrainedBox(
+        constraints: BoxConstraints(minWidth: minWidth, minHeight: minHeight),
+        child: nativeView,
+      );
+    }
+
+    return Semantics(
+      button: true,
+      enabled: widget.onPressed != null,
+      label: widget.title,
+      child: body,
+    );
+  }
+}
+
+/// Entry descriptor for a native UIKit [UIMenu] item.
+class EHAppleNativeMenuEntry {
+  final int index;
+  final String title;
+  final IconData? icon;
+  final bool selected;
+  final bool destructive;
+
+  const EHAppleNativeMenuEntry({
+    required this.index,
+    required this.title,
+    this.icon,
+    this.selected = false,
+    this.destructive = false,
+  });
+
+  Map<String, Object?> toMap() => <String, Object?>{
+        'index': index,
+        'title': title,
+        'symbol': sfSymbolForIconData(icon),
+        'selected': selected,
+        'destructive': destructive,
+      };
+}
+
+/// Transparent native UIKit [UIButton] overlay presenting a real system [UIMenu]
+/// while preserving the exact Flutter anchor/button layout underneath.
 class EHAppleNativeMenuOverlay extends StatefulWidget {
+  final Widget child;
+  final List<EHAppleNativeMenuEntry> items;
+  final ValueChanged<int> onSelected;
+  final bool enabled;
+
   const EHAppleNativeMenuOverlay({
     super.key,
     required this.child,
     required this.items,
+    required this.onSelected,
     this.enabled = true,
   });
-
-  final Widget child;
-  final List<GlassMenuItem> items;
-  final bool enabled;
 
   @override
   State<EHAppleNativeMenuOverlay> createState() =>
@@ -198,49 +551,40 @@ class EHAppleNativeMenuOverlay extends StatefulWidget {
 class _EHAppleNativeMenuOverlayState extends State<EHAppleNativeMenuOverlay> {
   static const String _viewType = 'jhentai/apple_native_menu_button';
   MethodChannel? _channel;
-  String _lastSignature = '';
 
-  List<Map<String, dynamic>> _serializeItems() => widget.items
-      .map(
-        (GlassMenuItem item) => <String, dynamic>{
-          'title': item.title,
-          if (item.subtitle != null) 'subtitle': item.subtitle,
-          'enabled': item.enabled,
-          'isDestructive': item.isDestructive,
-          'isSelected': item.isSelected,
-          if (_symbolForWidget(item.icon) != null)
-            'symbol': _symbolForWidget(item.icon),
-        },
-      )
-      .toList(growable: false);
-
-  String _signatureOf(List<Map<String, dynamic>> serialized) =>
+  String get _itemsSignature =>
       '${widget.enabled}|${AppleNativeShellService.instance.themeModeKey}|'
-      '${serialized.map((m) => '${m['title']}:${m['subtitle']}:${m['enabled']}:${m['isDestructive']}:${m['isSelected']}:${m['symbol']}').join(';')}';
+      '${widget.items.map((EHAppleNativeMenuEntry e) => '${e.index}:${e.title}:${e.selected}:${e.destructive}:${e.icon?.codePoint}').join(';')}';
 
-  Map<String, dynamic> _buildArgs() {
-    final List<Map<String, dynamic>> items = _serializeItems();
-    _lastSignature = _signatureOf(items);
-    return <String, dynamic>{
-      'enabled': widget.enabled,
-      'themeMode': AppleNativeShellService.instance.themeModeKey,
-      'items': items,
-    };
-  }
+  late String _lastSignature = _itemsSignature;
+
+  Map<String, Object?> _creationParams() => <String, Object?>{
+        'enabled': widget.enabled,
+        'themeMode': AppleNativeShellService.instance.themeModeKey,
+        'items': widget.items
+            .map((EHAppleNativeMenuEntry e) => e.toMap())
+            .toList(growable: false),
+      };
 
   @override
   void didUpdateWidget(covariant EHAppleNativeMenuOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final List<Map<String, dynamic>> items = _serializeItems();
-    final String sig = _signatureOf(items);
+    final String sig = _itemsSignature;
     if (sig != _lastSignature) {
       _lastSignature = sig;
-      _channel?.invokeMethod<void>('update', <String, dynamic>{
-        'enabled': widget.enabled,
-        'themeMode': AppleNativeShellService.instance.themeModeKey,
-        'items': items,
-      });
+      _channel?.invokeMethod('update', _creationParams());
     }
+  }
+
+  void _onPlatformViewCreated(int viewId) {
+    final MethodChannel channel = MethodChannel('${_viewType}_$viewId');
+    _channel = channel;
+    channel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'selected' && call.arguments is int) {
+        widget.onSelected(call.arguments as int);
+      }
+      return null;
+    });
   }
 
   @override
@@ -252,64 +596,18 @@ class _EHAppleNativeMenuOverlayState extends State<EHAppleNativeMenuOverlay> {
   @override
   Widget build(BuildContext context) {
     return Stack(
-      fit: StackFit.passthrough,
+      alignment: Alignment.center,
       children: <Widget>[
         widget.child,
         Positioned.fill(
           child: UiKitView(
             viewType: _viewType,
-            creationParams: _buildArgs(),
+            creationParams: _creationParams(),
             creationParamsCodec: const StandardMessageCodec(),
-            hitTestBehavior: widget.enabled
-                ? PlatformViewHitTestBehavior.opaque
-                : PlatformViewHitTestBehavior.transparent,
-            onPlatformViewCreated: (int id) {
-              final MethodChannel channel = MethodChannel('${_viewType}_$id');
-              _channel = channel;
-              channel.setMethodCallHandler((MethodCall call) async {
-                if (call.method == 'onSelected' && call.arguments is int) {
-                  final int index = call.arguments as int;
-                  if (index >= 0 && index < widget.items.length) {
-                    widget.items[index].onTap();
-                  }
-                }
-              });
-            },
+            onPlatformViewCreated: _onPlatformViewCreated,
           ),
         ),
       ],
     );
-  }
-
-  static final Map<int, String> _sfSymbolByCodePoint = <int, String>{
-    Icons.send.codePoint: 'arrow.right.circle',
-    Icons.share.codePoint: 'square.and.arrow.up',
-    Icons.delete.codePoint: 'trash',
-    Icons.refresh.codePoint: 'arrow.clockwise',
-    Icons.download.codePoint: 'arrow.down.circle',
-    Icons.open_in_browser.codePoint: 'safari',
-    Icons.copy.codePoint: 'doc.on.doc',
-    Icons.edit.codePoint: 'pencil',
-    Icons.add.codePoint: 'plus',
-    Icons.info.codePoint: 'info.circle',
-    Icons.info_outline.codePoint: 'info.circle',
-    Icons.search.codePoint: 'magnifyingglass',
-    Icons.sort.codePoint: 'arrow.up.arrow.down',
-    Icons.favorite.codePoint: 'heart',
-    Icons.favorite_border.codePoint: 'heart',
-    Icons.bookmark.codePoint: 'bookmark',
-    Icons.bookmark_border.codePoint: 'bookmark',
-    Icons.check.codePoint: 'checkmark',
-    Icons.settings.codePoint: 'gearshape',
-    Icons.translate.codePoint: 'translate',
-    Icons.folder.codePoint: 'folder',
-    Icons.block.codePoint: 'nosign',
-  };
-
-  static String? _symbolForWidget(Widget? iconWidget) {
-    if (iconWidget is! Icon || iconWidget.icon == null) {
-      return null;
-    }
-    return _sfSymbolByCodePoint[iconWidget.icon!.codePoint];
   }
 }

@@ -15,6 +15,7 @@ import '../../../../widget/eh_tag_edit_dialog.dart';
 import '../../../../widget/eh_wheel_speed_controller.dart';
 import '../../../../widget/loading_state_indicator.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class TagSetsPage extends StatelessWidget {
   final TagSetsLogic logic = Get.put<TagSetsLogic>(TagSetsLogic());
   final TagSetsState state = Get.find<TagSetsLogic>().state;
@@ -29,8 +30,8 @@ class TagSetsPage extends StatelessWidget {
     );
   }
 
-  AppBar _buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget _buildAppBar(BuildContext context) {
+    return EHAppBar(
       centerTitle: true,
       title: GetBuilder<TagSetsLogic>(
         id: TagSetsLogic.searchId,

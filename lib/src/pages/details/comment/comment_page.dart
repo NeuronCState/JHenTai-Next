@@ -17,6 +17,7 @@ import '../../../utils/eh_spider_parser.dart';
 import '../../../utils/uuid_util.dart';
 import '../../../widget/eh_comment_dialog.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class CommentPage extends StatefulWidget {
   const CommentPage({Key? key}) : super(key: key);
 
@@ -39,7 +40,7 @@ class _CommentPageState extends State<CommentPage> with LoginRequiredMixin {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text('allComments'.tr)),
+      appBar: EHAppBar(title: Text('allComments'.tr)),
       floatingActionButton: FloatingActionButton(onPressed: _handleTapAddCommentButton, child: const Icon(Icons.add)),
       body: EHWheelSpeedController(
         controller: _scrollController,

@@ -14,6 +14,7 @@ import '../mixin/grid_download_page_mixin.dart';
 import 'local_gallery_grid_page_logic.dart';
 import 'local_gallery_grid_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class LocalGalleryGridPage extends StatelessWidget with Scroll2TopPageMixin, GridBasePage {
   LocalGalleryGridPage({Key? key}) : super(key: key);
 
@@ -25,8 +26,8 @@ class LocalGalleryGridPage extends StatelessWidget with Scroll2TopPageMixin, Gri
   final LocalGalleryGridPageState state = Get.find<LocalGalleryGridPageLogic>().state;
 
   @override
-  AppBar buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget buildAppBar(BuildContext context) {
+    return EHAppBar(
       centerTitle: true,
       leading: EHAppleIconButton(
         icon: const Icon(Icons.help),

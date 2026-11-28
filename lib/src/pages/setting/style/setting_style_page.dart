@@ -12,13 +12,14 @@ import '../../../model/jh_layout.dart';
 import '../../../routes/routes.dart';
 import '../../../utils/route_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingStylePage extends StatelessWidget {
   const SettingStylePage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('styleSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('styleSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           groups: [

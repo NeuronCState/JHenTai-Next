@@ -25,6 +25,7 @@ import '../../../../model/config.dart';
 import '../../../../utils/jh_spider_parser.dart';
 import '../../../../utils/permission_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class ConfigSyncPage extends StatefulWidget {
   const ConfigSyncPage({super.key});
 
@@ -45,7 +46,7 @@ class _ConfigSyncPageState extends State<ConfigSyncPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('configSync'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('configSync'.tr)),
       body: LoadingStateIndicator(
         loadingState: _loadingState,
         successWidgetBuilder: () => configs.isEmpty

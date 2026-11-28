@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/service/frame_rate_service.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingFrameRatePage extends StatefulWidget {
   const SettingFrameRatePage({super.key});
 
@@ -37,7 +38,7 @@ class _SettingFrameRatePageState extends State<SettingFrameRatePage> {
     List<DisplayMode> rateModes = frameRateService.distinctRateModes;
 
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('refreshRate'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('refreshRate'.tr)),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.only(top: 16),

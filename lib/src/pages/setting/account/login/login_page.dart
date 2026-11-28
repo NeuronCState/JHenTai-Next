@@ -12,6 +12,7 @@ import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/icon_text_button.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class LoginPage extends StatelessWidget {
   final LoginPageLogic logic = Get.put<LoginPageLogic>(LoginPageLogic());
   final LoginPageState state = Get.find<LoginPageLogic>().state;
@@ -25,7 +26,7 @@ class LoginPage extends StatelessWidget {
         /// set false to deal with keyboard
         resizeToAvoidBottomInset: false,
         backgroundColor: UIConfig.loginPageBackgroundColor(context),
-        appBar: AppBar(
+        appBar: EHAppBar(
           backgroundColor: UIConfig.loginPageBackgroundColor(context),
           leading: ThemeConfig.isApple
               ? EHAppleIconButton(

@@ -22,13 +22,14 @@ import '../../../widget/eh_apple_controls.dart';
 import '../../../widget/eh_codex_style_dropdown.dart';
 import '../../../widget/loading_state_indicator.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingPreferencePage extends StatelessWidget {
   const SettingPreferencePage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: Text('preferenceSetting'.tr)),
+      appBar: EHAppBar(centerTitle: true, title: Text('preferenceSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
           safeArea: true,

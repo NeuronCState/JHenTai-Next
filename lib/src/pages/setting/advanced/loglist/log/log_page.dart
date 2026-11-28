@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../../../../utils/toast_util.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class LogPage extends StatefulWidget {
   const LogPage({Key? key}) : super(key: key);
 
@@ -33,7 +34,7 @@ class _LogPageState extends State<LogPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
+      appBar: EHAppBar(
         title: Text(basename(log.path)),
         centerTitle: true,
         elevation: 1,

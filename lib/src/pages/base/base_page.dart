@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/pages/layout/mobile_v2/notification/tap_menu_button_notification.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
@@ -18,6 +19,7 @@ import '../../widget/loading_state_indicator.dart';
 import 'base_page_logic.dart';
 import 'base_page_state.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 abstract class BasePage<L extends BasePageLogic, S extends BasePageState>
     extends StatelessWidget with Scroll2TopPageMixin {
   /// For mobile layout v2
@@ -71,8 +73,8 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState>
     );
   }
 
-  AppBar? buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget? buildAppBar(BuildContext context) {
+    return EHAppBar(
       leading: showMenuButton ? buildAppBarMenuButton(context) : null,
       title: showTitle ? Text(name!) : null,
       centerTitle: true,
@@ -82,7 +84,7 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState>
 
   Widget buildAppBarMenuButton(BuildContext context) {
     final Widget icon = Icon(AppIcons.menu, size: 22);
-    if (ThemeConfig.isApple) {
+    if (ThemeConfig.isApple && !AppleNativeShellService.useNativeControls) {
       // Apple: a plain pull-out affordance (three lines, no glass circle),
       // which pairs with the codex-style content-shift drawer.
       return IconButton(

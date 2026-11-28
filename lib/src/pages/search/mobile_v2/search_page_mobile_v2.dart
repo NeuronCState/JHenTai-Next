@@ -15,6 +15,7 @@ import '../mixin/search_page_mixin.dart';
 import '../mixin/search_page_state_mixin.dart';
 import '../quick_search/quick_search_page.dart';
 
+import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SearchPageMobileV2 extends BasePage<SearchPageMobileV2Logic, SearchPageMobileV2State>
     with SearchPageMixin<SearchPageMobileV2Logic, SearchPageMobileV2State> {
   final String tag = newUUID();
@@ -58,8 +59,8 @@ class SearchPageMobileV2 extends BasePage<SearchPageMobileV2Logic, SearchPageMob
   }
 
   @override
-  AppBar? buildAppBar(BuildContext context) {
-    return AppBar(
+  PreferredSizeWidget? buildAppBar(BuildContext context) {
+    return EHAppBar(
       leading: GestureDetector(
         child: EHAppleIconButton(
           icon: const Icon(Icons.arrow_back),
