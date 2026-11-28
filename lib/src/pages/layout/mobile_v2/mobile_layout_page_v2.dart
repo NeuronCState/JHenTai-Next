@@ -13,6 +13,7 @@ import 'package:jhentai/src/pages/layout/mobile_v2/notification/tap_menu_button_
 import 'package:jhentai/src/pages/search/quick_search/quick_search_page.dart';
 import 'package:jhentai/src/pages/setting/setting_page.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
@@ -180,9 +181,15 @@ class MobileLayoutPageV2 extends StatelessWidget {
   /// (live with the finger, or via the hamburger), the sidebar stays on a
   /// deeper layer underneath, and a shadow separates the two surfaces.
   Widget _buildAppleBody(BuildContext context) {
+    final bool keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
+    AppleNativeShellService.instance.setKeyboardOpen(keyboardVisible);
+    AppleNativeShellService.instance.setSelectedIndex(
+      state.selectedNavigationIndex,
+    );
     return EHAppleContentShiftDrawer(
       key: _drawerKey,
       width: _drawerWidth,
+      onOpenChanged: AppleNativeShellService.instance.setDrawerOpen,
       panel: buildLeftDrawerPanel(
         context,
         onItemTapped: _handleAppleDrawerItemTap,
@@ -191,10 +198,12 @@ class MobileLayoutPageV2 extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           HorizontalSafeArea(child: buildBody()),
-          // Hide the floating nav while the on-screen keyboard is up so it
-          // never sits on top of the keyboard (e.g. quick-search typing).
-          if (!preferenceSetting.effectiveHideBottomBar &&
-              MediaQuery.viewInsetsOf(context).bottom == 0)
+          // On iOS runtime, the real UIKit UITabBarController owns the floating
+          // bar so it natively tracks iOS 26 Liquid Glass and iPhone Duo
+          // placement; keep the Flutter fallback on other platforms & tests.
+          if (!AppleNativeShellService.useNativeTabShell &&
+              !preferenceSetting.effectiveHideBottomBar &&
+              !keyboardVisible)
             SafeArea(
               top: false,
               bottom: false,

@@ -6,6 +6,7 @@ import 'package:jhentai/src/widget/will_pop_interceptor.dart';
 
 import '../../../config/ui_config.dart';
 import '../../../routes/routes.dart';
+import '../../../service/apple_native_shell_service.dart';
 import '../../../service/windows_service.dart';
 import '../../../setting/preference_setting.dart';
 import '../../blank_page.dart';
@@ -74,7 +75,10 @@ class _TabletLayoutPageV2State extends State<TabletLayoutPageV2> {
       key: Get.nestedKey(leftV2),
 
       /// make sure controller is destroyed automatically and route args is passed properly
-      observers: [GetObserver(null, leftRouting)],
+      observers: [
+        GetObserver(null, leftRouting),
+        AppleNativeShellService.instance.leftRouteObserver,
+      ],
       onGenerateInitialRoutes: (_, __) => [
         GetPageRoute(
           settings: const RouteSettings(name: Routes.mobileLayoutV2),

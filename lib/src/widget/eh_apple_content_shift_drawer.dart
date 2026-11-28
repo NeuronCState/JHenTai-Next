@@ -11,11 +11,13 @@ class EHAppleContentShiftDrawer extends StatefulWidget {
     required this.panel,
     required this.content,
     this.width = 278,
+    this.onOpenChanged,
   });
 
   final Widget panel;
   final Widget content;
   final double width;
+  final ValueChanged<bool>? onOpenChanged;
 
   @override
   State<EHAppleContentShiftDrawer> createState() =>
@@ -31,10 +33,27 @@ class EHAppleContentShiftDrawerState
     value: 0,
   );
 
+  bool _lastOpen = false;
+
   bool get _isOpen => _controller.value > 0.5;
 
   @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_notifyOpenChanged);
+  }
+
+  void _notifyOpenChanged() {
+    final bool isOpen = _controller.value > 0.01;
+    if (isOpen != _lastOpen) {
+      _lastOpen = isOpen;
+      widget.onOpenChanged?.call(isOpen);
+    }
+  }
+
+  @override
   void dispose() {
+    _controller.removeListener(_notifyOpenChanged);
     _controller.dispose();
     super.dispose();
   }

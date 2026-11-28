@@ -14,6 +14,7 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    AppleNativeShell.register(with: engineBridge.pluginRegistry)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SystemProxyReader") {
       let proxyChannel = FlutterMethodChannel(name: "jhentai/system_proxy", binaryMessenger: registrar.messenger())
       proxyChannel.setMethodCallHandler { call, result in

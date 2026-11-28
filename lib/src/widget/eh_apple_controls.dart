@@ -4,6 +4,8 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
+import 'package:jhentai/src/widget/eh_apple_native_controls.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 /// A compact, black-and-white liquid-glass setting control.
@@ -218,14 +220,20 @@ class EHAppleSwitchListTile extends StatelessWidget {
       );
     }
 
-    final Widget switchWidget = GlassSwitch(
-      value: value,
-      onChanged: enabled && onChanged != null ? onChanged! : (_) {},
-      // Classic iOS switch: white thumb on a green-on / gray-off track.
-      activeColor: CupertinoColors.systemGreen,
-      inactiveColor: CupertinoColors.systemGrey,
-      thumbColor: CupertinoColors.white,
-    );
+    final Widget switchWidget = AppleNativeShellService.useNativeControls
+        ? EHAppleNativeSwitch(
+            value: value,
+            onChanged: enabled && onChanged != null ? onChanged : null,
+            interactive: false,
+          )
+        : GlassSwitch(
+            value: value,
+            onChanged: enabled && onChanged != null ? onChanged! : (_) {},
+            // Classic iOS switch: white thumb on a green-on / gray-off track.
+            activeColor: CupertinoColors.systemGreen,
+            inactiveColor: CupertinoColors.systemGrey,
+            thumbColor: CupertinoColors.white,
+          );
 
     return CupertinoListTile(
       title: title,
@@ -260,6 +268,9 @@ class EHAppleSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppleNativeShellService.useNativeControls) {
+      return EHAppleNativeSwitch(value: value, onChanged: onChanged);
+    }
     if (ThemeConfig.isApple) {
       return GlassSwitch(
         value: value,
@@ -308,6 +319,16 @@ class EHAppleSlider extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppleNativeShellService.useNativeControls) {
+      return EHAppleNativeSlider(
+        value: value,
+        min: min,
+        max: max,
+        divisions: divisions,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
+      );
+    }
     if (ThemeConfig.isApple) {
       return GlassSlider(
         value: value,
@@ -485,6 +506,20 @@ class EHGlassMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (AppleNativeShellService.useNativeControls &&
+        items.isNotEmpty &&
+        items.every((Widget item) => item is GlassMenuItem)) {
+      final Widget triggerChild =
+          trigger ?? triggerBuilder!.call(context, () {});
+      final bool triggerEnabled =
+          !(triggerChild is IgnorePointer && triggerChild.ignoring);
+      return EHAppleNativeMenuOverlay(
+        enabled: triggerEnabled,
+        items: items.cast<GlassMenuItem>(),
+        child: triggerChild,
+      );
+    }
+
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
       child: GlassMenu(

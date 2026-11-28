@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
 import 'package:jhentai/src/pages/layout/mobile_v2/mobile_layout_page_v2_state.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 
 import '../../../mixin/double_tap_to_refresh_logic_mixin.dart';
@@ -71,6 +72,8 @@ class MobileLayoutPageV2Logic extends GetxController with DoubleTapToRefreshLogi
       final List<Object> updateIds = [bodyId];
       if (navigationChanged) {
         updateIds.add(bottomNavigationBarId);
+        AppleNativeShellService.instance
+            .setSelectedIndex(state.selectedNavigationIndex);
       }
       if (drawerTabChanged) {
         updateIds.add(tabBarId);
@@ -91,6 +94,7 @@ class MobileLayoutPageV2Logic extends GetxController with DoubleTapToRefreshLogi
   void handleTapNavigationBarButton(int index) {
     if (index != state.selectedNavigationIndex) {
       state.selectedNavigationIndex = index;
+      AppleNativeShellService.instance.setSelectedIndex(index);
       updateSafely([bodyId, bottomNavigationBarId]);
       return;
     }
