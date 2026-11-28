@@ -46,11 +46,11 @@ Flutter로 제작된 크로스 플랫폼 E-Hentai / ExHentai 클라이언트입�
 
 [GitHub Releases](https://github.com/NeuronCState/JHenTai-Next/releases)에서 플랫폼별 최신 빌드를 받을 수 있습니다:
 
-- **Android**: 기기 ABI에 맞는 `JHenTai-<version>-<abi>.apk`(대부분의 최신 기기는 `arm64-v8a`, 그 외 `armeabi-v7a`, `x64`)를 받아 설치하세요.
-- **iOS**: `JHenTai_<version>.ipa`를 다운로드한 뒤 AltStore, SideStore, Sideloadly 등으로 서명하여 설치하세요.
-- **macOS**: `JHenTai-<version>.dmg`를 열어 Applications 폴더로 옮기고, 보안 경고가 나타나면 *시스템 설정 → 개인정보 보호 및 보안*에서 허용하세요.
-- **Windows**: `JHenTai_<version>_Windows.zip`의 압축을 해제하고 `jhentai.exe`를 실행하세요.
-- **Linux**: `JHenTai-<version>-Linux-x64.deb` 또는 `JHenTai-<version>-Linux-arm64.deb`를 받아 `apt` / `dpkg`로 설치하세요(환경에 따라 `webkit2gtk-4.1`이 필요할 수 있습니다).
+- **Android**: 기기 ABI에 맞는 `JHenTai-Next-<version>-<abi>.apk`(대부분의 최신 기기는 `arm64-v8a`, 그 외 `armeabi-v7a`, `x64`)를 받아 설치하세요.
+- **iOS**: `JHenTai-Next_<version>.ipa`를 다운로드한 뒤 AltStore, SideStore, Sideloadly 등으로 서명하여 설치하세요.
+- **macOS**: `JHenTai-Next-<version>.dmg`를 열어 Applications 폴더로 옮기고, 보안 경고가 나타나면 *시스템 설정 → 개인정보 보호 및 보안*에서 허용하세요.
+- **Windows**: `JHenTai-Next_<version>_Windows.zip`의 압축을 해제하고 `jhentai.exe`를 실행하세요.
+- **Linux**: `JHenTai-Next-<version>-Linux-x64.deb` 또는 `JHenTai-Next-<version>-Linux-arm64.deb`를 받아 `apt` / `dpkg`로 설치하세요(환경에 따라 `webkit2gtk-4.1`이 필요할 수 있습니다).
 
 > 프록시 사용 시 **설정 → 네트워크 → 프록시**에서 구성하세요.
 

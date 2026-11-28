@@ -8,12 +8,12 @@ void main() {
   setUpAll(LiquidGlassWidgets.initialize);
   tearDown(Get.reset);
 
-  testWidgets('splash shows the JHenTai wordmark centered on an adaptive '
+  testWidgets('splash shows the JHenTai-Next wordmark centered on an adaptive '
       'background', (WidgetTester tester) async {
     await tester.pumpWidget(const AppLaunchSplash());
 
     // The wordmark is present and centered in the window.
-    final Finder wordmark = find.text('JHenTai');
+    final Finder wordmark = find.text('JHenTai-Next');
     expect(wordmark, findsOneWidget);
     expect(
       tester.getCenter(wordmark).dx,

@@ -90,7 +90,7 @@ class WindowService
         size: Size(windowWidth, windowHeight),
         backgroundColor: Colors.transparent,
         skipTaskbar: false,
-        title: 'JHenTai',
+        title: 'JHenTai-Next',
         titleBarStyle: GetPlatform.isWindows || ThemeConfig.isApple
             ? TitleBarStyle.hidden
             : TitleBarStyle.normal,
@@ -189,7 +189,7 @@ class WindowService
 
   Future<void> _setupTray() async {
     await trayManager.setIcon(await _trayIconPath());
-    await trayManager.setToolTip('JHenTai');
+    await trayManager.setToolTip('JHenTai-Next');
     await trayManager.setContextMenu(
       Menu(items: [
         MenuItem(key: 'show', label: 'lanResidentShow'.tr),

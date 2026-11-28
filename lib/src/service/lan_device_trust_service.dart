@@ -1880,7 +1880,7 @@ class LanDeviceTrustService extends GetxController
     } on Object {
       // A stable device id remains available when the hostname is unavailable.
     }
-    return 'JHenTai ${localDeviceId.substring(localDeviceId.length - 6)}';
+    return 'JHenTai-Next ${localDeviceId.substring(localDeviceId.length - 6)}';
   }
 
   /// Persists a custom display name for this device and refreshes the UI.

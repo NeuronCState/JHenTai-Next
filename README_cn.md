@@ -46,11 +46,11 @@
 
 前往 [GitHub Releases](https://github.com/NeuronCState/JHenTai-Next/releases) 下载对应平台安装包：
 
-- **Android**：按设备架构下载 `JHenTai-<version>-<abi>.apk`（主流设备选 `arm64-v8a`，另有 `armeabi-v7a`、`x64`）直接安装。
-- **iOS**：下载 `JHenTai_<version>.ipa`，使用 AltStore、SideStore、Sideloadly 等工具自签名安装。
-- **macOS**：下载 `JHenTai-<version>.dmg` 拖入应用程序目录，首次打开若提示受限请在「系统设置 → 隐私与安全性」中允许。
-- **Windows**：下载 `JHenTai_<version>_Windows.zip` 解压后运行 `jhentai.exe`。
-- **Linux**：下载 `JHenTai-<version>-Linux-x64.deb` 或 `JHenTai-<version>-Linux-arm64.deb` 安装（视环境可能需要 `webkit2gtk-4.1`）。
+- **Android**：按设备架构下载 `JHenTai-Next-<version>-<abi>.apk`（主流设备选 `arm64-v8a`，另有 `armeabi-v7a`、`x64`）直接安装。
+- **iOS**：下载 `JHenTai-Next_<version>.ipa`，使用 AltStore、SideStore、Sideloadly 等工具自签名安装。
+- **macOS**：下载 `JHenTai-Next-<version>.dmg` 拖入应用程序目录，首次打开若提示受限请在「系统设置 → 隐私与安全性」中允许。
+- **Windows**：下载 `JHenTai-Next_<version>_Windows.zip` 解压后运行 `jhentai.exe`。
+- **Linux**：下载 `JHenTai-Next-<version>-Linux-x64.deb` 或 `JHenTai-Next-<version>-Linux-arm64.deb` 安装（视环境可能需要 `webkit2gtk-4.1`）。
 
 > 如需代理访问，可在应用内「设置 → 网络 → 代理」中配置。
 

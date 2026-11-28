@@ -3,7 +3,7 @@ AppDir:
   path: ../../build/linux/AppDir
   app_info:
     id: top.jtmonster.jhentai
-    name: JHenTai
+    name: JHenTai-Next
     icon: top.jtmonster.jhentai
     version: latest
     exec: jhentai

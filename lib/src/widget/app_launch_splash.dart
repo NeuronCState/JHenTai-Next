@@ -122,13 +122,19 @@ class _AppLaunchSplashState extends State<AppLaunchSplash>
             child: Transform.scale(scale: 0.97 + value * 0.03, child: child),
           );
         },
-        child: Text(
-          'JHenTai',
-          style: TextStyle(
-            color: dark ? Colors.white : Colors.black,
-            fontSize: 42,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 1.5,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              'JHenTai-Next',
+              style: TextStyle(
+                color: dark ? Colors.white : Colors.black,
+                fontSize: 42,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.5,
+              ),
+            ),
           ),
         ),
       ),

@@ -85,7 +85,7 @@ class MobileLayoutPageV2 extends StatelessWidget {
   /// The left sidebar panel (avatar + tab list). Used both by the Material
   /// [Drawer] (non-Apple) and the codex-style content-shift drawer (Apple).
   /// [onItemTapped] fires after a sidebar entry is selected. In Apple mode the
-  /// top shows a JHenTai wordmark instead of the avatar/login tile, and the
+  /// top shows a JHenTai-Next wordmark instead of the avatar/login tile, and the
   /// Settings/Download entries are hidden (they live in the bottom tab bar).
   Widget buildLeftDrawerPanel(
     BuildContext context, {
@@ -111,7 +111,7 @@ class MobileLayoutPageV2 extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 22),
                 child: Text(
-                  'JHenTai',
+                  'JHenTai-Next',
                   style: TextStyle(
                     fontSize: 22,
                     fontWeight: FontWeight.w700,
