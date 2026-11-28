@@ -1,15 +1,24 @@
 name: Build & Release
 
-# Trigger on push to master branch or with a tag
+# Trigger on push to master branch, tag v*, or manual dispatch
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release after build'
+        type: boolean
+        required: false
+        default: true
   push:
     branches:
       - 'master'
     tags:
       - v*
 
-# If previous workflow is still running, we push again, we will cancel the previous workflow
+permissions:
+  contents: read
+
+# If previous workflow is still running, cancel the previous workflow for the same ref
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref_name }}
   cancel-in-progress: true
@@ -57,17 +66,17 @@ jobs:
             cache_pod_path: macos/Pods
             cache_pod_restore_keys_hash_file: macos/Podfile.lock
             artifact_name: release-macOS
-            artifact_path: /Users/runner/work/JHenTai/JHenTai/*.dmg
+            artifact_path: "*.dmg"
     outputs:
       version: ${{ steps.get_version.outputs.version }}
       arch: ${{ steps.get_version.outputs.arch}}
     runs-on: ${{ matrix.os }}
     env:
-      FLUTTER_VERSION: 3.44.8
+      FLUTTER_VERSION: 3.50.1
     steps:
       # Checkout branch
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
       # Select latest stable Xcode (iOS)
       - name: Setup Xcode
         if: matrix.target == 'iOS'
@@ -110,7 +119,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: 'master'
+          channel: 'stable'
           cache: true
       # Output Flutter Version
       - name: Output Flutter Version
@@ -118,15 +127,16 @@ jobs:
       # Cache Pod
       - name: Cache Pod
         if: matrix.cache_pod_key != null
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
-          key: ${{ matrix.cache_pod_key }}
+          key: ${{ matrix.cache_pod_key }}-${{ hashFiles(matrix.cache_pod_restore_keys_hash_file) }}
           path: ${{ matrix.cache_pod_path }}
-          restore-keys: ${{ matrix.cache_key }}-${{ hashFiles(matrix.cache_pod_restore_keys_hash_file)}}
+          restore-keys: |
+            ${{ matrix.cache_pod_key }}-
       # Setup JDK
       - name: Setup JDK 17 (Android)
         if: matrix.target == 'Android'
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
           java-version: '17'
@@ -136,17 +146,21 @@ jobs:
         run: |
           git config --global core.longpaths true
           flutter pub get
-      # Xcodebuild
-      - name: Build Xcode
-        if: matrix.target == 'iOS' || matrix.target == 'macOS'
+      # Resolve SwiftPM dependencies
+      - name: Resolve Xcode Packages (iOS)
+        if: matrix.target == 'iOS'
         run: xcodebuild -resolvePackageDependencies -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release
+      - name: Resolve Xcode Packages (macOS)
+        if: matrix.target == 'macOS'
+        run: xcodebuild -resolvePackageDependencies -workspace macos/Runner.xcworkspace -scheme Runner -configuration Release
       # Get app version
       - name: Get app version
         id: get_version
         shell: bash
         run: |
-          echo "version=$(head -n 5 pubspec.yaml | tail -n 1 | cut -d ' ' -f 2)" >> $GITHUB_OUTPUT
-          echo "arch=$(echo $RUNNER_ARCH | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+          version=$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | head -n 1 | tr -d '\r')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "arch=$(echo "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       # The published Linux llama.cpp package currently ships an x64 prebuilt
       # only. ARM64 needs the matching source bundle and CMake helper.
       - name: Prepare llama.cpp source (Linux arm64)
@@ -269,13 +283,20 @@ jobs:
           path: ${{ matrix.artifact_path }}
           if-no-files-found: error
   Publish:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: >-
+      startsWith(github.ref, 'refs/tags/') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
     name: Publish
     needs: Build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Make tmp dir
         run: mkdir /tmp/artifacts
       - name: Download all Artifacts
@@ -284,13 +305,57 @@ jobs:
           path: /tmp/artifacts
       - name: List all Artifacts
         run: ls -R /tmp/artifacts
+
+      # Resolve target tag and release notes (supports tag push, master auto-release, and missing changelog fallback)
+      - name: Resolve release metadata
+        id: release_meta
+        shell: bash
+        run: |
+          FULL_VERSION="${{ needs.Build.outputs.version }}"
+          VERSION="${FULL_VERSION%%+*}"
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${VERSION}"
+          fi
+          if [[ "$FULL_VERSION" == *+* ]]; then
+            BUILD_VERSION="${FULL_VERSION##*+}"
+          else
+            BUILD_VERSION="1"
+          fi
+
+          NOTES_FILE="/tmp/release-notes.md"
+          if [ -f "changelog/${TAG}.md" ]; then
+            cp "changelog/${TAG}.md" "$NOTES_FILE"
+          elif [ -f "changelog/v${VERSION}.md" ]; then
+            cp "changelog/v${VERSION}.md" "$NOTES_FILE"
+          else
+            PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+            {
+              echo "## JHenTai-Next ${TAG}"
+              echo ""
+              if [ -n "$PREV_TAG" ]; then
+                git log --no-merges --pretty=format:"- %s (%h)" "${PREV_TAG}..HEAD" -n 30
+              else
+                git log --no-merges --pretty=format:"- %s (%h)" -n 20
+              fi
+              echo ""
+            } > "$NOTES_FILE"
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_version=$BUILD_VERSION" >> "$GITHUB_OUTPUT"
+          echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
       # Upload release assets
       - name: Upload to release
         uses: ncipollo/release-action@v1
         with:
-          tag: ${{ github.ref_name }}
+          tag: ${{ steps.release_meta.outputs.tag }}
+          name: ${{ steps.release_meta.outputs.tag }}
           allowUpdates: true
-          bodyFile: changelog/${{ github.ref_name }}.md
+          bodyFile: ${{ steps.release_meta.outputs.notes_file }}
           artifacts: /tmp/artifacts/release-Android/*.apk,/tmp/artifacts/release-iOS/*.ipa,/tmp/artifacts/release-macOS/*.dmg,/tmp/artifacts/release-Windows/*.zip,/tmp/artifacts/release-Linux-x64-deb/*.deb,/tmp/artifacts/release-Linux-arm64-deb/*.deb
           artifactErrorsFailBuild: true
           replacesArtifacts: true
@@ -302,38 +367,25 @@ jobs:
           IPA_SIZE=$(stat -c %s /tmp/artifacts/release-iOS/*.ipa)
           echo "ipa_size=$IPA_SIZE" >> $GITHUB_OUTPUT
 
-      # Get changelog content
-      - name: Get changelog content
-        id: get_changelog
-        run: |
-          # Read changelog and preserve newlines for JSON
-          CHANGELOG=$(cat changelog/${{ github.ref_name }}.md | jq -Rs .)
-          echo "changelog=$CHANGELOG" >> $GITHUB_OUTPUT
-
-      # Extract build version from tag
-      - name: Get build version
-        id: get_build_version
-        run: |
-          BUILD_VERSION=$(echo "${{ github.ref_name }}" | grep -oE '\+[0-9]+' | tr -d '+')
-          echo "build_version=$BUILD_VERSION" >> $GITHUB_OUTPUT
-
-      # Update AltSource.json
+      # Update AltSource.json on master
       - name: Update AltSource.json
         run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git fetch origin master
+          git checkout -B master origin/master
+
           FULL_VERSION="${{ needs.Build.outputs.version }}"
-          # Remove build number part (content after +)
-          VERSION="${FULL_VERSION%%+*}"
+          VERSION="${{ steps.release_meta.outputs.version }}"
+          BUILD_VERSION="${{ steps.release_meta.outputs.build_version }}"
+          RELEASE_TAG="${{ steps.release_meta.outputs.tag }}"
           DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          
-          # Get changelog as raw string (remove quotes added by jq -Rs)
-          CHANGELOG=${{ steps.get_changelog.outputs.changelog }}
-          
-          # Create new version entry
+
           jq --arg version "$VERSION" \
-             --arg build "${{ steps.get_build_version.outputs.build_version }}" \
+             --arg build "$BUILD_VERSION" \
              --arg date "$DATE" \
-             --arg desc "$CHANGELOG" \
-             --arg url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/JHenTai_${FULL_VERSION}.ipa" \
+             --rawfile desc "${{ steps.release_meta.outputs.notes_file }}" \
+             --arg url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/JHenTai_${FULL_VERSION}.ipa" \
              --arg size "${{ steps.get_ipa_size.outputs.ipa_size }}" \
              '.apps[0].versions[0] = {
                 "version": $version,
@@ -345,12 +397,13 @@ jobs:
               }' altsource/AltSource.json > altsource/AltSource.json.tmp
           mv altsource/AltSource.json.tmp altsource/AltSource.json
 
-      # Commit and push updated AltSource.json
+      # Commit and push updated AltSource.json if changed
       - name: Commit changes
         run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git pull origin master
           git add altsource/AltSource.json
-          git commit -m "Update AltSource.json for version ${{ needs.Build.outputs.version }}"
-          git push origin HEAD:master
+          if git diff --cached --quiet; then
+            echo "AltSource.json unchanged; skipping commit."
+          else
+            git commit -m "chore: update AltSource.json for ${{ steps.release_meta.outputs.tag }} [skip ci]"
+            git push origin master
+          fi

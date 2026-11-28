@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
+import 'package:jhentai/src/model/lan_unified_state.dart';
 import 'package:jhentai/src/service/jh_service.dart';
+import 'package:jhentai/src/service/lan_unified_state_service.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 
 ReadProgressService readProgressService = ReadProgressService();
@@ -48,6 +52,11 @@ class ReadProgressService extends GetxController with JHLifeCircleBeanErrorCatch
       configKey: ConfigEnum.readIndexRecord,
       subConfigKey: recordKey,
     );
+    unawaited(
+      lanUnifiedStateService
+          .recordTombstone(LanUnifiedRecordType.readProgress, recordKey)
+          .catchError((Object _) {}),
+    );
     updateSafely(['$readProgressUpdateId::$recordKey']);
   }
 
@@ -59,6 +68,17 @@ class ReadProgressService extends GetxController with JHLifeCircleBeanErrorCatch
       subConfigKey: recordKey,
       value: index.toString(),
     );
+    updateSafely(['$readProgressUpdateId::$recordKey']);
+  }
+
+  /// Updates the in-memory cache and listeners when LAN sync materializes a
+  /// read-progress change directly into [localConfigService].
+  void applySyncedProgress(String recordKey, int? index) {
+    if (index == null) {
+      _progressCache.remove(recordKey);
+    } else {
+      _progressCache[recordKey] = index;
+    }
     updateSafely(['$readProgressUpdateId::$recordKey']);
   }
 }

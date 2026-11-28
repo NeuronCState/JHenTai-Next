@@ -63,9 +63,12 @@ class DownloadSetting
     if (map['recentGalleryGroups'] != null) {
       recentGalleryGroups = map['recentGalleryGroups'].cast<String>();
     }
-    downloadTaskConcurrency.value = map['downloadTaskConcurrency'];
-    maximum.value = map['maximum'];
-    period.value = Duration(milliseconds: map['period']);
+    downloadTaskConcurrency.value =
+        map['downloadTaskConcurrency'] ?? downloadTaskConcurrency.value;
+    maximum.value = map['maximum'] ?? maximum.value;
+    if (map['period'] is num) {
+      period.value = Duration(milliseconds: (map['period'] as num).toInt());
+    }
     downloadAllGalleriesOfSamePriority.value =
         map['downloadAllGalleriesOfSamePriority'] ?? map['downloadAllGallerysOfSamePriority'] ?? downloadAllGalleriesOfSamePriority.value;
     useJH2UpdateGallery.value = map['useJH2UpdateGallery'] ?? useJH2UpdateGallery.value;

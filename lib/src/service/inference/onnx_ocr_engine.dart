@@ -10,6 +10,7 @@ import 'package:jhentai/src/utils/oriented_rect.dart';
 import 'inference_exception.dart';
 import 'inference_task.dart';
 import 'inference_safety.dart';
+import 'manga_ocr_language_advisor.dart';
 import 'ocr_inference_engine.dart';
 import 'onnx_runtime.dart';
 import '../../utils/ocr_layout_protocol.dart';
@@ -178,6 +179,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
         await _recognizeRotatedMarginsIfNeeded(
           original: original,
           boxes: boxes,
+          candidates: candidates,
           detSession: detSession,
           clsSession: clsSession,
           recSession: recSession,
@@ -193,15 +195,12 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
       );
     }
     if (rotatedCandidates.isNotEmpty) {
-      final List<_RecognizedCandidate> normalCandidates =
-          candidates.where((_RecognizedCandidate candidate) {
-            final (double left, double _, double width, double _) =
-                candidate.box.rect.bbox;
-            return !_isInTextMargin(left, width, originalWidth);
-          }).toList();
       candidates
-        ..clear()
-        ..addAll(normalCandidates)
+        ..removeWhere(
+          (candidate) => rotatedCandidates.any(
+            (recovered) => _replacesCandidate(candidate, recovered),
+          ),
+        )
         ..addAll(rotatedCandidates);
     }
     final List<RecognizedTextBlock> blocks = candidates
@@ -277,6 +276,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
   Future<List<_RecognizedCandidate>> _recognizeRotatedMarginsIfNeeded({
     required image.Image original,
     required List<_DetectedBox> boxes,
+    required List<_RecognizedCandidate> candidates,
     required ort.OrtSession detSession,
     required ort.OrtSession clsSession,
     required ort.OrtSession recSession,
@@ -284,38 +284,25 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
     required InferenceCancellationToken token,
     required int maxDimension,
   }) async {
-    if (!_shouldProbeVerticalMargins(
-      boxes,
-      original.width,
-      original.height,
-    )) {
+    if (!_shouldProbeVerticalMargins(boxes, original.width, candidates)) {
       return const <_RecognizedCandidate>[];
     }
     final int marginWidth = math.min(
-      720,
-      math.max(192, (original.width * 0.22).round()),
+      original.width,
+      math.min(720, math.max(192, (original.width * 0.22).round())),
     );
-    final List<_VerticalMargin> margins = <_VerticalMargin>[
-      _VerticalMargin(left: 0, width: marginWidth),
-      _VerticalMargin(
-        left: math.max(0, original.width - marginWidth),
-        width: marginWidth,
-      ),
-    ];
+    final Set<int> marginOffsets = <int>{0, original.width - marginWidth};
     final List<_RecognizedCandidate> result = <_RecognizedCandidate>[];
-    for (final _VerticalMargin margin in margins) {
+    for (final int marginLeft in marginOffsets) {
       token.throwIfCancelled();
       final image.Image sourceMargin = image.copyCrop(
         original,
-        x: margin.left,
+        x: marginLeft,
         y: 0,
-        width: margin.width,
+        width: marginWidth,
         height: original.height,
       );
-      // image.copyRotate(angle: 90) maps source (x, y) to rotated
-      // (height - 1 - y, x). The Japanese glyphs remain upright in the
-      // recognizer's horizontal reading direction after this page-level
-      // rotation, unlike rotating each detected glyph box independently.
+      // Rotation aligns vertical columns with the detector's horizontal axis.
       final image.Image rotatedSource = image.copyRotate(
         sourceMargin,
         angle: 90,
@@ -341,10 +328,10 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
         token: token,
       );
       for (final _RecognizedCandidate candidate in recognized) {
-        final OrientedRect mapped = _mapClockwiseRotatedRect(
+        final OrientedRect mapped = restoreClockwiseRotatedCropRect(
           candidate.box.rect,
-          sourceMargin.width,
-          margin.left,
+          cropHeight: sourceMargin.height,
+          cropLeft: marginLeft,
         );
         final (double left, double top, double width, double height) =
             mapped.bbox;
@@ -358,12 +345,15 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
         )) {
           continue;
         }
-        result.add(
-          _RecognizedCandidate(
-            _DetectedBox(mapped, candidate.box.detectionScore),
-            candidate.line,
-          ),
+        final recovered = _RecognizedCandidate(
+          _DetectedBox(mapped, candidate.box.detectionScore),
+          candidate.line,
         );
+        if (!result.any(
+          (existing) => _replacesCandidate(existing, recovered),
+        )) {
+          result.add(recovered);
+        }
       }
     }
     return result;
@@ -372,14 +362,10 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
   bool _shouldProbeVerticalMargins(
     List<_DetectedBox> boxes,
     int width,
-    int height,
+    List<_RecognizedCandidate> candidates,
   ) {
-    final List<(double, double, double, double)> edgeBoxes = <(
-      double,
-      double,
-      double,
-      double
-    )>[];
+    final List<(double, double, double, double)> edgeBoxes =
+        <(double, double, double, double)>[];
     for (final _DetectedBox box in boxes) {
       final (double left, double top, double boxWidth, double boxHeight) =
           box.rect.bbox;
@@ -387,17 +373,21 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
         edgeBoxes.add((left, top, boxWidth, boxHeight));
       }
     }
-    if (edgeBoxes.length < 2) return false;
     final bool hasTallEdgeBox = edgeBoxes.any(
       ((double _, double _, double boxWidth, double boxHeight) box) =>
           box.$4 > box.$3 * 1.35,
     );
-    // When DB has fused two vertical columns into horizontal strips, no one
-    // box is tall. Repeated edge boxes are still a useful conservative signal
-    // for a margin text run; the rotated pass filters its result back to tall
-    // mapped boxes, so ordinary horizontal dialogue does not survive it.
+    // Also recover horizontally fused strips when the first pass detects kana
+    // near a margin. Plain horizontal English skips both extra passes.
     return hasTallEdgeBox ||
-        (edgeBoxes.length >= 4 && width > height * 0.9);
+        (edgeBoxes.length >= 4 &&
+            candidates.any((candidate) {
+              final (left, _, boxWidth, _) = candidate.box.rect.bbox;
+              return _isInTextMargin(left, boxWidth, width) &&
+                  MangaOcrLanguageAdvisor.japaneseScript.hasMatch(
+                    candidate.line.text,
+                  );
+            }));
   }
 
   bool _isNearVerticalMargin(
@@ -417,20 +407,27 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
     return left <= sourceWidth * 0.22 || right >= sourceWidth * 0.78;
   }
 
-  OrientedRect _mapClockwiseRotatedRect(
-    OrientedRect rect,
-    int sourceMarginWidth,
-    int marginLeft,
+  bool _replacesCandidate(
+    _RecognizedCandidate candidate,
+    _RecognizedCandidate recovered,
   ) {
-    final List<OcrPoint> mappedCorners = rect.corners
-        .map(
-          (OcrPoint point) => (
-            point.$2 + marginLeft,
-            sourceMarginWidth - 1 - point.$1,
-          ),
-        )
-        .toList(growable: false);
-    return minAreaRect(mappedCorners);
+    final (left, top, width, height) = candidate.box.rect.bbox;
+    if (height <= width * OcrScoringProtocol.verticalAspectRatio &&
+        !MangaOcrLanguageAdvisor.japaneseScript.hasMatch(candidate.line.text)) {
+      return false;
+    }
+    final (recoveredLeft, recoveredTop, recoveredWidth, recoveredHeight) =
+        recovered.box.rect.bbox;
+    final double overlapWidth =
+        math.min(left + width, recoveredLeft + recoveredWidth) -
+        math.max(left, recoveredLeft);
+    final double overlapHeight =
+        math.min(top + height, recoveredTop + recoveredHeight) -
+        math.max(top, recoveredTop);
+    return overlapWidth > 0 &&
+        overlapHeight > 0 &&
+        overlapWidth * overlapHeight >=
+            0.5 * math.min(width * height, recoveredWidth * recoveredHeight);
   }
 
   image.Image _resizeForDetection(image.Image source, int maxDimension) {
@@ -911,13 +908,6 @@ class _RecognizedCandidate {
 
   final _DetectedBox box;
   final _RecognizedLine line;
-}
-
-class _VerticalMargin {
-  const _VerticalMargin({required this.left, required this.width});
-
-  final int left;
-  final int width;
 }
 
 /// Straigtens a detected text box into an axis-aligned crop by rotating its

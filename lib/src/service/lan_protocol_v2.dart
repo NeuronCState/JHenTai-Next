@@ -26,6 +26,7 @@ class LanProtocolV2 {
     'applicationHistoryV1',
     'applicationSettingsV1',
     'indexedCacheUploadV1',
+    'translationResultsV1',
   ];
 
   static String encodeBytes(List<int> bytes) =>
@@ -113,6 +114,8 @@ class LanProtocolNegotiation {
 /// sequence other than the next expected value is rejected before decryption,
 /// which rejects duplicates and reordering on the ordered WebSocket stream.
 class LanSecureSession {
+  static const int maxFragmentCount = 2048;
+  static const int maxReassembledBytes = 96 * 1024 * 1024;
   static final Xchacha20 _aead = Xchacha20.poly1305Aead();
 
   final SecretKey _sendKey;
@@ -332,9 +335,14 @@ class LanSecureSession {
       }
       return Map<String, dynamic>.from(decoded);
     }
-    if (fragIndex < 0 ||
-        fragIndex >= fragTotal! ||
+    if (fragTotal == null ||
+        fragTotal <= 0 ||
+        fragTotal > maxFragmentCount ||
+        fragIndex < 0 ||
+        fragIndex >= fragTotal ||
         (_expectedFragmentTotal != 0 && fragIndex != _expectedFragmentIndex)) {
+      _expectedFragmentTotal = 0;
+      _fragmentBuffer.clear();
       throw LanProtocolException(
         'LAN v2 fragment out of order: got $fragIndex/$fragTotal expected '
         '$_expectedFragmentIndex/$_expectedFragmentTotal',
@@ -347,9 +355,18 @@ class LanSecureSession {
     }
     if (fragTotal != _expectedFragmentTotal ||
         fragIndex != _expectedFragmentIndex) {
+      _expectedFragmentTotal = 0;
+      _fragmentBuffer.clear();
       throw LanProtocolException(
         'LAN v2 fragment out of order: got $fragIndex/$fragTotal expected '
         '$_expectedFragmentIndex/$_expectedFragmentTotal',
+      );
+    }
+    if (_fragmentBuffer.length + clearText.length > maxReassembledBytes) {
+      _expectedFragmentTotal = 0;
+      _fragmentBuffer.clear();
+      throw const LanProtocolException(
+        'LAN v2 fragmented payload exceeds maximum size',
       );
     }
     _fragmentBuffer.addAll(clearText);
@@ -359,6 +376,7 @@ class LanSecureSession {
     }
     _expectedFragmentTotal = 0;
     final dynamic decoded = jsonDecode(utf8.decode(_fragmentBuffer));
+    _fragmentBuffer.clear();
     if (decoded is! Map) {
       throw const LanProtocolException('LAN v2 payload must be an object');
     }

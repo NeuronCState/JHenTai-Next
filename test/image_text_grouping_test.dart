@@ -18,6 +18,21 @@ RecognizedTextBlock _block({
 );
 
 void main() {
+  test('mixed Japanese columns and English lines use local orientation', () {
+    final blocks = <RecognizedTextBlock>[
+      _block(top: 10, left: 500, width: 20, height: 150, text: '右'),
+      _block(top: 10, left: 470, width: 20, height: 150, text: '中'),
+      _block(top: 10, left: 440, width: 20, height: 150, text: '左'),
+      _block(top: 300, left: 100, width: 120, height: 20, text: 'Hello'),
+      _block(top: 325, left: 100, width: 120, height: 20, text: 'world'),
+    ];
+    final groups = groupRecognizedTextBlocks(blocks);
+    expect(groups.map((group) => group.blockIndices), [
+      [0, 1, 2],
+      [3, 4],
+    ]);
+  });
+
   group('groupRecognizedTextBlocks', () {
     test('merges stacked lines of one bubble into a single group', () {
       // Two lines in one bubble, tightly stacked and horizontally overlapping.
@@ -254,31 +269,34 @@ void main() {
       );
     });
 
-    test('detected speech bubbles force one group and preserve bubble bounds', () {
-      final List<RecognizedTextBlock> blocks = <RecognizedTextBlock>[
-        _block(top: 100, left: 120, width: 100, height: 20, text: 'a'),
-        _block(top: 130, left: 130, width: 90, height: 20, text: 'b'),
-        _block(top: 100, left: 500, width: 100, height: 20, text: 'c'),
-      ];
-      final List<RecognizedTextGroup> groups = translationTextGroups(
-        blocks,
-        merge: true,
-        containers: const <RecognizedTextContainer>[
-          RecognizedTextContainer(
-            blockIndices: <int>[0, 1],
-            left: 80,
-            top: 70,
-            width: 220,
-            height: 130,
-          ),
-        ],
-      );
-      expect(groups, hasLength(2));
-      expect(groups.first.blockIndices, <int>[0, 1]);
-      expect(groups.first.left, 80);
-      expect(groups.first.bottom, 200);
-      expect(groups.last.blockIndices, <int>[2]);
-    });
+    test(
+      'detected speech bubbles force one group and preserve bubble bounds',
+      () {
+        final List<RecognizedTextBlock> blocks = <RecognizedTextBlock>[
+          _block(top: 100, left: 120, width: 100, height: 20, text: 'a'),
+          _block(top: 130, left: 130, width: 90, height: 20, text: 'b'),
+          _block(top: 100, left: 500, width: 100, height: 20, text: 'c'),
+        ];
+        final List<RecognizedTextGroup> groups = translationTextGroups(
+          blocks,
+          merge: true,
+          containers: const <RecognizedTextContainer>[
+            RecognizedTextContainer(
+              blockIndices: <int>[0, 1],
+              left: 80,
+              top: 70,
+              width: 220,
+              height: 130,
+            ),
+          ],
+        );
+        expect(groups, hasLength(2));
+        expect(groups.first.blockIndices, <int>[0, 1]);
+        expect(groups.first.left, 80);
+        expect(groups.first.bottom, 200);
+        expect(groups.last.blockIndices, <int>[2]);
+      },
+    );
   });
 
   group('splitGroupTranslationIntoLines', () {

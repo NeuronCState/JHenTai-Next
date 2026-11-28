@@ -10,6 +10,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/database/dao/dio_cache_dao.dart';
 import 'package:jhentai/src/network/eh_request.dart';
+import 'package:jhentai/src/network/gallery_network_health.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -17,6 +18,7 @@ import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
+import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_expandable_switch_list_tile.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
@@ -30,10 +32,7 @@ import '../../../utils/text_input_formatter.dart';
 import '../../../utils/toast_util.dart';
 
 class SettingNetworkPage extends StatelessWidget {
-  final TextEditingController proxyAddressController =
-      TextEditingController(text: networkSetting.proxyAddress.value);
-
-  SettingNetworkPage({Key? key}) : super(key: key);
+  const SettingNetworkPage({Key? key}) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -46,6 +45,11 @@ class SettingNetworkPage extends StatelessWidget {
               children: [
                 _buildEnableDomainFronting(),
                 _buildProxyAddress(),
+                ListTile(
+                  title: Text('galleryNetworkDiagnostics'.tr),
+                  trailing: Icon(AppIcons.chevronRight),
+                  onTap: () => _showNetworkDiagnostics(context),
+                ),
                 EHAppleExpandableSwitchListTile(
                   title: Text('enableSmartCache'.tr),
                   subtitle: Text('enableSmartCacheHint'.tr),
@@ -88,9 +92,59 @@ class SettingNetworkPage extends StatelessWidget {
 
   Widget _buildProxyAddress() {
     return ListTile(
-      title: Text('proxyAddress'.tr),
+      title: Text('proxySetting'.tr),
+      subtitle: networkSetting.proxyType.value == JProxyType.system
+          ? Text('systemProxyAutomaticHint'.tr)
+          : null,
       trailing: Icon(AppIcons.chevronRight).marginOnly(right: 4),
       onTap: () => toRoute(Routes.proxy),
+    );
+  }
+
+  Future<void> _showNetworkDiagnostics(BuildContext context) async {
+    final monitor = ehRequest.systemProxyMonitor;
+    await monitor.refresh();
+    if (!context.mounted) return;
+
+    final settings = monitor.settings;
+    final String route = switch (networkSetting.proxyType.value) {
+      JProxyType.system when settings == null => 'systemProxyReadFailed'.tr,
+      JProxyType.system when settings?.usesAutoConfiguration == true && settings?.hasProxy == false => 'systemProxyPacOnly'.tr,
+      JProxyType.system when monitor.readFailed => 'systemProxyUsingLastSnapshot'.tr,
+      JProxyType.system when settings?.hasProxy == true => 'systemProxy'.tr,
+      JProxyType.system || JProxyType.direct => 'systemNetworkRoute'.tr,
+      JProxyType.http => 'httpProxy'.tr,
+      JProxyType.socks5 => 'socks5Proxy'.tr,
+      JProxyType.socks4 => 'socks4Proxy'.tr,
+    };
+    final pages = galleryNetworkHealth.pages.take(2);
+    final images = galleryNetworkHealth.images.take(4);
+    final List<String> lines = [route];
+    if (pages.isEmpty && images.isEmpty) {
+      lines.add('networkDiagnosticsEmpty'.tr);
+    }
+    for (final page in pages) {
+      final status = page.value.statusCode;
+      lines.add('${page.key} · ${status == null ? 'networkDiagnosticsFailed'.tr : 'HTTP $status'} · ${page.value.elapsed.inMilliseconds} ms');
+    }
+    for (final image in images) {
+      final headers = image.headersElapsed;
+      final status = image.statusCode;
+      lines.add('${Uri.parse(image.origin).host} · ${status == null ? 'networkDiagnosticsFailed'.tr : 'HTTP $status'}');
+      lines.add([
+        if (headers != null) 'networkDiagnosticsHeaders'.trParams({'ms': '${headers.inMilliseconds}'}),
+        if (headers != null && image.bytes > 0)
+          'networkDiagnosticsTransfer'.trParams({'ms': '${(image.elapsed - headers).inMilliseconds}', 'size': byte2String(image.bytes.toDouble())}),
+        if (!image.succeeded) 'networkDiagnosticsFailed'.tr,
+      ].join(' · '));
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (_) => EHDialog(
+        title: 'galleryNetworkDiagnostics'.tr,
+        content: lines.where((line) => line.isNotEmpty).join('\n'),
+        showCancelButton: false,
+      ),
     );
   }
 

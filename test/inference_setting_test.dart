@@ -133,6 +133,27 @@ void main() {
         ),
         <ort.OrtProvider>[ort.OrtProvider.CPU],
       );
+      expect(
+        InferenceProviderPolicy.providers(
+          backend: 'qnn',
+          available: <ort.OrtProvider>[
+            ort.OrtProvider.QNN,
+            ort.OrtProvider.CPU,
+          ],
+          enableNnapi: false,
+          enableCpuFallback: true,
+          canaryBlocked: false,
+        ),
+        <ort.OrtProvider>[ort.OrtProvider.QNN, ort.OrtProvider.CPU],
+      );
+      final InferenceSessionSafetyConfig coreMlConfig =
+          InferenceProviderPolicy.sessionConfig(
+            backend: 'coreml',
+            maxInputPixels: 4 * 1024 * 1024,
+            memoryBudgetBytes: 128 * 1024 * 1024,
+          );
+      expect(coreMlConfig.mlComputeUnits, 'ALL');
+      expect(coreMlConfig.providerOptions['CORE_ML']?['MLComputeUnits'], 'ALL');
     },
   );
 

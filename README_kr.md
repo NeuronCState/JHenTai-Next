@@ -1,202 +1,54 @@
-![platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20MacOS%20%7C%20Linux-brightgreen)
-![last-commit](https://img.shields.io/github/last-commit/jiangtian616/JHenTai)
-[![downloads](https://img.shields.io/github/downloads/jiangtian616/JHenTai/total)](https://github.com/jiangtian616/JHenTai/releases)
-[![downloads](https://img.shields.io/github/downloads/jiangtian616/JHenTai/latest/total)](https://github.com/jiangtian616/JHenTai/releases)
-![star](https://img.shields.io/github/stars/jiangtian616/JHenTai)
-[![issue](https://img.shields.io/badge/chat-issue-brightgreen)](https://github.com/jiangtian616/JHenTai/issues/new)
-[![telegram](https://img.shields.io/badge/chat-telegram(Chinese_Mainly)-brightgreen)](https://t.me/+PindoE9yvIpmOWI9)
+![platform](https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-brightgreen)
+![last-commit](https://img.shields.io/github/last-commit/NeuronCState/JHenTai-Next)
+[![releases](https://img.shields.io/github/v/release/NeuronCState/JHenTai-Next)](https://github.com/NeuronCState/JHenTai-Next/releases)
+![license](https://img.shields.io/github/license/NeuronCState/JHenTai-Next)
 
-# JHenTai
+# JHenTai-Next
 
-English | [简体中文](https://github.com/jiangtian616/JHenTai/blob/master/README_cn.md) | [한국어](https://github.com/jiangtian616/JHenTai/blob/master/README_kr.md)
+[English](README.md) | [简体中文](README_cn.md) | 한국어
 
-[Q&A](https://github.com/jiangtian616/JHenTai/wiki/Common-Questions)
+Flutter로 제작된 크로스 플랫폼 E-Hentai / ExHentai 클라이언트입니다. **Android, iOS, Windows, macOS, Linux**를 지원합니다.
 
-## 개요
+**JHenTai-Next**는 [jiangtian616/JHenTai](https://github.com/jiangtian616/JHenTai)를 기반으로 독립적으로 발전시킨 파생 버전으로, Apple 스타일 UI, 온디바이스 이미지 번역 및 초해상도(Super-Resolution), LAN 기기 간 동기화·연산 공유, 리더 및 네트워크 안정성을 대폭 강화했습니다.
 
-Android & iOS & Windows & MacOS & Linux를 지원하는 E-Hentai 애플리케이션.
+---
 
-아직 개발 중입니다. 오류 제보나 기능 요청은 언제나 환영합니다.
+## 원본 저장소 대비 주요 개선 및 업그레이드
 
-## 다운로드 & 설치
+1. **Apple 스타일 UI 및 데스크톱 경험 개선**: 전 플랫폼 선택형 Apple Visual Style(Liquid Glass 툴바/대화상자, 모노크롬 고대비 테마, macOS 반투명 사이드바, macOS 신호등 버튼 여백 보정 및 커스텀 시작 스플래시).
+2. **이미지 번역, OCR 및 인페인팅 파이프라인**:
+   - **OCR**: 온디바이스 **ONNX(PP-OCRv6)**, **Apple Live Text(Vision)**, 세로쓰기 만화 OCR 레이아웃 계약 지원.
+   - **번역**: **OpenAI 호환 / Anthropic API**, **Apple 온디바이스 번역**, 전 플랫폼 통합 `llama.cpp` FFI 기반 **로컬 GGUF 모델**.
+   - 말풍선 감지·병합, 문맥 기반 배치 번역, 선택적 **CTD + MI-GAN** 배경 인페인팅 지원.
+3. **통합 온디바이스 추론 백엔드 및 초해상도**: OCR과 이미지 초해상도(Real-ESRGAN / CUGAN)가 단일 백엔드 설정(`Auto`, `CoreML`, `DirectML`, `CUDA`, `OpenVINO`, `Vulkan`, `XNNPACK`, `NNAPI`, CPU 자동 폴백)과 Worker Isolate 격리를 공유합니다.
+4. **LAN 기기 간 협업(LAN Sharing v2) 및 연산 공유**: mDNS/Bonsoir 페어링, 암호화된 신뢰 자격 증명, 읽기 진행률/기록/북마크/설정 동기화, 캐시 이미지 전송 및 LAN 내 연산 위임 지원.
+5. **리더, 캐시 및 네트워크 안정성**: 스마트 디스크 캐시 용량 제한, 디코딩 없는 프리페치 큐, 지연 이미지 재시도, 도메인별 속도 제한(`429`/`509`) 감지 및 시스템 프록시 변화 자동 감지.
 
-[<img src="https://raw.githubusercontent.com/jiangtian616/JHenTai/master/badges/download_from_github.png" 
-      alt="Download from GitHub" 
-      height="60">](https://github.com/jiangtian616/JHenTai/releases)
-[<img src="https://raw.githubusercontent.com/jiangtian616/JHenTai/master/badges/get_it_on_obtainium.png" 
-      alt="Get it on Obtainium" 
-      height="60">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://app/%7B%22id%22%3A%22top.jtmonster.jhentai%22%2C%22url%22%3A%22https%3A%2F%2Fgithub.com%2Fjiangtian616%2FJHenTai%22%2C%22author%22%3A%22jiangtian616%22%2C%22name%22%3A%22JHenTai%22%2C%22preferredApkIndex%22%3A0%2C%22additionalSettings%22%3A%22%7B%5C%22includePrereleases%5C%22%3Afalse%2C%5C%22fallbackToOlderReleases%5C%22%3Atrue%2C%5C%22filterReleaseTitlesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22filterReleaseNotesByRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22verifyLatestTag%5C%22%3Afalse%2C%5C%22sortMethodChoice%5C%22%3A%5C%22date%5C%22%2C%5C%22useLatestAssetDateAsReleaseDate%5C%22%3Afalse%2C%5C%22releaseTitleAsVersion%5C%22%3Afalse%2C%5C%22trackOnly%5C%22%3Afalse%2C%5C%22versionExtractionRegEx%5C%22%3A%5C%22v(.*)%5C%22%2C%5C%22matchGroupToUse%5C%22%3A%5C%22%241%5C%22%2C%5C%22versionDetection%5C%22%3Atrue%2C%5C%22releaseDateAsVersion%5C%22%3Afalse%2C%5C%22useVersionCodeAsOSVersion%5C%22%3Afalse%2C%5C%22apkFilterRegEx%5C%22%3A%5C%22%5C%22%2C%5C%22invertAPKFilter%5C%22%3Afalse%2C%5C%22autoApkFilterByArch%5C%22%3Atrue%2C%5C%22appName%5C%22%3A%5C%22JHenTai%5C%22%2C%5C%22appAuthor%5C%22%3A%5C%22JTMonster%5C%22%2C%5C%22shizukuPretendToBeGooglePlay%5C%22%3Afalse%2C%5C%22allowInsecure%5C%22%3Afalse%2C%5C%22exemptFromBackgroundUpdates%5C%22%3Afalse%2C%5C%22skipUpdateNotifications%5C%22%3Afalse%2C%5C%22about%5C%22%3A%5C%22https%3A%2F%2Fgithub.com%2Fjiangtian616%2FJHenTai%2Fblob%2Fmaster%2FREADME.md%5C%22%2C%5C%22refreshBeforeDownload%5C%22%3Afalse%7D%22%2C%22overrideSource%22%3Anull%7D)
+---
 
+## 다운로드 및 설치
 
-[<img src="https://raw.githubusercontent.com/jiangtian616/JHenTai/master/badges/add_to_altstore.png" 
-      alt="Add to AltStore" 
-      height="60">](https://intradeus.github.io/http-protocol-redirector?r=altstore://source?url=https://raw.githubusercontent.com/jiangtian616/JHenTai/refs/heads/master/altsource/AltSource.json)
-[<img src="https://raw.githubusercontent.com/jiangtian616/JHenTai/master/badges/add_to_sidestore.png" 
-      alt="Add to SideStore" 
-      height="60">](https://intradeus.github.io/http-protocol-redirector?r=sidestore://source?url=https://raw.githubusercontent.com/jiangtian616/JHenTai/refs/heads/master/altsource/AltSource.json)
-[<img src="https://raw.githubusercontent.com/jiangtian616/JHenTai/master/badges/add_to_feather.png" 
-      alt="Add to Feather" 
-      height="60">](https://intradeus.github.io/http-protocol-redirector?r=feather://source/https://raw.githubusercontent.com/jiangtian616/JHenTai/refs/heads/master/altsource/AltSource.json)
+[GitHub Releases](https://github.com/NeuronCState/JHenTai-Next/releases)에서 플랫폼별 빌드를 내려받을 수 있습니다:
 
-Android 설치: 사용자의 디바이스 아키텍처에 맞는 .apk 파일을 다운로드 후 설치하세요.
+- **Android**: 기기 아키텍처(`arm64-v8a`, `armeabi-v7a`, `x86_64`)에 맞는 `.apk` 설치.
+- **iOS**: `.ipa` 다운로드 후 AltStore, SideStore, Sideloadly 등으로 서명하여 설치.
+- **macOS**: `.dmg`를 열어 Applications 폴더로 이동(실행 제한 시 *시스템 설정 → 개인정보 보호 및 보안*에서 허용).
+- **Windows**: `JHenTai_<version>_Windows.zip` 압축 해제 후 `jhentai.exe` 실행.
+- **Linux**: 아키텍처(`x64` 또는 `arm64`)에 맞는 `.deb` 패키지 설치(`webkit2gtk-4.1` 필요할 수 있음).
 
-- arm64-v8a：8세대 ARM 프로세서를 탑재한 안드로이드 폰에 해당됨(일반적인 선택)
-- armeabiv-v7a：7세대 ARM 프로세서를 탑재한 안드로이드 폰에 해당됨
-- x86_64：희귀함
+> 프록시 사용 시 **설정 → 네트워크 → 프록시**에서 구성하세요.
 
-iOS 설치: [AltStore](https://altstore.io)나 SideLoadly를 이용해 .ipa 파일을 다운로드하고 접속하세요.
+---
 
-Windows 설치: download Windows_xxx.zip 파일을 다운로드하고 압축 해제를 하세요. 만약 프록시 서버를 이용한다면 네트워크 설정에서 프록시 주소를 설정해 주세요. Windows 11을
-사용하는데 앱 실행이 되지 않는다면 호환성 모드를 켠 상태에서 실행해 보세요. Windows Defender에 차단된 경우라면 허용으로 바꿔주세요.
+## 소스 빌드
 
-MacOS 설치(지원 중지): .dmg 파일을 다운로드합니다. 만약 프록시 서버를 이용한다면 네트워크 설정에서 프록시 주소를 설정해 주세요.
+1. [Flutter](https://docs.flutter.dev/get-started/install) (`3.50.x`, Dart SDK `>=3.13.0 <4.0.0`) 설치.
+2. `flutter pub get` 실행 후 대상 플랫폼에 맞게 `flutter run` / `flutter build` 실행.
 
-Linux 설치(지원 중지): Linux_xxx.zip 파일을 다운로드하고 압축 해제를 하세요. 만약 프록시 서버를 이용한다면 네트워크 설정에서 프록시 주소를 설정해 주세요.
+---
 
-Fedora 기반 dnf Linux 배포판:
+## 감사 및 라이선스
 
-```bash
-sudo rpm --import https://meeks233.github.io/Jhentai-rpm/fedora/RPM-GPG-KEY-jhentai
-sudo curl -fsSL -o /etc/yum.repos.d/jhentai.repo https://meeks233.github.io/Jhentai-rpm/fedora/jhentai.repo
-sudo dnf install -y jhentai
-```
-
-## 개발 동기
-
-저의 첫 Flutter 프로젝트입니다. 저는 개발 중에 Flutter에 익숙해지는 것을 목표로 합니다. 제가 사용하는 기기는 Android 폰, iPad, Windows 컴퓨터입니다. 기존 E-hentai 앱들은
-버그가 있고, Android, iOS의 개발 경험이 없어서 소스 코드를 이해할 수도 없어서 JHenTia를 제 첫 Flutter 프로젝트로 정했습니다.
-
-2022.08.20 JHenTai는 5개월의 개발 기간을 거치며 점점 견고해졌고 초기 단계에서 작성된 갤러리 페이지, 보기 페이지, 다운로드 등의 일부 코드를 완전히 리팩토링했습니다. 새로운 기능 개발에 도움이
-되도록 서로 다른 페이지와 스타일 간의 공통점을 추출해 결합을 줄이도록 노력했습니다. 코딩 스타일, 디자인 패턴 등 Flutter 개발에 관한 조언을 해주시거나 JHenTai 개발에 참여해 주시면 정말
-감사하겠습니다.
-
-2022.10.29 저는 이제 기본적인 Flutter 개발에 더 익숙해졌고 앞으로는 다른 영역에 집중할 것입니다. 그래서 JHenTai의 업데이트는 전보다는 줄어들겠지만 버그나 오류는 제때 처리하겠습니다.
-
-## 참조 & 감사의 말씀
-
-레이아웃과 스타일 참조:
-
-- [FEhviewer](https://github.com/honjow/FEhViewer) : 메인
-- [EHPanda](https://github.com/tatsuz0u/EhPanda)
-- [EHViewer](https://gitlab.com/NekoInverter/EhViewer)
-
-태그 번역:
-
-- [EhTagTranslation](https://github.com/EhTagTranslation/Database)
-
-Tag order optimization:
-
-- [e-hentai-db](https://github.com/ccloli/e-hentai-db)
-- [e-hentai-tag-count](https://github.com/mokurin000/e-hentai-tag-count)
-- [EhSyringe](https://github.com/EhTagTranslation/EhSyringe)
-
-앱 번역:
-
-- [andyching168](https://github.com/andyching168) [kenny03211](https://github.com/kenny03211) [NeKoOuO](https://github.com/NeKoOuO) 繁體中文(台灣)
-- [lucas-04](https://github.com/lucas-04) Português brasileiro
-- [qlife1146](https://github.com/qlife1146) 한국어
-- [bropines](https://github.com/bropines) Russian
-
-위의 프로젝트와 인원에게 감사드립니다🙇‍
-
-## 스크린샷
-
-### 모바일 레이아웃
-
-<img width="250" src="screenshot/mobile_v2.jpg"/>
-
-### 태블릿 레이아웃
-
-<img width="770" src="screenshot/tabletV2.png"/>
-
-### 데스크톱 레이아웃
-
-<img width="770" src="screenshot/desktop1.png"/>
-
-### 갤러리 & 검색
-
-<img width="250" style="margin-right:10px" src="screenshot/mobile_v2.jpg"/><img width="250" style="margin-right:10px" src="screenshot/search.jpg"/> 
-
-### 갤러리 세부 정보
-
-<img width="250" src="screenshot/detail.png" style="margin-right:10px" /><img width="250" src="screenshot/archive.jpg" style="margin-right:10px" />
-
-### 설정 & 다운로드
-
-<img width="250" src="screenshot/setting_en.jpg" style="margin-right:10px" /><img width="250" src="screenshot/download.jpg" style="margin-right:10px" />
-
-### 보기
-
-<img width="250" src="screenshot/read.jpg" /><img src="screenshot/read_double_column.png" /><img  src="screenshot/read_continuous_scroll.png" />
-
-## 주 기능
-
-- [x] 모바일, 태블릿, 데스크톱 레이아웃(세 종류)
-- [x] 가로, 세로 각각 두 쪽 레이아웃(네 종류)
-- [x] 갤러리 페이지, 인기 있음, 즐겨찾기, 본 적 있음, 기록에 서로 다른 갤러리 목록 스타일 지원
-- [x] 검색, 검색 추천, 태그를 눌러 검색, 파일 검색, 특정 페이지로 이동
-- [x] 온라인 보기 및 다운롣, 다운로드 작업 복원 지원, 업로더가 새로운 버전을 업로드했을 때 업데이트 동기화 지원
-- [x] 아카이브 다운로드, 자동 압축 해제 후 보기
-- [x] 로컬 이미지 불러오기 및 보기 지원
-- [x] 다운로드 작업 우선순위 수동 지정 지원
-- [x] 갤러리 및 아카이브에 그룹 설정 지원
-- [x] 즐겨찾기, 점수, 토렌트, 아카이브, 통계, 공유
-- [x] 암호 로그인, 쿠키 로그인, 웹 로그인
-- [x] EX 사이트 지원(도메인 프론팅은 선택사항)
-- [x] 태그 추천/비추천, 태그 강조/숨김
-- [x] 댓글, 댓글 추천
-- [x] 지문 잠금 해제
-
-## 번역
-
-> [언어 코드](https://github.com/unicode-org/cldr/blob/master/common/validity/language.xml)
->
-> [지역 코드](https://github.com/unicode-org/cldr/blob/master/common/validity/region.xml)
-
-1. `/lib/src/l18n/en_US.dart`를 복사 후 이름을 `{사용자의_언어_코드}_{사용자의_지역_코드}.dart`로 바꾸세요
-2. 새 파일의 클래스명을 바꾸세요(선택 사항)
-3. 메서드 `keys`에서 k-v 쌍을 수정하고, 값을 사용자 언어로 번역하세요
-
-여기까지 한 후에 풀 리퀘스트를 제출하시면 나머지 작업은 제가 합니다. 아니면 다음 사항을 계속 진행하셔도 됩니다:
-
-4. `/lib/src/l18n/locale_text.dart`에 들어간 후, 새로운 k-v 쌍을 메서드 `keys`에 추가하세요.
-   => `{사용자의_언어_코드}_{사용자의_지역_코드} : {사용자의_클래스명}.keys()`
-5. Enter `/lib/src/consts/locale_consts.dart`에 들어간 후, `localeCode2Description` 속성에 새로운 k-v 쌍을
-   추가하세요 : `{사용자의_언어_코드}_{사용자의_지역_코드} : {언어 설명}` 형식으로 사용자 언어의 설명을 작성하세요.
-
-## 컴파일 정보
-
-1. Android 서명을 직접 관리하려면 다음 사이트를 확인하세요: https://docs.flutter.dev/deployment/android#signing-the-app
-
-## 코드 기여 안내
-
-1. 브랜치 이름에 대한 고정된 요구 사항은 없습니다. 로컬 master 브랜치에서 수정한 후 PR을 제출하시면 됩니다.
-2. 변경 규모가 크거나 여러 모듈 간의 상호작용이 포함되는 경우, 코드 리뷰 능력이 없는 개발자가 Vibe Coding으로 작성한 코드는 받아들이지 않습니다. 이러한 코드는 프로젝트의 기존 코딩 규칙을 따르지 않는 경우가 많고, 코드 확장성에 큰 해를 끼치며, 정확성도 보장되지 않습니다.
-3. 하나의 PR은 최소한의 기능 단위에 집중해야 합니다. 여러 기능이 포함된 경우에는 별도의 PR을 나누어 제출해 주세요.
-
-## 개발자 문서
-
-데스크톱 플랫폼(Windows/MacOS/Linux)에서는 명령줄 인수로 갤러리 URL을 전달할 수 있어, 외부 소프트웨어가 JHenTai를
-리더로 사용하여 특정 갤러리를 바로 열 수 있습니다:
-
-```bash
-# 실행 시 갤러리 열기
-JHenTai.exe -g "https://e-hentai.org/g/1234567/abcdef1234/"
-JHenTai.exe --gallery="https://exhentai.org/g/1234567/abcdef1234/"
-
-# 단일 이미지 페이지 URL도 지원
-JHenTai.exe -g "https://e-hentai.org/s/abcdef1234/123456-0"
-```
-
-- `-g` / `--gallery <url>`: 실행 시 해당 갤러리(또는 이미지 페이지)를 열며, 다른 인수는 무시됩니다. 유효한 URL이
-  없으면 평소처럼 실행됩니다.
-- 비밀번호/생체 인증 잠금이 활성화된 경우, 잠금 해제 후 갤러리가 열립니다.
-- MacOS에서는 인수를 전달하려면 app bundle 내부의 실행 파일을 직접 실행해야 합니다, 예:
-  `/Applications/JHenTai.app/Contents/MacOS/JHenTai -g <url>` (Finder에서 더블클릭 시에는 인수가 전달되지 않습니다).
-
-## Dart 주요 종속성
-
-- [get](https://pub.flutter-io.cn/packages/get): 종속성 관리, 상태 관리, l18n, NoSQL
-- [dio](https://pub.flutter-io.cn/packages?q=dio): 네트워크
-- [extendedImage](https://pub.flutter-io.cn/packages/extended_image): 이미지
-- [drift](https://pub.flutter-io.cn/packages/drift): 데이터베이스
+- **원본 프로젝트**: [jiangtian616/JHenTai](https://github.com/jiangtian616/JHenTai)
+- **기여자**: [FEhViewer](https://github.com/honjow/FEhViewer), [EhPanda](https://github.com/tatsuz0u/EhPanda), [EhViewer](https://gitlab.com/NekoInverter/EhViewer), [EhTagTranslation](https://github.com/EhTagTranslation/Database) 및 원본 JHenTai 모든 기여자·번역가.
+- **라이선스**: [Apache License 2.0](LICENSE)

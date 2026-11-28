@@ -1,15 +1,19 @@
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
 import 'package:jhentai/src/model/gallery_note.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
 import '../exception/eh_site_exception.dart';
@@ -68,6 +72,7 @@ class _EHFavoriteDialogState extends State<EHFavoriteDialog> {
 
   @override
   Widget build(BuildContext context) {
+    if (ThemeConfig.isApple) return _buildAppleDialog(context);
     return SimpleDialog(
       title: Center(child: Text('chooseFavorite'.tr)),
       children: [
@@ -171,6 +176,125 @@ class _EHFavoriteDialogState extends State<EHFavoriteDialog> {
     );
   }
 
+  Widget _buildAppleDialog(BuildContext context) {
+    return EHGlassDialog(
+      title: 'chooseFavorite'.tr,
+      settings: UIConfig.glassDialogSettings(context),
+      maxWidth: 360,
+      content: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: ((MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom) * 0.55).clamp(60.0, 440.0),
+        ),
+        child: SingleChildScrollView(
+          child: LoadingStateIndicator(
+            loadingState: _loadingState,
+            errorTapCallback: _initFavoriteNote,
+            successWidgetBuilder:
+                () => Obx(
+                  () => Column(
+                    children: [
+                      ...favoriteSetting.favoriteTagNames.mapIndexed(
+                        (index, name) => CupertinoButton(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          minimumSize: const Size(44, 44),
+                          onPressed:
+                              () => backRoute(
+                                result: (
+                                  isDelete: index == selectedIndex,
+                                  favIndex: index,
+                                  note: _controller.text,
+                                  remember: remember,
+                                ),
+                              ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  name,
+                                  textAlign: TextAlign.start,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                favoriteSetting.favoriteCounts[index]
+                                    .toString(),
+                              ),
+                              if (selectedIndex == index) ...[
+                                const SizedBox(width: 8),
+                                const Icon(CupertinoIcons.check_mark, size: 18),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (preferenceSetting.enableDefaultFavorite.isTrue)
+                        CupertinoButton(
+                          padding: EdgeInsets.zero,
+                          minimumSize: const Size(44, 44),
+                          onPressed: () => setState(() => remember = !remember),
+                          child: Row(
+                            children: [
+                              Icon(
+                                remember
+                                    ? CupertinoIcons.check_mark_circled_solid
+                                    : CupertinoIcons.circle,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'asYourDefault'.tr,
+                                  textAlign: TextAlign.start,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      CupertinoButton(
+                        minimumSize: const Size(44, 44),
+                        onPressed:
+                            () => setState(() => inNoteMode = !inNoteMode),
+                        child: const Icon(CupertinoIcons.pencil),
+                      ),
+                      if (inNoteMode) ...[
+                        CupertinoTextField(
+                          controller: _controller,
+                          inputFormatters: [
+                            LengthLimitingTextInputFormatter(200),
+                          ],
+                          minLines: 1,
+                          maxLines: 4,
+                        ),
+                        CupertinoButton(
+                          minimumSize: const Size(44, 44),
+                          onPressed: () {
+                            if (selectedIndex == null) {
+                              toast('addNoteHint'.tr);
+                              return;
+                            }
+                            backRoute(
+                              result: (
+                                isDelete: false,
+                                favIndex: selectedIndex!,
+                                note: _controller.text,
+                                remember: remember,
+                              ),
+                            );
+                          },
+                          child: Text('OK'.tr),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+          ),
+        ),
+      ),
+      actions: [GlassDialogAction(label: 'cancel'.tr, onPressed: backRoute)],
+    );
+  }
+
   Future<void> _initFavoriteNote() async {
     assert(widget.initNoteFuture != null);
 
@@ -183,6 +307,7 @@ class _EHFavoriteDialogState extends State<EHFavoriteDialog> {
     GalleryNote note;
     try {
       note = await widget.initNoteFuture!();
+      if (!mounted) return;
       _controller.text = note.note;
       setState(() {
         if (_controller.text.isNotEmpty) {
@@ -191,16 +316,19 @@ class _EHFavoriteDialogState extends State<EHFavoriteDialog> {
         _loadingState = LoadingState.success;
       });
     } on DioException catch (e) {
+      if (!mounted) return;
       log.error('getGalleryFavoriteInfoFailed'.tr, e.errorMsg);
       snack('getGalleryFavoriteInfoFailed'.tr, e.errorMsg ?? '', isShort: true);
       setState(() => _loadingState = LoadingState.error);
       return;
     } on EHSiteException catch (e) {
+      if (!mounted) return;
       log.error('getGalleryFavoriteInfoFailed'.tr, e.message);
       snack('getGalleryFavoriteInfoFailed'.tr, e.message, isShort: true);
       setState(() => _loadingState = LoadingState.error);
       return;
     } catch (e, s) {
+      if (!mounted) return;
       log.error('getGalleryFavoriteInfoFailed'.tr, e, s);
       snack('getGalleryFavoriteInfoFailed'.tr, e.toString(), isShort: true);
       setState(() => _loadingState = LoadingState.error);

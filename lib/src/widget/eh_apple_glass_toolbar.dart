@@ -49,6 +49,9 @@ class EHAppleGlassToolbar extends StatelessWidget {
         key: const ValueKey<String>('apple-glass-toolbar-group'),
         showDividers: true,
         itemPadding: itemPadding,
+        useOwnLayer:
+            context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+            null,
         items: items
             .map(
               (EHAppleToolbarItem item) => GlassButtonGroupItem(

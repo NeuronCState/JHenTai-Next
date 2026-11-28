@@ -135,7 +135,7 @@ void main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // Pre-warm the liquid-glass shaders once before the first frame.
-  await LiquidGlassWidgets.initialize();
+  await LiquidGlassWidgets.initialize(warmUpImpellerPipeline: !GetPlatform.isMacOS);
 
   if (GetPlatform.isMacOS) {
     await WindowManipulator.initialize();
@@ -163,6 +163,9 @@ void main(List<String> args) async {
         child: const MyApp(),
         theme: _buildGlassTheme(),
         adaptiveQuality: true,
+        adaptiveConfig: GetPlatform.isMacOS
+            ? const GlassAdaptiveScopeConfig(maxQuality: GlassQuality.standard)
+            : null,
         brightnessResolver: Theme.maybeBrightnessOf,
       ),
     ),

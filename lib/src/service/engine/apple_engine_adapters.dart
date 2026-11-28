@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
+import 'package:jhentai/src/utils/ocr_layout_protocol.dart';
 
 import 'engine_contract.dart';
 
@@ -54,7 +55,9 @@ class AppleLiveTextOcrEngine implements OcrEngine {
         >('recognizeText', <String, dynamic>{
           'path': request.imagePath,
           'languages': languages,
-          'automaticallyDetectsLanguage': false,
+          'automaticallyDetectsLanguage':
+              languageSetting.trim().isEmpty ||
+              languageSetting.trim() == 'auto',
           'recognitionLevel': 'accurate',
           'maxDimension': request.maxDimension,
         });
@@ -84,7 +87,7 @@ class AppleLiveTextOcrEngine implements OcrEngine {
         }
         context.report(EngineTaskStage.finalizing, 0.98);
         return OcrResult(
-          blocks: blocks,
+          blocks: sortRecognizedTextBlocks(blocks),
           imageWidth: (response['width'] as num?)?.toInt(),
           imageHeight: (response['height'] as num?)?.toInt(),
         );

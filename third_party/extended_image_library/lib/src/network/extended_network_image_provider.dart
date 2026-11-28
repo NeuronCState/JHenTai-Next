@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:extended_image_library/src/extended_image_provider.dart';
 import 'package:flutter/painting.dart';
 import 'package:http_client_helper/http_client_helper.dart';
+import 'image_network_sample.dart';
 import 'network_image_io.dart'
     if (dart.library.js_util) 'network_image_web.dart' as network_image;
 
@@ -71,4 +72,11 @@ abstract class ExtendedNetworkImageProvider
   ///HttpClient for network, it's null on web
   static dynamic get httpClient =>
       network_image.ExtendedNetworkImageProvider.httpClient;
+
+  static set onNetworkSample(void Function(ImageNetworkSample)? listener) {
+    network_image.ExtendedNetworkImageProvider.onNetworkSample = listener;
+  }
+
+  static void resetSharedHttpClient() =>
+      network_image.ExtendedNetworkImageProvider.resetSharedHttpClient();
 }

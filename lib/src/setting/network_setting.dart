@@ -52,6 +52,7 @@ class NetworkSetting
   RxString proxyAddress = 'localhost:1080'.obs;
   RxnString proxyUsername = RxnString();
   RxnString proxyPassword = RxnString();
+  final RxInt proxyRevision = 0.obs;
   RxInt connectTimeout = 6000.obs;
   RxInt receiveTimeout = 6000.obs;
 
@@ -183,13 +184,14 @@ class NetworkSetting
     String? proxyUsername,
     String? proxyPassword,
   ) async {
-    log.debug(
-      'saveProxy:$proxyType,$proxyAddress,$proxyUsername,$proxyPassword',
-    );
+    final bool changed = proxyType != this.proxyType.value ||
+        proxyAddress != this.proxyAddress.value ||
+        proxyUsername != this.proxyUsername.value || proxyPassword != this.proxyPassword.value;
     this.proxyType.value = proxyType;
     this.proxyAddress.value = proxyAddress;
     this.proxyUsername.value = proxyUsername;
     this.proxyPassword.value = proxyPassword;
+    if (changed) proxyRevision.value++;
     await saveBeanConfig();
   }
 

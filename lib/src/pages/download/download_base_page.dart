@@ -227,6 +227,9 @@ class _GroupOpenIndicatorState extends State<GroupOpenIndicator> with AnimationM
         shape: const LiquidOval(),
         width: 28,
         height: 28,
+        useOwnLayer:
+            context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+            null,
         child: chevron,
       );
     }

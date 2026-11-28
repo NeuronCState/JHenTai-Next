@@ -36,52 +36,18 @@ Future<T> runOnnxOcrWithCpuFallback<T>({
   InferenceCanaryLifecycle? onAcceleratorSucceeded,
   InferenceCanaryFailureLifecycle? onAcceleratorFailed,
   required String modelHash,
-}) async {
-  final bool accelerated =
-      primaryProviders.isNotEmpty &&
-      primaryProviders.first != ort.OrtProvider.CPU;
-  if (!accelerated) {
-    return attempt(
-      providers: primaryProviders,
-      safetyConfig: primarySafetyConfig,
-    );
-  }
-
-  await onAcceleratorStarted?.call(modelHash, primaryProviders);
-  try {
-    final T result = await attempt(
-      providers: primaryProviders,
-      safetyConfig: primarySafetyConfig,
-    );
-    await onAcceleratorSucceeded?.call(modelHash, primaryProviders);
-    return result;
-  } catch (error, stackTrace) {
-    if (error is InferenceCancelledException) {
-      Error.throwWithStackTrace(error, stackTrace);
-    }
-
-    await onAcceleratorFailed?.call(modelHash, primaryProviders, error);
-    if (!primaryProviders.contains(ort.OrtProvider.CPU)) {
-      Error.throwWithStackTrace(error, stackTrace);
-    }
-
-    cancellationToken.throwIfCancelled();
-    await resetAcceleratedSessions();
-    cancellationToken.throwIfCancelled();
-
-    final InferenceSessionSafetyConfig cpuSafetyConfig =
-        InferenceProviderPolicy.sessionConfig(
-          backend: 'cpu',
-          maxInputPixels: primarySafetyConfig.maxInputPixels,
-          memoryBudgetBytes: primarySafetyConfig.memoryBudgetBytes,
-          inputShape: primarySafetyConfig.inputShape,
-        );
-    return attempt(
-      providers: const <ort.OrtProvider>[ort.OrtProvider.CPU],
-      safetyConfig: cpuSafetyConfig,
-    );
-  }
-}
+}) => runOnnxWithCpuFallback<T>(
+  primaryProviders: primaryProviders,
+  primarySafetyConfig: primarySafetyConfig,
+  attempt: attempt,
+  resetAcceleratedSessions: resetAcceleratedSessions,
+  isCancelledError: (Object error) => error is InferenceCancelledException,
+  throwIfCancelled: cancellationToken.throwIfCancelled,
+  onAcceleratorStarted: onAcceleratorStarted,
+  onAcceleratorSucceeded: onAcceleratorSucceeded,
+  onAcceleratorFailed: onAcceleratorFailed,
+  modelHash: modelHash,
+);
 
 /// Runs the entire ONNX OCR pipeline on a dedicated background isolate.
 ///

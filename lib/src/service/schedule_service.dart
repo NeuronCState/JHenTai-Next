@@ -9,6 +9,7 @@ import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_navigation/get_navigation.dart';
 import 'package:get/get_rx/get_rx.dart';
 import 'package:get/get_utils/get_utils.dart';
+import 'package:jhentai/src/consts/jh_consts.dart';
 import 'package:jhentai/src/database/dao/archive_dao.dart';
 import 'package:jhentai/src/database/dao/gallery_dao.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
@@ -72,19 +73,18 @@ class ScheduleService
       return;
     }
 
-    String url = 'https://api.github.com/repos/jiangtian616/JHenTai/releases';
     String latestVersion;
 
     try {
       latestVersion =
           (await retry(
             () => ehRequest.get(
-              url: url,
+              url: JHConsts.latestReleaseApi,
               parser: EHSpiderParser.githubReleasePage2LatestVersion,
             ),
             maxAttempts: 3,
             delayFactor: const Duration(milliseconds: 500),
-          )).trim().split('+')[0];
+          )).trim();
     } on Exception catch (_) {
       log.info('check update failed');
       return;
@@ -103,7 +103,7 @@ class ScheduleService
       'Latest version:[$latestVersion], current version: [$currentVersion], current build: [${packageInfo.buildNumber}]',
     );
 
-    if (compareVersion(currentVersion, latestVersion) >= 0) {
+    if (compareVersion('$currentVersion+${packageInfo.buildNumber}', latestVersion) >= 0) {
       return;
     }
 

@@ -24,6 +24,39 @@ void main() {
     ThemeConfig.appleVisualStyleEnabled = false;
   });
 
+  testWidgets('standalone Apple buttons set useOwnLayer outside AdaptiveLiquidGlassLayer', (tester) async {
+    ThemeConfig.appleVisualStyleEnabled = true;
+    await pump(
+      tester,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          EHAppleTextButton(onPressed: () {}, child: const Text('Text')),
+          EHAppleElevatedButton(onPressed: () {}, child: const Text('Elevated')),
+          EHAppleFilledButton(onPressed: () {}, child: const Text('Filled')),
+          EHAppleOutlinedButton(onPressed: () {}, child: const Text('Outlined')),
+        ],
+      ),
+    );
+    final Iterable<GlassButton> buttons = tester.widgetList<GlassButton>(find.byType(GlassButton));
+    expect(buttons, hasLength(4));
+    for (final GlassButton button in buttons) {
+      expect(button.useOwnLayer, isTrue);
+    }
+  });
+
+  testWidgets('Apple buttons reuse ancestor layer inside AdaptiveLiquidGlassLayer', (tester) async {
+    ThemeConfig.appleVisualStyleEnabled = true;
+    await pump(
+      tester,
+      AdaptiveLiquidGlassLayer(
+        child: EHAppleFilledButton(onPressed: () {}, child: const Text('Grouped')),
+      ),
+    );
+    final GlassButton button = tester.widget<GlassButton>(find.byType(GlassButton));
+    expect(button.useOwnLayer, isFalse);
+  });
+
   testWidgets('EHAppleTextButton renders GlassButton when Apple style is on', (tester) async {
     ThemeConfig.appleVisualStyleEnabled = true;
     await pump(tester, EHAppleTextButton(onPressed: () {}, child: const Text('OK')));

@@ -27,6 +27,7 @@ class CtdOnnxInferenceEngine {
     required this.runtime,
     required this.providerResolver,
     required this.modelResolver,
+    this.safetyConfig,
   });
 
   static const int inputSize = 1024;
@@ -35,6 +36,7 @@ class CtdOnnxInferenceEngine {
   final OnnxRuntime runtime;
   final OnnxProviderResolver providerResolver;
   final CtdOnnxModelInfo Function() modelResolver;
+  final InferenceSessionSafetyConfig? safetyConfig;
 
   bool get isReady {
     try {
@@ -104,17 +106,19 @@ class CtdOnnxInferenceEngine {
       model.modelPath!,
       modelFingerprint: model.fingerprint,
       providers: providers,
-      safetyConfig: const InferenceSessionSafetyConfig(
-        useArena: false,
-        providerOptions: <String, Map<String, String>>{},
-        sessionConfigEntries: <String, String>{
-          'session.enable_cpu_mem_arena': '0',
-        },
-        requireStaticShapes: true,
-        inputShape: CtdModelEvidence.inputShape,
-        memoryBudgetBytes: 512 * 1024 * 1024,
-        maxInputPixels: inputSize * inputSize,
-      ),
+      safetyConfig:
+          safetyConfig ??
+          const InferenceSessionSafetyConfig(
+            useArena: false,
+            providerOptions: <String, Map<String, String>>{},
+            sessionConfigEntries: <String, String>{
+              'session.enable_cpu_mem_arena': '0',
+            },
+            requireStaticShapes: true,
+            inputShape: CtdModelEvidence.inputShape,
+            memoryBudgetBytes: 512 * 1024 * 1024,
+            maxInputPixels: inputSize * inputSize,
+          ),
       intraOpNumThreads: 2,
       interOpNumThreads: 1,
     );

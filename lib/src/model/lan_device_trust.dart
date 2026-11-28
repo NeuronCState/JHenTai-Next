@@ -149,6 +149,7 @@ class LanDiscoveredPeer {
   final String deviceId;
   final String displayName;
   final String host;
+  final List<String> candidateHosts;
   final int port;
   final String identityPublicKey;
   final String identityFingerprint;
@@ -158,6 +159,7 @@ class LanDiscoveredPeer {
     required this.deviceId,
     required this.displayName,
     required this.host,
+    this.candidateHosts = const <String>[],
     required this.port,
     required this.identityPublicKey,
     required this.identityFingerprint,

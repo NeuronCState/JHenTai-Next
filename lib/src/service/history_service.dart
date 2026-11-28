@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:get/get.dart';
@@ -5,7 +6,9 @@ import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
 import 'package:jhentai/src/model/gallery_history_model.dart';
+import 'package:jhentai/src/model/lan_unified_state.dart';
 import 'package:jhentai/src/service/isolate_service.dart';
+import 'package:jhentai/src/service/lan_unified_state_service.dart';
 import 'jh_service.dart';
 import 'log.dart';
 
@@ -87,6 +90,11 @@ class HistoryService extends GetxController with JHLifeCircleBeanErrorCatch impl
 
     final bool deleted = await GalleryHistoryDao.deleteHistory(gid) > 0;
     if (deleted) {
+      unawaited(
+        lanUnifiedStateService
+            .recordTombstone(LanUnifiedRecordType.galleryHistory, gid.toString())
+            .catchError((Object _) {}),
+      );
       _notifyHistoryChanged();
     }
     return deleted;
@@ -94,8 +102,20 @@ class HistoryService extends GetxController with JHLifeCircleBeanErrorCatch impl
 
   Future<bool> deleteAll() async {
     log.info('Delete all historys');
+    final List<GalleryHistoryV2Data> existing =
+        await GalleryHistoryDao.selectAll();
     final bool deleted = await GalleryHistoryDao.deleteAllHistory() > 0;
     if (deleted) {
+      for (final GalleryHistoryV2Data item in existing) {
+        unawaited(
+          lanUnifiedStateService
+              .recordTombstone(
+                LanUnifiedRecordType.galleryHistory,
+                item.gid.toString(),
+              )
+              .catchError((Object _) {}),
+        );
+      }
       _notifyHistoryChanged();
     }
     return deleted;

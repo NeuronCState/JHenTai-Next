@@ -108,7 +108,7 @@ class OnnxSuperResolutionInferenceEngine
     final int outputPixels = _checkedMultiply(outWidth, outHeight);
     final int maxOutputPixels =
         (Platform.isAndroid || Platform.isIOS)
-            ? 40 * 1024 * 1024
+            ? 16 * 1024 * 1024
             : 100 * 1024 * 1024;
     if (outputPixels > maxOutputPixels) {
       throw StateError(

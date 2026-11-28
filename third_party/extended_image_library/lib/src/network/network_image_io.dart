@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui show Codec;
 import 'package:extended_image_library/src/extended_image_provider.dart';
 import 'package:extended_image_library/src/platform.dart';
@@ -9,6 +11,8 @@ import 'package:http_client_helper/http_client_helper.dart';
 import 'package:path/path.dart';
 
 import 'extended_network_image_provider.dart' as image_provider;
+import 'image_network_exception.dart';
+import 'image_network_sample.dart';
 
 class ExtendedNetworkImageProvider
     extends ImageProvider<image_provider.ExtendedNetworkImageProvider>
@@ -133,191 +137,385 @@ class ExtendedNetworkImageProvider
     assert(key == this);
     final String md5Key = cacheKey ?? keyToMd5(key.url);
     ui.Codec? result;
-    if (cache) {
-      try {
-        final Uint8List? data = await _loadCache(
-          key,
-          chunkEvents,
-          md5Key,
-        );
-        if (data != null) {
-          result = await instantiateImageCodec(data, decode);
-        }
-      } catch (e) {
-        if (printError) {
-          print(e);
-        }
-      }
-    }
-
-    if (result == null) {
-      try {
-        final Uint8List? data = await _loadNetwork(
-          key,
-          chunkEvents,
-        );
-        if (data != null) {
-          result = await instantiateImageCodec(data, decode);
-        }
-      } catch (e) {
-        if (printError) {
-          print(e);
+    try {
+      if (cache) {
+        try {
+          final Uint8List? data = await _loadCache(
+            key,
+            chunkEvents,
+            md5Key,
+          );
+          if (data != null) {
+            result = await instantiateImageCodec(data, decode);
+          }
+        } on ExtendedImageNetworkException {
+          rethrow;
+        } catch (e) {
+          if (printError) {
+            print(e);
+          }
         }
       }
-    }
 
-    //Failed to load
-    if (result == null) {
-      //result = await ui.instantiateImageCodec(kTransparentImage);
-      return Future<ui.Codec>.error(StateError('Failed to load $url.'));
-    }
+      if (result == null) {
+        try {
+          final Uint8List? data = await _loadNetwork(
+            key,
+            chunkEvents,
+          );
+          if (data != null) {
+            result = await instantiateImageCodec(data, decode);
+          }
+        } on ExtendedImageNetworkException {
+          rethrow;
+        } catch (e) {
+          if (printError) {
+            print(e);
+          }
+        }
+      }
 
-    return result;
+      //Failed to load
+      if (result == null) {
+        //result = await ui.instantiateImageCodec(kTransparentImage);
+        throw StateError('Failed to load $url.');
+      }
+
+      return result;
+    } finally {
+      await chunkEvents.close();
+    }
   }
 
-  /// Get the image from cache folder.
+  // Share compressed bytes rather than decoded codecs. Animated readers and
+  // disk prefetch use different ImageProvider keys, so Flutter's ImageCache
+  // cannot coalesce these requests for us.
+  static final Map<String, _PendingImageCacheFill> _pendingCacheFills =
+      <String, _PendingImageCacheFill>{};
+  static int _temporarySequence = 0;
+
+  /// Get the image from cache folder, coalescing concurrent cache misses.
   Future<Uint8List?> _loadCache(
     ExtendedNetworkImageProvider key,
     StreamController<ImageChunkEvent>? chunkEvents,
     String md5Key,
   ) async {
-    final Directory _cacheImagesDirectory =
+    final Directory directory =
         Directory(await getExtendedImageDiskCacheDirectory());
-    Uint8List? data;
-    // exist, try to find cache image file
-    if (_cacheImagesDirectory.existsSync()) {
-      final File cacheFlie = File(join(_cacheImagesDirectory.path, md5Key));
-      if (cacheFlie.existsSync()) {
-        if (key.cacheMaxAge != null) {
-          final DateTime now = DateTime.now();
-          final FileStat fs = cacheFlie.statSync();
-          if (now.subtract(key.cacheMaxAge!).isAfter(fs.changed)) {
-            cacheFlie.deleteSync(recursive: true);
-          } else {
-            data = await cacheFlie.readAsBytes();
-            notifyExtendedImageCacheEvent(
-                md5Key, ExtendedImageCacheEventType.hit);
-          }
-        } else {
-          data = await cacheFlie.readAsBytes();
-          notifyExtendedImageCacheEvent(
-              md5Key, ExtendedImageCacheEventType.hit);
-        }
-      }
-    }
-    // create folder
-    else {
-      await _cacheImagesDirectory.create();
-    }
-    // load from network
-    if (data == null) {
-      data = await _loadNetwork(
-        key,
-        chunkEvents,
-      );
-      if (data != null) {
-        // cache image file
-        await File(join(_cacheImagesDirectory.path, md5Key)).writeAsBytes(data);
-        notifyExtendedImageCacheEvent(
-            md5Key, ExtendedImageCacheEventType.written);
+    await directory.create(recursive: true);
+    final File destination = File(join(directory.path, md5Key));
+    // ignore: avoid_slow_async_io
+    if (await destination.exists()) {
+      if (key.cacheMaxAge != null &&
+          DateTime.now()
+              .subtract(key.cacheMaxAge!)
+              // ignore: avoid_slow_async_io
+              .isAfter((await destination.stat()).changed)) {
+        await destination.delete();
+      } else {
+        final Uint8List bytes = await destination.readAsBytes();
+        notifyExtendedImageCacheEvent(md5Key, ExtendedImageCacheEventType.hit);
+        return bytes;
       }
     }
 
-    return data;
+    // A cancellable request owns its transport lifetime. Do not allow another
+    // widget's cancellation to terminate a shared download (or vice versa).
+    final bool share = cancelToken == null;
+    final List<String> headerNames = headers?.keys.toList() ?? <String>[];
+    headerNames.sort();
+    final String identity = jsonEncode(<Object?>[
+      _transportGeneration,
+      directory.path,
+      md5Key,
+      url,
+      timeLimit?.inMicroseconds,
+      for (final String name in headerNames) <String>[name, headers![name]!],
+    ]);
+    final _PendingImageCacheFill? pending =
+        share ? _pendingCacheFills[identity] : null;
+    if (pending != null) {
+      pending.listeners.add(chunkEvents);
+      try {
+        final Uint8List? bytes = await pending.future;
+        if (bytes != null) {
+          return bytes;
+        }
+        // Prefetch can have a cheaper retry policy. A failed shared attempt
+        // must not consume the foreground reader's own retry budget.
+      } catch (_) {
+        // A failed owner's cache write likewise must not poison its waiters.
+      } finally {
+        pending.listeners.remove(chunkEvents);
+      }
+    }
+
+    final _PendingImageCacheFill fill = _PendingImageCacheFill();
+    fill.listeners.add(chunkEvents);
+    if (share) {
+      _pendingCacheFills[identity] = fill;
+    }
+    fill.future = () async {
+      try {
+        final Uint8List? bytes = await _loadNetwork(
+          key,
+          null,
+          onProgress: fill.progress,
+        );
+        if (bytes == null) {
+          return null;
+        }
+        // Readers must never see a file while its contents are still being
+        // written. Publish the complete compressed image with an atomic rename.
+        final File temporary = File(
+            join(directory.path, '.$md5Key.fill-$pid-${_temporarySequence++}'));
+        try {
+          await temporary.writeAsBytes(bytes);
+          await temporary.rename(destination.path);
+          notifyExtendedImageCacheEvent(
+              md5Key, ExtendedImageCacheEventType.written);
+        } finally {
+          // ignore: avoid_slow_async_io
+          if (await temporary.exists()) {
+            await temporary.delete();
+          }
+        }
+        return bytes;
+      } finally {
+        if (share && identical(_pendingCacheFills[identity], fill)) {
+          _pendingCacheFills.remove(identity);
+        }
+      }
+    }();
+    try {
+      return await fill.future;
+    } finally {
+      fill.listeners.remove(chunkEvents);
+    }
   }
 
-  /// Get the image from network.
+  static final Map<String, _ImageOriginCooldown> _originCooldowns =
+      <String, _ImageOriginCooldown>{};
+
+  /// Retry a complete GET, including the response body. Only transient failures
+  /// retry the same URL; expired/missing URLs return to the reader's reparse path.
   Future<Uint8List?> _loadNetwork(
     ExtendedNetworkImageProvider key,
-    StreamController<ImageChunkEvent>? chunkEvents,
-  ) async {
-    try {
-      final Uri resolved = Uri.base.resolve(key.url);
-      final HttpClientResponse? response = await _tryGetResponse(resolved);
-      if (response == null || response.statusCode != HttpStatus.ok) {
-        if (response != null) {
-          // The network may be only temporarily unavailable, or the file will be
-          // added on the server later. Avoid having future calls to resolve
-          // fail to check the network again.
-          await response.drain<List<int>>(<int>[]);
+    StreamController<ImageChunkEvent>? chunkEvents, {
+    void Function(ImageChunkEvent)? onProgress,
+  }) async {
+    final Uri resolved = Uri.base.resolve(key.url);
+    for (int attempt = 0; attempt <= retries; attempt++) {
+      cancelToken?.throwIfCancellationRequested();
+      final _ImageOriginCooldown? cooldown = _originCooldowns[resolved.origin];
+      if (cooldown != null) {
+        final Duration remaining = cooldown.until.difference(DateTime.now());
+        if (remaining > Duration.zero) {
+          throw ExtendedImageNetworkException(
+            url: url,
+            statusCode: cooldown.statusCode,
+            retryAfter: remaining,
+          );
         }
-        return null;
+        _originCooldowns.remove(resolved.origin);
       }
-
-      final Uint8List bytes = await consolidateHttpClientResponseBytes(
-        response,
-        onBytesReceived: chunkEvents != null
-            ? (int cumulative, int? total) {
-                chunkEvents.add(ImageChunkEvent(
-                  cumulativeBytesLoaded: cumulative,
-                  expectedTotalBytes: total,
-                ));
-              }
-            : null,
-      );
-      if (bytes.lengthInBytes == 0) {
-        return Future<Uint8List>.error(
-            StateError('NetworkImage is an empty file: $resolved'));
+      try {
+        return await _loadNetworkAttempt(resolved, (ImageChunkEvent event) {
+          if (chunkEvents != null && !chunkEvents.isClosed) {
+            chunkEvents.add(event);
+          }
+          onProgress?.call(event);
+        });
+      } on OperationCanceledError {
+        rethrow;
+      } catch (error) {
+        final ExtendedImageNetworkException failure =
+            error is ExtendedImageNetworkException
+                ? error
+                : ExtendedImageNetworkException(url: url, cause: error);
+        if (failure.retryAfter != null ||
+            failure.statusCode == 429 ||
+            failure.statusCode == 509) {
+          final Duration delay = failure.retryAfter ??
+              Duration(seconds: failure.statusCode == 509 ? 60 : 5);
+          // Keep this process-wide history bounded; live entries keep their
+          // server-specified deadline, including across manual reader reloads.
+          final _ImageOriginCooldown? existing =
+              _originCooldowns[resolved.origin];
+          if (existing == null && _originCooldowns.length >= 256) {
+            _originCooldowns.remove(_originCooldowns.keys.first);
+          }
+          final DateTime deadline = DateTime.now().add(delay);
+          final _ImageOriginCooldown merged = _ImageOriginCooldown(
+            until: existing != null && existing.until.isAfter(deadline)
+                ? existing.until
+                : deadline,
+            statusCode:
+                existing?.statusCode == 509 ? 509 : failure.statusCode ?? 429,
+          );
+          _originCooldowns[resolved.origin] = merged;
+          final Duration remaining = merged.until.difference(DateTime.now());
+          throw ExtendedImageNetworkException(
+            url: url,
+            statusCode: merged.statusCode,
+            retryAfter: remaining > delay ? remaining : delay,
+            cause: failure.cause,
+          );
+        }
+        if (!failure.isTransient || attempt >= retries) {
+          throw failure;
+        }
+        final int baseMilliseconds =
+            timeRetry.inMilliseconds < 250 ? 250 : timeRetry.inMilliseconds;
+        final int delayMilliseconds =
+            (baseMilliseconds * (1 << attempt.clamp(0, 5))).clamp(0, 8000);
+        await CancellationTokenSource.register(
+          cancelToken,
+          Future<void>.delayed(Duration(milliseconds: delayMilliseconds)),
+        );
       }
-
-      return bytes;
-    } on OperationCanceledError catch (_) {
-      if (printError) {
-        print('User cancel request $url.');
-      }
-      return Future<Uint8List>.error(StateError('User cancel request $url.'));
-    } catch (e) {
-      if (printError) {
-        print(e);
-      }
-      // [ExtendedImage.clearMemoryCacheIfFailed] can clear cache
-      // Depending on where the exception was thrown, the image cache may not
-      // have had a chance to track the key in the cache at all.
-      // Schedule a microtask to give the cache a chance to add the key.
-      // scheduleMicrotask(() {
-      //   PaintingBinding.instance.imageCache.evict(key);
-      // });
-      // rethrow;
-    } finally {
-      await chunkEvents?.close();
     }
     return null;
   }
 
-  Future<HttpClientResponse> _getResponse(Uri resolved) async {
-    final HttpClientRequest request = await httpClient.getUrl(resolved);
-    headers?.forEach((String name, String value) {
-      request.headers.add(name, value);
-    });
-    final HttpClientResponse response = await request.close();
-    if (timeLimit != null) {
-      response.timeout(
-        timeLimit!,
-      );
-    }
-    return response;
-  }
-
-  // Http get with cancel, delay try again
-  Future<HttpClientResponse?> _tryGetResponse(
+  Future<Uint8List> _loadNetworkAttempt(
     Uri resolved,
+    void Function(ImageChunkEvent) onProgress,
   ) async {
-    cancelToken?.throwIfCancellationRequested();
-    return await RetryHelper.tryRun<HttpClientResponse>(
-      () {
-        return CancellationTokenSource.register(
-          cancelToken,
-          _getResponse(resolved),
+    final Duration timeout = timeLimit ?? const Duration(seconds: 30);
+    final int generation = _transportGeneration;
+    final Stopwatch? watch = onNetworkSample == null ? null : (Stopwatch()..start());
+    Duration? headersElapsed;
+    Duration? retryAfter;
+    int? statusCode;
+    int received = 0;
+    bool cancelled = false;
+    HttpClientRequest? request;
+    StreamSubscription<List<int>>? bodySubscription;
+    Completer<Uint8List>? bodyResult;
+    bool finished = false;
+    bool succeeded = false;
+    Future<Uint8List> transfer() async {
+      final Future<HttpClientRequest> opening = httpClient.getUrl(resolved);
+      // A cancelled/timed-out connection may finish opening later. Close it
+      // instead of leaking an orphan request outside the caller's lifetime.
+      unawaited(opening.then((HttpClientRequest opened) {
+        if (finished) {
+          opened.abort();
+        }
+      }, onError: (Object _) {}));
+      request = await opening.timeout(timeout);
+      cancelToken?.throwIfCancellationRequested();
+      if (finished) {
+        request!.abort();
+        throw StateError('Image transfer ended');
+      }
+      headers?.forEach((String name, String value) {
+        request!.headers.add(name, value);
+      });
+      final HttpClientResponse response =
+          await request!.close().timeout(timeout);
+      headersElapsed = watch?.elapsed;
+      statusCode = response.statusCode;
+      if (finished) {
+        await response.listen((List<int> _) {}).cancel();
+        throw StateError('Image transfer ended');
+      }
+      if (response.statusCode != HttpStatus.ok) {
+        final String? header =
+            response.headers.value(HttpHeaders.retryAfterHeader);
+        if (header != null) {
+          final int? seconds = int.tryParse(header.trim());
+          if (seconds != null && seconds >= 0) {
+            retryAfter = Duration(seconds: seconds);
+          } else {
+            try {
+              final Duration remaining =
+                  HttpDate.parse(header).difference(DateTime.now());
+              retryAfter = remaining.isNegative ? Duration.zero : remaining;
+            } on HttpException {
+              // An invalid header does not disable the bounded retry policy.
+            }
+          }
+        }
+        await response.listen((List<int> _) {}).cancel();
+        throw ExtendedImageNetworkException(
+          url: url,
+          statusCode: response.statusCode,
+          retryAfter: retryAfter,
         );
-      },
-      cancelToken: cancelToken,
-      timeRetry: timeRetry,
-      retries: retries,
-    );
+      }
+      final BytesBuilder output = BytesBuilder(copy: false);
+      final int? expected = response.contentLength < 0 ||
+              response.compressionState !=
+                  HttpClientResponseCompressionState.notCompressed
+          ? null
+          : response.contentLength;
+      // Keep the body subscription so timeout/cancellation explicitly stops
+      // accumulation even after request.close() has delivered the headers.
+      Stream<List<int>> body = response.timeout(timeout).map((List<int> chunk) {
+        received += chunk.length;
+        onProgress(ImageChunkEvent(
+          cumulativeBytesLoaded: received,
+          expectedTotalBytes: expected,
+        ));
+        return chunk;
+      });
+      if (response.compressionState ==
+          HttpClientResponseCompressionState.compressed) {
+        body = body.transform(gzip.decoder);
+      }
+      final Completer<Uint8List> completed = Completer<Uint8List>();
+      bodyResult = completed;
+      bodySubscription = body.listen(
+        output.add,
+        onDone: () => completed.complete(output.takeBytes()),
+        onError: completed.completeError,
+        cancelOnError: true,
+      );
+      final Uint8List result = await completed.future;
+      if (result.isEmpty) {
+        throw StateError('Image response was empty');
+      }
+      return result;
+    }
+
+    try {
+      final Uint8List result = await CancellationTokenSource.register(
+        cancelToken,
+        transfer(),
+      );
+      succeeded = true;
+      return result;
+    } on OperationCanceledError {
+      cancelled = true;
+      rethrow;
+    } finally {
+      finished = true;
+      watch?.stop();
+      await bodySubscription?.cancel();
+      if (!succeeded) {
+        request?.abort();
+        if (bodyResult != null && !bodyResult!.isCompleted) {
+          bodyResult!.completeError(StateError('Image transfer ended'));
+        }
+      }
+      if (!cancelled && watch != null && generation == _transportGeneration) {
+        onNetworkSample?.call(ImageNetworkSample(
+          origin: resolved.origin,
+          elapsed: watch.elapsed,
+          headersElapsed: headersElapsed,
+          statusCode: statusCode,
+          bytes: received,
+          retryAfter: retryAfter,
+          succeeded: succeeded,
+        ));
+      }
+    }
   }
 
   @override
-  bool operator ==(dynamic other) {
+  bool operator ==(Object other) {
     if (other.runtimeType != runtimeType) {
       return false;
     }
@@ -361,37 +559,64 @@ class ExtendedNetworkImageProvider
   Future<Uint8List?> getNetworkImageData({
     StreamController<ImageChunkEvent>? chunkEvents,
   }) async {
-    final String uId = cacheKey ?? keyToMd5(url);
-
-    if (cache) {
-      return await _loadCache(
-        this,
-        chunkEvents,
-        uId,
-      );
+    try {
+      final String uId = cacheKey ?? keyToMd5(url);
+      return cache
+          ? await _loadCache(this, chunkEvents, uId)
+          : await _loadNetwork(this, chunkEvents);
+    } on ExtendedImageNetworkException {
+      return null;
+    } on OperationCanceledError {
+      throw StateError('User cancel request');
+    } finally {
+      await chunkEvents?.close();
     }
-
-    return await _loadNetwork(
-      this,
-      chunkEvents,
-    );
   }
 
   // Do not access this field directly; use [_httpClient] instead.
   // We set `autoUncompress` to false to ensure that we can trust the value of
   // the `Content-Length` HTTP header. We automatically uncompress the content
   // in our call to [consolidateHttpClientResponseBytes].
-  static final HttpClient _sharedHttpClient = HttpClient()
-    ..autoUncompress = false;
+  static HttpClient? _sharedHttpClient;
+  static int _transportGeneration = 0;
+  static void Function(ImageNetworkSample)? onNetworkSample;
+
+  /// New requests use current routing while already-open responses may finish.
+  static void resetSharedHttpClient() {
+    _transportGeneration++;
+    _sharedHttpClient?.close();
+    _sharedHttpClient = null;
+  }
 
   static HttpClient get httpClient {
-    HttpClient client = _sharedHttpClient;
+    HttpClient? client;
     assert(() {
       if (debugNetworkImageHttpClientProvider != null) {
         client = debugNetworkImageHttpClientProvider!();
       }
       return true;
     }());
-    return client;
+    return client ?? (_sharedHttpClient ??= (HttpClient()..autoUncompress = false));
   }
+}
+
+class _PendingImageCacheFill {
+  late Future<Uint8List?> future;
+  final Set<StreamController<ImageChunkEvent>?> listeners =
+      <StreamController<ImageChunkEvent>?>{};
+
+  void progress(ImageChunkEvent event) {
+    for (final StreamController<ImageChunkEvent>? listener in listeners) {
+      if (listener != null && !listener.isClosed) {
+        listener.add(event);
+      }
+    }
+  }
+}
+
+class _ImageOriginCooldown {
+  const _ImageOriginCooldown({required this.until, required this.statusCode});
+
+  final DateTime until;
+  final int statusCode;
 }

@@ -611,6 +611,7 @@ class en_US {
           'Syncs login state and app history after connecting to a trusted device',
       'lanUnifiedStateLogin': 'Login state',
       'lanUnifiedStateHistory': 'App history',
+      'lanUnifiedStateSettings': 'App settings',
       'lanUnifiedStateSynced': 'Synced',
       'lanUnifiedStateNotSynced': 'Not synced',
       'lanUnifiedStateFailed': 'Failed',
@@ -683,6 +684,7 @@ class en_US {
       'inferenceBackendCuda': 'CUDA (NVIDIA GPU)',
       'inferenceBackendOpenvino': 'OpenVINO',
       'inferenceBackendNnapi': 'NNAPI (Android)',
+      'inferenceBackendQnn': 'QNN (Qualcomm NPU)',
       'inferenceBackendCoreml': 'CoreML (Apple)',
       'inferenceBackendVulkan': 'Vulkan',
       'inferenceBackendXnnpack': 'XNNPACK',
@@ -696,7 +698,7 @@ class en_US {
       'onnxModelDescRapidOcrSmall':
           'Full PP-OCRv6 multilingual dictionary with high recognition accuracy at moderate size and speed. Good for most comics and images.',
       'onnxModelDescRapidOcrTiny':
-          'Reduced dictionary and lightweight networks: the fastest and smallest tier, but with a smaller character set and slightly lower accuracy on complex glyphs. Best for low-end devices or speed-first use.',
+          'Fastest and smallest tier for text such as horizontal English. Choose Small for Japanese because Tiny does not include kana.',
       'onnxModelDescRealEsrgan6B':
           'High-quality tier: the most detail and best quality, slower on large images.',
       'onnxModelDescRealEsrgan4B32F':
@@ -724,6 +726,16 @@ class en_US {
 
       /// proxy page
       'proxySetting': 'Proxy Setting',
+      'galleryNetworkDiagnostics': 'Gallery Network Diagnostics',
+      'systemProxyAutomaticHint': 'Automatically follows the system proxy',
+      'systemProxyReadFailed': 'System proxy settings unavailable',
+      'systemProxyPacOnly': 'The system proxy uses an unsupported auto-configuration script',
+      'systemProxyUsingLastSnapshot': 'System proxy settings unavailable. Using the last configuration.',
+      'systemNetworkRoute': 'System network route (including TUN)',
+      'networkDiagnosticsEmpty': 'Open an online gallery to collect request timings.',
+      'networkDiagnosticsFailed': 'Request failed',
+      'networkDiagnosticsHeaders': 'Response @ms ms',
+      'networkDiagnosticsTransfer': 'Transfer @ms ms (@size)',
       'proxyType': 'Proxy Type',
       'systemProxy': 'System',
       'httpProxy': 'HTTP',
@@ -844,7 +856,7 @@ class en_US {
       'imageTimeoutRetryHint':
           'Automatically retry when an online image has no response or stalled progress',
       'imageTimeoutRetryCount': 'Retry Count',
-      'imageTimeoutRetryInterval': 'Timeout Threshold',
+      'imageTimeoutRetryInterval': 'Retry Interval',
       'retrySingleImage': "Only the tapped image",
       'retryCurrentPageAndAfter': "Current image and after",
       'retryAllFailedImages': "All failed images",

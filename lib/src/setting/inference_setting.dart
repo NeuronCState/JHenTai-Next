@@ -41,7 +41,10 @@ enum InferenceBackend {
   /// Android Neural Network API（API 27+，可路由到 NPU/GPU/DSP）。
   nnapi,
 
-  /// Apple CoreML（iOS / macOS，Apple Neural Engine）。
+  /// 高通 QNN（Hexagon NPU / HTP，Android）。
+  qnn,
+
+  /// Apple CoreML（iOS / macOS，Metal GPU + Apple Neural Engine）。
   coreml,
 
   /// Vulkan（ncnn-vulkan 超分使用，桌面）。
@@ -58,6 +61,12 @@ enum InferenceDomain {
 
   /// 图像超分（Real-ESRGAN / CUGAN）。
   superResolution,
+
+  /// 文本区域 / 气泡检测（CTD / YOLO 气泡分割）。
+  detection,
+
+  /// 文字背景擦除修复（MI-GAN）。
+  inpainting,
 }
 
 class InferenceSetting

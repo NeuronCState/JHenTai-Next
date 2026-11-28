@@ -234,15 +234,22 @@ void main() {
       final Directory temp = await Directory.systemTemp.createTemp(
         'jh-reader-sr-overlap',
       );
+      final Completer<void> firstStarted = Completer<void>();
+      final Completer<void> bothSourcesResolved = Completer<void>();
       final Completer<void> firstRelease = Completer<void>();
+      int sourceRequests = 0;
       int runnerCalls = 0;
       int pauseCalls = 0;
       int resumeCalls = 0;
       final ReaderPageSuperResolutionService service =
           ReaderPageSuperResolutionService(
             cacheDirectoryPath: temp.path,
-            sourceResolver:
-                (mode, image, galleryKey) async => '/tmp/source-$galleryKey',
+            sourceResolver: (mode, image, galleryKey) async {
+              if (++sourceRequests == 2) {
+                bothSourcesResolved.complete();
+              }
+              return '/tmp/source-$galleryKey';
+            },
             wholeGalleryPauser: () async {
               pauseCalls++;
               return SuperResolutionPauseLease(() async {
@@ -252,6 +259,7 @@ void main() {
             runner: (inputPath, outputPath) async {
               runnerCalls++;
               if (runnerCalls == 1) {
+                firstStarted.complete();
                 await firstRelease.future;
               }
               final File output = File(outputPath);
@@ -274,7 +282,7 @@ void main() {
           mode: ReadMode.online,
           image: GalleryImage(url: 'https://example/overlap-1.jpg'),
         );
-        await Future<void>.delayed(Duration.zero);
+        await Future.wait([firstStarted.future, bothSourcesResolved.future]);
 
         expect(pauseCalls, 1);
         expect(resumeCalls, 0);
@@ -285,6 +293,9 @@ void main() {
         expect(pauseCalls, 1);
         expect(resumeCalls, 1);
       } finally {
+        if (!firstRelease.isCompleted) {
+          firstRelease.complete();
+        }
         await service.dispose();
         await temp.delete(recursive: true);
       }

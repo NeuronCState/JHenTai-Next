@@ -48,6 +48,7 @@ const EdgeInsets _glassLabelButtonPadding =
 /// colour/padding/elevation have no equivalent on a glass button. Material's
 /// default 64x40 minimum is skipped so text buttons size to their content.
 Widget _buildGlassButton({
+  required BuildContext context,
   required _EHAppleButtonKind kind,
   required VoidCallback? onPressed,
   VoidCallback? onLongPress,
@@ -95,6 +96,10 @@ Widget _buildGlassButton({
       ? child
       : Padding(padding: _glassLabelButtonPadding, child: child);
 
+  final bool useOwnLayer =
+      context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+      null;
+
   final Widget button = GlassButton.custom(
     child: labelChild,
     onTap: onTap,
@@ -102,6 +107,7 @@ Widget _buildGlassButton({
     height: effectiveMinimumSize?.height,
     shape: _glassLabelButtonShape,
     style: glassStyle,
+    useOwnLayer: useOwnLayer,
     enabled: enabled,
     autofocus: autofocus,
     focusNode: focusNode,
@@ -155,6 +161,7 @@ class _EHAppleButtonBase extends StatelessWidget {
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
       return _buildGlassButton(
+        context: context,
         kind: kind,
         onPressed: onPressed,
         onLongPress: onLongPress,

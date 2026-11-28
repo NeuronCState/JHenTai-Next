@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:extended_image_library/extended_image_library.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/network/gallery_network_health.dart';
 import 'package:jhentai/src/service/reader_image_prefetch_queue.dart';
 import 'package:jhentai/src/service/reader_pipeline_scheduler.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
@@ -10,6 +11,113 @@ import 'package:path/path.dart' as path;
 
 void main() {
   tearDown(() => extendedImageDiskCacheDirectory = null);
+
+  test(
+    'a slow response body constrains prefetch even when headers are fast',
+    () {
+      final health = GalleryNetworkHealth();
+      addTearDown(health.dispose);
+      const origin = 'https://slow-body.test';
+      health.recordImage(
+        const ImageNetworkSample(
+          origin: origin,
+          elapsed: Duration(seconds: 3),
+          headersElapsed: Duration(milliseconds: 100),
+          bytes: 96 * 1024,
+          statusCode: 200,
+          succeeded: true,
+        ),
+      );
+      expect(health.prefetchLimited(origin), isTrue);
+    },
+  );
+
+  test(
+    'weak image origins keep one nearby request while fast origins continue',
+    () async {
+      final health = GalleryNetworkHealth();
+      final started = <String, Completer<bool>>{};
+      final queue = ReaderImagePrefetchQueue(
+        networkHealth: health,
+        concurrency: 3,
+        downloader: (url) => (started[url] = Completer<bool>()).future,
+      );
+      addTearDown(health.dispose);
+      addTearDown(queue.dispose);
+
+      const slow = 'https://slow.test';
+      const fast = 'https://fast.test';
+      health.recordImage(
+        const ImageNetworkSample(
+          origin: slow,
+          elapsed: Duration(seconds: 3),
+          statusCode: 503,
+        ),
+      );
+      queue.updatePlan(const [
+        MapEntry(0, ReaderPagePriority.visible),
+        MapEntry(1, ReaderPagePriority.nearby),
+        MapEntry(2, ReaderPagePriority.nearby),
+        MapEntry(3, ReaderPagePriority.background),
+        MapEntry(4, ReaderPagePriority.nearby),
+      ], (index) => '${index == 4 ? fast : slow}/$index');
+      expect(started.keys, ['$slow/1', '$fast/4']);
+      expect(queue.pendingCount, 1);
+
+      for (int i = 0; i < 3; i++) {
+        health.recordImage(
+          const ImageNetworkSample(
+            origin: slow,
+            elapsed: Duration(milliseconds: 200),
+            succeeded: true,
+          ),
+        );
+      }
+      expect(started.keys, ['$slow/1', '$fast/4', '$slow/2']);
+      for (final completer in started.values) {
+        completer.complete(true);
+      }
+      await queue.idle;
+    },
+  );
+
+  test(
+    'reconnect preserves Retry-After and only resumes the affected origin after it expires',
+    () async {
+      DateTime now = DateTime(2026);
+      final health = GalleryNetworkHealth(now: () => now);
+      final started = <String>[];
+      final queue = ReaderImagePrefetchQueue(
+        networkHealth: health,
+        downloader: (url) async {
+          started.add(url);
+          return true;
+        },
+      );
+      addTearDown(health.dispose);
+      addTearDown(queue.dispose);
+
+      const origin = 'https://limited.test';
+      health.recordImage(
+        const ImageNetworkSample(
+          origin: origin,
+          elapsed: Duration(milliseconds: 100),
+          statusCode: 429,
+          retryAfter: Duration(seconds: 5),
+        ),
+      );
+      queue.updatePlan(const [
+        MapEntry(1, ReaderPagePriority.nearby),
+      ], (index) => '$origin/$index');
+      expect(started, isEmpty);
+      health.resetRoute();
+      expect(started, isEmpty);
+      now = now.add(const Duration(seconds: 5));
+      queue.configure(concurrency: 2);
+      await queue.idle;
+      expect(started, ['$origin/1']);
+    },
+  );
 
   test(
     'prefetches nearby before background with bounded concurrency',

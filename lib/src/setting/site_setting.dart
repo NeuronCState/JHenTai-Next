@@ -37,10 +37,16 @@ class SiteSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeCircle
     Map map = jsonDecode(configString);
 
     preferJapaneseTitle.value = map['preferJapaneseTitle'] ?? true;
-    frontPageDisplayType.value = FrontPageDisplayType.values[map['frontPageDisplayType']];
-    isLargeThumbnail.value = map['isLargeThumbnail'];
-    thumbnailRows.value = map['thumbnailRows'];
-    thumbnailsCountPerPage.value = map['thumbnailsCountPerPage'];
+    final int? displayTypeIndex = (map['frontPageDisplayType'] as num?)?.toInt();
+    if (displayTypeIndex != null &&
+        displayTypeIndex >= 0 &&
+        displayTypeIndex < FrontPageDisplayType.values.length) {
+      frontPageDisplayType.value = FrontPageDisplayType.values[displayTypeIndex];
+    }
+    isLargeThumbnail.value = map['isLargeThumbnail'] ?? isLargeThumbnail.value;
+    thumbnailRows.value = map['thumbnailRows'] ?? thumbnailRows.value;
+    thumbnailsCountPerPage.value =
+        map['thumbnailsCountPerPage'] ?? thumbnailsCountPerPage.value;
   }
 
   @override

@@ -155,11 +155,20 @@ class ImageTranslationSetting
               ? ImageTranslationEngine.api
               : ImageTranslationEngine.appleOnDevice;
     }
-    translatorEndpoint.value = config['translatorEndpoint'];
-    translatorApiKey.value = config['translatorApiKey'];
+    translatorEndpoint.value =
+        config.containsKey('translatorEndpoint')
+            ? config['translatorEndpoint']
+            : translatorEndpoint.value;
+    translatorApiKey.value =
+        config.containsKey('translatorApiKey')
+            ? config['translatorApiKey']
+            : translatorApiKey.value;
     translatorModel.value = config['translatorModel'] ?? translatorModel.value;
     localModelId.value = config['localModelId'] ?? localModelId.value;
-    localLlamaServerPath.value = config['localLlamaServerPath'];
+    localLlamaServerPath.value =
+        config.containsKey('localLlamaServerPath')
+            ? config['localLlamaServerPath']
+            : localLlamaServerPath.value;
     targetLanguage.value = config['targetLanguage'] ?? targetLanguage.value;
     enableThinking.value = config['enableThinking'] ?? enableThinking.value;
     autoMergeText.value = config['autoMergeText'] ?? autoMergeText.value;

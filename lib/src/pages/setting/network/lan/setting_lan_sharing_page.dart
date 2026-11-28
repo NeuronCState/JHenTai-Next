@@ -355,6 +355,7 @@ class SettingLanSharingPage extends StatelessWidget {
                           builder: (sync) {
                             LanUnifiedSyncStatus? login;
                             LanUnifiedSyncStatus? history;
+                            LanUnifiedSyncStatus? settings;
                             for (final LanUnifiedSyncStatus status
                                 in sync.statuses) {
                               if (status.type == 'loginState' && login == null) {
@@ -364,8 +365,14 @@ class SettingLanSharingPage extends StatelessWidget {
                                   history == null) {
                                 history = status;
                               }
+                              if (status.type == 'applicationSettings' &&
+                                  settings == null) {
+                                settings = status;
+                              }
                             }
-                            if (login == null && history == null) {
+                            if (login == null &&
+                                history == null &&
+                                settings == null) {
                               return ListTile(
                                 title: Text('lanUnifiedStateEmpty'.tr),
                                 subtitle: Text('lanUnifiedStateHint'.tr),
@@ -384,6 +391,12 @@ class SettingLanSharingPage extends StatelessWidget {
                                   history,
                                   'lanUnifiedStateHistory'.tr,
                                   countIsRecords: true,
+                                ),
+                                _buildUnifiedStateRow(
+                                  context,
+                                  settings,
+                                  'lanUnifiedStateSettings'.tr,
+                                  countIsRecords: false,
                                 ),
                               ],
                             );
@@ -761,13 +774,7 @@ class _TrustedDeviceTile extends StatelessWidget {
                         .toList(),
               ),
             ),
-            ...[
-              LanSharePermission.translationCompute,
-              LanSharePermission.ocrCompute,
-              LanSharePermission.loginState,
-              LanSharePermission.applicationHistory,
-              LanSharePermission.applicationSettings,
-            ].map(
+            ...LanSharePermission.values.map(
               (permission) => EHAppleSwitchListTile(
                 title: Text('lanPermission_${permission.name}'.tr),
                 subtitle: Text('lanPermissionRevokeHint'.tr),

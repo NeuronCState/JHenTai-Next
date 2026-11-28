@@ -29,7 +29,7 @@ Future<LanTrustDecision?> showLanTrustDialog(LanDiscoveredPeer peer) async {
     if (context == null) {
       return null;
     }
-    return Get.dialog<LanTrustDecision>(
+    return await Get.dialog<LanTrustDecision>(
       LanTrustDialog(peer: peer),
       barrierDismissible: true,
     );

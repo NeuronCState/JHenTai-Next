@@ -48,7 +48,7 @@ OcrLayoutMode classifyOcrLayout(Iterable<OcrLayoutBox> boxes) {
   for (final OcrLayoutBox box in boxes) {
     if (box.width <= 0 || box.height <= 0) continue;
     total++;
-    if (box.height > box.width * OcrScoringProtocol.verticalAspectRatio) {
+    if (_isVerticalBox(box)) {
       vertical++;
     }
   }
@@ -57,18 +57,36 @@ OcrLayoutMode classifyOcrLayout(Iterable<OcrLayoutBox> boxes) {
       : OcrLayoutMode.horizontalLtr;
 }
 
-/// Sorts boxes into manga reading order: columns right-to-left for dominant
-/// vertical text, or rows top-to-bottom and left-to-right otherwise.
+bool _isVerticalBox(OcrLayoutBox box) =>
+    box.width > 0 &&
+    box.height > box.width * OcrScoringProtocol.verticalAspectRatio;
+
+/// Sorts vertical columns right-to-left and horizontal rows top-to-bottom.
 ///
 /// Column/row membership uses geometry rather than input order. This matters
 /// for rotated detector output and for adapters whose native result order is
 /// unspecified. Ties always fall back to [sourceIndex].
 List<OcrLayoutBox> sortOcrReadingOrder(List<OcrLayoutBox> input) {
   if (input.length < 2) return List<OcrLayoutBox>.of(input);
-  final OcrLayoutMode mode = classifyOcrLayout(input);
-  return mode == OcrLayoutMode.verticalRtl
-      ? _sortVertical(input)
-      : _sortHorizontal(input);
+  final List<OcrLayoutBox> vertical = <OcrLayoutBox>[];
+  final List<OcrLayoutBox> horizontal = <OcrLayoutBox>[];
+  for (final box in input) {
+    (_isVerticalBox(box) ? vertical : horizontal).add(box);
+  }
+  if (horizontal.isEmpty) return _sortVertical(vertical);
+
+  // Tall columns overlap multiple horizontal rows. Group the rows first so a
+  // column cannot pull unrelated English lines into the same row.
+  final List<_OcrRow> rows = _sortHorizontalRows(horizontal);
+  if (vertical.isEmpty) return [for (final row in rows) ...row.boxes];
+  final double verticalTop = vertical.map((box) => box.top).reduce(math.min);
+  final int firstRowBelow = rows.indexWhere((row) => row.top >= verticalTop);
+  final int split = firstRowBelow < 0 ? rows.length : firstRowBelow;
+  return <OcrLayoutBox>[
+    for (final row in rows.take(split)) ...row.boxes,
+    ..._sortVertical(vertical),
+    for (final row in rows.skip(split)) ...row.boxes,
+  ];
 }
 
 List<RecognizedTextBlock> sortRecognizedTextBlocks(
@@ -107,7 +125,7 @@ List<OcrLayoutBox> _sortVertical(List<OcrLayoutBox> input) {
       final double distance = (box.centerX - column.centerX).abs();
       final double tolerance = math.max(
         8,
-        1.5 * math.max(box.width, column.width),
+        0.45 * math.min(box.width, column.width),
       );
       if (overlapRatio >= 0.2 || distance <= tolerance) {
         if (distance < bestDistance) {
@@ -134,7 +152,7 @@ List<OcrLayoutBox> _sortVertical(List<OcrLayoutBox> input) {
   ];
 }
 
-List<OcrLayoutBox> _sortHorizontal(List<OcrLayoutBox> input) {
+List<_OcrRow> _sortHorizontalRows(List<OcrLayoutBox> input) {
   final List<OcrLayoutBox> byRow = List<OcrLayoutBox>.of(input)
     ..sort((OcrLayoutBox a, OcrLayoutBox b) {
       final int y = a.top.compareTo(b.top);
@@ -171,7 +189,7 @@ List<OcrLayoutBox> _sortHorizontal(List<OcrLayoutBox> input) {
     final int y = a.top.compareTo(b.top);
     return y != 0 ? y : a.firstLeft.compareTo(b.firstLeft);
   });
-  return <OcrLayoutBox>[for (final _OcrRow row in rows) ...row.boxes];
+  return rows;
 }
 
 class _OcrColumn {

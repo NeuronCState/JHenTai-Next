@@ -1,4 +1,5 @@
 import Flutter
+import CFNetwork
 import UIKit
 
 @main
@@ -13,6 +14,30 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "SystemProxyReader") {
+      let proxyChannel = FlutterMethodChannel(name: "jhentai/system_proxy", binaryMessenger: registrar.messenger())
+      proxyChannel.setMethodCallHandler { call, result in
+        guard call.method == "read" else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        guard var settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue()
+          as? [String: Any] else {
+          result(FlutterError(code: "PROXY_SETTINGS_UNAVAILABLE", message: nil, details: nil))
+          return
+        }
+        // The iOS Wi-Fi HTTP proxy applies to HTTPS destinations via CONNECT.
+        if settings["HTTPSEnable"] == nil, let enabled = settings["HTTPEnable"] {
+          settings["HTTPSEnable"] = enabled
+          settings["HTTPSProxy"] = settings["HTTPProxy"]
+          settings["HTTPSPort"] = settings["HTTPPort"]
+        }
+        let keys = ["HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy",
+                    "HTTPSPort", "SOCKSEnable", "SOCKSProxy", "SOCKSPort", "ExceptionsList",
+                    "ExcludeSimpleHostnames", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"]
+        result(settings.filter { keys.contains($0.key) })
+      }
+    }
     guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "LiveTextOcr") else {
       return
     }
@@ -26,9 +51,9 @@ import UIKit
           result(FlutterMethodNotImplemented)
           return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task.detached(priority: .userInitiated) {
           do {
-            let response = try LiveTextOCR.run(arguments: args)
+            let response = try await LiveTextOCR.recognize(arguments: args)
             DispatchQueue.main.async { result(response) }
           } catch {
             DispatchQueue.main.async {

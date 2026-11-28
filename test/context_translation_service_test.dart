@@ -127,6 +127,60 @@ ContextTranslationBatch _batch(ContextBatchSize size, {int? pageCount}) {
 }
 
 void main() {
+  test(
+    'context publication registers durable viewport hydration automatically',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('context-hydration');
+      try {
+        final image = File('${temp.path}/source.img');
+        await image.writeAsBytes([1, 2, 3]);
+        final images = ImageTranslationService();
+        images.setTranslationCacheDirectoryForTesting(temp);
+        final request = ImageTranslationRequest(
+          cacheKey: 'context-display',
+          imagePath: image.path,
+        );
+        final source = _page('page-0');
+        final page = ContextTranslationPage.fromBlocks(
+          pageId: source.pageId,
+          displayCacheKey: request.cacheKey,
+          sourceHash: source.sourceHash,
+          blocks: source.blocks,
+          sourceText: source.sourceText,
+          imageWidth: 800,
+          imageHeight: 1200,
+          sourcePersistentKey: await images.persistentKeyForRequest(request),
+        );
+        final service = ContextTranslationService(
+          imageTranslationService: images,
+          engine: _FakeContextEngine(),
+        );
+        final outcome = await service.translateBatch(
+          ContextTranslationBatch(
+            pages: [page],
+            batchSize: ContextBatchSize.one,
+            modelVersion: 'test',
+            ocrConfiguration: const {},
+            promptVersion: 2,
+            targetLanguage: 'zh-Hans',
+          ),
+        );
+        expect(outcome.allSucceeded, isTrue);
+        images.releaseInMemoryResult(request.cacheKey);
+        expect(await images.hydrateResult(request), isTrue);
+        expect(
+          images.resultFor(request.cacheKey).translatedText,
+          contains('translated:page-0:'),
+        );
+        final reopened = ImageTranslationService();
+        reopened.setTranslationCacheDirectoryForTesting(temp);
+        expect(await reopened.hydrateResult(request), isTrue);
+      } finally {
+        await temp.delete(recursive: true);
+      }
+    },
+  );
+
   test('only the fixed 1/2/4/8 batch sizes are partitioned', () {
     final List<int> values =
         ContextBatchSize.values

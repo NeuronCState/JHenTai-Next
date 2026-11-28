@@ -1,7 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
+import 'package:extended_image_library/extended_image_library.dart' show ExtendedNetworkImageProvider;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_socks_proxy/socks_proxy.dart';
 import 'package:get/get_rx/src/rx_types/rx_types.dart';
 import 'package:get/get_rx/src/rx_workers/rx_workers.dart';
@@ -34,6 +38,8 @@ import '../service/local_config_service.dart';
 import '../setting/network_setting.dart';
 import 'eh_cache_manager.dart';
 import 'eh_cookie_manager.dart';
+import 'gallery_network_health.dart';
+import 'system_proxy_monitor.dart';
 
 EHRequest ehRequest = EHRequest();
 
@@ -42,7 +48,9 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   late final EHCookieManager _cookieManager;
   late final EHCacheManager _cacheManager;
   late final EHIpProvider _ehIpProvider;
-  late final String systemProxyAddress;
+  late final SystemProxyMonitor systemProxyMonitor;
+  final ValueNotifier<int> networkRouteGeneration = ValueNotifier<int>(0);
+  Timer? _routePoll;
 
   /// Snapshot of the static host->IP table ([NetworkSetting.host2IPs]).
   /// `networkSetting.allIPs` rebuilds a Set on every access; the underlying
@@ -78,8 +86,25 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       receiveTimeout: Duration(milliseconds: networkSetting.receiveTimeout.value),
     ));
 
-    systemProxyAddress = await getSystemProxyAddress();
-    await _initProxy();
+    systemProxyMonitor = SystemProxyMonitor(onRouteChanged: _rotateNetworkClients);
+    _initProxy();
+    _dio.httpClientAdapter = _GalleryHttpAdapter();
+    await systemProxyMonitor.refresh();
+    _startRoutePolling();
+    AppLifecycleListener(
+      onHide: () => _routePoll?.cancel(),
+      onPause: () => _routePoll?.cancel(),
+      onResume: () {
+        unawaited(systemProxyMonitor.refresh(reconnect: true));
+        _startRoutePolling();
+      },
+    );
+    ever(networkSetting.proxyRevision, (_) {
+      _rotateNetworkClients();
+      if (networkSetting.proxyType.value == JProxyType.system) {
+        unawaited(systemProxyMonitor.refresh());
+      }
+    });
 
     await _initCookieManager();
 
@@ -106,13 +131,31 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   @override
   Future<void> doAfterBeanReady() async {}
 
-  Future<void> _initProxy() async {
+  void _initProxy() {
+    ExtendedNetworkImageProvider.onNetworkSample = galleryNetworkHealth.recordImage;
     SocksProxy.initProxy(
       onCreate: (client) => client.badCertificateCallback = (_, String host, __) {
         return _allIPs.contains(host);
       },
-      findProxy: await findProxySettingFunc(() => systemProxyAddress),
+      findProxy: findProxySettingFunc(() => systemProxyMonitor.settings),
     );
+  }
+
+  void _startRoutePolling() {
+    _routePoll?.cancel();
+    final interval = Platform.isWindows || Platform.isLinux ? 8 : 3;
+    _routePoll = Timer.periodic(Duration(seconds: interval), (_) {
+      unawaited(systemProxyMonitor.refresh());
+    });
+  }
+
+  void _rotateNetworkClients() {
+    final oldAdapter = _dio.httpClientAdapter;
+    _dio.httpClientAdapter = _GalleryHttpAdapter();
+    oldAdapter.close();
+    ExtendedNetworkImageProvider.resetSharedHttpClient();
+    networkRouteGeneration.value++;
+    galleryNetworkHealth.resetRoute();
   }
 
   Future<void> _initCookieManager() async {
@@ -307,15 +350,17 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     );
   }
 
-  ProxyConfig? currentProxyConfig() {
+  ProxyConfig? currentProxyConfig(Uri destination) {
     switch (networkSetting.proxyType.value) {
       case JProxyType.system:
-        if (systemProxyAddress.trim().isEmpty) {
-          return null;
-        }
+        if (shouldBypassProxy(destination)) return null;
+        final settings = systemProxyMonitor.settings;
+        if (settings == null) throw const SocketException('System proxy settings unavailable');
+        final endpoint = settings.forUri(destination);
+        if (endpoint == null) return null;
         return ProxyConfig(
-          type: ProxyType.http,
-          address: systemProxyAddress,
+          type: endpoint.socks ? ProxyType.socks5 : ProxyType.http,
+          address: endpoint.address,
         );
       case JProxyType.http:
         return ProxyConfig(
@@ -1160,5 +1205,32 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         throw EHSiteException(type: EHSiteExceptionType.ehServerError, message: 'ehServerError'.tr, shouldPauseAllDownloadTasks: false);
       }
     }
+  }
+}
+
+class _GalleryHttpAdapter extends IOHttpClientAdapter {
+  bool _retired = false;
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    final String host = options.extra[EHRequest.domainFrontingExtraKey]?['host'] ?? options.uri.host;
+    if (host != 'e-hentai.org' && host != 'exhentai.org' && host != 'api.e-hentai.org') {
+      return super.fetch(options, requestStream, cancelFuture);
+    }
+    final Stopwatch watch = Stopwatch()..start();
+    try {
+      final response = await super.fetch(options, requestStream, cancelFuture);
+      if (!_retired) galleryNetworkHealth.recordPage(host, watch.elapsed, response.statusCode);
+      return response;
+    } catch (_) {
+      if (!_retired) galleryNetworkHealth.recordPage(host, watch.elapsed, null);
+      rethrow;
+    }
+  }
+
+  @override
+  void close({bool force = false}) {
+    _retired = true;
+    super.close(force: force);
   }
 }

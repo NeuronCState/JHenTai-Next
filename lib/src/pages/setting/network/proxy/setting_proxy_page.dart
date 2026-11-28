@@ -27,13 +27,22 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
         centerTitle: true,
         title: Text('proxySetting'.tr),
         actions: [
-          EHAppleIconButton(
-            icon: const Icon(Icons.save),
-            onPressed: () {
-              networkSetting.saveProxy(
-                  proxyType, proxyAddress, proxyUsername, proxyPassword);
-              toast('success'.tr);
-            },
+          Obx(
+            () =>
+                _isManual
+                    ? EHAppleIconButton(
+                      icon: const Icon(Icons.save),
+                      onPressed: () {
+                        networkSetting.saveProxy(
+                          proxyType,
+                          proxyAddress,
+                          proxyUsername,
+                          proxyPassword,
+                        );
+                        toast('success'.tr);
+                      },
+                    )
+                    : const SizedBox.shrink(),
           ),
         ],
       ),
@@ -43,9 +52,13 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
             EHAppleSettingsGroup(
               children: [
                 _buildProxyType(),
-                _buildProxyAddress(),
-                _buildProxyUsername(),
-                _buildProxyPassword(),
+                if (networkSetting.proxyType.value == JProxyType.system)
+                  ListTile(subtitle: Text('systemProxyAutomaticHint'.tr)),
+                if (_isManual) ...[
+                  _buildProxyAddress(),
+                  _buildProxyUsername(),
+                  _buildProxyPassword(),
+                ],
               ],
             ),
           ],
@@ -53,6 +66,10 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
       ),
     );
   }
+
+  bool get _isManual =>
+      networkSetting.proxyType.value != JProxyType.system &&
+      networkSetting.proxyType.value != JProxyType.direct;
 
   Widget _buildProxyType() {
     return ListTile(
@@ -63,20 +80,34 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
           alignment: Alignment.center,
           items: [
             DropdownMenuItem(
-                child: Text('systemProxy'.tr), value: JProxyType.system),
+              child: Text('systemProxy'.tr),
+              value: JProxyType.system,
+            ),
             DropdownMenuItem(
-                child: Text('httpProxy'.tr), value: JProxyType.http),
+              child: Text('httpProxy'.tr),
+              value: JProxyType.http,
+            ),
             DropdownMenuItem(
-                child: Text('socks5Proxy'.tr), value: JProxyType.socks5),
+              child: Text('socks5Proxy'.tr),
+              value: JProxyType.socks5,
+            ),
             DropdownMenuItem(
-                child: Text('socks4Proxy'.tr), value: JProxyType.socks4),
+              child: Text('socks4Proxy'.tr),
+              value: JProxyType.socks4,
+            ),
             DropdownMenuItem(
-                child: Text('directProxy'.tr), value: JProxyType.direct),
+              child: Text('directProxy'.tr),
+              value: JProxyType.direct,
+            ),
           ],
           onChanged: (JProxyType? value) {
             proxyType = value!;
             networkSetting.saveProxy(
-                proxyType, proxyAddress, proxyUsername, proxyPassword);
+              proxyType,
+              proxyAddress,
+              proxyUsername,
+              proxyPassword,
+            );
           },
         ),
       ),
@@ -89,17 +120,22 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
       trailing: SizedBox(
         width: 150,
         child: EHAppleTextField(
-          controller:
-              TextEditingController(text: networkSetting.proxyAddress.value),
+          controller: TextEditingController(
+            text: networkSetting.proxyAddress.value,
+          ),
           decoration: const InputDecoration(
-              isDense: true, labelStyle: TextStyle(fontSize: 12)),
+            isDense: true,
+            labelStyle: TextStyle(fontSize: 12),
+          ),
           textAlign: TextAlign.center,
           onChanged: (String value) => proxyAddress = value,
-          enabled: networkSetting.proxyType.value != JProxyType.system &&
+          enabled:
+              networkSetting.proxyType.value != JProxyType.system &&
               networkSetting.proxyType.value != JProxyType.direct,
         ),
       ),
-      enabled: networkSetting.proxyType.value != JProxyType.system &&
+      enabled:
+          networkSetting.proxyType.value != JProxyType.system &&
           networkSetting.proxyType.value != JProxyType.direct,
     );
   }
@@ -110,17 +146,22 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
       trailing: SizedBox(
         width: 150,
         child: EHAppleTextField(
-          controller:
-              TextEditingController(text: networkSetting.proxyUsername.value),
+          controller: TextEditingController(
+            text: networkSetting.proxyUsername.value,
+          ),
           decoration: const InputDecoration(
-              isDense: true, labelStyle: TextStyle(fontSize: 12)),
+            isDense: true,
+            labelStyle: TextStyle(fontSize: 12),
+          ),
           textAlign: TextAlign.center,
           onChanged: (String value) => proxyUsername = value,
-          enabled: networkSetting.proxyType.value != JProxyType.system &&
+          enabled:
+              networkSetting.proxyType.value != JProxyType.system &&
               networkSetting.proxyType.value != JProxyType.direct,
         ),
       ),
-      enabled: networkSetting.proxyType.value != JProxyType.system &&
+      enabled:
+          networkSetting.proxyType.value != JProxyType.system &&
           networkSetting.proxyType.value != JProxyType.direct,
     );
   }
@@ -131,18 +172,23 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
       trailing: SizedBox(
         width: 150,
         child: EHAppleTextField(
-          controller:
-              TextEditingController(text: networkSetting.proxyPassword.value),
+          controller: TextEditingController(
+            text: networkSetting.proxyPassword.value,
+          ),
           decoration: const InputDecoration(
-              isDense: true, labelStyle: TextStyle(fontSize: 12)),
+            isDense: true,
+            labelStyle: TextStyle(fontSize: 12),
+          ),
           textAlign: TextAlign.center,
           onChanged: (String value) => proxyPassword = value,
           obscureText: true,
-          enabled: networkSetting.proxyType.value != JProxyType.system &&
+          enabled:
+              networkSetting.proxyType.value != JProxyType.system &&
               networkSetting.proxyType.value != JProxyType.direct,
         ),
       ),
-      enabled: networkSetting.proxyType.value != JProxyType.system &&
+      enabled:
+          networkSetting.proxyType.value != JProxyType.system &&
           networkSetting.proxyType.value != JProxyType.direct,
     );
   }

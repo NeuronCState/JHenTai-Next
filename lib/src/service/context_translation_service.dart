@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
@@ -37,6 +38,7 @@ class ContextTranslationPage {
     this.containers = const <RecognizedTextContainer>[],
     this.mergeTextBlocks = true,
     this.sourcePath = '',
+    this.sourcePersistentKey,
   });
 
   factory ContextTranslationPage.fromBlocks({
@@ -48,6 +50,7 @@ class ContextTranslationPage {
     required int imageWidth,
     required int imageHeight,
     String sourcePath = '',
+    String? sourcePersistentKey,
     List<RecognizedTextContainer> containers =
         const <RecognizedTextContainer>[],
     bool mergeTextBlocks = true,
@@ -89,6 +92,7 @@ class ContextTranslationPage {
       imageHeight: imageHeight,
       lines: List<ContextTranslationPageLine>.unmodifiable(lines),
       sourcePath: sourcePath,
+      sourcePersistentKey: sourcePersistentKey,
       containers: containers,
       mergeTextBlocks: mergeTextBlocks,
     );
@@ -107,6 +111,7 @@ class ContextTranslationPage {
     imageWidth: recognized.imageWidth,
     imageHeight: recognized.imageHeight,
     sourcePath: recognized.sourcePath,
+    sourcePersistentKey: recognized.persistentKey,
     containers: recognized.containers,
     mergeTextBlocks: recognized.mergeTextBlocks,
   );
@@ -122,6 +127,7 @@ class ContextTranslationPage {
   final List<RecognizedTextContainer> containers;
   final bool mergeTextBlocks;
   final String sourcePath;
+  final String? sourcePersistentKey;
 
   List<RecognizedTextBlock> get blocks =>
       lines.map((line) => line.block).toList(growable: false);
@@ -374,6 +380,17 @@ class ContextTranslationService {
                   persistentKey,
                 );
         if (cached != null) {
+          if (page.sourcePersistentKey != null) {
+            try {
+              await imageTranslationService.registerContextHydrationKey(
+                page.sourcePersistentKey!,
+                persistentKey,
+              );
+            } on FileSystemException {
+              // A read-only cache can still display its existing result.
+              // The service retains the alias in memory for this session.
+            }
+          }
           imageTranslationService.publishResult(
             page.displayCacheKey,
             cached.copyWith(fromCache: true),
@@ -615,6 +632,12 @@ class ContextTranslationService {
           persistentKey,
           imageResult,
         );
+        if (page.sourcePersistentKey != null) {
+          await imageTranslationService.registerContextHydrationKey(
+            page.sourcePersistentKey!,
+            persistentKey,
+          );
+        }
         cachePersisted = true;
       } on Object {
         // The visible result remains usable, but the outcome records that the

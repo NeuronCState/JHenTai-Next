@@ -5,6 +5,7 @@ import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 class EHArchiveParseSourceSelectDialog extends StatefulWidget {
@@ -20,7 +21,7 @@ class _EHArchiveParseSourceSelectDialogState extends State<EHArchiveParseSourceS
   @override
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
-      return GlassDialog(
+      return EHGlassDialog(
         settings: UIConfig.glassDialogSettings(context),
         title: 'chooseArchiveParseSource'.tr,
         content: SizedBox(

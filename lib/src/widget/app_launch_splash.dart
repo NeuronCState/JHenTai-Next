@@ -22,9 +22,11 @@ class AppLaunchSplash extends StatefulWidget {
 }
 
 class _AppLaunchSplashState extends State<AppLaunchSplash>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _controller;
+  late final AnimationController _handoffController;
   bool _showApp = false;
+  bool _handoffCompleted = false;
 
   @override
   void initState() {
@@ -33,9 +35,19 @@ class _AppLaunchSplashState extends State<AppLaunchSplash>
       vsync: this,
       duration: const Duration(milliseconds: 1500),
     )..repeat(reverse: true);
+    _handoffController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 650),
+    )..addStatusListener((AnimationStatus status) {
+        if (status == AnimationStatus.completed && mounted) {
+          _controller.stop();
+          setState(() => _handoffCompleted = true);
+        }
+      });
     widget.initialization?.then((_) {
       if (mounted) {
         setState(() => _showApp = true);
+        _handoffController.forward();
       }
     });
   }
@@ -43,6 +55,7 @@ class _AppLaunchSplashState extends State<AppLaunchSplash>
   @override
   void dispose() {
     _controller.dispose();
+    _handoffController.dispose();
     super.dispose();
   }
 
@@ -51,17 +64,55 @@ class _AppLaunchSplashState extends State<AppLaunchSplash>
     final Brightness brightness =
         WidgetsBinding.instance.platformDispatcher.platformBrightness;
     final bool dark = brightness == Brightness.dark;
+    final Widget splash = _buildSplashWordmark(dark);
+
+    if (widget.child == null || !_showApp) {
+      return _buildSplashApp(dark, splash);
+    }
+
+    // Keep widget.child outside any outer MaterialApp once the app is ready so
+    // GetMaterialApp owns the root Navigator and Overlay (otherwise Get.dialog
+    // pushes onto the splash Navigator where Get.back / backRoute can't pop it,
+    // and overlays bypass LiquidGlassWidgets.wrap).
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child!,
+          if (!_handoffCompleted)
+            IgnorePointer(
+              child: AnimatedBuilder(
+                animation: _handoffController,
+                builder: (context, child) {
+                  final double t = Curves.easeOutCubic.transform(
+                    _handoffController.value,
+                  );
+                  return Opacity(
+                    opacity: (1.0 - t).clamp(0.0, 1.0),
+                    child: child,
+                  );
+                },
+                child: _buildSplashApp(dark, splash),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSplashApp(bool dark, Widget splash) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         scaffoldBackgroundColor: dark ? Colors.black : Colors.white,
       ),
-      home: Scaffold(body: _buildContent(dark)),
+      home: Scaffold(body: splash),
     );
   }
 
-  Widget _buildContent(bool dark) {
-    final Widget splash = Center(
+  Widget _buildSplashWordmark(bool dark) {
+    return Center(
       child: AnimatedBuilder(
         animation: _controller,
         builder: (context, child) {
@@ -80,29 +131,6 @@ class _AppLaunchSplashState extends State<AppLaunchSplash>
             letterSpacing: 1.5,
           ),
         ),
-      ),
-    );
-    if (widget.child == null) {
-      return splash;
-    }
-
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 650),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (child, animation) {
-        final Animation<double> scale = Tween<double>(
-          begin: 1.035,
-          end: 1,
-        ).animate(animation);
-        return FadeTransition(
-          opacity: animation,
-          child: ScaleTransition(scale: scale, child: child),
-        );
-      },
-      child: KeyedSubtree(
-        key: ValueKey<String>(_showApp ? 'app' : 'splash'),
-        child: _showApp ? widget.child! : splash,
       ),
     );
   }

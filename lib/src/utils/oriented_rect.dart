@@ -55,6 +55,22 @@ class OrientedRect {
   }
 }
 
+/// Maps a detector rectangle from a clockwise-rotated crop back to the page.
+OrientedRect restoreClockwiseRotatedCropRect(
+  OrientedRect rect, {
+  required int cropHeight,
+  required int cropLeft,
+}) {
+  return OrientedRect(
+    cx: rect.cy + cropLeft,
+    cy: cropHeight - 1 - rect.cx,
+    width: rect.width,
+    height: rect.height,
+    angle:
+        rect.angle >= 0 ? rect.angle - math.pi / 2 : rect.angle + math.pi / 2,
+  );
+}
+
 /// Expands [rect] uniformly along its own axes by the DB-unclip distance
 /// `area * ratio / perimeter` — the same distance `pyclipper` offsets a DB
 /// polygon by, applied to an axis-aligned-in-frame rectangle. [ratio] matches

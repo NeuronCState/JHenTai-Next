@@ -7,6 +7,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../service/engine/engine_contract.dart';
 import '../service/engine/gguf_model_store.dart';
+import '../service/engine/llama_cpp_ffi_engine.dart';
 import '../service/engine/local_translation_model_catalog.dart';
 import '../service/engine/llama_runtime_store.dart';
 import '../service/engine/model_catalog.dart';
@@ -446,14 +447,27 @@ class _ModelDetails extends StatelessWidget {
               artifact.sizeLabel ?? _formatBytes(artifact.sizeBytes),
         )
         .join(' + ');
-    return ListTile(
-      leading: const Icon(Icons.smart_toy_outlined),
-      title: Text(model.displayName),
-      subtitle: Text(
-        '${model.description}\n$sizes · ${model.licenseName}\n'
-        '${model.minimumMemoryHint ?? ''}',
-      ),
-      isThreeLine: true,
+    return FutureBuilder<int?>(
+      future: readSystemMemoryBytes(),
+      builder: (BuildContext context, AsyncSnapshot<int?> snapshot) {
+        final String? memoryWarning = evaluateModelMemoryGuard(
+          model,
+          deviceRamBytes: snapshot.data,
+          isMobile: Platform.isAndroid || Platform.isIOS,
+        );
+        final StringBuffer subtitle = StringBuffer()
+          ..write('${model.description}\n$sizes · ${model.licenseName}')
+          ..write('\n${model.minimumMemoryHint ?? ''}');
+        if (memoryWarning != null) {
+          subtitle.write('\n⚠ $memoryWarning');
+        }
+        return ListTile(
+          leading: const Icon(Icons.smart_toy_outlined),
+          title: Text(model.displayName),
+          subtitle: Text(subtitle.toString()),
+          isThreeLine: true,
+        );
+      },
     );
   }
 

@@ -3,13 +3,98 @@ import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/model/lan_application_settings.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
+import 'package:jhentai/src/model/reader_bookmark.dart';
+import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/service/lan_application_settings_service.dart';
 import 'package:jhentai/src/service/lan_protocol_v2.dart';
 import 'package:jhentai/src/service/lan_unified_state_service.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/service/reader_bookmark_service.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/cookie_util.dart';
+
+class _TestLocalConfigService extends LocalConfigService {
+  final Map<String, LocalConfig> _rows = <String, LocalConfig>{};
+  final DateTime Function() _clock;
+
+  _TestLocalConfigService({DateTime Function()? clock})
+    : _clock = clock ?? DateTime.now;
+
+  String _id(ConfigEnum key, String subConfigKey) => '${key.key}::$subConfigKey';
+
+  @override
+  Future<int> write({
+    required ConfigEnum configKey,
+    String subConfigKey = LocalConfigService.defaultSubConfigKey,
+    required String value,
+  }) async {
+    _rows[_id(configKey, subConfigKey)] = LocalConfig(
+      configKey: configKey,
+      subConfigKey: subConfigKey,
+      value: value,
+      utime: _clock().toUtc().toIso8601String(),
+    );
+    return 1;
+  }
+
+  @override
+  Future<String?> read({
+    required ConfigEnum configKey,
+    String subConfigKey = LocalConfigService.defaultSubConfigKey,
+  }) async => _rows[_id(configKey, subConfigKey)]?.value;
+
+  @override
+  Future<List<LocalConfig>> readWithAllSubKeys({
+    required ConfigEnum configKey,
+  }) async =>
+      _rows.values
+          .where((LocalConfig item) => item.configKey == configKey)
+          .toList();
+
+  @override
+  Future<bool> delete({
+    required ConfigEnum configKey,
+    String subConfigKey = LocalConfigService.defaultSubConfigKey,
+  }) async => _rows.remove(_id(configKey, subConfigKey)) != null;
+
+  @override
+  Future<void> batchWrite(List<LocalConfigCompanion> localConfigs) async {}
+}
+
+class _TestHistoryService extends HistoryService {
+  @override
+  Future<List<GalleryHistoryV2Data>> getLatest10000RawHistory() async =>
+      const <GalleryHistoryV2Data>[];
+
+  @override
+  void notifyHistoryChanged() {}
+}
+
+class _TestReadProgressService extends ReadProgressService {
+  final Map<String, int?> applied = <String, int?>{};
+
+  @override
+  void applySyncedProgress(String recordKey, int? index) {
+    applied[recordKey] = index;
+  }
+}
+
+class _TestReaderBookmarkService extends ReaderBookmarkService {
+  final List<String> loadedGalleries = <String>[];
+
+  @override
+  Future<List<ReaderBookmark>> load(String galleryKey) async {
+    loadedGalleries.add(galleryKey);
+    return const <ReaderBookmark>[];
+  }
+}
 
 void main() {
   setUpAll(() {
@@ -207,6 +292,166 @@ void main() {
         'ipb_pass_hash',
         'sk',
       ]));
+    },
+  );
+
+  test(
+    'bookmarks, tombstones, read progress and settings statuses sync cleanly',
+    () async {
+      DateTime currentClock = DateTime.utc(2026, 2, 3, 12, 0);
+      final _TestLocalConfigService configService = _TestLocalConfigService(
+        clock: () => currentClock,
+      );
+      final _TestHistoryService historyService = _TestHistoryService();
+      final _TestReadProgressService readProgressService =
+          _TestReadProgressService();
+      final _TestReaderBookmarkService bookmarkService =
+          _TestReaderBookmarkService();
+      final List<ReaderBookmark> savedBookmarks = <ReaderBookmark>[];
+      final List<ReaderBookmark> localBookmarks = <ReaderBookmark>[
+        ReaderBookmark(
+          galleryKey: 'g_100',
+          pageIndex: 4,
+          createdAt: DateTime.utc(2026, 2, 1),
+          updatedAt: DateTime.utc(2026, 2, 2),
+          note: 'Favorite panel',
+          sourceDeviceId: 'device-a',
+        ),
+      ];
+
+      final LanUnifiedStateService service = LanUnifiedStateService(
+        historyService: historyService,
+        localConfigService: configService,
+        applicationSettingsService: LanApplicationSettingsService(
+          configService: configService,
+        ),
+        readProgressService: readProgressService,
+        readerBookmarkService: bookmarkService,
+        bookmarkLoader: () async => localBookmarks,
+        bookmarkSaver: (ReaderBookmark bookmark) async {
+          savedBookmarks.add(bookmark);
+        },
+        clock: () => currentClock,
+      );
+
+      final LanUnifiedStatePayload exported = await service.exportHistory(
+        sourceDeviceId: 'device-a',
+      );
+      expect(
+        exported.records.any(
+          (r) =>
+              r.type == LanUnifiedRecordType.bookmark &&
+              r.key == 'g_100::4' &&
+              !r.tombstone,
+        ),
+        isTrue,
+      );
+
+      final LanUnifiedRecord incomingBookmark = LanUnifiedRecord(
+        type: LanUnifiedRecordType.bookmark,
+        key: 'g_200::9',
+        updatedAt: DateTime.utc(2026, 2, 3, 10),
+        tombstone: false,
+        value: ReaderBookmark(
+          galleryKey: 'g_200',
+          pageIndex: 9,
+          createdAt: DateTime.utc(2026, 2, 3, 9),
+          updatedAt: DateTime.utc(2026, 2, 3, 10),
+          note: 'Remote note',
+          sourceDeviceId: 'device-b',
+        ).toJson(),
+        sourceDeviceId: 'device-b',
+      );
+      final LanUnifiedRecord incomingProgress = LanUnifiedRecord(
+        type: LanUnifiedRecordType.readProgress,
+        key: 'g_200',
+        updatedAt: DateTime.utc(2026, 2, 3, 10),
+        tombstone: false,
+        value: const <String, dynamic>{'index': 12},
+        sourceDeviceId: 'device-b',
+      );
+      final LanUnifiedRecord bookmarkDeletion = LanUnifiedRecord(
+        type: LanUnifiedRecordType.bookmark,
+        key: 'g_100::4',
+        updatedAt: DateTime.utc(2026, 2, 3, 11),
+        tombstone: true,
+        value: const <String, dynamic>{},
+        sourceDeviceId: 'device-b',
+      );
+
+      final int importedCount = await service.importHistory(
+        LanUnifiedStatePayload(
+          capability: 'applicationHistoryV1',
+          sourceDeviceId: 'device-b',
+          generatedAt: DateTime.utc(2026, 2, 3, 11),
+          records: <LanUnifiedRecord>[
+            incomingBookmark,
+            incomingProgress,
+            bookmarkDeletion,
+          ],
+        ),
+      );
+      expect(importedCount, 3);
+      expect(
+        savedBookmarks.any(
+          (b) => b.galleryKey == 'g_200' && b.pageIndex == 9 && !b.isDeleted,
+        ),
+        isTrue,
+      );
+      expect(
+        savedBookmarks.any(
+          (b) => b.galleryKey == 'g_100' && b.pageIndex == 4 && b.isDeleted,
+        ),
+        isTrue,
+      );
+      expect(readProgressService.applied['g_200'], 12);
+
+      currentClock = DateTime.utc(2026, 2, 3, 13, 0);
+      await configService.delete(
+        configKey: ConfigEnum.readIndexRecord,
+        subConfigKey: 'g_200',
+      );
+      await service.recordTombstone(
+        LanUnifiedRecordType.readProgress,
+        'g_200',
+        sourceDeviceId: 'device-a',
+      );
+      final LanUnifiedStatePayload afterDelete = await service.exportHistory(
+        sourceDeviceId: 'device-a',
+      );
+      expect(
+        afterDelete.records.any(
+          (r) =>
+              r.type == LanUnifiedRecordType.readProgress &&
+              r.key == 'g_200' &&
+              r.tombstone,
+        ),
+        isTrue,
+      );
+
+      final LanApplicationSettingsPayload settingsPayload =
+          LanApplicationSettingsPayload(
+            sourceDeviceId: 'device-b',
+            generatedAt: DateTime.utc(2026, 2, 3, 11),
+            configs: <String, String>{
+              ConfigEnum.EHSetting.key: jsonEncode(<String, dynamic>{
+                'site': 'EH',
+              }),
+            },
+          );
+      final int importedSettings = await service.importApplicationSettings(
+        settingsPayload,
+      );
+      expect(importedSettings, 1);
+      expect(
+        service.statuses.any(
+          (s) =>
+              s.type == 'applicationSettings' &&
+              s.failureReason == null &&
+              s.count == 1,
+        ),
+        isTrue,
+      );
     },
   );
 }

@@ -26,7 +26,61 @@ import Translation
 enum LiveTextOCR {
   static let channelName = "top.jtmonster.jhentai.live_text_ocr"
 
-  static func run(arguments: [String: Any]) throws -> [String: Any] {
+  /// The document request recognizes upright tategaki as well as horizontal
+  /// lines. Older Vision text requests miss upright Japanese columns entirely.
+  /// Use one modern pass for Japanese/auto, keeping explicit other languages
+  /// on the lighter text request and retaining it as an OS/error fallback.
+  static func recognize(arguments: [String: Any]) async throws -> [String: Any] {
+    let languages = arguments["languages"] as? [String] ?? []
+    let automatic = arguments["automaticallyDetectsLanguage"] as? Bool ?? languages.isEmpty
+    let needsVerticalJapanese = automatic || languages.contains {
+      $0.lowercased().split(separator: "-").first == "ja"
+    }
+    if #available(iOS 26.0, macOS 26.0, *), needsVerticalJapanese {
+      if let result = try? await recognizeDocument(arguments: arguments),
+         let lines = result["lines"] as? [[String: Any]], !lines.isEmpty {
+        return result
+      }
+    }
+    return try run(arguments: arguments)
+  }
+
+  @available(iOS 26.0, macOS 26.0, *)
+  private static func recognizeDocument(arguments: [String: Any]) async throws -> [String: Any] {
+    let (workingImage, orientation, upright, _, _) = try prepareImage(arguments)
+    var request = RecognizeDocumentsRequest()
+    if let languages = arguments["languages"] as? [String], !languages.isEmpty {
+      let supported = request.supportedRecognitionLanguages
+      let filtered = languages.map { Locale.Language(identifier: $0) }
+        .filter { supported.contains($0) }
+      if !filtered.isEmpty { request.textRecognitionOptions.recognitionLanguages = filtered }
+    }
+    request.textRecognitionOptions.automaticallyDetectLanguage =
+      arguments["automaticallyDetectsLanguage"] as? Bool ?? false
+    request.barcodeDetectionOptions.enabled = false
+    let observations = try await request.perform(on: workingImage, orientation: orientation)
+    let recognizedLines: [RecognizedTextObservation] = observations.flatMap { observation in
+      return observation.document.text.lines
+    }
+    let lines: [[String: Any]] = recognizedLines.compactMap { line -> [String: Any]? in
+      let text = line.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else { return nil }
+      let box = line.boundingBox.cgRect
+      return [
+        "text": text,
+        "confidence": Double(line.confidence),
+        "left": Double(box.minX * upright.width),
+        "top": Double((1 - box.maxY) * upright.height),
+        "width": Double(box.width * upright.width),
+        "height": Double(box.height * upright.height),
+      ]
+    }
+    return ["width": Double(upright.width), "height": Double(upright.height),
+            "orientation": orientation.rawValue, "lines": lines]
+  }
+
+  private static func prepareImage(_ arguments: [String: Any]) throws ->
+    (CGImage, CGImagePropertyOrientation, CGSize, CGImage, Int) {
     guard let path = arguments["path"] as? String else {
       throw NSError(domain: "LiveTextOCR", code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Missing 'path'"])
@@ -65,6 +119,12 @@ enum LiveTextOCR {
     } else {
       workingImage = cgImage
     }
+
+    return (workingImage, orientation, upright, cgImage, maxDimension)
+  }
+
+  static func run(arguments: [String: Any]) throws -> [String: Any] {
+    let (workingImage, orientation, upright, cgImage, maxDimension) = try prepareImage(arguments)
 
     let request = VNRecognizeTextRequest()
     request.recognitionLevel =
@@ -115,17 +175,24 @@ enum LiveTextOCR {
       } else {
         uprightWorking = uprightSource
       }
-      let fallback = try recognizeRotatedMargins(
+      let fallback = (try? recognizeRotatedMargins(
         in: uprightWorking,
         originalSize: upright,
         languages: filteredLanguages,
         recognitionLevel: (arguments["recognitionLevel"] as? String) == "fast" ? "fast" : "accurate",
-        automaticallyDetectsLanguage: arguments["automaticallyDetectsLanguage"] as? Bool ?? false)
+        automaticallyDetectsLanguage: arguments["automaticallyDetectsLanguage"] as? Bool ?? false)) ?? []
       if !fallback.isEmpty {
         lines.removeAll { line in
-          let left = line["left"] as? Double ?? 0
-          let width = line["width"] as? Double ?? 0
-          return isInTextMargin(left: left, width: width, sourceWidth: upright.width)
+          // A successful probe on one edge must not erase text on the
+          // opposite edge or an unrelated English bubble in the same margin.
+          let original = lineRect(line)
+          return fallback.contains { recovered in
+            let replacement = lineRect(recovered)
+            let overlap = original.intersection(replacement)
+            return !overlap.isNull && overlap.width * overlap.height >=
+              0.5 * min(original.width * original.height,
+                        replacement.width * replacement.height)
+          }
         }
         lines.append(contentsOf: fallback)
       }
@@ -141,12 +208,12 @@ enum LiveTextOCR {
       if mostlyVertical {
         let left0 = $0["left"] as? Double ?? 0
         let left1 = $1["left"] as? Double ?? 0
-        if abs(left0 - left1) > 1 { return left0 > left1 }
+        if left0 != left1 { return left0 > left1 }
         return ($0["top"] as? Double ?? 0) < ($1["top"] as? Double ?? 0)
       }
       let top0 = $0["top"] as? Double ?? 0
       let top1 = $1["top"] as? Double ?? 0
-      if abs(top0 - top1) > 1 { return top0 < top1 }
+      if top0 != top1 { return top0 < top1 }
       return ($0["left"] as? Double ?? 0) < ($1["left"] as? Double ?? 0)
     }
 
@@ -171,7 +238,21 @@ enum LiveTextOCR {
       let height = line["height"] as? Double ?? 0
       return height > width * 1.35
     }
-    return hasTallEdge || (edgeLines.count >= 4 && upright.width > upright.height * 0.9)
+    let hasJapanese = edgeLines.contains { line in
+      guard let text = line["text"] as? String else { return false }
+      return text.unicodeScalars.contains {
+        (0x3040...0x30ff).contains($0.value) || (0x3400...0x9fff).contains($0.value)
+      }
+    }
+    return hasTallEdge || (hasJapanese && edgeLines.count >= 4 &&
+                          upright.width > upright.height * 0.9)
+  }
+
+  private static func lineRect(_ line: [String: Any]) -> CGRect {
+    CGRect(x: line["left"] as? Double ?? 0,
+           y: line["top"] as? Double ?? 0,
+           width: line["width"] as? Double ?? 0,
+           height: line["height"] as? Double ?? 0)
   }
 
   private static func isInTextMargin(left: Double,
@@ -195,7 +276,7 @@ enum LiveTextOCR {
                                               automaticallyDetectsLanguage: Bool) throws -> [[String: Any]] {
     let marginWidth = min(source.width,
                           max(192, min(720, Int(Double(source.width) * 0.22))))
-    let margins = [0, max(0, source.width - marginWidth)]
+    let margins = Array(Set([0, max(0, source.width - marginWidth)])).sorted()
     var result: [[String: Any]] = []
     for marginLeft in margins {
       guard let crop = source.cropping(to: CGRect(x: marginLeft,

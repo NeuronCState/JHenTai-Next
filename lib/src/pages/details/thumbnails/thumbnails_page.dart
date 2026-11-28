@@ -7,7 +7,6 @@ import 'package:jhentai/src/pages/details/thumbnails/thumbnails_page_logic.dart'
 import 'package:jhentai/src/pages/details/thumbnails/thumbnails_page_state.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/widget/eh_image.dart';
-import 'package:jhentai/src/widget/keep_alive.dart';
 
 import '../../../config/ui_config.dart';
 import '../../../mixin/scroll_to_top_logic_mixin.dart';
@@ -56,7 +55,7 @@ class ThumbnailsPage extends StatelessWidget with Scroll2TopPageMixin {
       title: Text(_mainTitleText, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)),
       actions: [
         EHAppleIconButton(
-          icon: Icon(Icons.send, size: 21),
+          icon: const Icon(Icons.send, size: 21),
           visualDensity: const VisualDensity(vertical: -2),
           onPressed: logic.handleTapJumpButton,
         ),
@@ -71,7 +70,7 @@ class ThumbnailsPage extends StatelessWidget with Scroll2TopPageMixin {
       child: EHWheelSpeedController(
         controller: state.scrollController,
         child: CustomScrollView(
-          scrollCacheExtent: ScrollCacheExtent.pixels(5000),
+          scrollCacheExtent: const ScrollCacheExtent.viewport(1),
           controller: state.scrollController,
           scrollBehavior: UIConfig.scrollBehaviourWithScrollBarWithMouse,
           slivers: [
