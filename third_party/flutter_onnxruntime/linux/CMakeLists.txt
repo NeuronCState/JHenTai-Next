@@ -154,6 +154,12 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
          DESTINATION "${ONNXRUNTIME_TARGET_DIR}/include")
     file(COPY "${ONNXRUNTIME_NUPKG_DIR}/runtimes/${ONNXRUNTIME_NUGET_RID}/native/"
          DESTINATION "${ONNXRUNTIME_TARGET_DIR}/lib")
+    if(EXISTS "${ONNXRUNTIME_TARGET_DIR}/lib/libonnxruntime.so"
+       AND NOT EXISTS "${ONNXRUNTIME_TARGET_DIR}/lib/libonnxruntime.so.1")
+      execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                              "${ONNXRUNTIME_TARGET_DIR}/lib/libonnxruntime.so"
+                              "${ONNXRUNTIME_TARGET_DIR}/lib/libonnxruntime.so.1")
+    endif()
 
     # Clean up the temporary package and extraction directory
     file(REMOVE_RECURSE "${ONNXRUNTIME_NUPKG_DIR}" "${ONNXRUNTIME_NUPKG}")
@@ -265,18 +271,32 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE ${ONNXRUNTIME_LIBRARIES})
 
 # Add a post-build command to copy ONNX Runtime libraries to the build directory
 if(NOT USE_SYSTEM_ONNXRUNTIME AND ONNXRUNTIME_LIBRARY)
-  add_custom_command(
-    TARGET ${PLUGIN_NAME}
-    POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ONNXRUNTIME_LIBRARY} $<TARGET_FILE_DIR:${PLUGIN_NAME}>
-    COMMENT "Copying ONNX Runtime library to build directory")
+  get_filename_component(ONNXRUNTIME_LIB_DIR "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+  set(ONNXRUNTIME_SONAME_LIBRARY "${ONNXRUNTIME_LIB_DIR}/libonnxruntime.so.1")
+  if(EXISTS "${ONNXRUNTIME_SONAME_LIBRARY}")
+    add_custom_command(
+      TARGET ${PLUGIN_NAME}
+      POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ONNXRUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:${PLUGIN_NAME}>"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ONNXRUNTIME_SONAME_LIBRARY}" "$<TARGET_FILE_DIR:${PLUGIN_NAME}>"
+      COMMENT "Copying ONNX Runtime libraries to build directory")
+  else()
+    add_custom_command(
+      TARGET ${PLUGIN_NAME}
+      POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ONNXRUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:${PLUGIN_NAME}>"
+      COMMENT "Copying ONNX Runtime library to build directory")
+  endif()
 endif()
 
 # List of absolute paths to libraries that should be bundled with the plugin. This list could contain prebuilt
 # libraries, or libraries created by an external build triggered from this build file.
 if(NOT USE_SYSTEM_ONNXRUNTIME AND ONNXRUNTIME_LIBRARY)
-  # When using the downloaded version, we need to bundle the library
+  # When using the downloaded version, we need to bundle the library (and its SONAME alias for DT_NEEDED)
   set(bundled_libs ${ONNXRUNTIME_LIBRARY})
+  if(EXISTS "${ONNXRUNTIME_SONAME_LIBRARY}")
+    list(APPEND bundled_libs "${ONNXRUNTIME_SONAME_LIBRARY}")
+  endif()
 else()
   # When using system library, don't bundle it
   set(bundled_libs "")
