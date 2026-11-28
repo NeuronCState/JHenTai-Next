@@ -114,12 +114,12 @@ jobs:
           else
             echo "::warning::JH_API_SECRET_CONFIG is not configured; preserving the checked-in fallback configuration."
           fi
-      # Setup Flutter (official releases omit Linux arm64 prebuilts; clone tag directly there)
+      # Setup Flutter (official releases omit Linux arm64 prebuilts; Android stays on 3.47.9 for AGP 8.11/Gradle 8.14 plugin compatibility)
       - name: Setup Flutter
         if: matrix.target != 'Linux-arm64-deb'
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-version: ${{ matrix.target == 'Android' && '3.47.9' || env.FLUTTER_VERSION }}
           channel: 'stable'
           cache: true
       - name: Setup Flutter (Linux arm64)
