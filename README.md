@@ -5,7 +5,7 @@
 
 # JHenTai-Next
 
-English | [简体中文](README_cn.md) | [한국어](README_kr.md)
+**English** | [简体中文](README_cn.md) | [繁體中文](README_tw.md) | [日本語](README_ja.md) | [한국어](README_kr.md) | [Português (Brasil)](README_pt.md)
 
 A cross-platform E-Hentai / ExHentai client built with Flutter, supporting **Android, iOS, Windows, macOS, and Linux**.
 
@@ -46,11 +46,11 @@ A cross-platform E-Hentai / ExHentai client built with Flutter, supporting **And
 
 Get the latest builds from [GitHub Releases](https://github.com/NeuronCState/JHenTai-Next/releases):
 
-- **Android**: Download the `.apk` matching your ABI (`arm64-v8a` for most modern phones, `armeabi-v7a`, or `x86_64`) and install.
-- **iOS**: Download the `.ipa` and sideload/sign using AltStore, SideStore, or Sideloadly.
-- **macOS**: Download the `.dmg`, drag into Applications, and allow it in *System Settings → Privacy & Security* if prompted.
+- **Android**: Download `JHenTai-<version>-<abi>.apk` matching your ABI (`arm64-v8a` for most modern devices, `armeabi-v7a`, or `x64`) and install.
+- **iOS**: Download `JHenTai_<version>.ipa` and sideload/sign using AltStore, SideStore, or Sideloadly.
+- **macOS**: Download `JHenTai-<version>.dmg`, drag into Applications, and allow it in *System Settings → Privacy & Security* if prompted.
 - **Windows**: Download `JHenTai_<version>_Windows.zip`, extract, and launch `jhentai.exe`.
-- **Linux**: Download the `.deb` package (`x64` or `arm64`) and install via `apt` / `dpkg` (`webkit2gtk-4.1` may be required).
+- **Linux**: Download `JHenTai-<version>-Linux-x64.deb` or `JHenTai-<version>-Linux-arm64.deb` and install via `apt` / `dpkg` (`webkit2gtk-4.1` may be required).
 
 > If you use a proxy, configure it in **Settings → Network → Proxy**.
 
@@ -58,7 +58,7 @@ Get the latest builds from [GitHub Releases](https://github.com/NeuronCState/JHe
 
 ## Build from Source
 
-1. Install [Flutter](https://docs.flutter.dev/get-started/install) (`3.50.x`, Dart SDK `>=3.13.0 <4.0.0`).
+1. Install [Flutter](https://docs.flutter.dev/get-started/install) (`3.50.x` for Desktop/iOS or `3.47.x` for Android; Dart SDK `>=3.13.0 <4.0.0`).
 2. Run `flutter pub get`.
 3. Build or run for your target platform via `flutter run` / `flutter build` (for Android release builds, configure your own signing keystore).
 

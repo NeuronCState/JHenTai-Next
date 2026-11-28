@@ -5,7 +5,7 @@
 
 # JHenTai-Next
 
-[English](README.md) | 简体中文 | [한국어](README_kr.md)
+[English](README.md) | **简体中文** | [繁體中文](README_tw.md) | [日本語](README_ja.md) | [한국어](README_kr.md) | [Português (Brasil)](README_pt.md)
 
 基于 Flutter 的跨平台 E-Hentai / ExHentai 客户端，支持 **Android、iOS、Windows、macOS 和 Linux**。
 
@@ -46,11 +46,11 @@
 
 前往 [GitHub Releases](https://github.com/NeuronCState/JHenTai-Next/releases) 下载对应平台安装包：
 
-- **Android**：按设备架构下载 `.apk`（主流设备选 `arm64-v8a`，另有 `armeabi-v7a`、`x86_64`）直接安装。
-- **iOS**：下载 `.ipa`，使用 AltStore、SideStore、Sideloadly 等工具自签名安装。
-- **macOS**：下载 `.dmg` 拖入应用程序目录，首次打开若提示受限请在「系统设置 → 隐私与安全性」中允许。
+- **Android**：按设备架构下载 `JHenTai-<version>-<abi>.apk`（主流设备选 `arm64-v8a`，另有 `armeabi-v7a`、`x64`）直接安装。
+- **iOS**：下载 `JHenTai_<version>.ipa`，使用 AltStore、SideStore、Sideloadly 等工具自签名安装。
+- **macOS**：下载 `JHenTai-<version>.dmg` 拖入应用程序目录，首次打开若提示受限请在「系统设置 → 隐私与安全性」中允许。
 - **Windows**：下载 `JHenTai_<version>_Windows.zip` 解压后运行 `jhentai.exe`。
-- **Linux**：下载对应架构的 `.deb`（`x64` 或 `arm64`）安装（视环境可能需要 `webkit2gtk-4.1`）。
+- **Linux**：下载 `JHenTai-<version>-Linux-x64.deb` 或 `JHenTai-<version>-Linux-arm64.deb` 安装（视环境可能需要 `webkit2gtk-4.1`）。
 
 > 如需代理访问，可在应用内「设置 → 网络 → 代理」中配置。
 
@@ -58,7 +58,7 @@
 
 ## 本地编译与命令行启动
 
-1. 安装 [Flutter](https://docs.flutter.dev/get-started/install)（建议 `3.50.x`，Dart SDK `>=3.13.0 <4.0.0`）。
+1. 安装 [Flutter](https://docs.flutter.dev/get-started/install)（桌面端与 iOS 建议 `3.50.x`，Android 建议 `3.47.x`；Dart SDK `>=3.13.0 <4.0.0`）。
 2. 执行 `flutter pub get` 后使用 `flutter run` / `flutter build` 构建目标平台（Android 发布包需自行配置签名）。
 
 桌面端支持启动参数 `-g <url>` 或 `--gallery=<url>` 直接打开指定画廊或单图页（macOS 需直接调用 `jhentai.app/Contents/MacOS/` 下的可执行文件）。
