@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/jh_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
@@ -234,6 +235,7 @@ class StyleSetting
     unawaited(_migrateAppleNavigationPreference());
     ever(themeMode, (_) {
       Get.changeThemeMode(themeMode.value);
+      AppleNativeShellService.instance.scheduleSync();
     });
     ever(appleVisualStyle, (enabled) async {
       ThemeConfig.appleVisualStyleEnabled = enabled;
@@ -242,7 +244,15 @@ class StyleSetting
       Get.rootController.darkTheme =
           ThemeConfig.theme(darkThemeColor.value, Brightness.dark);
       await Get.forceAppUpdate();
+      AppleNativeShellService.instance.scheduleSync();
     });
+    ever(preferenceSetting.locale, (_) {
+      AppleNativeShellService.instance.scheduleSync();
+    });
+    ever(preferenceSetting.hideBottomBar, (_) {
+      AppleNativeShellService.instance.scheduleSync();
+    });
+    AppleNativeShellService.instance.scheduleSync();
   }
 
   Future<void> saveThemeMode(ThemeMode themeMode) async {
