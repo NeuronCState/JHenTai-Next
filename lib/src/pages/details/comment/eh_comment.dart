@@ -101,6 +101,12 @@ class _EHCommentState extends State<EHComment> {
             // keep padding zero so the content's own insets aren't doubled.
             padding: EdgeInsets.zero,
             margin: const EdgeInsets.all(4),
+            useOwnLayer:
+                context
+                    .dependOnInheritedWidgetOfExactType<
+                      InheritedLiquidGlass
+                    >() ==
+                null,
             child: cardContent,
           )
         : Card(elevation: 2, child: cardContent);

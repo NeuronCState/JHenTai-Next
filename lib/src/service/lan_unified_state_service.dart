@@ -1,18 +1,23 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:get/get.dart';
+import 'package:drift/drift.dart';
+import 'package:get/get.dart' hide Value;
 import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
+import 'package:jhentai/src/database/dao/reader_bookmark_dao.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
+import 'package:jhentai/src/model/reader_bookmark.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/service/history_service.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/lan_application_settings_service.dart';
 import 'package:jhentai/src/service/jh_service.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/service/reader_bookmark_service.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/cookie_util.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
@@ -28,6 +33,10 @@ class LanUnifiedStateService extends GetxController
   final HistoryService _historyService;
   final LocalConfigService _localConfigService;
   final LanApplicationSettingsService _applicationSettingsService;
+  final ReadProgressService _readProgressService;
+  final ReaderBookmarkService _readerBookmarkService;
+  final Future<List<ReaderBookmark>> Function()? _bookmarkLoaderOverride;
+  final Future<void> Function(ReaderBookmark bookmark)? _bookmarkSaverOverride;
   final DateTime Function() _clock;
   final List<LanUnifiedSyncStatus> statuses = <LanUnifiedSyncStatus>[];
 
@@ -35,17 +44,27 @@ class LanUnifiedStateService extends GetxController
     HistoryService? historyService,
     LocalConfigService? localConfigService,
     LanApplicationSettingsService? applicationSettingsService,
+    ReadProgressService? readProgressService,
+    ReaderBookmarkService? readerBookmarkService,
+    Future<List<ReaderBookmark>> Function()? bookmarkLoader,
+    Future<void> Function(ReaderBookmark bookmark)? bookmarkSaver,
     DateTime Function()? clock,
   }) : _historyService = historyService ?? historyServiceGlobal,
        _localConfigService = localConfigService ?? localConfigServiceGlobal,
        _applicationSettingsService =
            applicationSettingsService ?? lanApplicationSettingsService,
+       _readProgressService = readProgressService ?? readProgressServiceGlobal,
+       _readerBookmarkService =
+           readerBookmarkService ?? readerBookmarkServiceGlobal,
+       _bookmarkLoaderOverride = bookmarkLoader,
+       _bookmarkSaverOverride = bookmarkSaver,
        _clock = clock ?? DateTime.now;
 
   @override
   List<JHLifeCircleBean> get initDependencies => [
     _historyService,
     _localConfigService,
+    _readProgressService,
     ehRequest,
     userSetting,
   ];
@@ -58,6 +77,26 @@ class LanUnifiedStateService extends GetxController
   @override
   Future<void> doAfterBeanReady() async {}
 
+  Future<void> recordTombstone(
+    LanUnifiedRecordType type,
+    String key, {
+    String sourceDeviceId = 'local',
+  }) async {
+    final LanUnifiedRecord tombstone = LanUnifiedRecord(
+      type: type,
+      key: key,
+      updatedAt: _clock().toUtc(),
+      tombstone: true,
+      value: const <String, dynamic>{},
+      sourceDeviceId: sourceDeviceId,
+    );
+    await _localConfigService.write(
+      configKey: ConfigEnum.lanUnifiedState,
+      subConfigKey: '$_stateConfigPrefix${tombstone.storageKey}',
+      value: jsonEncode(tombstone.toJson()),
+    );
+  }
+
   Future<LanUnifiedStatePayload> exportHistory({
     required String sourceDeviceId,
     Iterable<LanUnifiedRecord> bookmarks = const <LanUnifiedRecord>[],
@@ -66,10 +105,12 @@ class LanUnifiedStateService extends GetxController
       final List<LanUnifiedRecord> current = await _readCurrentRecords(
         sourceDeviceId,
       );
+      final List<LanUnifiedRecord> persistedBookmarks =
+          await _readLocalBookmarkRecords(sourceDeviceId);
       final List<LanUnifiedRecord> stored = await _readStoredRecords();
       final List<LanUnifiedRecord> records = LanUnifiedStateMerger.merge(
         current,
-        <LanUnifiedRecord>[...stored, ...bookmarks],
+        <LanUnifiedRecord>[...stored, ...persistedBookmarks, ...bookmarks],
       );
       final LanUnifiedStatePayload payload = LanUnifiedStatePayload(
         capability: 'applicationHistoryV1',
@@ -105,18 +146,37 @@ class LanUnifiedStateService extends GetxController
     }
     payload.toJson();
     try {
+      final List<LanUnifiedRecord> localBookmarks =
+          await _readLocalBookmarkRecords('local');
       final List<LanUnifiedRecord> merged = LanUnifiedStateMerger.merge(
         <LanUnifiedRecord>[
           ...await _readCurrentRecords('local'),
+          ...localBookmarks,
           ...await _readStoredRecords(),
         ],
         payload.records,
       );
       final List<GalleryHistoryV2Data> galleries = <GalleryHistoryV2Data>[];
+      final Set<String> updatedBookmarkGalleries = <String>{};
       for (final LanUnifiedRecord record in merged) {
-        await _materializeRecord(record, galleries);
+        try {
+          await _materializeRecord(
+            record,
+            galleries,
+            updatedBookmarkGalleries: updatedBookmarkGalleries,
+          );
+        } on Object catch (error) {
+          log.warning(
+            'LAN skip malformed unified record ${record.storageKey}: $error',
+          );
+        }
       }
-      await GalleryHistoryDao.batchReplaceHistory(galleries);
+      if (galleries.isNotEmpty) {
+        await GalleryHistoryDao.batchReplaceHistory(galleries);
+      }
+      for (final String galleryKey in updatedBookmarkGalleries) {
+        await _readerBookmarkService.load(galleryKey);
+      }
       final bool containsHistoryRecord = merged.any(
         (record) => record.type == LanUnifiedRecordType.galleryHistory,
       );
@@ -147,17 +207,58 @@ class LanUnifiedStateService extends GetxController
 
   Future<LanApplicationSettingsPayload> exportApplicationSettings({
     required String sourceDeviceId,
-  }) {
-    return _applicationSettingsService.exportSettings(
-      sourceDeviceId: sourceDeviceId,
-      generatedAt: _clock().toUtc(),
-    );
+  }) async {
+    try {
+      final LanApplicationSettingsPayload payload =
+          await _applicationSettingsService.exportSettings(
+            sourceDeviceId: sourceDeviceId,
+            generatedAt: _clock().toUtc(),
+          );
+      _recordStatus(
+        sourceDeviceId: sourceDeviceId,
+        type: 'applicationSettings',
+        count: payload.configs.length,
+      );
+      return payload;
+    } on Object catch (error) {
+      _recordStatus(
+        sourceDeviceId: sourceDeviceId,
+        type: 'applicationSettings',
+        count: 0,
+        failureReason: _safeFailure(error),
+      );
+      log.warning('LAN export application settings failed: $error');
+      rethrow;
+    }
   }
 
   Future<int> importApplicationSettings(
     LanApplicationSettingsPayload payload,
-  ) {
-    return _applicationSettingsService.importSettings(payload);
+  ) async {
+    try {
+      final int imported = await _applicationSettingsService.importSettings(
+        payload,
+      );
+      _recordStatus(
+        sourceDeviceId: payload.sourceDeviceId,
+        type: 'applicationSettings',
+        count: imported,
+      );
+      log.info(
+        'LAN import application settings: $imported configs from '
+        '${payload.sourceDeviceId}',
+      );
+      return imported;
+    } on Object catch (error) {
+      _recordStatus(
+        sourceDeviceId: payload.sourceDeviceId,
+        type: 'applicationSettings',
+        count: 0,
+        failureReason: _safeFailure(error),
+      );
+      log.warning('LAN import application settings failed: $error');
+      rethrow;
+    }
   }
 
   Future<LanLoginStateSnapshot?> exportLoginState({
@@ -198,6 +299,9 @@ class LanUnifiedStateService extends GetxController
               .map((cookie) => '${cookie.name}=${cookie.value}')
               .toList(),
       exportedAt: _clock().toUtc(),
+      userName: userSetting.userName.value,
+      nickName: userSetting.nickName.value,
+      avatarImgUrl: userSetting.avatarImgUrl.value,
     );
     _recordStatus(sourceDeviceId: sourceDeviceId, type: 'loginState', count: 1);
     log.info(
@@ -208,13 +312,14 @@ class LanUnifiedStateService extends GetxController
   }
 
   Future<LanLoginImportResult> importLoginState(
-    LanLoginStateSnapshot snapshot,
-  ) async {
+    LanLoginStateSnapshot snapshot, {
+    String sourceDeviceId = '',
+  }) async {
     final String incomingAccount = snapshot.accountId.toString();
     final String? currentAccount = userSetting.ipbMemberId.value?.toString();
     if (currentAccount != null && currentAccount != incomingAccount) {
       _recordStatus(
-        sourceDeviceId: '',
+        sourceDeviceId: sourceDeviceId,
         type: 'loginState',
         count: 0,
         failureReason: 'different_account',
@@ -237,7 +342,7 @@ class LanUnifiedStateService extends GetxController
       }
     } on Object catch (error) {
       _recordStatus(
-        sourceDeviceId: '',
+        sourceDeviceId: sourceDeviceId,
         type: 'loginState',
         count: 0,
         failureReason: 'invalid_cookie',
@@ -286,7 +391,12 @@ class LanUnifiedStateService extends GetxController
           incomingCookies
               .firstWhere((cookie) => cookie.name == 'ipb_pass_hash')
               .value;
-      final String displayName = profile['userName'] ?? 'EHUser';
+      final String displayName =
+          profile['userName'] ?? snapshot.userName ?? 'EHUser';
+      final String nickName =
+          profile['nickName'] ?? snapshot.nickName ?? displayName;
+      final String? avatarImgUrl =
+          profile['avatarImgUrl'] ?? snapshot.avatarImgUrl;
       await userSetting.saveUserInfo(
         userName: displayName,
         ipbMemberId: snapshot.accountId,
@@ -294,11 +404,11 @@ class LanUnifiedStateService extends GetxController
       );
       await userSetting.saveUserNameAndAvatarAndNickName(
         userName: displayName,
-        avatarImgUrl: profile['avatarImgUrl'],
-        nickName: profile['nickName'] ?? displayName,
+        avatarImgUrl: avatarImgUrl,
+        nickName: nickName,
       );
       _recordStatus(
-        sourceDeviceId: '',
+        sourceDeviceId: sourceDeviceId,
         type: 'loginState',
         count: 1,
         failureReason: currentAccount == null ? null : 'refreshed',
@@ -318,7 +428,7 @@ class LanUnifiedStateService extends GetxController
         await ehRequest.storeEHCookies(oldCookies);
       }
       _recordStatus(
-        sourceDeviceId: '',
+        sourceDeviceId: sourceDeviceId,
         type: 'loginState',
         count: 0,
         failureReason: _safeFailure(error),
@@ -384,6 +494,50 @@ class LanUnifiedStateService extends GetxController
     return records;
   }
 
+  Future<List<LanUnifiedRecord>> _readLocalBookmarkRecords(
+    String sourceDeviceId,
+  ) async {
+    final List<ReaderBookmark> bookmarks;
+    try {
+      if (_bookmarkLoaderOverride != null) {
+        bookmarks = await _bookmarkLoaderOverride();
+      } else {
+        final List<ReaderBookmarkTableData> rows =
+            await ReaderBookmarkDao.selectAll();
+        bookmarks = rows
+            .map(
+              (row) => ReaderBookmark(
+                galleryKey: row.galleryKey,
+                pageIndex: row.pageIndex,
+                createdAt: DateTime.parse(row.createdAt),
+                updatedAt: DateTime.parse(row.updatedAt),
+                note: row.note,
+                sourceDeviceId: row.sourceDeviceId,
+                deletedAt:
+                    row.deletedAt == null
+                        ? null
+                        : DateTime.parse(row.deletedAt!),
+              ),
+            )
+            .toList(growable: false);
+      }
+    } on Object {
+      return const <LanUnifiedRecord>[];
+    }
+    return bookmarks
+        .map(
+          (ReaderBookmark bookmark) => LanUnifiedRecord(
+            type: LanUnifiedRecordType.bookmark,
+            key: '${bookmark.galleryKey}::${bookmark.pageIndex}',
+            updatedAt: bookmark.updatedAt.toUtc(),
+            tombstone: bookmark.isDeleted,
+            value: bookmark.toJson(),
+            sourceDeviceId: bookmark.sourceDeviceId ?? sourceDeviceId,
+          ),
+        )
+        .toList(growable: false);
+  }
+
   Future<List<LanUnifiedRecord>> _readStoredRecords() async {
     final List<LocalConfig> items = await _localConfigService
         .readWithAllSubKeys(configKey: ConfigEnum.lanUnifiedState);
@@ -404,8 +558,9 @@ class LanUnifiedStateService extends GetxController
 
   Future<void> _materializeRecord(
     LanUnifiedRecord record,
-    List<GalleryHistoryV2Data> galleries,
-  ) async {
+    List<GalleryHistoryV2Data> galleries, {
+    required Set<String> updatedBookmarkGalleries,
+  }) async {
     if (record.type == LanUnifiedRecordType.galleryHistory) {
       final int? gid = int.tryParse(record.key);
       final String? jsonBody = record.value['jsonBody'] as String?;
@@ -419,7 +574,9 @@ class LanUnifiedStateService extends GetxController
           GalleryHistoryV2Data(
             gid: gid,
             jsonBody: jsonBody!,
-            lastReadTime: record.updatedAt.toString(),
+            // Match HistoryService.record()'s local DateTime.toString() format
+            // so SQLite lexicographical ordering stays consistent across records.
+            lastReadTime: record.updatedAt.toLocal().toString(),
           ),
         );
       }
@@ -429,6 +586,7 @@ class LanUnifiedStateService extends GetxController
           configKey: ConfigEnum.readIndexRecord,
           subConfigKey: record.key,
         );
+        _readProgressService.applySyncedProgress(record.key, null);
       } else {
         final int? index = (record.value['index'] as num?)?.toInt();
         if (index == null) {
@@ -439,12 +597,62 @@ class LanUnifiedStateService extends GetxController
           subConfigKey: record.key,
           value: index.toString(),
         );
+        _readProgressService.applySyncedProgress(record.key, index);
+      }
+    } else if (record.type == LanUnifiedRecordType.bookmark) {
+      final ReaderBookmark parsed = _bookmarkFromRecord(record);
+      if (_bookmarkSaverOverride != null) {
+        await _bookmarkSaverOverride(parsed);
+      } else {
+        await ReaderBookmarkDao.upsert(
+          ReaderBookmarkTableCompanion.insert(
+            galleryKey: parsed.galleryKey,
+            pageIndex: parsed.pageIndex,
+            createdAt: parsed.createdAt.toUtc().toIso8601String(),
+            updatedAt: parsed.updatedAt.toUtc().toIso8601String(),
+            note: Value(parsed.note),
+            sourceDeviceId: Value(parsed.sourceDeviceId),
+            deletedAt: Value(parsed.deletedAt?.toUtc().toIso8601String()),
+          ),
+        );
+        updatedBookmarkGalleries.add(parsed.galleryKey);
       }
     }
     await _localConfigService.write(
       configKey: ConfigEnum.lanUnifiedState,
       subConfigKey: '$_stateConfigPrefix${record.storageKey}',
       value: jsonEncode(record.toJson()),
+    );
+  }
+
+  ReaderBookmark _bookmarkFromRecord(LanUnifiedRecord record) {
+    if (record.value.containsKey('galleryKey') &&
+        record.value.containsKey('pageIndex')) {
+      final ReaderBookmark parsed = ReaderBookmark.fromJson(record.value);
+      if (record.tombstone && !parsed.isDeleted) {
+        return parsed.copyWith(
+          updatedAt: record.updatedAt.toUtc(),
+          deletedAt: record.updatedAt.toUtc(),
+        );
+      }
+      return parsed;
+    }
+    final int sep = record.key.lastIndexOf('::');
+    if (sep <= 0) {
+      throw const FormatException('Invalid bookmark record key');
+    }
+    final String galleryKey = record.key.substring(0, sep);
+    final int? pageIndex = int.tryParse(record.key.substring(sep + 2));
+    if (pageIndex == null) {
+      throw const FormatException('Invalid bookmark page index');
+    }
+    return ReaderBookmark(
+      galleryKey: galleryKey,
+      pageIndex: pageIndex,
+      createdAt: record.updatedAt.toUtc(),
+      updatedAt: record.updatedAt.toUtc(),
+      sourceDeviceId: record.sourceDeviceId,
+      deletedAt: record.tombstone ? record.updatedAt.toUtc() : null,
     );
   }
 
@@ -487,3 +695,5 @@ class LanUnifiedStateService extends GetxController
 // app's existing global-service convention.
 final HistoryService historyServiceGlobal = historyService;
 final LocalConfigService localConfigServiceGlobal = localConfigService;
+final ReadProgressService readProgressServiceGlobal = readProgressService;
+final ReaderBookmarkService readerBookmarkServiceGlobal = readerBookmarkService;

@@ -39,9 +39,9 @@ class FavoritePage extends BasePage {
       if (state.galleries.isNotEmpty)
         ThemeConfig.isApple
             ? EHGlassMenu(
-                trigger: EHAppleIconButton(
+                triggerBuilder: (context, toggle) => EHAppleIconButton(
                   icon: const Icon(Icons.sort),
-                  onPressed: () {},
+                  onPressed: toggle,
                 ),
                 items: [
                   for (final order in FavoriteSortOrder.values)

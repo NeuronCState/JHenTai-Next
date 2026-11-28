@@ -46,9 +46,40 @@ void main() {
     await pumpToolbar(tester, () => taps++);
 
     expect(find.byType(GlassButtonGroup), findsOneWidget);
+    expect(tester.widget<GlassButtonGroup>(find.byType(GlassButtonGroup)).useOwnLayer, isTrue);
     expect(find.byType(IconButton), findsNothing);
     await tester.tap(find.byIcon(Icons.play_arrow));
     expect(taps, 1);
+  });
+
+  testWidgets('Apple toolbar reuses ancestor layer inside AdaptiveLiquidGlassLayer', (
+    WidgetTester tester,
+  ) async {
+    ThemeConfig.appleVisualStyleEnabled = true;
+    await tester.pumpWidget(
+      LiquidGlassWidgets.wrap(
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: AdaptiveLiquidGlassLayer(
+                child: EHAppleGlassToolbar(
+                  items: <EHAppleToolbarItem>[
+                    EHAppleToolbarItem(
+                      icon: const Icon(Icons.play_arrow),
+                      onPressed: () {},
+                      tooltip: 'Play',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.byType(GlassButtonGroup), findsOneWidget);
+    expect(tester.widget<GlassButtonGroup>(find.byType(GlassButtonGroup)).useOwnLayer, isFalse);
   });
 
   testWidgets('Material actions remain independent IconButtons', (

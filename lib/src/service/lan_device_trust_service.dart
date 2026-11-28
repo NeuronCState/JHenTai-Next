@@ -14,6 +14,7 @@ import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 
 import 'jh_service.dart';
+import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_trust_repository.dart';
 import 'lan_unified_state_service.dart';
@@ -103,6 +104,40 @@ abstract interface class LanUnifiedStateSession {
 
 abstract interface class LanApplicationSettingsSession {
   Future<LanApplicationSettingsPayload?> requestApplicationSettings();
+}
+
+class LanSharedTranslationResult {
+  final String persistentKey;
+  final Map<String, dynamic> result;
+
+  const LanSharedTranslationResult({
+    required this.persistentKey,
+    required this.result,
+  });
+}
+
+abstract interface class LanTranslationResultsSession {
+  Future<LanSharedTranslationResult?> requestTranslationResult({
+    required String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+  });
+}
+
+abstract interface class LanComputeArtifactSession {
+  Future<bool> putComputeArtifact({
+    required LanComputeArtifactKind kind,
+    required String hash,
+    required List<int> bytes,
+  });
+
+  Future<List<int>?> getComputeArtifact({
+    required String hash,
+  });
+}
+
+abstract interface class LanPeerBroadcaster {
+  Future<void> refreshBroadcast();
 }
 
 abstract interface class LanScheduledTask {
@@ -208,6 +243,7 @@ class LanDeviceTrustService extends GetxController
   final bool _registerWithGet;
   LanPeerConnector? _connector;
   LanPeerPairer? _pairer;
+  LanPeerBroadcaster? _broadcaster;
   StreamSubscription<LanDiscoveredPeer>? _discoverySubscription;
   final Map<String, LanPeerSession> _sessions = {};
   final Map<String, Future<void>> _connecting = {};
@@ -216,6 +252,7 @@ class LanDeviceTrustService extends GetxController
   final Map<String, LanConnectionSnapshot> _connectionStates = {};
   final Map<String, LanDiscoveredPeer> _discoveredPeers = {};
   final Map<String, DateTime> _discoveredAt = {};
+  final Set<String> _lostPeerIds = <String>{};
 
   /// Devices already shown the global trust dialog this session, so a
   /// re-broadcast heartbeat does not re-prompt.
@@ -369,6 +406,88 @@ class LanDeviceTrustService extends GetxController
   LanComputeSession? computeSession(String deviceId) {
     final LanPeerSession? session = _sessions[deviceId];
     return session is LanComputeSession ? session as LanComputeSession : null;
+  }
+
+  /// Returns connected sessions that currently advertise [capability] as
+  /// ready, ordered with the user's preferred server first when configured.
+  List<({String deviceId, LanComputeSession session, LanComputeArtifactSession? artifacts})>
+  readyComputeSessions(LanComputeCapability capability) {
+    final String preferred = advancedSetting.lanPreferredServerDeviceId.value;
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _sessions.entries.toList();
+    if (preferred.isNotEmpty) {
+      entries.sort((a, b) {
+        if (a.key == preferred && b.key != preferred) return -1;
+        if (b.key == preferred && a.key != preferred) return 1;
+        return 0;
+      });
+    }
+    final List<
+      ({
+        String deviceId,
+        LanComputeSession session,
+        LanComputeArtifactSession? artifacts,
+      })
+    >
+    result = [];
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      final LanPeerSession session = entry.value;
+      if (session is! LanComputeSession) {
+        continue;
+      }
+      final LanComputeSession compute = session as LanComputeSession;
+      final LanComputeCapabilityDescriptor? descriptor = compute
+          .computeDescriptor(capability);
+      if (descriptor == null || !descriptor.ready) {
+        continue;
+      }
+      result.add((
+        deviceId: entry.key,
+        session: compute,
+        artifacts:
+            session is LanComputeArtifactSession
+                ? session as LanComputeArtifactSession
+                : null,
+      ));
+    }
+    return result;
+  }
+
+  Future<LanSharedTranslationResult?> requestTranslationResult({
+    required String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+    String? sourceDeviceId,
+  }) async {
+    final String? preferred =
+        sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
+    final Iterable<MapEntry<String, LanPeerSession>> entries =
+        preferred == null || preferred.isEmpty
+            ? _sessions.entries
+            : _sessions.entries.where((entry) => entry.key == preferred);
+    for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      final LanPeerSession session = entry.value;
+      if (session is! LanTranslationResultsSession) {
+        continue;
+      }
+      try {
+        final LanTranslationResultsSession translationSession =
+            session as LanTranslationResultsSession;
+        final LanSharedTranslationResult? result = await translationSession
+            .requestTranslationResult(
+              sourceHash: sourceHash,
+              persistentKey: persistentKey,
+              targetLanguage: targetLanguage,
+            )
+            .timeout(peerRequestTimeout, onTimeout: () => null);
+        if (result != null) {
+          return result;
+        }
+      } on Object catch (error) {
+        log.warning('LAN translation result request failed: $error');
+      }
+    }
+    return null;
   }
 
   Future<LanSharedImage?> requestImageCache(
@@ -651,6 +770,43 @@ class LanDeviceTrustService extends GetxController
     _pairer = pairer;
   }
 
+  void attachBroadcaster(LanPeerBroadcaster broadcaster) {
+    _broadcaster = broadcaster;
+  }
+
+  Future<void> close() async {
+    isEnabled = false;
+    await _teardownActiveState();
+  }
+
+  Future<void> _teardownActiveState() async {
+    await _discoverySubscription?.cancel();
+    _discoverySubscription = null;
+    _disconnectRequested.addAll(_connecting.keys);
+    for (final LanScheduledTask timer in _retryTimers.values) {
+      timer.cancel();
+    }
+    _retryTimers.clear();
+    _retryAttempts.clear();
+    await Future.wait(_sessions.keys.toList().map(disconnect));
+    _discoveredPeers.clear();
+    _discoveredAt.clear();
+    _lostPeerIds.clear();
+    _autoPairCooldown.clear();
+    _promptedDeviceIds.clear();
+    for (final _PendingIncomingPairing pending in _incomingPairings.values) {
+      if (!pending.completer.isCompleted) {
+        pending.completer.complete(null);
+      }
+    }
+    for (final LanScheduledTask timer in _incomingPairingTimers.values) {
+      timer.cancel();
+    }
+    _incomingPairingTimers.clear();
+    _incomingPairings.clear();
+    _promptingIncomingPairingDeviceIds.clear();
+  }
+
   Future<void> setEnabled(bool value) async {
     if (isEnabled == value) {
       return;
@@ -662,30 +818,7 @@ class LanDeviceTrustService extends GetxController
       isEnabled = true;
     } else {
       isEnabled = false;
-      await _discoverySubscription?.cancel();
-      _discoverySubscription = null;
-      for (final String deviceId in _sessions.keys.toList()) {
-        await disconnect(deviceId);
-      }
-      _disconnectRequested.addAll(_connecting.keys);
-      for (final LanScheduledTask timer in _retryTimers.values) {
-        timer.cancel();
-      }
-      _retryTimers.clear();
-      _retryAttempts.clear();
-      _discoveredPeers.clear();
-      _discoveredAt.clear();
-      for (final _PendingIncomingPairing pending in _incomingPairings.values) {
-        if (!pending.completer.isCompleted) {
-          pending.completer.complete(null);
-        }
-      }
-      for (final LanScheduledTask timer in _incomingPairingTimers.values) {
-        timer.cancel();
-      }
-      _incomingPairingTimers.clear();
-      _incomingPairings.clear();
-      _promptingIncomingPairingDeviceIds.clear();
+      await _teardownActiveState();
     }
     update([
       identityChangedId,
@@ -955,6 +1088,18 @@ class LanDeviceTrustService extends GetxController
     update([discoveredDevicesChangedId]);
   }
 
+  /// Called when mDNS reports a service lost. Untrusted peers disappear from
+  /// the nearby list immediately, whereas trusted peers retain their last-known
+  /// endpoint so scheduled auto-reconnect retries can still reach them after a
+  /// transient mDNS blip.
+  void markPeerLost(String deviceId) {
+    if (deviceById(deviceId) != null) {
+      _lostPeerIds.add(deviceId);
+      return;
+    }
+    ignoreDiscoveredDevice(deviceId);
+  }
+
   Future<void> setAutoConnect(String deviceId, bool value) async {
     final TrustedLanDevice? existing = deviceById(deviceId);
     if (existing == null) {
@@ -1068,7 +1213,7 @@ class LanDeviceTrustService extends GetxController
         base64Url.decode(base64Url.normalize(device.identityPublicKey)),
         type: KeyPairType.ed25519,
       );
-      return Ed25519().verify(
+      return await Ed25519().verify(
         challenge,
         signature: Signature(signature, publicKey: publicKey),
       );
@@ -1096,6 +1241,7 @@ class LanDeviceTrustService extends GetxController
       return;
     }
     _rememberDiscoveredPeer(peer);
+    _lostPeerIds.remove(peer.deviceId);
     final TrustedLanDevice? device = deviceById(peer.deviceId);
     if (device == null) {
       log.debug(
@@ -1440,7 +1586,7 @@ class LanDeviceTrustService extends GetxController
         } else {
           _logSyncInfo('LAN login-state sync: received snapshot from $deviceId');
           final LanLoginImportResult result = await unifiedState
-              .importLoginState(snapshot);
+              .importLoginState(snapshot, sourceDeviceId: deviceId);
           _logSyncInfo(
             'LAN login-state sync: import ${result.outcome.name} '
             'from $deviceId${result.failureReason == null ? '' : ' (${result.failureReason})'}',
@@ -1584,6 +1730,13 @@ class LanDeviceTrustService extends GetxController
       return;
     }
     final int attempt = (_retryAttempts[deviceId] ?? 0) + 1;
+    if (_lostPeerIds.contains(deviceId) && attempt > 5) {
+      _lostPeerIds.remove(deviceId);
+      _retryAttempts.remove(deviceId);
+      _discoveredPeers.remove(deviceId);
+      _discoveredAt.remove(deviceId);
+      return;
+    }
     _retryAttempts[deviceId] = attempt;
     _retryTimers[deviceId] = _timerScheduler.schedule(
       _retryDelayFor(attempt),
@@ -1746,6 +1899,11 @@ class LanDeviceTrustService extends GetxController
     // only reach id-less listeners and the new name would not appear until the
     // next unrelated rebuild. Refresh the identity + device sections directly.
     update([identityChangedId, devicesChangedId]);
+    unawaited(
+      (_broadcaster?.refreshBroadcast() ?? Future<void>.value()).catchError((
+        Object _,
+      ) {}),
+    );
     return null;
   }
 

@@ -61,19 +61,31 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
     enableSwipeBackGesture.value = map['enableSwipeBackGesture'] ?? enableSwipeBackGesture.value;
     enableTagZHTranslation.value = map['enableTagZHTranslation'] ?? enableTagZHTranslation.value;
     enableTagZHSearchOrderOptimization.value = map['enableTagZHSearchOrderOptimization'] ?? enableTagZHSearchOrderOptimization.value;
-    defaultTab.value = TabBarIconNameEnum.values[map['defaultTab'] ?? TabBarIconNameEnum.home.index];
+    defaultTab.value = _enumAt(
+      TabBarIconNameEnum.values,
+      map['defaultTab'],
+      defaultTab.value,
+    );
     preloadGalleryCover.value = map['preloadGalleryCover'] ?? preloadGalleryCover.value;
     enableLeftMenuDrawerGesture.value = map['enableLeftMenuDrawerGesture'] ?? enableLeftMenuDrawerGesture.value;
     enableQuickSearchDrawerGesture.value = map['enableQuickSearchDrawerGesture'] ?? enableQuickSearchDrawerGesture.value;
     drawerGestureEdgeWidth.value = map['drawerGestureEdgeWidth'] ?? drawerGestureEdgeWidth.value;
     simpleDashboardMode.value = map['simpleDashboardMode'] ?? simpleDashboardMode.value;
     hideBottomBar.value = map['hideBottomBar'] ?? hideBottomBar.value;
-    hideScroll2TopButton.value = Scroll2TopButtonModeEnum.values[map['hideScroll2TopButton'] ?? Scroll2TopButtonModeEnum.scrollDown.index];
+    hideScroll2TopButton.value = _enumAt(
+      Scroll2TopButtonModeEnum.values,
+      map['hideScroll2TopButton'],
+      hideScroll2TopButton.value,
+    );
     showAllGalleryTitles.value = map['showAllGalleryTitles'] ?? showAllGalleryTitles.value;
     showGalleryTagVoteStatus.value = map['showGalleryTagVoteStatus'] ?? showGalleryTagVoteStatus.value;
     showComments.value = map['showComments'] ?? showComments.value;
     showAllComments.value = map['showAllComments'] ?? showAllComments.value;
-    searchBehaviour.value = SearchBehaviour.values[map['tagSearchConfig'] ?? SearchBehaviour.inheritAll.index];
+    searchBehaviour.value = _enumAt(
+      SearchBehaviour.values,
+      map['tagSearchConfig'],
+      searchBehaviour.value,
+    );
     enableDefaultFavorite.value = map['enableDefaultFavorite'] ?? enableDefaultFavorite.value;
     enableDefaultTagSet.value = map['enableDefaultTagSet'] ?? enableDefaultTagSet.value;
     launchInFullScreen.value = map['launchInFullScreen'] ?? launchInFullScreen.value;
@@ -81,8 +93,20 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
     showDawnInfo.value = map['showDawnInfo'] ?? showDawnInfo.value;
     showHVInfo.value = map['showHVInfo'] ?? showHVInfo.value;
     useBuiltInBlockedUsers.value = map['useBuiltInBlockedUsers'] ?? useBuiltInBlockedUsers.value;
-    defaultDownloadTab.value = DownloadPageGalleryType.values[map['defaultDownloadTab'] ?? DownloadPageGalleryType.download.index];
+    defaultDownloadTab.value = _enumAt(
+      DownloadPageGalleryType.values,
+      map['defaultDownloadTab'],
+      defaultDownloadTab.value,
+    );
     confirmDestructiveActions.value = map['confirmDestructiveActions'] ?? confirmDestructiveActions.value;
+  }
+
+  static T _enumAt<T extends Enum>(List<T> values, Object? raw, T fallback) {
+    final int? idx = (raw as num?)?.toInt();
+    if (idx != null && idx >= 0 && idx < values.length) {
+      return values[idx];
+    }
+    return fallback;
   }
 
   @override

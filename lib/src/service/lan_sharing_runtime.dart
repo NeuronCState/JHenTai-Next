@@ -5,9 +5,13 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:bonsoir/bonsoir.dart';
+import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:extended_image/extended_image.dart'
     show extendedImageDiskCacheDirectory, ExtendedNetworkImageProvider;
+import 'package:flutter/foundation.dart' show VoidCallback;
+import 'package:get/get.dart' show RxInterface, Worker, everAll;
+import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
@@ -18,11 +22,23 @@ import '../model/gallery_thumbnail.dart';
 import '../network/eh_request.dart';
 import '../setting/advanced_setting.dart';
 import '../setting/download_setting.dart';
+import '../setting/eh_setting.dart';
+import '../setting/image_translation_setting.dart';
+import '../setting/keyboard_shortcut_setting.dart';
+import '../setting/mouse_setting.dart';
+import '../setting/performance_setting.dart';
+import '../setting/preference_setting.dart';
+import '../setting/read_setting.dart';
+import '../setting/site_setting.dart';
+import '../setting/style_setting.dart';
 import '../utils/eh_spider_parser.dart';
 import '../utils/image_cache_util.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
+import 'image_translation_service.dart';
+import 'inference_service.dart';
 import 'jh_service.dart';
+import 'lan_compute_executors.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_device_trust_service.dart';
@@ -33,7 +49,9 @@ import 'path_service.dart';
 import '../database/database.dart';
 import 'engine/engine_contract.dart';
 
-LanSharingRuntime lanSharingRuntime = LanSharingRuntime();
+LanSharingRuntime lanSharingRuntime = LanSharingRuntime(
+  registerDefaultComputeExecutors: true,
+);
 
 /// Tracks requests that are waiting for a response from an authenticated LAN
 /// session. The scheduler is injectable so timeout cleanup can be tested
@@ -145,7 +163,11 @@ class _LanComputeTimerSchedulerAdapter implements LanComputeTimerScheduler {
 
 class LanSharingRuntime
     with JHLifeCircleBeanErrorCatch
-    implements JHLifeCircleBean, LanPeerPairer, LanPeerConnector {
+    implements
+        JHLifeCircleBean,
+        LanPeerPairer,
+        LanPeerConnector,
+        LanPeerBroadcaster {
   static const String serviceType = '_jhentai-lan._tcp';
   static const int protocolVersion = LanProtocolV2.version;
   static const int _maxRequestBytes = 64 * 1024;
@@ -156,6 +178,12 @@ class LanSharingRuntime
   final Random _secureRandom;
   final LanTimerScheduler _timerScheduler;
   final List<LanComputeExecutor> _computeExecutors;
+  final bool _registerDefaultComputeExecutors;
+  final LanComputeArtifactStore _computeArtifacts;
+  final Set<Future<void> Function()> _activeComputeAdvertisers =
+      <Future<void> Function()>{};
+  final List<Worker> _computeSettingsWorkers = <Worker>[];
+  Future<void> _lifecycleTail = Future<void>.value();
   final String _computeExecutorId;
   final String? _imageCacheDirectoryOverride;
   final bool _persistImagePageManifest;
@@ -168,11 +196,19 @@ class LanSharingRuntime
 
   /// Test hook that replaces the host's downloaded-gallery catalog.
   final List<LanSharedGallerySummary> Function()? _galleryListOverride;
+
+  /// Test hook that replaces the host's cached translation-result lookup.
+  final Future<LanSharedTranslationResult?> Function(
+    String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+  )?
+  _translationResultResolverOverride;
   static const Duration pendingRequestTimeout = Duration(seconds: 3);
+  static const Duration uploadRequestTimeout = Duration(seconds: 30);
   final Map<String, GalleryImage> _imagePageManifest = {};
   Future<void> _manifestWrite = Future<void>.value();
   final LanTaskQueue _imageTasks = LanTaskQueue(maxConcurrent: 2);
-  Future<void> _secureSendChain = Future<void>.value();
 
   HttpServer? _server;
   BonsoirBroadcast? _broadcast;
@@ -188,11 +224,19 @@ class LanSharingRuntime
     LanTimerScheduler? timerScheduler,
     Iterable<LanComputeExecutor> computeExecutors =
         const <LanComputeExecutor>[],
+    LanComputeArtifactStore? computeArtifacts,
+    bool registerDefaultComputeExecutors = false,
     String computeExecutorId = 'lan-compute-runtime',
     Future<LanSharedImage?> Function(String imagePageHref)? imageCacheResolver,
     Future<LanSharedImage?> Function(String galleryUrl, int pageIndex)?
     downloadResolver,
     List<LanSharedGallerySummary> Function()? galleryListOverride,
+    Future<LanSharedTranslationResult?> Function(
+      String sourceHash,
+      String? persistentKey,
+      String? targetLanguage,
+    )?
+    translationResultResolver,
     String? imageCacheDirectory,
   }) : trustService = trustService ?? lanDeviceTrustService,
        bindAddress = bindAddress ?? InternetAddress.anyIPv4,
@@ -201,12 +245,20 @@ class LanSharingRuntime
        _computeExecutors = List<LanComputeExecutor>.unmodifiable(
          computeExecutors,
        ),
+       _computeArtifacts =
+           computeArtifacts ??
+           LanComputeArtifactStore(
+             maxTotalBytes: 256 * 1024 * 1024,
+             maxEntries: 256,
+           ),
+       _registerDefaultComputeExecutors = registerDefaultComputeExecutors,
        _computeExecutorId = computeExecutorId,
        _imageCacheDirectoryOverride = imageCacheDirectory,
        _persistImagePageManifest = trustService == null,
        _imageCacheResolverOverride = imageCacheResolver,
        _downloadResolverOverride = downloadResolver,
-       _galleryListOverride = galleryListOverride;
+       _galleryListOverride = galleryListOverride,
+       _translationResultResolverOverride = translationResultResolver;
 
   bool get isRunning => _started;
 
@@ -215,18 +267,335 @@ class LanSharingRuntime
   int? get serverPort => _server?.port;
 
   @override
-  List<JHLifeCircleBean> get initDependencies => [trustService, log];
+  List<JHLifeCircleBean> get initDependencies => [
+    trustService,
+    log,
+    if (_persistImagePageManifest) ...[
+      lanUnifiedStateService,
+      galleryDownloadService,
+      imageTranslationService,
+      inferenceService,
+      downloadSetting,
+      ehSetting,
+      imageTranslationSetting,
+      keyboardShortcutSetting,
+      mouseSetting,
+      performanceSetting,
+      preferenceSetting,
+      readSetting,
+      siteSetting,
+      styleSetting,
+    ],
+  ];
 
   @override
   Future<void> doInitBean() async {
     trustService.attachConnector(this);
     trustService.attachPairer(this);
+    trustService.attachBroadcaster(this);
     if (_imageCacheResolverOverride == null && _persistImagePageManifest) {
       await _loadImagePageManifest();
     }
     if (trustService.isEnabled) {
       await start();
     }
+  }
+
+  Future<({String persistentKey, ImageTranslationResult result})?>
+  fetchTranslationResult({
+    required String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+    String? sourceDeviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    final LanSharedTranslationResult? shared = await trustService
+        .requestTranslationResult(
+          sourceHash: sourceHash,
+          persistentKey: persistentKey,
+          targetLanguage: targetLanguage,
+          sourceDeviceId: sourceDeviceId,
+        );
+    if (shared == null) {
+      return null;
+    }
+    try {
+      final ImageTranslationResult parsed =
+          ImageTranslationResult.successFromJson(shared.result);
+      if (parsed.translatedText.trim().isEmpty) {
+        return null;
+      }
+      return (persistentKey: shared.persistentKey, result: parsed);
+    } on Object {
+      return null;
+    }
+  }
+
+  bool hasReadyRemoteCompute(LanComputeCapability capability) {
+    if (!_started ||
+        !trustService.isEnabled ||
+        advancedSetting.lanServerMode.value) {
+      return false;
+    }
+    return trustService.readyComputeSessions(capability).isNotEmpty;
+  }
+
+  Future<
+    ({List<RecognizedTextBlock> blocks, int? imageWidth, int? imageHeight})?
+  >
+  executeRemoteOcr({
+    required List<int> imageBytes,
+    required String sourceHash,
+    Duration timeout = const Duration(seconds: 45),
+    EngineCancellationToken? cancellationToken,
+  }) async {
+    if (!_started || !trustService.isEnabled || imageBytes.isEmpty) {
+      return null;
+    }
+    if (cancellationToken?.isCancelled ?? false) {
+      return null;
+    }
+    final List<
+      ({
+        String deviceId,
+        LanComputeSession session,
+        LanComputeArtifactSession? artifacts,
+      })
+    >
+    candidates = trustService.readyComputeSessions(LanComputeCapability.ocr);
+    for (final candidate in candidates) {
+      if (cancellationToken?.isCancelled ?? false) {
+        return null;
+      }
+      final LanComputeCapabilityDescriptor? descriptor = candidate.session
+          .computeDescriptor(LanComputeCapability.ocr);
+      final LanComputeArtifactSession? artifacts = candidate.artifacts;
+      if (descriptor == null ||
+          !descriptor.ready ||
+          descriptor.modelHash == null ||
+          descriptor.configHash == null ||
+          artifacts == null) {
+        continue;
+      }
+      StreamSubscription<String>? cancelSub;
+      EngineTask<LanComputeDataRef>? task;
+      try {
+        final bool uploaded = await artifacts.putComputeArtifact(
+          kind: LanComputeArtifactKind.image,
+          hash: sourceHash,
+          bytes: imageBytes,
+        );
+        if (!uploaded || (cancellationToken?.isCancelled ?? false)) {
+          continue;
+        }
+        final String taskId =
+            'ocr-${DateTime.now().microsecondsSinceEpoch}-${_randomBase64Url(6)}';
+        task = candidate.session.requestCompute(
+          taskId: taskId,
+          capability: LanComputeCapability.ocr,
+          modelHash: descriptor.modelHash!,
+          configHash: descriptor.configHash!,
+          input: LanComputeDataRef(
+            kind: LanComputeArtifactKind.image,
+            hash: sourceHash,
+            sizeBytes: imageBytes.length,
+          ),
+          deadlineEpochMs: DateTime.now().add(timeout).millisecondsSinceEpoch,
+          commitGate: LanComputeCommitGate(
+            targetId: sourceHash,
+            generation: 1,
+            gateId: taskId,
+          ),
+        );
+        cancelSub = cancellationToken?.onCancel.listen(task.cancel);
+        final LanComputeDataRef outputRef = await task.future.timeout(
+          timeout,
+          onTimeout: () {
+            task?.cancel('timeout');
+            throw TimeoutException('Remote OCR timed out', timeout);
+          },
+        );
+        if (cancellationToken?.isCancelled ?? false) {
+          return null;
+        }
+        final List<int>? outBytes = await artifacts.getComputeArtifact(
+          hash: outputRef.hash,
+        );
+        if (outBytes == null ||
+            outBytes.length != outputRef.sizeBytes ||
+            sha256.convert(outBytes).toString() != outputRef.hash) {
+          continue;
+        }
+        final Map<String, dynamic> decoded = Map<String, dynamic>.from(
+          jsonDecode(utf8.decode(outBytes)) as Map,
+        );
+        final List<RecognizedTextBlock> blocks =
+            (decoded['blocks'] as List? ?? const [])
+                .whereType<Map>()
+                .map(
+                  (m) => RecognizedTextBlock.fromJson(
+                    Map<String, dynamic>.from(m),
+                  ),
+                )
+                .toList(growable: false);
+        return (
+          blocks: blocks,
+          imageWidth: (decoded['imageWidth'] as num?)?.toInt(),
+          imageHeight: (decoded['imageHeight'] as num?)?.toInt(),
+        );
+      } on Object catch (error) {
+        if (cancellationToken?.isCancelled ?? false) {
+          return null;
+        }
+        log.warning(
+          'LAN remote OCR failed on ${candidate.deviceId}: $error',
+        );
+      } finally {
+        await cancelSub?.cancel();
+      }
+    }
+    return null;
+  }
+
+  Future<TranslationResult?> executeRemoteTranslation({
+    required TranslationEngineRequest request,
+    Duration timeout = const Duration(seconds: 60),
+    EngineCancellationToken? cancellationToken,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    if (cancellationToken?.isCancelled ?? false) {
+      return null;
+    }
+    final List<
+      ({
+        String deviceId,
+        LanComputeSession session,
+        LanComputeArtifactSession? artifacts,
+      })
+    >
+    candidates = trustService.readyComputeSessions(
+      LanComputeCapability.translation,
+    );
+    if (candidates.isEmpty) {
+      return null;
+    }
+    final List<int> inputBytes = utf8.encode(
+      jsonEncode(<String, dynamic>{
+        'blocks': request.blocks.map((b) => b.toJson()).toList(),
+        'containers': request.containers.map((c) => c.toJson()).toList(),
+        'targetLanguage': request.targetLanguage,
+        if (request.sourceLanguage != null)
+          'sourceLanguage': request.sourceLanguage,
+        'mergeTextBlocks': request.mergeTextBlocks,
+        'promptVersion': request.promptVersion,
+        'configuration': request.configuration,
+      }),
+    );
+    final String inputHash = sha256.convert(inputBytes).toString();
+    for (final candidate in candidates) {
+      if (cancellationToken?.isCancelled ?? false) {
+        return null;
+      }
+      final LanComputeCapabilityDescriptor? descriptor = candidate.session
+          .computeDescriptor(LanComputeCapability.translation);
+      final LanComputeArtifactSession? artifacts = candidate.artifacts;
+      if (descriptor == null ||
+          !descriptor.ready ||
+          descriptor.modelHash == null ||
+          descriptor.configHash == null ||
+          artifacts == null) {
+        continue;
+      }
+      StreamSubscription<String>? cancelSub;
+      EngineTask<LanComputeDataRef>? task;
+      try {
+        final bool uploaded = await artifacts.putComputeArtifact(
+          kind: LanComputeArtifactKind.regions,
+          hash: inputHash,
+          bytes: inputBytes,
+        );
+        if (!uploaded || (cancellationToken?.isCancelled ?? false)) {
+          continue;
+        }
+        final String taskId =
+            'tr-${DateTime.now().microsecondsSinceEpoch}-${_randomBase64Url(6)}';
+        task = candidate.session.requestCompute(
+          taskId: taskId,
+          capability: LanComputeCapability.translation,
+          modelHash: descriptor.modelHash!,
+          configHash: descriptor.configHash!,
+          input: LanComputeDataRef(
+            kind: LanComputeArtifactKind.regions,
+            hash: inputHash,
+            sizeBytes: inputBytes.length,
+          ),
+          deadlineEpochMs: DateTime.now().add(timeout).millisecondsSinceEpoch,
+          commitGate: LanComputeCommitGate(
+            targetId: inputHash,
+            generation: 1,
+            gateId: taskId,
+          ),
+        );
+        cancelSub = cancellationToken?.onCancel.listen(task.cancel);
+        final LanComputeDataRef outputRef = await task.future.timeout(
+          timeout,
+          onTimeout: () {
+            task?.cancel('timeout');
+            throw TimeoutException('Remote translation timed out', timeout);
+          },
+        );
+        if (cancellationToken?.isCancelled ?? false) {
+          return null;
+        }
+        final List<int>? outBytes = await artifacts.getComputeArtifact(
+          hash: outputRef.hash,
+        );
+        if (outBytes == null ||
+            outBytes.length != outputRef.sizeBytes ||
+            sha256.convert(outBytes).toString() != outputRef.hash) {
+          continue;
+        }
+        final Map<String, dynamic> decoded = Map<String, dynamic>.from(
+          jsonDecode(utf8.decode(outBytes)) as Map,
+        );
+        return TranslationResult(
+          translatedText: decoded['translatedText'] as String? ?? '',
+          lines: (decoded['lines'] as List? ?? const [])
+              .whereType<String>()
+              .toList(growable: false),
+          groupTranslations: (decoded['groupTranslations'] as List? ?? const [])
+              .whereType<String>()
+              .toList(growable: false),
+        );
+      } on Object catch (error) {
+        if (cancellationToken?.isCancelled ?? false) {
+          return null;
+        }
+        log.warning(
+          'LAN remote translation failed on ${candidate.deviceId}: $error',
+        );
+      } finally {
+        await cancelSub?.cancel();
+      }
+    }
+    return null;
+  }
+
+  Future<LanGalleryManifest?> fetchGalleryManifest({
+    required String galleryUrl,
+    String? sourceDeviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    return trustService.fetchGalleryManifest(
+      galleryUrl: galleryUrl,
+      sourceDeviceId: sourceDeviceId,
+    );
   }
 
   Future<GalleryImage?> fetchCachedImage(
@@ -345,7 +714,67 @@ class LanSharingRuntime
   }
 
   @override
-  Future<void> doAfterBeanReady() async {}
+  Future<void> doAfterBeanReady() async {
+    await refreshComputeCapabilities();
+  }
+
+  Future<T> _runLifecycleSerialized<T>(Future<T> Function() action) {
+    final Future<T> next = _lifecycleTail.then((_) => action());
+    _lifecycleTail = next.then((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  Future<void> refreshComputeCapabilities() async {
+    final List<Future<void> Function()> advertisers =
+        _activeComputeAdvertisers.toList(growable: false);
+    if (advertisers.isEmpty) {
+      return;
+    }
+    await Future.wait(
+      advertisers.map((Future<void> Function() fn) async {
+        try {
+          await fn();
+        } on Object {
+          // Ignore closing sessions.
+        }
+      }),
+    );
+  }
+
+  void _registerComputeSettingsListeners() {
+    if (_computeSettingsWorkers.isNotEmpty) {
+      return;
+    }
+    if (!_persistImagePageManifest &&
+        _computeExecutors.isEmpty &&
+        !_registerDefaultComputeExecutors) {
+      return;
+    }
+    try {
+      _computeSettingsWorkers.add(
+        everAll(<RxInterface<dynamic>>[
+          imageTranslationSetting.ocrEngine,
+          imageTranslationSetting.translatorEngine,
+          imageTranslationSetting.translatorProvider,
+          imageTranslationSetting.translatorModel,
+          imageTranslationSetting.localModelId,
+          imageTranslationSetting.onnxModelId,
+          imageTranslationSetting.targetLanguage,
+          imageTranslationSetting.appleLiveTextLanguage,
+          imageTranslationSetting.enableThinking,
+        ], (_) => unawaited(refreshComputeCapabilities())),
+      );
+    } on Object {
+      // Ignore if GetX workers cannot bind in minimal test setups.
+    }
+  }
+
+  void _disposeComputeSettingsListeners() {
+    for (final Worker worker in _computeSettingsWorkers) {
+      worker.dispose();
+    }
+    _computeSettingsWorkers.clear();
+  }
 
   Future<void> setEnabled(bool value) async {
     if (value) {
@@ -365,7 +794,7 @@ class LanSharingRuntime
     }
   }
 
-  Future<void> start() async {
+  Future<void> start() => _runLifecycleSerialized(() async {
     if (_started) {
       return;
     }
@@ -376,27 +805,38 @@ class LanSharingRuntime
     // therefore needs a small inbound transport endpoint, including mobile
     // clients. `lanServerMode` only controls the desktop content/compute role;
     // it must not disable the transport required to approve a phone pairing.
-    _server = await HttpServer.bind(bindAddress, 0, shared: false);
-    _server!.listen(
+    final HttpServer server = await HttpServer.bind(
+      bindAddress,
+      0,
+      shared: false,
+    );
+    _server = server;
+    server.listen(
       (request) => unawaited(_handleRequest(request)),
       onError: (Object error, StackTrace stack) {
         log.warning('LAN peer endpoint failed: $error');
         log.trace(stack);
       },
     );
+    _started = true;
+    _registerComputeSettingsListeners();
     try {
       if (useServiceDiscovery) {
         await _startServiceDiscovery();
       }
-      _started = true;
     } on Object {
-      await stop();
+      await _stopInternal();
       rethrow;
     }
-  }
+  });
 
-  Future<void> stop() async {
+  Future<void> stop() => _runLifecycleSerialized(_stopInternal);
+
+  Future<void> _stopInternal() async {
     _started = false;
+    _disposeComputeSettingsListeners();
+    _activeComputeAdvertisers.clear();
+    _computeArtifacts.clear();
     await _discoverySubscription?.cancel();
     _discoverySubscription = null;
     final BonsoirDiscovery? discovery = _discovery;
@@ -413,28 +853,65 @@ class LanSharingRuntime
     _server = null;
   }
 
+  @override
+  Future<void> refreshBroadcast() => _runLifecycleSerialized(() async {
+    if (!useServiceDiscovery || !_started || _server == null) {
+      return;
+    }
+    final BonsoirBroadcast? previous = _broadcast;
+    _broadcast = null;
+    if (previous != null && !previous.isStopped) {
+      await previous.stop();
+    }
+    if (!_started || _server == null) {
+      return;
+    }
+    await _startBroadcast();
+  });
+
+  Future<void> _startBroadcast() async {
+    final HttpServer? server = _server;
+    if (!_started || server == null) {
+      return;
+    }
+    final BonsoirService service = BonsoirService(
+      name: trustService.localDeviceId,
+      type: serviceType,
+      port: server.port,
+      attributes: {
+        'v': '$protocolVersion',
+        'id': trustService.localDeviceId,
+        'name': trustService.localDisplayName,
+        'pk': trustService.localIdentityPublicKey,
+        'fp': trustService.localIdentityFingerprint,
+        'caps': LanComputeRuntime.sessionCapabilities.join(','),
+      },
+    );
+    final BonsoirBroadcast broadcast = BonsoirBroadcast(
+      service: service,
+      printLogs: false,
+    );
+    await broadcast.initialize();
+    if (!_started || _server == null) {
+      if (!broadcast.isStopped) {
+        await broadcast.stop();
+      }
+      return;
+    }
+    await broadcast.start();
+    if (!_started || _server == null) {
+      if (!broadcast.isStopped) {
+        await broadcast.stop();
+      }
+      return;
+    }
+    _broadcast = broadcast;
+  }
+
   Future<void> _startServiceDiscovery() async {
-    if (_server != null) {
-      final BonsoirService service = BonsoirService(
-        name: trustService.localDeviceId,
-        type: serviceType,
-        port: _server!.port,
-        attributes: {
-          'v': '$protocolVersion',
-          'id': trustService.localDeviceId,
-          'name': trustService.localDisplayName,
-          'pk': trustService.localIdentityPublicKey,
-          'fp': trustService.localIdentityFingerprint,
-          'caps': LanComputeRuntime.sessionCapabilities.join(','),
-        },
-      );
-      final BonsoirBroadcast broadcast = BonsoirBroadcast(
-        service: service,
-        printLogs: false,
-      );
-      await broadcast.initialize();
-      await broadcast.start();
-      _broadcast = broadcast;
+    await _startBroadcast();
+    if (!_started || _server == null) {
+      return;
     }
 
     final BonsoirDiscovery discovery = BonsoirDiscovery(
@@ -442,6 +919,12 @@ class LanSharingRuntime
       printLogs: false,
     );
     await discovery.initialize();
+    if (!_started || _server == null) {
+      if (!discovery.isStopped) {
+        await discovery.stop();
+      }
+      return;
+    }
     _discoverySubscription = discovery.eventStream!.listen(
       (event) => unawaited(_handleDiscoveryEventSafely(discovery, event)),
       onError: (Object error, StackTrace stack) {
@@ -450,6 +933,14 @@ class LanSharingRuntime
       },
     );
     await discovery.start();
+    if (!_started || _server == null) {
+      await _discoverySubscription?.cancel();
+      _discoverySubscription = null;
+      if (!discovery.isStopped) {
+        await discovery.stop();
+      }
+      return;
+    }
     _discovery = discovery;
   }
 
@@ -485,7 +976,7 @@ class LanSharingRuntime
     if (event case BonsoirDiscoveryServiceLostEvent()) {
       final String? deviceId = event.service.attributes['id'];
       if (deviceId != null) {
-        trustService.ignoreDiscoveredDevice(deviceId);
+        trustService.markPeerLost(deviceId);
       }
       return;
     }
@@ -509,19 +1000,20 @@ class LanSharingRuntime
     final String? publicKey = service.attributes['pk'];
     final String? fingerprint = service.attributes['fp'];
     final int? version = int.tryParse(service.attributes['v'] ?? '');
-    final String? host = _selectHost(service.hostAddresses);
+    final List<String> hosts = _selectHosts(service.hostAddresses);
     if (deviceId == null ||
         publicKey == null ||
         fingerprint == null ||
         version == null ||
-        host == null ||
+        hosts.isEmpty ||
         service.port < 1) {
       return null;
     }
     return LanDiscoveredPeer(
       deviceId: deviceId,
       displayName: service.attributes['name'] ?? service.name,
-      host: host,
+      host: hosts.first,
+      candidateHosts: hosts,
       port: service.port,
       identityPublicKey: publicKey,
       identityFingerprint: fingerprint,
@@ -529,7 +1021,7 @@ class LanSharingRuntime
     );
   }
 
-  String? _selectHost(List<String> addresses) {
+  List<String> _selectHosts(List<String> addresses) {
     final List<InternetAddress> parsed =
         addresses
             .map((address) {
@@ -542,18 +1034,35 @@ class LanSharingRuntime
             .whereType<InternetAddress>()
             .where((address) => !address.isLoopback)
             .toList();
+    final List<String> primaryIpv4 = <String>[];
+    final List<String> linkLocalIpv4 = <String>[];
+    final List<String> primaryIpv6 = <String>[];
+    final List<String> linkLocalIpv6 = <String>[];
     for (final InternetAddress address in parsed) {
-      if (address.type == InternetAddressType.IPv4 &&
-          _isLocalNetworkAddress(address)) {
-        return address.address;
+      if (!_isLocalNetworkAddress(address)) {
+        continue;
+      }
+      if (address.type == InternetAddressType.IPv4) {
+        if (address.rawAddress[0] == 169 && address.rawAddress[1] == 254) {
+          linkLocalIpv4.add(address.address);
+        } else {
+          primaryIpv4.add(address.address);
+        }
+      } else {
+        if (address.rawAddress[0] == 0xfe &&
+            (address.rawAddress[1] & 0xc0) == 0x80) {
+          linkLocalIpv6.add(address.address);
+        } else {
+          primaryIpv6.add(address.address);
+        }
       }
     }
-    for (final InternetAddress address in parsed) {
-      if (_isLocalNetworkAddress(address)) {
-        return address.address;
-      }
-    }
-    return null;
+    return <String>{
+      ...primaryIpv4,
+      ...primaryIpv6,
+      ...linkLocalIpv4,
+      ...linkLocalIpv6,
+    }.toList(growable: false);
   }
 
   @override
@@ -635,148 +1144,86 @@ class LanSharingRuntime
     );
   }
 
-  Future<LanPeerSession> _connectLegacy({
-    required LanDiscoveredPeer peer,
-    required String accessToken,
-    required String expectedIdentityPublicKey,
-    required String expectedIdentityFingerprint,
-  }) async {
-    if (peer.identityPublicKey != expectedIdentityPublicKey ||
-        peer.identityFingerprint != expectedIdentityFingerprint) {
-      throw const FormatException('LAN peer identity changed');
-    }
-    final Uri uri = Uri(
-      scheme: 'ws',
-      host: peer.host,
-      port: peer.port,
-      path: '/v1/session',
-    );
-    final WebSocket socket = await WebSocket.connect(
-      uri.toString(),
-    ).timeout(const Duration(seconds: 10));
-    socket.pingInterval = const Duration(seconds: 20);
-    final StreamIterator<dynamic> iterator = StreamIterator(socket);
-    try {
-      final X25519 x25519 = X25519();
-      final SimpleKeyPair clientEphemeral = await x25519.newKeyPair();
-      final SimplePublicKey clientEphemeralPublic =
-          await clientEphemeral.extractPublicKey();
-      final List<int> clientNonce = _randomBytes(32);
-      final Map<String, dynamic> clientHello = {
-        'type': 'hello',
-        'versions': [LanProtocolV2.version, LanProtocolV2.legacyVersion],
-        'deviceId': trustService.localDeviceId,
-        'identityFingerprint': trustService.localIdentityFingerprint,
-        'ephemeralPublicKey': LanProtocolV2.encodeBytes(
-          clientEphemeralPublic.bytes,
-        ),
-        'nonce': LanProtocolV2.encodeBytes(clientNonce),
-        'capabilities': LanComputeRuntime.sessionCapabilities,
-      };
-      final List<int> clientSignature = await trustService.signChallenge(
-        utf8.encode(LanProtocolV2.canonicalJson(clientHello)),
-      );
-      socket.add(
-        jsonEncode({
-          ...clientHello,
-          'signature': LanProtocolV2.encodeBytes(clientSignature),
-        }),
-      );
-      final Map<String, dynamic> serverHelloWithSignature =
-          await _nextSocketJson(iterator);
-      if (serverHelloWithSignature['type'] != 'hello_ack' ||
-          serverHelloWithSignature['version'] != LanProtocolV2.version ||
-          serverHelloWithSignature['deviceId'] != peer.deviceId ||
-          serverHelloWithSignature['identityFingerprint'] !=
-              peer.identityFingerprint) {
-        throw const FormatException('Invalid LAN v2 session hello');
-      }
-      final Map<String, dynamic> serverHello = Map<String, dynamic>.from(
-        serverHelloWithSignature,
-      )..remove('signature');
-      final bool validServerSignature = await trustService.verifyPeerChallenge(
-        deviceId: peer.deviceId,
-        challenge: utf8.encode(LanProtocolV2.canonicalJson(serverHello)),
-        signature: LanProtocolV2.decodeBytes(
-          serverHelloWithSignature['signature'] as String? ?? '',
-        ),
-      );
-      if (!validServerSignature) {
-        throw const FormatException('Invalid LAN v2 server identity proof');
-      }
-      final List<int> serverNonce = LanProtocolV2.decodeBytes(
-        serverHello['nonce'] as String? ?? '',
-      );
-      final SimplePublicKey serverEphemeralPublic = SimplePublicKey(
-        LanProtocolV2.decodeBytes(
-          serverHello['ephemeralPublicKey'] as String? ?? '',
-        ),
-        type: KeyPairType.x25519,
-      );
-      final LanSecureSession secureSession = await LanSecureSession.derive(
-        localEphemeralKeyPair: clientEphemeral,
-        remoteEphemeralPublicKey: serverEphemeralPublic,
-        clientNonce: clientNonce,
-        serverNonce: serverNonce,
-        transcript: utf8.encode(
-          LanProtocolV2.canonicalJson({
-            'client': clientHello,
-            'server': serverHello,
-          }),
-        ),
-        isClient: true,
-      );
-      clientEphemeral.destroy();
-      socket.add(
-        jsonEncode(
-          await secureSession.encrypt({
-            'type': 'auth',
-            'deviceId': trustService.localDeviceId,
-            'accessToken': accessToken,
-          }),
-        ),
-      );
-      // The auth exchange is a single small record, never fragmented.
-      final Map<String, dynamic> authAck = (await secureSession.decrypt(
-        await _nextSocketJson(iterator),
-      ))!;
-      if (authAck['type'] != 'auth_ack') {
-        throw const FormatException('LAN v2 authentication was not accepted');
-      }
-      return _WebSocketLanPeerSession(
-        socket,
-        iterator,
-        onBytesReceived: trustService.recordTrafficReceived,
-        secureSession: secureSession,
-        supportsImageCache: true,
-        capabilities:
-            (authAck['capabilities'] as List? ?? const [])
-                .whereType<String>()
-                .toSet(),
-        timerScheduler: _timerScheduler,
-      );
-    } on Object {
-      await iterator.cancel();
-      await socket.close();
-      rethrow;
-    }
-  }
-
   Future<LanPeerSession> _connectV2({
     required LanDiscoveredPeer peer,
     required String accessToken,
     required String expectedIdentityPublicKey,
     required String expectedIdentityFingerprint,
   }) async {
+    final List<String> hosts =
+        peer.candidateHosts.isNotEmpty
+            ? <String>{peer.host, ...peer.candidateHosts}.toList()
+            : <String>[peer.host];
+    Object? lastError;
+    StackTrace? lastStack;
+    for (final String host in hosts) {
+      try {
+        return await _connectV2Host(
+          peer: peer,
+          host: host,
+          accessToken: accessToken,
+          expectedIdentityPublicKey: expectedIdentityPublicKey,
+          expectedIdentityFingerprint: expectedIdentityFingerprint,
+        );
+      } on Object catch (error, stack) {
+        lastError = error;
+        lastStack = stack;
+        if (error is FormatException) {
+          rethrow;
+        }
+      }
+    }
+    Error.throwWithStackTrace(
+      lastError ?? const SocketException('Unable to connect to LAN peer'),
+      lastStack ?? StackTrace.current,
+    );
+  }
+
+  Future<LanPeerSession> _connectV2Host({
+    required LanDiscoveredPeer peer,
+    required String host,
+    required String accessToken,
+    required String expectedIdentityPublicKey,
+    required String expectedIdentityFingerprint,
+  }) async {
     final Uri uri = Uri(
       scheme: 'ws',
-      host: peer.host,
+      host: host,
       port: peer.port,
       path: '/v1/session',
     );
-    final WebSocket socket = await WebSocket.connect(
+    final HttpClient httpClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    bool timedOut = false;
+    final Future<WebSocket> connectFuture = WebSocket.connect(
       uri.toString(),
-    ).timeout(const Duration(seconds: 10));
+      customClient: httpClient,
+    );
+    unawaited(
+      connectFuture.then(
+        (WebSocket lateSocket) {
+          if (timedOut) {
+            unawaited(lateSocket.close().catchError((Object _) {}));
+          }
+        },
+        onError: (Object _) {},
+      ),
+    );
+    final WebSocket socket;
+    try {
+      socket = await connectFuture.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () {
+          timedOut = true;
+          httpClient.close(force: true);
+          throw TimeoutException('WebSocket connect timed out');
+        },
+      );
+    } finally {
+      if (!timedOut) {
+        httpClient.close();
+      }
+    }
     socket.pingInterval = const Duration(seconds: 20);
     final StreamIterator<dynamic> iterator = StreamIterator(socket);
     final SimpleKeyPair ephemeral = await X25519().newKeyPair();
@@ -1036,6 +1483,9 @@ class LanSharingRuntime
     }
     final SimpleKeyPair ephemeral = await X25519().newKeyPair();
     LanComputeHostRuntime? computeRuntime;
+    Future<void> Function()? computeAdvertiser;
+    final _LanComputeSessionArtifacts sessionArtifacts =
+        _LanComputeSessionArtifacts();
     try {
       final SimplePublicKey ephemeralPublic =
           await ephemeral.extractPublicKey();
@@ -1045,7 +1495,7 @@ class LanSharingRuntime
       final List<int> serverNonce = _randomBytes(32);
       final Map<String, dynamic> serverHello = <String, dynamic>{
         'type': 'hello_ack',
-        'version': negotiation!.version,
+        'version': negotiation.version,
         'deviceId': trustService.localDeviceId,
         'identityFingerprint': trustService.localIdentityFingerprint,
         'ephemeralPublicKey': _encodeBytes(ephemeralPublic.bytes),
@@ -1107,18 +1557,20 @@ class LanSharingRuntime
       });
       log.info(
         'LAN server session accepted: $deviceId '
-        'version=${negotiation!.version} '
+        'version=${negotiation.version} '
         'caps=${(serverHello['capabilities'] as List? ?? const []).join(',')}',
       );
       if ((serverHello['capabilities'] as List? ?? const [])
           .whereType<String>()
           .contains(LanComputeRuntime.sessionCapability)) {
+        final LanComputeExecutorIdentity hostIdentity =
+            LanComputeExecutorIdentity(
+              deviceId: trustService.localDeviceId,
+              executorId: _computeExecutorId,
+              platform: _computePlatform,
+            );
         computeRuntime = LanComputeHostRuntime(
-          executorIdentity: LanComputeExecutorIdentity(
-            deviceId: trustService.localDeviceId,
-            executorId: _computeExecutorId,
-            platform: _computePlatform,
-          ),
+          executorIdentity: hostIdentity,
           remoteDeviceId: deviceId,
           isAuthorized: (LanComputeCapability capability) {
             final TrustedLanDevice? current = trustService.deviceById(deviceId);
@@ -1129,13 +1581,25 @@ class LanSharingRuntime
             };
             return current?.permissions.contains(permission) ?? false;
           },
-          executors: _computeExecutors,
+          executors: _effectiveComputeExecutors(hostIdentity),
           timerScheduler: _LanComputeTimerSchedulerAdapter(_timerScheduler),
         );
-        await computeRuntime.advertise(
-          (LanComputeMessage message) =>
-              channel.send(LanComputeRuntime.envelope(message)),
-        );
+        Future<void> sendComputeMessage(LanComputeMessage message) async {
+          if (message is LanComputeTerminalResult) {
+            sessionArtifacts.recordReadable(
+              message.output.hash,
+              message.output.kind,
+              message.output.sizeBytes,
+              uploadedByPeer: false,
+            );
+          }
+          await channel.send(LanComputeRuntime.envelope(message));
+        }
+        Future<void> advertiseNow() =>
+            computeRuntime!.advertise(sendComputeMessage);
+        computeAdvertiser = advertiseNow;
+        _activeComputeAdvertisers.add(advertiseNow);
+        await advertiseNow();
       }
       while (true) {
         final Map<String, dynamic>? message = await channel.receive();
@@ -1152,8 +1616,17 @@ class LanSharingRuntime
           } else {
             await computeRuntime.handleEnvelope(
               message,
-              (LanComputeMessage response) =>
-                  channel.send(LanComputeRuntime.envelope(response)),
+              (LanComputeMessage response) async {
+                if (response is LanComputeTerminalResult) {
+                  sessionArtifacts.recordReadable(
+                    response.output.hash,
+                    response.output.kind,
+                    response.output.sizeBytes,
+                    uploadedByPeer: false,
+                  );
+                }
+                await channel.send(LanComputeRuntime.envelope(response));
+              },
             );
           }
           continue;
@@ -1208,6 +1681,29 @@ class LanSharingRuntime
             await _handleV2PushHistory(channel, deviceId, requestId, message);
           } else if (operation == 'push_login_state') {
             await _handleV2PushLoginState(channel, deviceId, requestId, message);
+          } else if (operation == 'translation_result') {
+            await _handleV2TranslationResult(
+              channel,
+              deviceId,
+              requestId,
+              message,
+            );
+          } else if (operation == 'compute_put_artifact') {
+            await _handleV2ComputePutArtifact(
+              channel,
+              deviceId,
+              requestId,
+              message,
+              sessionArtifacts,
+            );
+          } else if (operation == 'compute_get_artifact') {
+            await _handleV2ComputeGetArtifact(
+              channel,
+              deviceId,
+              requestId,
+              message,
+              sessionArtifacts,
+            );
           } else {
             log.debug(
               'LAN unknown v2 op from $deviceId: $operation '
@@ -1234,36 +1730,33 @@ class LanSharingRuntime
       log.info('LAN server session closed: $deviceId');
       secureSession.close();
     } finally {
+      if (computeAdvertiser != null) {
+        _activeComputeAdvertisers.remove(computeAdvertiser);
+      }
       await computeRuntime?.close();
       ephemeral.destroy();
     }
   }
 
-  /// Replies to a peer's `list_galleries` request with this device's downloaded
-  /// galleries, but only when the peer holds the `downloads` permission.
-  Future<void> _handleListGalleries(
-    WebSocket socket,
-    String deviceId,
-    String requestId,
-  ) async {
-    final List<LanSharedGallerySummary> summaries = [];
-    final TrustedLanDevice? device = trustService.deviceById(deviceId);
-    if (device != null &&
-        device.permissions.contains(LanSharePermission.downloads)) {
-      summaries.addAll(
-        _galleryListOverride?.call() ?? _localGallerySummaries(),
-      );
+  List<LanComputeExecutor> _effectiveComputeExecutors(
+    LanComputeExecutorIdentity hostIdentity,
+  ) {
+    if (_computeExecutors.isNotEmpty) {
+      return _computeExecutors;
     }
-    socket.add(
-      jsonEncode({
-        'type': 'list_galleries_result',
-        'id': requestId,
-        'galleries':
-            summaries
-                .map((LanSharedGallerySummary summary) => summary.toJson())
-                .toList(),
-      }),
-    );
+    if (!_registerDefaultComputeExecutors) {
+      return const <LanComputeExecutor>[];
+    }
+    return <LanComputeExecutor>[
+      LanOcrComputeExecutor(
+        executorIdentity: hostIdentity,
+        artifactStore: _computeArtifacts,
+      ),
+      LanTranslationComputeExecutor(
+        executorIdentity: hostIdentity,
+        artifactStore: _computeArtifacts,
+      ),
+    ];
   }
 
   Future<void> _handleV2ListGalleries(
@@ -1581,7 +2074,7 @@ class LanSharingRuntime
         ),
       );
       final LanLoginImportResult result = await lanUnifiedStateService
-          .importLoginState(snapshot);
+          .importLoginState(snapshot, sourceDeviceId: deviceId);
       log.info(
         'LAN push_login_state from $deviceId: ${result.outcome.name}',
       );
@@ -1589,7 +2082,9 @@ class LanSharingRuntime
         'type': 'response',
         'id': requestId,
         'op': 'push_login_state',
-        'ok': true,
+        'ok': result.succeeded,
+        if (!result.succeeded)
+          'error': result.failureReason ?? 'import_failed',
       });
     } on Object catch (error) {
       _logV2HandlerFailure(error);
@@ -1601,6 +2096,238 @@ class LanSharingRuntime
         'error': 'import_failed',
       });
     }
+  }
+
+  Future<void> _handleV2TranslationResult(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null ||
+        !device.permissions.contains(LanSharePermission.translationResults)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'translation_result',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final String sourceHash = params['sourceHash'] as String? ?? '';
+    final String? persistentKey = params['persistentKey'] as String?;
+    final String? targetLanguage = params['targetLanguage'] as String?;
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(sourceHash)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'translation_result',
+        'ok': false,
+        'error': 'invalid_request',
+      });
+      return;
+    }
+    final LanSharedTranslationResult? resolved =
+        await (_translationResultResolverOverride?.call(
+              sourceHash,
+              persistentKey,
+              targetLanguage,
+            ) ??
+            _resolveLocalTranslationResult(
+              sourceHash: sourceHash,
+              persistentKey: persistentKey,
+              targetLanguage: targetLanguage,
+            ));
+    if (resolved == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'translation_result',
+        'ok': false,
+        'error': 'not_found',
+      });
+      return;
+    }
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'translation_result',
+      'ok': true,
+      'data': <String, dynamic>{
+        'persistentKey': resolved.persistentKey,
+        'result': resolved.result,
+      },
+    });
+  }
+
+  Future<LanSharedTranslationResult?> _resolveLocalTranslationResult({
+    required String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+  }) async {
+    final ({String persistentKey, ImageTranslationResult result})? found =
+        await imageTranslationService.findSharedResult(
+          sourceHash: sourceHash,
+          persistentKey: persistentKey,
+          targetLanguage: targetLanguage,
+        );
+    if (found == null) {
+      return null;
+    }
+    return LanSharedTranslationResult(
+      persistentKey: found.persistentKey,
+      result: found.result.toJson(),
+    );
+  }
+
+  Future<void> _handleV2ComputePutArtifact(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+    _LanComputeSessionArtifacts sessionArtifacts,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final String kindWire = params['kind'] as String? ?? '';
+    final String hash = params['hash'] as String? ?? '';
+    final String encoded = params['data'] as String? ?? '';
+    final LanComputeArtifactKind? kind = LanComputeArtifactKind.values
+        .where((LanComputeArtifactKind item) => item.wireName == kindWire)
+        .firstOrNull;
+    if (kind == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(hash) ||
+        encoded.isEmpty) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_put_artifact',
+        'ok': false,
+        'error': 'invalid_artifact',
+      });
+      return;
+    }
+    final LanSharePermission requiredPermission =
+        kind == LanComputeArtifactKind.image
+            ? LanSharePermission.ocrCompute
+            : LanSharePermission.translationCompute;
+    if (device == null || !device.permissions.contains(requiredPermission)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_put_artifact',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    final List<int> bytes = _decodeBytes(encoded);
+    if (!sessionArtifacts.canUpload(hash, bytes.length)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_put_artifact',
+        'ok': false,
+        'error': 'quota_exceeded',
+      });
+      return;
+    }
+    final bool stored = _computeArtifacts.put(
+      kind: kind,
+      expectedHash: hash,
+      bytes: bytes,
+    );
+    if (stored) {
+      sessionArtifacts.recordReadable(
+        hash,
+        kind,
+        bytes.length,
+        uploadedByPeer: true,
+      );
+      trustService.recordTrafficReceived(bytes.length);
+    }
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'compute_put_artifact',
+      'ok': stored,
+      if (!stored) 'error': 'hash_or_size_invalid',
+    });
+  }
+
+  Future<void> _handleV2ComputeGetArtifact(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+    _LanComputeSessionArtifacts sessionArtifacts,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final String hash = params['hash'] as String? ?? '';
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(hash)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_get_artifact',
+        'ok': false,
+        'error': 'invalid_artifact',
+      });
+      return;
+    }
+    final LanSharePermission? requiredPermission = sessionArtifacts
+        .requiredPermissionFor(hash);
+    if (requiredPermission == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_get_artifact',
+        'ok': false,
+        'error': 'not_found',
+      });
+      return;
+    }
+    if (device == null || !device.permissions.contains(requiredPermission)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_get_artifact',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    final Uint8List? bytes = _computeArtifacts.get(hash);
+    if (bytes == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_get_artifact',
+        'ok': false,
+        'error': 'not_found',
+      });
+      return;
+    }
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'compute_get_artifact',
+      'ok': true,
+      'data': <String, dynamic>{
+        'hash': hash,
+        'data': _encodeBytes(bytes),
+      },
+    });
+    trustService.recordTrafficSent(bytes.length);
   }
 
   /// Commands this device to download a gallery on behalf of a trusted peer —
@@ -2136,34 +2863,52 @@ class LanSharingRuntime
     Map<String, dynamic> body, {
     required Duration timeout,
   }) async {
-    final HttpClient client =
-        HttpClient()..connectionTimeout = const Duration(seconds: 10);
-    try {
-      final Uri uri = Uri(
-        scheme: 'http',
-        host: peer.host,
-        port: peer.port,
-        path: path,
-      );
-      final HttpClientRequest request = await client
-          .postUrl(uri)
-          .timeout(const Duration(seconds: 10));
-      request.headers.contentType = ContentType.json;
-      request.write(jsonEncode(body));
-      final HttpClientResponse response = await request.close().timeout(
-        timeout,
-      );
-      final dynamic decoded = await _readClientJson(response);
-      if (response.statusCode != HttpStatus.ok || decoded is! Map) {
-        throw HttpException(
-          'LAN request failed with ${response.statusCode}',
-          uri: uri,
+    final List<String> hosts =
+        peer.candidateHosts.isNotEmpty
+            ? <String>{peer.host, ...peer.candidateHosts}.toList()
+            : <String>[peer.host];
+    Object? lastError;
+    StackTrace? lastStack;
+    for (final String host in hosts) {
+      final HttpClient client =
+          HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      try {
+        final Uri uri = Uri(
+          scheme: 'http',
+          host: host,
+          port: peer.port,
+          path: path,
         );
+        final HttpClientRequest request = await client
+            .postUrl(uri)
+            .timeout(const Duration(seconds: 10));
+        request.headers.contentType = ContentType.json;
+        request.write(jsonEncode(body));
+        final HttpClientResponse response = await request.close().timeout(
+          timeout,
+        );
+        final dynamic decoded = await _readClientJson(response);
+        if (response.statusCode != HttpStatus.ok || decoded is! Map) {
+          throw HttpException(
+            'LAN request failed with ${response.statusCode}',
+            uri: uri,
+          );
+        }
+        return Map<String, dynamic>.from(decoded);
+      } on Object catch (error, stack) {
+        lastError = error;
+        lastStack = stack;
+        if (error is HttpException || error is FormatException) {
+          rethrow;
+        }
+      } finally {
+        client.close(force: true);
       }
-      return Map<String, dynamic>.from(decoded);
-    } finally {
-      client.close(force: true);
     }
+    Error.throwWithStackTrace(
+      lastError ?? const HttpException('LAN request failed'),
+      lastStack ?? StackTrace.current,
+    );
   }
 
   Future<Map<String, dynamic>> _readJson(HttpRequest request) async {
@@ -2247,7 +2992,7 @@ class LanSharingRuntime
         _decodeBytes(publicKey),
         type: KeyPairType.ed25519,
       );
-      return Ed25519().verify(
+      return await Ed25519().verify(
         message,
         signature: Signature(signature, publicKey: key),
       );
@@ -2255,17 +3000,6 @@ class LanSharingRuntime
       return false;
     }
   }
-
-  List<int> _sessionProofPayload(
-    String clientChallenge,
-    String serverChallenge,
-  ) => utf8.encode(
-    jsonEncode({
-      'protocol': 'jhentai-lan-session-v1',
-      'clientChallenge': clientChallenge,
-      'serverChallenge': serverChallenge,
-    }),
-  );
 
   bool _isLocalNetworkAddress(InternetAddress address) {
     if (address.isLoopback) {
@@ -2311,17 +3045,6 @@ class LanSharingRuntime
       'server': serverHello,
     }),
   );
-
-  bool _constantTimeBytesEqual(List<int> left, List<int> right) {
-    int difference = left.length ^ right.length;
-    final int length = max(left.length, right.length);
-    for (int index = 0; index < length; index++) {
-      difference |=
-          (index < left.length ? left[index] : 0) ^
-          (index < right.length ? right[index] : 0);
-    }
-    return difference == 0;
-  }
 }
 
 class _LanV2SocketChannel {
@@ -2378,6 +3101,8 @@ class _WebSocketLanPeerSession
         LanIndexedCacheSession,
         LanUnifiedStateSession,
         LanApplicationSettingsSession,
+        LanTranslationResultsSession,
+        LanComputeArtifactSession,
         LanComputeSession {
   final WebSocket _socket;
   final StreamIterator<dynamic> _iterator;
@@ -2393,7 +3118,11 @@ class _WebSocketLanPeerSession
   final LanPendingRequestRegistry<LanUnifiedStatePayload?> _pendingUnifiedState;
   final LanPendingRequestRegistry<LanApplicationSettingsPayload?>
       _pendingApplicationSettings;
+  final LanPendingRequestRegistry<LanSharedTranslationResult?>
+      _pendingTranslationResults;
+  final LanPendingRequestRegistry<List<int>?> _pendingComputeArtifacts;
   final LanPendingRequestRegistry<bool> _pendingDownloads;
+  final LanPendingRequestRegistry<bool> _pendingUploads;
   final LanSecureSession? _secureSession;
   late final LanComputeClientRuntime _computeRuntime;
   int _nextRequestId = 0;
@@ -2441,9 +3170,22 @@ class _WebSocketLanPeerSession
              timerScheduler: timerScheduler,
              timeout: LanSharingRuntime.pendingRequestTimeout,
            ),
+       _pendingTranslationResults =
+           LanPendingRequestRegistry<LanSharedTranslationResult?>(
+             timerScheduler: timerScheduler,
+             timeout: LanSharingRuntime.pendingRequestTimeout,
+           ),
+       _pendingComputeArtifacts = LanPendingRequestRegistry<List<int>?>(
+         timerScheduler: timerScheduler,
+         timeout: LanSharingRuntime.uploadRequestTimeout,
+       ),
        _pendingDownloads = LanPendingRequestRegistry<bool>(
          timerScheduler: timerScheduler,
          timeout: LanSharingRuntime.pendingRequestTimeout,
+       ),
+       _pendingUploads = LanPendingRequestRegistry<bool>(
+         timerScheduler: timerScheduler,
+         timeout: LanSharingRuntime.uploadRequestTimeout,
        ) {
     _computeRuntime = LanComputeClientRuntime(
       peerSupportsCompute: _capabilities.contains(
@@ -2546,7 +3288,10 @@ class _WebSocketLanPeerSession
       _pendingManifests.completeAll(null);
       _pendingUnifiedState.completeAll(null);
       _pendingApplicationSettings.completeAll(null);
+      _pendingTranslationResults.completeAll(null);
+      _pendingComputeArtifacts.completeAll(null);
       _pendingDownloads.completeAll(false);
+      _pendingUploads.completeAll(false);
       await _computeRuntime.close();
       _secureSession?.close();
       _logWarningSafe(
@@ -2591,8 +3336,8 @@ class _WebSocketLanPeerSession
       },
     );
     if (_secureSession != null) {
-      unawaited(
-        _sendSecure(<String, dynamic>{
+      _sendSecureRequest(
+        <String, dynamic>{
           'type': 'request',
           'id': id,
           'op': 'cache_image',
@@ -2601,7 +3346,11 @@ class _WebSocketLanPeerSession
             if (galleryUrl != null) 'galleryUrl': galleryUrl,
             if (pageIndex != null) 'pageIndex': pageIndex,
           },
-        }),
+        },
+        onError: () {
+          _pendingSecureImages.remove(id);
+          _pending.complete(id, null);
+        },
       );
     } else {
       _socket.add(
@@ -2655,8 +3404,8 @@ class _WebSocketLanPeerSession
         galleries: <LanSharedGallerySummary>[],
       ),
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'list_galleries',
@@ -2665,7 +3414,16 @@ class _WebSocketLanPeerSession
           'limit': limit,
           if (knownRevision != null) 'knownRevision': knownRevision,
         },
-      }),
+      },
+      onError:
+          () => _pendingGalleryPages.complete(
+            id,
+            const LanSharedGalleryPage(
+              revision: '',
+              nextCursor: null,
+              galleries: <LanSharedGallerySummary>[],
+            ),
+          ),
     );
     return future;
   }
@@ -2680,13 +3438,14 @@ class _WebSocketLanPeerSession
       id,
       timeoutValue: null,
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'gallery_manifest',
         'params': <String, dynamic>{'galleryUrl': galleryUrl},
-      }),
+      },
+      onError: () => _pendingManifests.complete(id, null),
     );
     return future;
   }
@@ -2701,13 +3460,14 @@ class _WebSocketLanPeerSession
       id,
       timeoutValue: false,
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'download_gallery',
         'params': request.toJson(),
-      }),
+      },
+      onError: () => _pendingDownloads.complete(id, false),
     );
     return future;
   }
@@ -2718,12 +3478,12 @@ class _WebSocketLanPeerSession
       return false;
     }
     final String id = 'u${++_nextRequestId}';
-    final Future<bool> future = _pendingDownloads.register(
+    final Future<bool> future = _pendingUploads.register(
       id,
       timeoutValue: false,
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'upload_cache',
@@ -2731,7 +3491,9 @@ class _WebSocketLanPeerSession
           'key': key,
           'data': base64UrlEncode(bytes).replaceAll('=', ''),
         },
-      }).then((_) => _pendingDownloads.touch(id)),
+      },
+      onSent: () => _pendingUploads.touch(id),
+      onError: () => _pendingUploads.complete(id, false),
     );
     return future;
   }
@@ -2749,12 +3511,12 @@ class _WebSocketLanPeerSession
       return false;
     }
     final String id = 'u${++_nextRequestId}';
-    final Future<bool> future = _pendingDownloads.register(
+    final Future<bool> future = _pendingUploads.register(
       id,
       timeoutValue: false,
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'upload_cache',
@@ -2764,7 +3526,9 @@ class _WebSocketLanPeerSession
           'imagePageHref': imagePageHref,
           'image': image,
         },
-      }).then((_) => _pendingDownloads.touch(id)),
+      },
+      onSent: () => _pendingUploads.touch(id),
+      onError: () => _pendingUploads.complete(id, false),
     );
     return future;
   }
@@ -2779,13 +3543,14 @@ class _WebSocketLanPeerSession
       id,
       timeoutValue: false,
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'push_history',
         'params': payload.toJson(),
-      }),
+      },
+      onError: () => _pendingDownloads.complete(id, false),
     );
     return future;
   }
@@ -2800,13 +3565,14 @@ class _WebSocketLanPeerSession
       id,
       timeoutValue: false,
     );
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'push_login_state',
         'params': snapshot.toJson(),
-      }),
+      },
+      onError: () => _pendingDownloads.complete(id, false),
     );
     return future;
   }
@@ -2819,13 +3585,14 @@ class _WebSocketLanPeerSession
     final String id = 'l${++_nextRequestId}';
     final Future<LanUnifiedStatePayload?> future = _pendingUnifiedState
         .register(id, timeoutValue: null);
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'login_state',
         'params': const <String, dynamic>{},
-      }),
+      },
+      onError: () => _pendingUnifiedState.complete(id, null),
     );
     return (await future)?.loginState;
   }
@@ -2839,13 +3606,14 @@ class _WebSocketLanPeerSession
     final String id = 'h${++_nextRequestId}';
     final Future<LanUnifiedStatePayload?> future = _pendingUnifiedState
         .register(id, timeoutValue: null);
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'application_history',
         'params': const <String, dynamic>{},
-      }),
+      },
+      onError: () => _pendingUnifiedState.complete(id, null),
     );
     return future;
   }
@@ -2859,15 +3627,118 @@ class _WebSocketLanPeerSession
     final String id = 's${++_nextRequestId}';
     final Future<LanApplicationSettingsPayload?> future =
         _pendingApplicationSettings.register(id, timeoutValue: null);
-    unawaited(
-      _sendSecure(<String, dynamic>{
+    _sendSecureRequest(
+      <String, dynamic>{
         'type': 'request',
         'id': id,
         'op': 'application_settings',
         'params': const <String, dynamic>{},
-      }),
+      },
+      onError: () => _pendingApplicationSettings.complete(id, null),
     );
     return future;
+  }
+
+  @override
+  Future<LanSharedTranslationResult?> requestTranslationResult({
+    required String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+  }) {
+    if (_secureSession == null ||
+        !_capabilities.contains('translationResultsV1')) {
+      return Future<LanSharedTranslationResult?>.value();
+    }
+    final String id = 't${++_nextRequestId}';
+    final Future<LanSharedTranslationResult?> future =
+        _pendingTranslationResults.register(id, timeoutValue: null);
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'translation_result',
+        'params': <String, dynamic>{
+          'sourceHash': sourceHash,
+          if (persistentKey != null) 'persistentKey': persistentKey,
+          if (targetLanguage != null) 'targetLanguage': targetLanguage,
+        },
+      },
+      onError: () => _pendingTranslationResults.complete(id, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> putComputeArtifact({
+    required LanComputeArtifactKind kind,
+    required String hash,
+    required List<int> bytes,
+  }) async {
+    if (_secureSession == null || bytes.isEmpty) {
+      return false;
+    }
+    final String id = 'ca${++_nextRequestId}';
+    final Future<bool> future = _pendingUploads.register(
+      id,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'compute_put_artifact',
+        'params': <String, dynamic>{
+          'kind': kind.wireName,
+          'hash': hash,
+          'data': base64UrlEncode(bytes).replaceAll('=', ''),
+        },
+      },
+      onSent: () => _pendingUploads.touch(id),
+      onError: () => _pendingUploads.complete(id, false),
+    );
+    return future;
+  }
+
+  @override
+  Future<List<int>?> getComputeArtifact({required String hash}) {
+    if (_secureSession == null) {
+      return Future<List<int>?>.value();
+    }
+    final String id = 'cg${++_nextRequestId}';
+    final Future<List<int>?> future = _pendingComputeArtifacts.register(
+      id,
+      timeoutValue: null,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'compute_get_artifact',
+        'params': <String, dynamic>{'hash': hash},
+      },
+      onSent: () => _pendingComputeArtifacts.touch(id),
+      onError: () => _pendingComputeArtifacts.complete(id, null),
+    );
+    return future;
+  }
+
+  void _sendSecureRequest(
+    Map<String, dynamic> payload, {
+    VoidCallback? onSent,
+    required VoidCallback onError,
+  }) {
+    unawaited(
+      _sendSecure(payload).then(
+        (_) => onSent?.call(),
+        onError: (Object _) {
+          try {
+            onError();
+          } on Object {
+            // Ignore duplicate completion on already-settled pending requests.
+          }
+        },
+      ),
+    );
   }
 
   Future<void> _sendSecure(Map<String, dynamic> payload) {
@@ -2946,8 +3817,13 @@ class _WebSocketLanPeerSession
         _pendingUnifiedState.complete(id, null);
       } else if (op == 'application_settings') {
         _pendingApplicationSettings.complete(id, null);
+      } else if (op == 'translation_result') {
+        _pendingTranslationResults.complete(id, null);
+      } else if (op == 'compute_get_artifact') {
+        _pendingComputeArtifacts.complete(id, null);
+      } else if (op == 'upload_cache' || op == 'compute_put_artifact') {
+        _pendingUploads.complete(id, false);
       } else if (op == 'download_gallery' ||
-          op == 'upload_cache' ||
           op == 'push_history' ||
           op == 'push_login_state') {
         _pendingDownloads.complete(id, false);
@@ -2984,8 +3860,34 @@ class _WebSocketLanPeerSession
             )
             : null,
       );
+    } else if (op == 'translation_result') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final LanSharedTranslationResult? parsed =
+          data != null && data['result'] is Map
+              ? LanSharedTranslationResult(
+                persistentKey: data['persistentKey'] as String? ?? '',
+                result: Map<String, dynamic>.from(data['result'] as Map),
+              )
+              : null;
+      _pendingTranslationResults.complete(id, parsed);
+    } else if (op == 'compute_get_artifact') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final String? encoded = data?['data'] as String?;
+      final List<int>? bytes =
+          encoded != null && encoded.isNotEmpty ? _decodeBytes(encoded) : null;
+      if (bytes != null) {
+        _onBytesReceived(bytes.length);
+      }
+      _pendingComputeArtifacts.complete(id, bytes);
+    } else if (op == 'upload_cache' || op == 'compute_put_artifact') {
+      _pendingUploads.complete(id, true);
     } else if (op == 'download_gallery' ||
-        op == 'upload_cache' ||
         op == 'push_history' ||
         op == 'push_login_state') {
       _pendingDownloads.complete(id, true);
@@ -3037,4 +3939,44 @@ class _LanImageAssembly {
   int nextIndex = 0;
 
   _LanImageAssembly({required this.image, required this.byteLength});
+}
+
+class _LanComputeSessionArtifacts {
+  final Map<String, ({LanSharePermission permission, int sizeBytes})> _entries =
+      <String, ({LanSharePermission permission, int sizeBytes})>{};
+  int _uploadedBytes = 0;
+
+  bool canUpload(String hash, int sizeBytes) {
+    if (sizeBytes <= 0 || sizeBytes > LanComputeProtocol.maxArtifactBytes) {
+      return false;
+    }
+    final int existing = _entries[hash]?.sizeBytes ?? 0;
+    return _uploadedBytes - existing + sizeBytes <=
+        LanComputeProtocol.maxArtifactBytes;
+  }
+
+  void recordReadable(
+    String hash,
+    LanComputeArtifactKind kind,
+    int sizeBytes, {
+    required bool uploadedByPeer,
+  }) {
+    final LanSharePermission permission =
+        uploadedByPeer
+            ? (kind == LanComputeArtifactKind.image
+                ? LanSharePermission.ocrCompute
+                : LanSharePermission.translationCompute)
+            : (kind == LanComputeArtifactKind.regions ||
+                    kind == LanComputeArtifactKind.image
+                ? LanSharePermission.ocrCompute
+                : LanSharePermission.translationCompute);
+    final int previous = _entries[hash]?.sizeBytes ?? 0;
+    if (uploadedByPeer) {
+      _uploadedBytes += sizeBytes - previous;
+    }
+    _entries[hash] = (permission: permission, sizeBytes: sizeBytes);
+  }
+
+  LanSharePermission? requiredPermissionFor(String hash) =>
+      _entries[hash]?.permission;
 }

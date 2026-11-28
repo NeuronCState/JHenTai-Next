@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
 import 'package:jhentai/src/widget/app_launch_splash.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 void main() {
+  setUpAll(LiquidGlassWidgets.initialize);
+  tearDown(Get.reset);
+
   testWidgets('splash shows the JHenTai wordmark centered on an adaptive '
       'background', (WidgetTester tester) async {
     await tester.pumpWidget(const AppLaunchSplash());
@@ -28,5 +33,56 @@ void main() {
     );
     final Text text = tester.widget<Text>(wordmark);
     expect(text.style?.color, Colors.black);
+  });
+
+  testWidgets(
+      'after handoff, AppLaunchSplash does not wrap child in an outer '
+      'MaterialApp and Get.dialog dismisses cleanly',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      AppLaunchSplash(
+        initialization: Future<void>.value(),
+        child: LiquidGlassWidgets.wrap(
+          theme: const GlassThemeData(),
+          adaptiveQuality: true,
+          child: const GetMaterialApp(
+            home: Scaffold(
+              body: Center(child: Text('Home')),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(MaterialApp), findsOneWidget);
+    expect(find.text('Home'), findsOneWidget);
+
+    Get.dialog<void>(
+      Center(
+        child: TextButton(
+          onPressed: () => Get.back<void>(),
+          child: const Text('Dismiss'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Dismiss'), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.text('Dismiss'),
+        matching: find.byType(GlassTheme),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Dismiss'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Dismiss'), findsNothing);
+    expect(find.text('Home'), findsOneWidget);
   });
 }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/utils/proxy_util.dart';
@@ -19,22 +21,76 @@ void main() {
       expect(shouldBypassProxy(Uri.parse('https://172.66.132.196')), isFalse);
     });
 
-    test('returns DIRECT for LAN and the proxy for public requests', () async {
+    test('uses system routing for LAN and no fallback for public requests', () {
       final JProxyType previousType = networkSetting.proxyType.value;
       networkSetting.proxyType.value = JProxyType.system;
       try {
-        final String Function(Uri) findProxy = await findProxySettingFunc(
-          () => '127.0.0.1:1080',
+        final String Function(Uri) findProxy = findProxySettingFunc(
+          () => const SystemProxySettings(https: '127.0.0.1:1080'),
         );
 
         expect(findProxy(Uri.parse('ws://192.168.1.8:43822')), 'DIRECT');
         expect(
           findProxy(Uri.parse('https://e-hentai.org')),
-          'PROXY 127.0.0.1:1080; DIRECT',
+          'PROXY 127.0.0.1:1080',
         );
       } finally {
         networkSetting.proxyType.value = previousType;
       }
     });
+  });
+
+  test('reads HTTP, HTTPS, SOCKS and bypass rules from Apple settings', () {
+    final settings = SystemProxySettings.fromApple({
+      'HTTPEnable': 0,
+      'HTTPProxy': 'unused',
+      'HTTPPort': 80,
+      'HTTPSEnable': 1,
+      'HTTPSProxy': '127.0.0.1',
+      'HTTPSPort': 7890,
+      'SOCKSEnable': 1,
+      'SOCKSProxy': '::1',
+      'SOCKSPort': 1080,
+      'ExceptionsList': ['*.example.test', '203.0.113.0/24', '2001:db8::/32'],
+      'ExcludeSimpleHostnames': 1,
+    });
+    expect(settings.forUri(Uri.parse('https://public.test')), (
+      address: '127.0.0.1:7890',
+      socks: false,
+    ));
+    expect(settings.forUri(Uri.parse('http://public.test')), (
+      address: '[::1]:1080',
+      socks: true,
+    ));
+    for (final host in [
+      'device.example.test',
+      'intranet',
+      '203.0.113.10',
+      '[2001:db8::10]',
+    ]) {
+      expect(settings.forUri(Uri.parse('https://$host')), isNull);
+    }
+  });
+
+  test('distinguishes disabled proxy, PAC and settings read failure', () {
+    final uri = Uri.parse('https://public.test');
+    final previous = networkSetting.proxyType.value;
+    addTearDown(() => networkSetting.proxyType.value = previous);
+    networkSetting.proxyType.value = JProxyType.system;
+
+    expect(
+      findProxySettingFunc(() => const SystemProxySettings())(uri),
+      'DIRECT',
+    );
+    expect(
+      () => findProxySettingFunc(() => null)(uri),
+      throwsA(isA<SocketException>()),
+    );
+    expect(
+      () => findProxySettingFunc(
+        () => const SystemProxySettings(usesAutoConfiguration: true),
+      )(uri),
+      throwsA(isA<SocketException>()),
+    );
   });
 }

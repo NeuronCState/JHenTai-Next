@@ -22,6 +22,8 @@ import '../setting/preference_setting.dart';
 import '../setting/style_setting.dart';
 import 'app_update_service.dart';
 import 'jh_service.dart';
+import 'lan_device_trust_service.dart';
+import 'lan_sharing_runtime.dart';
 import 'log.dart';
 import 'path_service.dart';
 
@@ -35,6 +37,7 @@ class WindowService
   /// True while the "stay resident" mode is active: closing the window hides it
   /// and keeps the app (and its LAN sharing server) running in the background.
   bool _residentModeActive = false;
+  bool _quitting = false;
 
   double windowWidth = 1280;
   double windowHeight = 720;
@@ -158,16 +161,18 @@ class WindowService
       return;
     }
     if (enabled && !_residentModeActive) {
-      _residentModeActive = true;
-      windowManager.addListener(this);
-      await windowManager.setPreventClose(true);
       try {
         trayManager.addListener(this);
         await _setupTray();
       } on Object catch (error, stack) {
+        trayManager.removeListener(this);
         log.warning('Set up system tray failed: $error');
         log.trace(stack);
+        return;
       }
+      _residentModeActive = true;
+      windowManager.addListener(this);
+      await windowManager.setPreventClose(true);
     } else if (!enabled && _residentModeActive) {
       _residentModeActive = false;
       await windowManager.setPreventClose(false);
@@ -272,8 +277,7 @@ class WindowService
 
   @override
   void onTrayIconRightMouseDown() {
-    windowManager.show();
-    windowManager.focus();
+    trayManager.popUpContextMenu();
   }
 
   @override
@@ -285,8 +289,32 @@ class WindowService
       windowManager.show();
       windowManager.focus();
     } else if (menuItem.key == 'quit') {
-      exit(0);
+      unawaited(_quitGracefully());
     }
+  }
+
+  Future<void> _quitGracefully() async {
+    if (_quitting) {
+      return;
+    }
+    _quitting = true;
+    try {
+      await windowManager.setPreventClose(false);
+    } catch (_) {}
+    try {
+      await lanSharingRuntime.stop().timeout(const Duration(seconds: 2));
+    } catch (e) {
+      log.warning('Failed to stop LAN sharing runtime during tray quit', e);
+    }
+    try {
+      await lanDeviceTrustService.close().timeout(const Duration(seconds: 2));
+    } catch (e) {
+      log.warning('Failed to close LAN device trust service during tray quit', e);
+    }
+    try {
+      await trayManager.destroy();
+    } catch (_) {}
+    exit(0);
   }
 
   Future<void> applyAppleVisualStyle(bool enabled) async {

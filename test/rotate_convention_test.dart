@@ -1,35 +1,35 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
+import 'package:jhentai/src/utils/oriented_rect.dart';
 
 void main() {
-  // Pins down image.copyRotate's direction convention: positive angle rotates
-  // CLOCKWISE or COUNTERCLOCKWISE in image coordinates (y down)?
-  test('copyRotate 90 rotates clockwise in image coords', () {
-    // 11x3, a black dash on the middle row spanning x=4..6, white bg.
-    final image.Image img = image.Image(width: 11, height: 3, numChannels: 3);
-    for (int x = 0; x < img.width; x++) {
-      for (int y = 0; y < img.height; y++) {
-        img.setPixelRgb(x, y, 255, 255, 255);
+  test('restores a rotated OCR box near the bottom of a tall page margin', () {
+    final image.Image margin = image.Image(
+      width: 11,
+      height: 80,
+      numChannels: 3,
+    );
+    for (int x = 3; x <= 5; x++) {
+      for (int y = 60; y <= 66; y++) {
+        margin.setPixelRgb(x, y, 255, 255, 255);
       }
     }
-    for (int x = 4; x <= 6; x++) {
-      img.setPixelRgb(x, 1, 0, 0, 0);
-    }
-    final image.Image rot = image.copyRotate(img, angle: 90);
-    final List<String> rows = <String>[];
-    for (int y = 0; y < rot.height; y++) {
-      final StringBuffer row = StringBuffer();
-      for (int x = 0; x < rot.width; x++) {
-        final image.Pixel p = rot.getPixel(x, y);
-        row.write(p.r < 128 && p.g < 128 && p.b < 128 ? '#' : '.');
-      }
-      rows.add(row.toString());
-    }
-    // ignore: avoid_print
-    print('90deg result (${{'w': rot.width, 'h': rot.height}}):');
-    for (final String r in rows) {
-      // ignore: avoid_print
-      print('  $r');
-    }
+
+    final rotated = image.copyRotate(margin, angle: 90);
+    final detected = minAreaRect([
+      for (final pixel in rotated)
+        if (pixel.r > 128) (pixel.x.toDouble(), pixel.y.toDouble()),
+    ]);
+    final (left, top, width, height) =
+        restoreClockwiseRotatedCropRect(
+          detected,
+          cropHeight: margin.height,
+          cropLeft: 100,
+        ).bbox;
+
+    expect(left, closeTo(103, 1e-6));
+    expect(top, closeTo(60, 1e-6));
+    expect(width, closeTo(2, 1e-6));
+    expect(height, closeTo(6, 1e-6));
   });
 }

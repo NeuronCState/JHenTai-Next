@@ -31,6 +31,7 @@ import 'package:jhentai/src/service/context_translation_service.dart';
 import 'package:jhentai/src/service/engine/context_translation_contract.dart';
 import 'package:jhentai/src/service/reader_image_prefetch_queue.dart';
 import 'package:jhentai/src/service/reader_pipeline_scheduler.dart';
+import 'package:jhentai/src/service/reader_image_retry_controller.dart';
 import 'package:jhentai/src/service/reader_performance_governor.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
 import 'package:jhentai/src/service/reader_action_persistence.dart';
@@ -49,6 +50,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../model/detail_page_info.dart';
 import '../../model/gallery_image.dart';
 import '../../model/gallery_thumbnail.dart';
+import '../../model/lan_device_trust.dart';
 import '../../model/read_page_info.dart';
 import '../../network/eh_request.dart';
 import '../../routes/routes.dart';
@@ -174,16 +176,15 @@ class ReadPageLogic extends GetxController
 
   /// Thumbnail pages that already have a parse task scheduled/running.
   final Set<int> _parsingHrefPages = <int>{};
+  Future<void>? _lanManifestHydrationFuture;
+  bool _lanManifestAttempted = false;
 
   /// Detail pages with an in-flight prefetch triggered by an explicit jump.
   final Set<int> _prefetchingPages = <int>{};
 
   /// Number of automatic retries performed for each online image load.
-  final Map<int, int> _autoRetryCounts = <int, int>{};
-
-  /// One watchdog per visible online image. It is reset by every image loading
-  /// progress event and cancelled as soon as the image completes or reloads.
-  final Map<int, Timer> _onlineImageProgressWatchdogs = <int, Timer>{};
+  final ReaderImageRetryController _imageRetries = ReaderImageRetryController();
+  final Set<int> _automaticallyRefreshedImagePages = <int>{};
 
   /// Translation overlays are hydrated only for pages in this set. Leaving a
   /// viewport releases terminal in-memory results while the persistent cache
@@ -602,7 +603,7 @@ class ReadPageLogic extends GetxController
 
   @override
   void onClose() {
-    _cancelAllOnlineImageProgressWatchdogs();
+    _imageRetries.dispose();
 
     readerPipelineScheduler.dispose();
     readerImagePrefetchQueue.dispose();
@@ -712,12 +713,100 @@ class ReadPageLogic extends GetxController
     );
   }
 
+  Future<void> _tryHydrateManifestFromLan() {
+    final String? galleryUrl = state.readPageInfo.galleryUrl;
+    if (_lanManifestAttempted || galleryUrl == null || galleryUrl.isEmpty) {
+      return Future<void>.value();
+    }
+    return _lanManifestHydrationFuture ??= () async {
+      try {
+        final LanGalleryManifest? manifest = await lanSharingRuntime
+            .fetchGalleryManifest(
+              galleryUrl: galleryUrl,
+              sourceDeviceId: state.readPageInfo.sourceDeviceId,
+            );
+        _lanManifestAttempted = true;
+        if (isClosed || manifest == null || manifest.pages.isEmpty) {
+          return;
+        }
+        if (manifest.thumbnailsCountPerPage > 0) {
+          state.thumbnailsCountPerPage = manifest.thumbnailsCountPerPage;
+        }
+        final List<String> updatedIds = <String>[];
+        for (final LanGalleryManifestPage page in manifest.pages) {
+          if (page.pageIndex < 0 ||
+              page.pageIndex >= state.thumbnails.length) {
+            continue;
+          }
+          if (state.thumbnails[page.pageIndex] == null) {
+            state.thumbnails[page.pageIndex] = page.thumbnail;
+            if (state.parseImageHrefsStates[page.pageIndex] !=
+                LoadingState.loading) {
+              state.parseImageHrefsStates[page.pageIndex] = LoadingState.idle;
+            }
+            updatedIds.add('$onlineImageId::${page.pageIndex}');
+            updatedIds.add(thumbnailItemId(page.pageIndex));
+          }
+        }
+        if (updatedIds.isNotEmpty) {
+          updateSafely(updatedIds);
+          _saveSessionCache();
+          if (performanceSetting.enableReaderEngine2.isTrue) {
+            readerPipelineScheduler.refresh();
+          }
+        }
+      } catch (e) {
+        log.warning('Hydrate gallery manifest from LAN failed', e);
+      } finally {
+        _lanManifestHydrationFuture = null;
+      }
+    }();
+  }
+
   Future<void> _scheduleHrefParse(
     int index,
     int requestPageIndex,
     int imagesPerDetailPage,
     int priority,
   ) async {
+    await _tryHydrateManifestFromLan();
+    if (isClosed) {
+      _parsingHrefPages.remove(requestPageIndex);
+      return;
+    }
+    final int currentImagesPerDetailPage = state.thumbnailsCountPerPage;
+    final int currentRequestPageIndex = index ~/ currentImagesPerDetailPage;
+    if (currentRequestPageIndex != requestPageIndex) {
+      _parsingHrefPages.remove(requestPageIndex);
+      _parsingHrefPages.add(currentRequestPageIndex);
+    }
+    final int pageStart =
+        currentRequestPageIndex * currentImagesPerDetailPage;
+    final int pageEnd = min(
+      pageStart + currentImagesPerDetailPage - 1,
+      state.readPageInfo.pageCount - 1,
+    );
+    bool sliceComplete = true;
+    for (int i = pageStart; i <= pageEnd; i++) {
+      if (state.thumbnails[i] == null) {
+        sliceComplete = false;
+        break;
+      }
+    }
+    if (sliceComplete) {
+      _parsingHrefPages.remove(currentRequestPageIndex);
+      state.parseImageHrefsStates[index] = LoadingState.idle;
+      updateSafely([
+        '$parseImageHrefsStateId::$index',
+        '$onlineImageId::$index',
+        thumbnailItemId(index),
+      ]);
+      return;
+    }
+
+    imagesPerDetailPage = currentImagesPerDetailPage;
+    requestPageIndex = currentRequestPageIndex;
+
     bool cached = false;
     bool probed = false;
     try {
@@ -1092,8 +1181,16 @@ class ReadPageLogic extends GetxController
     );
   }
 
-  Future<void> reloadImage(int index) async {
-    _cancelOnlineImageProgressWatchdog(index);
+  Future<void> reloadImage(int index, {bool automatic = false}) async {
+    if (isClosed) {
+      return;
+    }
+    if (automatic) {
+      _imageRetries.cancelPending(index);
+    } else {
+      _imageRetries.reset(index);
+      _automaticallyRefreshedImagePages.remove(index);
+    }
     String? reloadKey;
     if (state.images[index] != null) {
       reloadKey = state.images[index]!.reloadKey;
@@ -1113,78 +1210,50 @@ class ReadPageLogic extends GetxController
     updateSafely(['$onlineImageId::$index']);
   }
 
-  /// Automatically reload an online image after a load failure. The retry
-  /// re-parses the image page so a fresh image URL is used.
-  void autoRetryFailedImage(int index) {
-    _scheduleAutoRetry(
-      index,
-      delay: const Duration(milliseconds: 500),
-      reason: 'load failure',
-    );
-  }
-
-  /// Records that an online image is still making progress. If no more loading
-  /// updates arrive before the configured timeout, retry it through the normal
-  /// reparse path. A gallery image is retried up to the configured limit.
-  void watchOnlineImageLoading(int index) {
-    if (readSetting.enableImageTimeoutRetry.isFalse ||
-        _autoRetryCount(index) >= readSetting.imageTimeoutRetryCount.value) {
-      _cancelOnlineImageProgressWatchdog(index);
+  /// Retry transport failures on the current URL. Only an expired/missing
+  /// direct URL can spend one automatic EH reload-key refresh per failure run.
+  void autoRetryFailedImage(
+    int index, {
+    Object? error,
+    VoidCallback? retryCurrentImage,
+  }) {
+    if (state.loadedOnlineImageIndices.contains(index)) {
       return;
     }
-
-    _cancelOnlineImageProgressWatchdog(index);
-    late final Timer watchdog;
-    watchdog = Timer(
-      Duration(milliseconds: readSetting.imageTimeoutRetryInterval.value),
-      () {
-        if (isClosed || _onlineImageProgressWatchdogs[index] != watchdog) {
-          return;
-        }
-        _onlineImageProgressWatchdogs.remove(index);
-        if (readSetting.enableImageTimeoutRetry.isTrue) {
-          _scheduleAutoRetry(index, reason: 'loading progress timeout');
+    final int retryCount = _imageRetries.attemptsFor(index);
+    final ReaderImageRetryPlan? plan = ReaderImageRetryPlan.forFailure(
+      error: error,
+      attempts: retryCount,
+      urlRefreshUsed: _automaticallyRefreshedImagePages.contains(index),
+      retryInterval: Duration(
+        milliseconds: readSetting.imageTimeoutRetryInterval.value,
+      ),
+    );
+    if (plan == null || (!plan.refreshUrl && retryCurrentImage == null)) {
+      return;
+    }
+    final int maxRetryCount = readSetting.imageTimeoutRetryCount.value;
+    final String reason =
+        plan.refreshUrl ? 'expired image URL' : 'transport failure';
+    _imageRetries.schedule(
+      index: index,
+      maxAttempts: maxRetryCount,
+      delay: plan.delay,
+      enabled: () => !isClosed && readSetting.enableImageTimeoutRetry.isTrue,
+      onRetry: () {
+        log.info(
+          'Auto retry online image, index: $index, reason: $reason, attempt: ${retryCount + 1}/$maxRetryCount',
+        );
+        if (plan.refreshUrl) {
+          _automaticallyRefreshedImagePages.add(index);
+          unawaited(reloadImage(index, automatic: true));
+        } else {
+          state.failedOnlineImageIndices.remove(index);
+          retryCurrentImage?.call();
         }
       },
     );
-    _onlineImageProgressWatchdogs[index] = watchdog;
   }
-
-  void _scheduleAutoRetry(
-    int index, {
-    Duration delay = Duration.zero,
-    required String reason,
-  }) {
-    final int retryCount = _autoRetryCount(index);
-    final int maxRetryCount = readSetting.imageTimeoutRetryCount.value;
-    if (retryCount >= maxRetryCount) {
-      return;
-    }
-    _autoRetryCounts[index] = retryCount + 1;
-
-    Future.delayed(delay, () {
-      if (isClosed) {
-        return;
-      }
-      log.info(
-        'Auto retry online image, index: $index, reason: $reason, attempt: ${retryCount + 1}/$maxRetryCount',
-      );
-      reloadImage(index);
-    });
-  }
-
-  void _cancelOnlineImageProgressWatchdog(int index) {
-    _onlineImageProgressWatchdogs.remove(index)?.cancel();
-  }
-
-  void _cancelAllOnlineImageProgressWatchdogs() {
-    for (final Timer watchdog in _onlineImageProgressWatchdogs.values) {
-      watchdog.cancel();
-    }
-    _onlineImageProgressWatchdogs.clear();
-  }
-
-  int _autoRetryCount(int index) => _autoRetryCounts[index] ?? 0;
 
   /// Called when image bytes finish loading, so a later failure of the same
   /// image can trigger one automatic retry again.
@@ -1192,8 +1261,8 @@ class ReadPageLogic extends GetxController
     int index, {
     required ReaderPageHydrator hydrateTranslation,
   }) {
-    _cancelOnlineImageProgressWatchdog(index);
-    _autoRetryCounts.remove(index);
+    _imageRetries.reset(index);
+    _automaticallyRefreshedImagePages.remove(index);
     if (!state.loadedOnlineImageIndices.add(index)) {
       return;
     }

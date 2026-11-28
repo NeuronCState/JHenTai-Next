@@ -222,10 +222,8 @@ abstract class BaseLayout extends StatelessWidget {
       containerWidth: containerWidth,
       containerHeight: containerHeight,
       clearMemoryCacheWhenDispose: true,
-      loadingProgressWidgetBuilder: (double progress) {
-        readPageLogic.watchOnlineImageLoading(index);
-        return _loadingProgressWidgetBuilder(index, progress);
-      },
+      loadingProgressWidgetBuilder: (double progress) =>
+          _loadingProgressWidgetBuilder(index, progress),
       failedWidgetBuilder:
           (ExtendedImageState state) => _failedWidgetBuilder(index, state),
       completedWidgetBuilder:
@@ -320,7 +318,15 @@ abstract class BaseLayout extends StatelessWidget {
 
     /// remember the failure so a batch retry knows this image needs reloading
     readPageState.failedOnlineImageIndices.add(index);
-    logic.readPageLogic.autoRetryFailedImage(index);
+    logic.readPageLogic.autoRetryFailedImage(
+      index,
+      error: state.lastException,
+      retryCurrentImage: () {
+        if (state is State && (state as State).mounted) {
+          state.reLoadImage();
+        }
+      },
+    );
 
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
@@ -672,7 +678,8 @@ abstract class BaseLayout extends StatelessWidget {
                     fit: BoxFit.fill,
                     gaplessPlayback: true,
                     filterQuality: FilterQuality.medium,
-                    errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
+                    errorBuilder:
+                        (context, error, stackTrace) => const SizedBox.shrink(),
                   ),
                 ),
               ),

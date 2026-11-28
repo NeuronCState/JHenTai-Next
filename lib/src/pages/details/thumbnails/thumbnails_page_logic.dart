@@ -32,6 +32,24 @@ class ThumbnailsPageLogic extends GetxController with Scroll2TopLogicMixin, Gall
   DetailsPageState detailsPageState = DetailsPageLogic.current!.state;
 
   @override
+  void onInit() {
+    super.onInit();
+
+    final details = detailsPageState.galleryDetails;
+    if (state.initialPageIndex != 0 || details == null || details.thumbnails.isEmpty) {
+      return;
+    }
+
+    // The details screen has already parsed the contiguous pages from index zero.
+    state.thumbnails.addAll(details.thumbnails);
+    state.absoluteIndexOfThumbnails.addAll(List<int>.generate(details.thumbnails.length, (index) => index));
+    state.nextPageIndexToLoadThumbnails = detailsPageState.nextPageIndexToLoadThumbnails;
+    if (state.nextPageIndexToLoadThumbnails >= details.thumbnailsPageCount) {
+      state.loadingState = LoadingState.noMore;
+    }
+  }
+
+  @override
   void onReady() {
     super.onReady();
 
@@ -45,7 +63,9 @@ class ThumbnailsPageLogic extends GetxController with Scroll2TopLogicMixin, Gall
       retainGalleryImages(gid);
     }
 
-    loadMoreThumbnails();
+    if (state.thumbnails.isEmpty) {
+      loadMoreThumbnails();
+    }
   }
 
   Future<void> loadMoreThumbnails() async {

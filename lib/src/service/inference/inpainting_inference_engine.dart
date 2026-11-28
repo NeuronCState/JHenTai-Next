@@ -112,7 +112,7 @@ class MiganOnnxInpaintingInferenceEngine implements InpaintingInferenceEngine {
     final image.Image source = image.bakeOrientation(decoded);
     final int maxPixels =
         Platform.isAndroid || Platform.isIOS
-            ? 12 * 1024 * 1024
+            ? 8 * 1024 * 1024
             : 24 * 1024 * 1024;
     if (source.width * source.height > maxPixels) {
       throw StateError(

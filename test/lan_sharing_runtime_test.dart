@@ -2,9 +2,15 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/model/gallery_image.dart';
+import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
+import 'package:jhentai/src/service/engine/engine_contract.dart';
+import 'package:jhentai/src/service/lan_compute_executors.dart';
+import 'package:jhentai/src/service/lan_compute_protocol.dart';
+import 'package:jhentai/src/service/lan_compute_runtime.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/lan_trust_repository.dart';
@@ -731,6 +737,509 @@ void main() {
       }
     },
   );
+
+  test(
+    'translation results fetch over v2 enforces translationResults permission',
+    () async {
+      final Directory tempCache = await Directory.systemTemp.createTemp(
+        'jh-lan-trans-cache-',
+      );
+      final LanDeviceTrustService deviceA = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(511),
+        registerWithGet: false,
+      );
+      final LanDeviceTrustService deviceB = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(611),
+        registerWithGet: false,
+      );
+      await deviceA.doInitBean();
+      await deviceB.doInitBean();
+
+      final LanSharingRuntime runtimeA = LanSharingRuntime(
+        trustService: deviceA,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(711),
+        imageCacheDirectory: tempCache.path,
+      );
+      const String validHash =
+          '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      final LanSharingRuntime runtimeB = LanSharingRuntime(
+        trustService: deviceB,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(811),
+        imageCacheDirectory: tempCache.path,
+        translationResultResolver: (
+          String sourceHash,
+          String? persistentKey,
+          String? targetLanguage,
+        ) async {
+          if (sourceHash != validHash) {
+            return null;
+          }
+          return const LanSharedTranslationResult(
+            persistentKey: 'key-1',
+            result: <String, dynamic>{
+              'sourceText': 'こんにちは',
+              'translatedText': '你好',
+              'blocks': <dynamic>[],
+            },
+          );
+        },
+      );
+      await runtimeA.doInitBean();
+      await runtimeB.doInitBean();
+
+      final LanDiscoveredPeer peerB = _peerFor(deviceB, runtimeB.serverPort!);
+      await deviceA.handlePeerDiscovered(peerB);
+      final Future<LanPairingAcceptance> pairing = deviceA
+          .trustDiscoveredDevice(
+            deviceId: deviceB.localDeviceId,
+            permissions: const {LanSharePermission.translationResults},
+          );
+      await _waitUntil(() => deviceB.incomingPairingRequests.isNotEmpty);
+      await deviceB.acceptIncomingPairing(
+        deviceId: deviceA.localDeviceId,
+        permissions: const {LanSharePermission.translationResults},
+      );
+      await pairing;
+
+      final fetched = await runtimeA.fetchTranslationResult(
+        sourceHash: validHash,
+        targetLanguage: '简体中文',
+      );
+      expect(fetched, isNotNull);
+      expect(fetched!.persistentKey, 'key-1');
+      expect(fetched.result.translatedText, '你好');
+
+      // Revoking translationResults blocks further reads.
+      await deviceB.setPermissions(deviceA.localDeviceId, const {});
+      final denied = await runtimeA.fetchTranslationResult(
+        sourceHash: validHash,
+        targetLanguage: '简体中文',
+      );
+      expect(denied, isNull);
+
+      await runtimeA.stop();
+      await runtimeB.stop();
+      deviceA.onClose();
+      deviceB.onClose();
+      await tempCache.delete(recursive: true);
+    },
+  );
+
+  test(
+    'remote OCR and translation executors run end-to-end with artifact transfer over v2',
+    () async {
+      final Directory tempCache = await Directory.systemTemp.createTemp(
+        'jh-lan-compute-e2e-',
+      );
+      final LanDeviceTrustService deviceA = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(901),
+        registerWithGet: false,
+      );
+      final LanDeviceTrustService deviceB = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(902),
+        registerWithGet: false,
+      );
+      await deviceA.doInitBean();
+      await deviceB.doInitBean();
+
+      final LanComputeArtifactStore artifactStore = LanComputeArtifactStore();
+      final LanComputeExecutorIdentity hostIdentity = LanComputeExecutorIdentity(
+        deviceId: deviceB.localDeviceId,
+        executorId: 'test-host-exec',
+        platform: LanComputePlatform.values.byName(Platform.operatingSystem),
+      );
+      final LanSharingRuntime runtimeA = LanSharingRuntime(
+        trustService: deviceA,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(903),
+        imageCacheDirectory: tempCache.path,
+      );
+      final LanSharingRuntime runtimeB = LanSharingRuntime(
+        trustService: deviceB,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(904),
+        imageCacheDirectory: tempCache.path,
+        computeArtifacts: artifactStore,
+        computeExecutorId: 'test-host-exec',
+        computeExecutors: <LanComputeExecutor>[
+          LanOcrComputeExecutor(
+            executorIdentity: hostIdentity,
+            artifactStore: artifactStore,
+            engineResolver: () => _FakeOcrEngine(),
+            tempDirResolver: () => tempCache,
+          ),
+          LanTranslationComputeExecutor(
+            executorIdentity: hostIdentity,
+            artifactStore: artifactStore,
+            engineResolver: () => _FakeTranslationEngine(),
+          ),
+        ],
+      );
+      await runtimeA.doInitBean();
+      await runtimeB.doInitBean();
+
+      final LanDiscoveredPeer peerB = _peerFor(deviceB, runtimeB.serverPort!);
+      await deviceA.handlePeerDiscovered(peerB);
+      final Future<LanPairingAcceptance> pairing = deviceA
+          .trustDiscoveredDevice(
+            deviceId: deviceB.localDeviceId,
+            permissions: const {
+              LanSharePermission.ocrCompute,
+              LanSharePermission.translationCompute,
+            },
+          );
+      await _waitUntil(() => deviceB.incomingPairingRequests.isNotEmpty);
+      await deviceB.acceptIncomingPairing(
+        deviceId: deviceA.localDeviceId,
+        permissions: const {
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+        },
+      );
+      await pairing;
+
+      await _waitUntil(
+        () =>
+            runtimeA.hasReadyRemoteCompute(LanComputeCapability.ocr) &&
+            runtimeA.hasReadyRemoteCompute(LanComputeCapability.translation),
+      );
+
+      final List<int> fakeImage = List<int>.generate(128, (i) => i % 255);
+      final String sourceHash = sha256.convert(fakeImage).toString();
+      final ocrOut = await runtimeA.executeRemoteOcr(
+        imageBytes: fakeImage,
+        sourceHash: sourceHash,
+      );
+      expect(ocrOut, isNotNull);
+      expect(ocrOut!.blocks.single.text, 'こんにちは');
+      expect(ocrOut.imageWidth, 640);
+      expect(ocrOut.imageHeight, 480);
+
+      final TranslationResult? translated = await runtimeA
+          .executeRemoteTranslation(
+            request: TranslationEngineRequest(
+              blocks: ocrOut.blocks,
+              targetLanguage: '简体中文',
+            ),
+          );
+      expect(translated, isNotNull);
+      expect(translated!.translatedText, '你好');
+      expect(translated.lines, <String>['你好']);
+
+      await runtimeA.stop();
+      await runtimeB.stop();
+      deviceA.onClose();
+      deviceB.onClose();
+      await tempCache.delete(recursive: true);
+    },
+  );
+
+  test(
+    'markPeerLost keeps trusted peer for reconnect while clearing untrusted discovery',
+    () async {
+      final LanDeviceTrustService trustedHost = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(991),
+        registerWithGet: false,
+      );
+      final LanDeviceTrustService untrustedHost = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(992),
+        registerWithGet: false,
+      );
+      await trustedHost.doInitBean();
+      await untrustedHost.doInitBean();
+
+      final _MemoryTrustRepository repo = _MemoryTrustRepository();
+      final TrustedLanDevice trusted = TrustedLanDevice(
+        deviceId: trustedHost.localDeviceId,
+        displayName: 'Peer Trusted',
+        identityPublicKey: trustedHost.localIdentityPublicKey,
+        identityFingerprint: trustedHost.localIdentityFingerprint,
+        permissions: const {LanSharePermission.imageCache},
+        autoConnect: true,
+        pairedAt: DateTime.utc(2026, 1, 1),
+        lastSeenAt: DateTime.utc(2026, 1, 1),
+      );
+      await repo.saveDevice(
+        trusted,
+        remoteAccessToken: 'remote-token-value-1234',
+        inboundAccessToken: 'inbound-token-value-1234',
+      );
+      final LanDeviceTrustService service = LanDeviceTrustService(
+        repository: repo,
+        secureRandom: Random(993),
+        registerWithGet: false,
+      );
+      await service.doInitBean();
+      await service.handlePeerDiscovered(_peerFor(trustedHost, 8899));
+      await service.handlePeerDiscovered(_peerFor(untrustedHost, 8898));
+      expect(service.discoveredPeers, hasLength(2));
+
+      service.markPeerLost(trustedHost.localDeviceId);
+      service.markPeerLost(untrustedHost.localDeviceId);
+      expect(
+        service.discoveredPeers.map((p) => p.deviceId),
+        equals(<String>[trustedHost.localDeviceId]),
+      );
+      service.onClose();
+      trustedHost.onClose();
+      untrustedHost.onClose();
+    },
+  );
+
+  test(
+    'compute artifact channel enforces capability isolation and refreshes descriptors',
+    () async {
+      final Directory tempCache = await Directory.systemTemp.createTemp(
+        'jh-lan-iso-',
+      );
+      final LanDeviceTrustService deviceA = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(1001),
+        registerWithGet: false,
+      );
+      final LanDeviceTrustService deviceB = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(1002),
+        registerWithGet: false,
+      );
+      await deviceA.doInitBean();
+      await deviceB.doInitBean();
+
+      final LanComputeArtifactStore artifactStore = LanComputeArtifactStore();
+      final LanComputeExecutorIdentity hostIdentity = LanComputeExecutorIdentity(
+        deviceId: deviceB.localDeviceId,
+        executorId: 'test-iso-exec',
+        platform: LanComputePlatform.values.byName(Platform.operatingSystem),
+      );
+      final _ToggleTranslationEngine translationEngine =
+          _ToggleTranslationEngine();
+      final LanSharingRuntime runtimeA = LanSharingRuntime(
+        trustService: deviceA,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(1003),
+        imageCacheDirectory: tempCache.path,
+      );
+      final LanSharingRuntime runtimeB = LanSharingRuntime(
+        trustService: deviceB,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(1004),
+        imageCacheDirectory: tempCache.path,
+        computeArtifacts: artifactStore,
+        computeExecutorId: 'test-iso-exec',
+        computeExecutors: <LanComputeExecutor>[
+          LanOcrComputeExecutor(
+            executorIdentity: hostIdentity,
+            artifactStore: artifactStore,
+            engineResolver: () => _FakeOcrEngine(),
+            tempDirResolver: () => tempCache,
+          ),
+          LanTranslationComputeExecutor(
+            executorIdentity: hostIdentity,
+            artifactStore: artifactStore,
+            engineResolver: () => translationEngine,
+          ),
+        ],
+      );
+      await runtimeA.doInitBean();
+      await runtimeB.doInitBean();
+
+      final LanDiscoveredPeer peerB = _peerFor(deviceB, runtimeB.serverPort!);
+      await deviceA.handlePeerDiscovered(peerB);
+      final Future<LanPairingAcceptance> pairing = deviceA
+          .trustDiscoveredDevice(
+            deviceId: deviceB.localDeviceId,
+            permissions: const {LanSharePermission.translationCompute},
+          );
+      await _waitUntil(() => deviceB.incomingPairingRequests.isNotEmpty);
+      await deviceB.acceptIncomingPairing(
+        deviceId: deviceA.localDeviceId,
+        permissions: const {LanSharePermission.translationCompute},
+      );
+      await pairing;
+
+      await _waitUntil(
+        () =>
+            deviceA
+                .computeSession(deviceB.localDeviceId)
+                ?.computeDescriptor(LanComputeCapability.ocr) !=
+            null,
+      );
+      // Initially notReady -> toggling engine + refreshComputeCapabilities pushes ready:true.
+      expect(
+        runtimeA.hasReadyRemoteCompute(LanComputeCapability.translation),
+        isFalse,
+      );
+      translationEngine.ready = true;
+      await runtimeB.refreshComputeCapabilities();
+      await _waitUntil(
+        () => runtimeA.hasReadyRemoteCompute(LanComputeCapability.translation),
+      );
+
+      // Apple-translation engine receives BCP-47 normalized target language.
+      final TranslationResult? appleTranslated = await runtimeA
+          .executeRemoteTranslation(
+            request: const TranslationEngineRequest(
+              blocks: <RecognizedTextBlock>[
+                RecognizedTextBlock(text: 'Hello', confidence: 0.9),
+              ],
+              targetLanguage: '简体中文',
+            ),
+          );
+      expect(appleTranslated, isNotNull);
+      expect(translationEngine.lastTargetLanguage, 'zh-Hans');
+
+      // Peer with only translationCompute cannot upload OCR image artifacts or read external hashes.
+      final LanComputeArtifactSession artifacts =
+          deviceA.connectionFor(deviceB.localDeviceId).state ==
+                  LanPeerConnectionState.connected
+              ? (trustSessionArtifacts(deviceA, deviceB.localDeviceId)!)
+              : throw StateError('Not connected');
+      final List<int> ocrBytes = List<int>.generate(32, (i) => i + 1);
+      final String ocrHash = sha256.convert(ocrBytes).toString();
+      expect(
+        await artifacts.putComputeArtifact(
+          kind: LanComputeArtifactKind.image,
+          hash: ocrHash,
+          bytes: ocrBytes,
+        ),
+        isFalse,
+      );
+      // Seed an unrelated hash directly into host store; peer must not read it.
+      final LanComputeDataRef foreign = artifactStore.putGenerated(
+        kind: LanComputeArtifactKind.text,
+        bytes: const <int>[1, 2, 3, 4],
+      );
+      expect(await artifacts.getComputeArtifact(hash: foreign.hash), isNull);
+
+      await runtimeA.stop();
+      await runtimeB.stop();
+      deviceA.onClose();
+      deviceB.onClose();
+      await tempCache.delete(recursive: true);
+    },
+  );
+}
+
+LanComputeArtifactSession? trustSessionArtifacts(
+  LanDeviceTrustService service,
+  String deviceId,
+) {
+  final matches = service.readyComputeSessions(
+    LanComputeCapability.translation,
+  );
+  for (final m in matches) {
+    if (m.deviceId == deviceId) {
+      return m.artifacts;
+    }
+  }
+  return null;
+}
+
+class _ToggleTranslationEngine implements TranslationEngine {
+  bool ready = false;
+  String? lastTargetLanguage;
+
+  @override
+  EngineDescriptor get descriptor => const EngineDescriptor(
+    id: 'apple-translation',
+    kind: EngineKind.translation,
+    displayName: 'Fake Apple Translation',
+    platforms: <EnginePlatform>{EnginePlatform.macos},
+    modelId: 'apple-v1',
+  );
+
+  @override
+  bool get isReady => ready;
+
+  @override
+  EngineTask<TranslationResult> translate(TranslationEngineRequest request) {
+    lastTargetLanguage = request.targetLanguage;
+    return EngineTask<TranslationResult>.start(
+      id: 'toggle-tr',
+      operation: (_) async => const TranslationResult(
+        translatedText: '你好',
+        lines: <String>['你好'],
+      ),
+    );
+  }
+}
+
+class _FakeOcrEngine implements OcrEngine {
+  @override
+  EngineDescriptor get descriptor => const EngineDescriptor(
+    id: 'fake-ocr',
+    kind: EngineKind.ocr,
+    displayName: 'Fake OCR',
+    platforms: <EnginePlatform>{EnginePlatform.macos},
+    modelId: 'fake-ocr-v1',
+  );
+
+  @override
+  bool get isReady => true;
+
+  @override
+  EngineTask<OcrResult> recognize(OcrEngineRequest request) {
+    return EngineTask<OcrResult>.start(
+      id: 'ocr-task',
+      operation: (_) async {
+        expect(await File(request.imagePath).exists(), isTrue);
+        return const OcrResult(
+          blocks: <RecognizedTextBlock>[
+            RecognizedTextBlock(
+              text: 'こんにちは',
+              confidence: 0.99,
+              left: 10,
+              top: 20,
+              width: 100,
+              height: 40,
+            ),
+          ],
+          imageWidth: 640,
+          imageHeight: 480,
+        );
+      },
+    );
+  }
+}
+
+class _FakeTranslationEngine implements TranslationEngine {
+  @override
+  EngineDescriptor get descriptor => const EngineDescriptor(
+    id: 'fake-translation',
+    kind: EngineKind.translation,
+    displayName: 'Fake Translation',
+    platforms: <EnginePlatform>{EnginePlatform.macos},
+    modelId: 'fake-trans-v1',
+  );
+
+  @override
+  bool get isReady => true;
+
+  @override
+  EngineTask<TranslationResult> translate(TranslationEngineRequest request) {
+    return EngineTask<TranslationResult>.start(
+      id: 'trans-task',
+      operation: (_) async => const TranslationResult(
+        translatedText: '你好',
+        lines: <String>['你好'],
+        groupTranslations: <String>['你好'],
+      ),
+    );
+  }
 }
 
 LanDiscoveredPeer _peerFor(LanDeviceTrustService service, int port) =>

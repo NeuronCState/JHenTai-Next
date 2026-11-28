@@ -111,42 +111,82 @@ class StyleSetting
   void applyBeanConfig(String configString) {
     Map map = jsonDecode(configString);
 
-    themeMode.value = ThemeMode.values[map['themeMode']];
+    final int? themeModeIndex = (map['themeMode'] as num?)?.toInt();
+    if (themeModeIndex != null &&
+        themeModeIndex >= 0 &&
+        themeModeIndex < ThemeMode.values.length) {
+      themeMode.value = ThemeMode.values[themeModeIndex];
+    }
     lightThemeColor.value =
         Color(map['lightThemeColor'] ?? lightThemeColor.value.toARGB32());
     darkThemeColor.value =
         Color(map['darkThemeColor'] ?? darkThemeColor.value.toARGB32());
-    listMode.value = ListMode.values[map['listMode']];
-    crossAxisCountInWaterFallFlow.value = map['crossAxisCountInWaterFallFlow'];
-    crossAxisCountInGridDownloadPageForGroup.value =
-        map['crossAxisCountInGridDownloadPageForGroup'];
-    crossAxisCountInGridDownloadPageForGallery.value =
-        map['crossAxisCountInGridDownloadPageForGallery'];
-    crossAxisCountInDetailPage.value = map['crossAxisCountInDetailPage'];
-    pageListMode.value = Map.from(map['pageListMode']?.map(
-            (route, listModeIndex) =>
-                MapEntry(route, ListMode.values[listModeIndex])) ??
-        {});
+    final int? listModeIndex = (map['listMode'] as num?)?.toInt();
+    if (listModeIndex != null &&
+        listModeIndex >= 0 &&
+        listModeIndex < ListMode.values.length) {
+      listMode.value = ListMode.values[listModeIndex];
+    }
+    if (map.containsKey('crossAxisCountInWaterFallFlow')) {
+      crossAxisCountInWaterFallFlow.value =
+          (map['crossAxisCountInWaterFallFlow'] as num?)?.toInt();
+    }
+    if (map.containsKey('crossAxisCountInGridDownloadPageForGroup')) {
+      crossAxisCountInGridDownloadPageForGroup.value =
+          (map['crossAxisCountInGridDownloadPageForGroup'] as num?)?.toInt();
+    }
+    if (map.containsKey('crossAxisCountInGridDownloadPageForGallery')) {
+      crossAxisCountInGridDownloadPageForGallery.value =
+          (map['crossAxisCountInGridDownloadPageForGallery'] as num?)?.toInt();
+    }
+    if (map.containsKey('crossAxisCountInDetailPage')) {
+      crossAxisCountInDetailPage.value =
+          (map['crossAxisCountInDetailPage'] as num?)?.toInt();
+    }
+    if (map['pageListMode'] is Map) {
+      final Map<String, ListMode> nextPageListMode = <String, ListMode>{};
+      (map['pageListMode'] as Map).forEach((dynamic route, dynamic idx) {
+        final int? i = (idx as num?)?.toInt();
+        if (route is String && i != null && i >= 0 && i < ListMode.values.length) {
+          nextPageListMode[route] = ListMode.values[i];
+        }
+      });
+      pageListMode.value = nextPageListMode;
+    }
     moveCover2RightSide.value =
         map['moveCover2RightSide'] ?? moveCover2RightSide.value;
-    appleVisualStyle.value = map['appleVisualStyle'] ?? false;
+    appleVisualStyle.value =
+        map['appleVisualStyle'] ?? appleVisualStyle.value;
     ThemeConfig.appleVisualStyleEnabled = appleVisualStyle.value;
-    layout.value = LayoutMode.values[map['layout'] ?? layout.value.index];
-    layoutFollowOrientation.value = map['layoutFollowOrientation'] ?? layoutFollowOrientation.value;
-    portraitLayout.value = _migrateV1Layout(LayoutMode.values[map['portraitLayout'] ?? portraitLayout.value.index]);
-    landscapeLayout.value = _migrateV1Layout(LayoutMode.values[map['landscapeLayout'] ?? landscapeLayout.value.index]);
+    layout.value = _layoutAt(map['layout'], layout.value);
+    layoutFollowOrientation.value =
+        map['layoutFollowOrientation'] ?? layoutFollowOrientation.value;
+    portraitLayout.value = _migrateV1Layout(
+      _layoutAt(map['portraitLayout'], portraitLayout.value),
+    );
+    landscapeLayout.value = _migrateV1Layout(
+      _layoutAt(map['landscapeLayout'], landscapeLayout.value),
+    );
 
     /// old layout has been removed in v5.0.0
     if (isInV1Layout) {
-      layout = PlatformDispatcher.instance.views.first.physicalSize.width /
+      layout.value = PlatformDispatcher.instance.views.first.physicalSize.width /
                   PlatformDispatcher.instance.views.first.devicePixelRatio <
               600
-          ? LayoutMode.mobileV2.obs
+          ? LayoutMode.mobileV2
           : GetPlatform.isDesktop
-              ? LayoutMode.desktop.obs
-              : LayoutMode.tabletV2.obs;
+              ? LayoutMode.desktop
+              : LayoutMode.tabletV2;
     }
     actualLayout = preferredLayout;
+  }
+
+  static LayoutMode _layoutAt(Object? raw, LayoutMode fallback) {
+    final int? idx = (raw as num?)?.toInt();
+    if (idx != null && idx >= 0 && idx < LayoutMode.values.length) {
+      return LayoutMode.values[idx];
+    }
+    return fallback;
   }
 
   LayoutMode _migrateV1Layout(LayoutMode layoutMode) {

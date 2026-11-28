@@ -5,6 +5,7 @@ import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../config/ui_config.dart';
@@ -24,7 +25,7 @@ class _AutoModeIntervalDialogState extends State<AutoModeIntervalDialog> {
   @override
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
-      return GlassDialog(
+      return EHGlassDialog(
         settings: UIConfig.glassDialogSettings(context),
         title: 'autoModeInterval'.tr,
         content: SizedBox(

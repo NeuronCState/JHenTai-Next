@@ -71,11 +71,10 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
   List<ArchiveDownloadedData> archivesWithGroup(String group) => archives.where((g) => archiveDownloadInfos[g.gid]!.group == group).toList();
 
   late Worker isolateCountListener;
-  late Worker proxyConfigListener;
   late Worker timeoutListener;
 
   @override
-  List<JHLifeCircleBean> get initDependencies => super.initDependencies..addAll([downloadSetting, networkSetting]);
+  List<JHLifeCircleBean> get initDependencies => super.initDependencies..addAll([downloadSetting, networkSetting, ehRequest]);
 
   @override
   Future<void> doInitBean() async {
@@ -101,7 +100,7 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
     _completer.complete(true);
 
     isolateCountListener = ever(downloadSetting.archiveDownloadIsolateCount, (_) => _onIsolateCountChange());
-    proxyConfigListener = everAll([networkSetting.proxyAddress, networkSetting.proxyUsername, networkSetting.proxyPassword], (_) => _onProxyConfigChange());
+    ehRequest.networkRouteGeneration.addListener(_onProxyConfigChange);
     timeoutListener = everAll([networkSetting.connectTimeout, networkSetting.receiveTimeout], (_) => _onTimeoutChange());
 
     if (downloadSetting.restoreTasksAutomatically.isTrue) {
@@ -117,7 +116,7 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
     super.dispose();
 
     isolateCountListener.dispose();
-    proxyConfigListener.dispose();
+    ehRequest.networkRouteGeneration.removeListener(_onProxyConfigChange);
     timeoutListener.dispose();
   }
 
@@ -700,7 +699,7 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
       savePath: '${computePackingFileDownloadPath(archive)}.download',
       isolateCount: downloadSetting.archiveDownloadIsolateCount.value,
       deleteWhenUrlMismatch: false,
-      proxyConfig: ehRequest.currentProxyConfig(),
+      proxyConfig: ehRequest.currentProxyConfig(Uri.parse(url)),
       headConnectionTimeout: Duration(milliseconds: networkSetting.connectTimeout.value),
       headReceiveTimeout: Duration(milliseconds: networkSetting.receiveTimeout.value),
       onLog: (OutputEvent event) {},
@@ -800,7 +799,12 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
   void _onProxyConfigChange() {
     for (ArchiveDownloadInfo archiveDownloadInfo in archiveDownloadInfos.values) {
       if (archiveDownloadInfo.archiveStatus.code <= ArchiveStatus.downloading.code && archiveDownloadInfo.downloadTask != null) {
-        archiveDownloadInfo.downloadTask!.setProxy(ehRequest.currentProxyConfig());
+        final JDownloadTask task = archiveDownloadInfo.downloadTask!;
+        try {
+          task.setProxy(ehRequest.currentProxyConfig(Uri.parse(task.url)));
+        } on SocketException {
+          // Keep the previous settings for any already-running download.
+        }
       }
     }
   }
@@ -1094,7 +1098,14 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
 
     await _updateArchiveStatus(archive.gid, ArchiveStatus.downloading);
 
-    JDownloadTask task = archiveDownloadInfo.downloadTask ??= _generateDownloadTask(archiveDownloadInfo.downloadUrl!, archive);
+    final JDownloadTask task;
+    try {
+      task = archiveDownloadInfo.downloadTask ??= _generateDownloadTask(archiveDownloadInfo.downloadUrl!, archive);
+      task.setProxy(ehRequest.currentProxyConfig(Uri.parse(task.url)));
+    } on SocketException {
+      snack('archiveError'.tr, 'systemProxyReadFailed'.tr, isShort: true);
+      return pauseDownloadArchive(archive.gid);
+    }
     archiveDownloadInfo.speedComputer
       ..resetDownloadedBytes(task.currentBytes)
       ..start();
@@ -1346,8 +1357,12 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
     );
 
     if (archive.downloadUrl != null) {
-      JDownloadTask downloadTask = archiveDownloadInfos[archive.gid]!.downloadTask = _generateDownloadTask(archive.downloadUrl!, archive);
-      archiveDownloadInfos[archive.gid]!.speedComputer.resetDownloadedBytes(downloadTask.currentBytes);
+      try {
+        JDownloadTask downloadTask = archiveDownloadInfos[archive.gid]!.downloadTask = _generateDownloadTask(archive.downloadUrl!, archive);
+        archiveDownloadInfos[archive.gid]!.speedComputer.resetDownloadedBytes(downloadTask.currentBytes);
+      } on SocketException {
+        // Load the saved archive even if its download transport is unavailable.
+      }
     }
 
     if (sort) {

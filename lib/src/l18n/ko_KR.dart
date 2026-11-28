@@ -545,6 +545,7 @@ class ko_KR {
       'inferenceBackendCuda': 'CUDA (NVIDIA GPU)',
       'inferenceBackendOpenvino': 'OpenVINO',
       'inferenceBackendNnapi': 'NNAPI (Android)',
+      'inferenceBackendQnn': 'QNN (Qualcomm NPU)',
       'inferenceBackendCoreml': 'CoreML (Apple)',
       'inferenceBackendVulkan': 'Vulkan',
       'inferenceBackendXnnpack': 'XNNPACK',
@@ -557,7 +558,7 @@ class ko_KR {
       'onnxModelDescRapidOcrSmall':
           '완전한 PP-OCRv6 다국어 사전, 인식 정확도가 높고 크기와 속도가 적절합니다. 대부분의 만화와 이미지에 적합합니다.',
       'onnxModelDescRapidOcrTiny':
-          '축소 사전과 경량 네트워크: 가장 빠르고 용량이 작지만 문자 세트가 작고 복잡한 글자의 인식률이 약간 낮습니다. 저사양 기기 또는 속도 우선 사용에 적합합니다.',
+          '가로로 쓰인 영어 같은 텍스트에 적합한 가장 빠르고 작은 모델입니다. Tiny에는 가나가 없으므로 일본어는 Small을 선택하세요.',
       'onnxModelDescRealEsrgan6B': '고품질 옵션: 디테일이 가장 풍부하고 화질이 가장 좋지만 속도가 느립니다.',
       'onnxModelDescRealEsrgan4B32F':
           '빠른 옵션: 약 3-4배 빠르며 디테일이 약간 적습니다. 일괄 처리에 적합합니다.',
@@ -582,6 +583,16 @@ class ko_KR {
 
       /// proxy page
       'proxySetting': '프록시 설정',
+      'galleryNetworkDiagnostics': '갤러리 네트워크 진단',
+      'systemProxyAutomaticHint': '시스템 프록시를 자동으로 사용',
+      'systemProxyReadFailed': '시스템 프록시 설정을 읽을 수 없습니다',
+      'systemProxyPacOnly': '시스템 프록시가 지원되지 않는 자동 구성 스크립트를 사용합니다',
+      'systemProxyUsingLastSnapshot': '시스템 프록시를 읽을 수 없어 마지막 설정을 사용합니다.',
+      'systemNetworkRoute': '시스템 네트워크 경로(TUN 포함)',
+      'networkDiagnosticsEmpty': '온라인 갤러리를 열면 요청 시간이 표시됩니다.',
+      'networkDiagnosticsFailed': '요청 실패',
+      'networkDiagnosticsHeaders': '응답 @ms ms',
+      'networkDiagnosticsTransfer': '전송 @ms ms(@size)',
       'proxyType': '프록시 프로토콜 타입',
       'systemProxy': 'System',
       'httpProxy': 'HTTP',
@@ -699,7 +710,7 @@ class ko_KR {
       'imageTimeoutRetry': '시간 초과 재시도',
       'imageTimeoutRetryHint': '온라인 이미지가 응답하지 않거나 진행이 멈추면 자동 재시도합니다',
       'imageTimeoutRetryCount': '재시도 횟수',
-      'imageTimeoutRetryInterval': '시간 초과 기준',
+      'imageTimeoutRetryInterval': '재시도 간격',
       'retrySingleImage': "현재 이미지만",
       'retryCurrentPageAndAfter': "현재 이미지 및 이후",
       'retryAllFailedImages': "모든 실패 이미지",

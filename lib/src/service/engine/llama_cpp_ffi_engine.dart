@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:lib_llama_cpp/lib_llama_cpp.dart';
@@ -11,6 +12,61 @@ import 'engine_contract.dart';
 import 'gguf_model_store.dart';
 import 'local_translation_prompt.dart';
 import 'model_catalog.dart';
+
+/// Reads physical device RAM in bytes from `/proc/meminfo` on Android/Linux.
+/// Returns `null` when unavailable (e.g. non-proc platforms).
+Future<int?> readSystemMemoryBytes({
+  String procMemInfoPath = '/proc/meminfo',
+}) async {
+  if (!Platform.isAndroid && !Platform.isLinux) {
+    return null;
+  }
+  try {
+    final File file = File(procMemInfoPath);
+    if (!await file.exists()) {
+      return null;
+    }
+    final String content = await file.readAsString();
+    final RegExpMatch? match = RegExp(
+      r'^MemTotal:\s*(\d+)\s*kB',
+      multiLine: true,
+    ).firstMatch(content);
+    if (match == null) {
+      return null;
+    }
+    final int? kb = int.tryParse(match.group(1)!);
+    return kb == null ? null : kb * 1024;
+  } on Object {
+    return null;
+  }
+}
+
+/// Checks whether a GGUF [model] is safe to load on the current device.
+/// Allows a small OS-reported tolerance (e.g. an "8 GB" phone often reports
+/// ~7.2 GiB in `/proc/meminfo`).
+String? evaluateModelMemoryGuard(
+  ModelDescriptor model, {
+  required int? deviceRamBytes,
+  required bool isMobile,
+}) {
+  final int? requiredBytes = model.recommendedDeviceRamBytes;
+  if (!isMobile || requiredBytes == null || deviceRamBytes == null) {
+    return null;
+  }
+  // Allow 15% tolerance because kernel-reported MemTotal excludes reserved
+  // modem/framebuffer memory (e.g. an 8 GB phone reports ~7.2-7.5 GiB).
+  final int thresholdBytes = (requiredBytes * 0.85).round();
+  if (deviceRamBytes >= thresholdBytes) {
+    return null;
+  }
+  final String actualGb = (deviceRamBytes / (1024 * 1024 * 1024))
+      .toStringAsFixed(1);
+  final String requiredGb = (requiredBytes / (1024 * 1024 * 1024))
+      .toStringAsFixed(0);
+  return '${model.displayName} recommends at least $requiredGb GB RAM '
+      '(detected $actualGb GB). Running it on this device may cause an OOM '
+      'crash; switch to Qwen3.5 0.8B, an API engine, or LAN compute sharing.';
+}
 
 /// The app-owned seam around the federated llama.cpp package.
 ///
@@ -34,18 +90,47 @@ abstract interface class LlamaCppRuntime {
 
 /// Direct in-process llama.cpp runtime supplied by [lib_llama_cpp].
 ///
-/// The published CPU artifacts cover Android, iOS, macOS, Linux and Windows.
-/// GPU acceleration is deliberately not assumed here: a CPU-only baseline is
-/// predictable on every target and prevents a platform from reporting ready
-/// merely because an optional GPU backend happens to be installed.
+/// Prefers Metal / GPU / NPU layer offloading whenever the platform or native
+/// library descriptor supports it, and automatically retries once on CPU
+/// (`gpuLayerCount: 0`) if accelerated initialization or execution fails.
 class LibLlamaCppRuntime implements LlamaCppRuntime {
-  LibLlamaCppRuntime({LibLlamaCppPlatform? platform}) : _platform = platform;
+  LibLlamaCppRuntime({
+    LibLlamaCppPlatform? platform,
+    Future<String> Function({
+      required LlamaModelConfig config,
+      required Object input,
+      required String instruction,
+      required int maxOutputTokens,
+    })?
+    runnerOverride,
+  }) : _platform = platform,
+       _runnerOverride = runnerOverride;
 
   final LibLlamaCppPlatform? _platform;
+  final Future<String> Function({
+    required LlamaModelConfig config,
+    required Object input,
+    required String instruction,
+    required int maxOutputTokens,
+  })?
+  _runnerOverride;
   bool _available = false;
+  Set<LlamaCppLibraryCapability> _capabilities =
+      const <LlamaCppLibraryCapability>{};
 
   @override
   bool get isAvailable => _available;
+
+  bool get _supportsGpuOffload =>
+      Platform.isMacOS ||
+      Platform.isIOS ||
+      _capabilities.contains(LlamaCppLibraryCapability.metal) ||
+      _capabilities.contains(LlamaCppLibraryCapability.cuda) ||
+      _capabilities.contains(LlamaCppLibraryCapability.vulkan) ||
+      _capabilities.contains(LlamaCppLibraryCapability.nnapi);
+
+  static int get defaultContextSize =>
+      (Platform.isAndroid || Platform.isIOS) ? 2048 : 4096;
 
   @override
   Future<bool> ensureAvailable() async {
@@ -56,10 +141,12 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
           (descriptor.path?.isNotEmpty ?? false) ||
           (descriptor.lookupName?.isNotEmpty ?? false) ||
           descriptor.resolution == LlamaCppLibraryResolution.process;
+      _capabilities = descriptor.capabilities;
       _available =
           hasLoadableDescriptor &&
           descriptor.capabilities.contains(LlamaCppLibraryCapability.cpu);
     } on Object {
+      _capabilities = const <LlamaCppLibraryCapability>{};
       _available = false;
     }
     return _available;
@@ -74,17 +161,6 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
     String? mmprojPath,
     String? imagePath,
   }) async {
-    final LlamaOpenAIClient client = LlamaOpenAIClient(
-      models: <String, LlamaModelConfig>{
-        'local': LlamaModelConfig(
-          modelPath: modelPath,
-          contextSize: 4096,
-          // The bundled baseline is CPU-only on all five Flutter targets.
-          gpuLayerCount: 0,
-          mmprojPath: mmprojPath,
-        ),
-      },
-    );
     final Object input =
         imagePath != null && mmprojPath != null
             ? <LlamaChatMessage>[
@@ -97,15 +173,46 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
               ),
             ]
             : prompt;
-    final LlamaResponseObject response = await client.responses.create(
-      model: 'local',
-      input: input,
-      instructions: instruction,
-      maxOutputTokens: maxOutputTokens,
-      temperature: 0.2,
-      topP: 0.9,
-    );
-    return response.outputText;
+
+    Future<String> runWithOffload({required bool useGpu}) {
+      final LlamaModelConfig config = LlamaModelConfig(
+        modelPath: modelPath,
+        contextSize: defaultContextSize,
+        gpuLayerCount: useGpu ? 99 : 0,
+        mmprojPath: mmprojPath,
+        mmprojUseGpu: useGpu && mmprojPath != null,
+      );
+      if (_runnerOverride != null) {
+        return _runnerOverride(
+          config: config,
+          input: input,
+          instruction: instruction,
+          maxOutputTokens: maxOutputTokens,
+        );
+      }
+      final LlamaOpenAIClient client = LlamaOpenAIClient(
+        models: <String, LlamaModelConfig>{'local': config},
+      );
+      return client.responses
+          .create(
+            model: 'local',
+            input: input,
+            instructions: instruction,
+            maxOutputTokens: maxOutputTokens,
+            temperature: 0.2,
+            topP: 0.9,
+          )
+          .then((LlamaResponseObject response) => response.outputText);
+    }
+
+    if (!_supportsGpuOffload) {
+      return runWithOffload(useGpu: false);
+    }
+    try {
+      return await runWithOffload(useGpu: true);
+    } on Object {
+      return runWithOffload(useGpu: false);
+    }
   }
 }
 
@@ -122,13 +229,20 @@ class LlamaCppFfiTranslationEngine
     ImageTranslationSetting? setting,
     GgufModelStore? store,
     LlamaCppRuntime? runtime,
+    Future<int?> Function()? deviceRamBytesProvider,
+    bool? isMobileOverride,
   }) : _setting = setting ?? imageTranslationSetting,
        _store = store ?? GgufModelStore.instance,
-       _runtime = runtime ?? LibLlamaCppRuntime();
+       _runtime = runtime ?? LibLlamaCppRuntime(),
+       _deviceRamBytesProvider =
+           deviceRamBytesProvider ?? readSystemMemoryBytes,
+       _isMobileOverride = isMobileOverride;
 
   final ImageTranslationSetting _setting;
   final GgufModelStore _store;
   final LlamaCppRuntime _runtime;
+  final Future<int?> Function() _deviceRamBytesProvider;
+  final bool? _isMobileOverride;
 
   // A local model load is expensive. Serializing requests also prevents OCR,
   // context translation and gallery translation from loading duplicate GGUF
@@ -173,6 +287,7 @@ class LlamaCppFfiTranslationEngine
       final String modelId = _setting.localModelId.value;
       final ModelDescriptor model = _model(modelId);
       try {
+        await _assertDeviceMemoryAllows(model);
         if (!await ensureReady()) {
           throw const EngineException(
             code: 'runtime_unavailable',
@@ -261,6 +376,7 @@ class LlamaCppFfiTranslationEngine
       final String modelId = _setting.localModelId.value;
       final ModelDescriptor model = _model(modelId);
       try {
+        await _assertDeviceMemoryAllows(model);
         if (!await ensureReady()) {
           throw const EngineException(
             code: 'runtime_unavailable',
@@ -309,6 +425,27 @@ class LlamaCppFfiTranslationEngine
         message: 'The selected GGUF is not in the verified catalog.',
         engineId: 'llama-ffi-translation',
       ));
+
+  Future<void> _assertDeviceMemoryAllows(ModelDescriptor model) async {
+    final bool isMobile =
+        _isMobileOverride ?? (Platform.isAndroid || Platform.isIOS);
+    if (!isMobile || model.recommendedDeviceRamBytes == null) {
+      return;
+    }
+    final int? ramBytes = await _deviceRamBytesProvider();
+    final String? warning = evaluateModelMemoryGuard(
+      model,
+      deviceRamBytes: ramBytes,
+      isMobile: isMobile,
+    );
+    if (warning != null) {
+      throw EngineException(
+        code: 'insufficient_device_memory',
+        message: warning,
+        engineId: descriptor.id,
+      );
+    }
+  }
 
   static int _maxOutputTokens(int lineCount) =>
       math.min(2048, math.max(128, lineCount * 96));

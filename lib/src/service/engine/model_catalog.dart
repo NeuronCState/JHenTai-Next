@@ -82,6 +82,7 @@ class ModelDescriptor {
     this.languages = const <String>[],
     this.supportsImages = false,
     this.minimumMemoryHint,
+    this.recommendedDeviceRamBytes,
     this.imageProjectorArtifactId,
     this.runtimeRequirements = const <String>[],
   });
@@ -100,6 +101,11 @@ class ModelDescriptor {
   final List<String> languages;
   final bool supportsImages;
   final String? minimumMemoryHint;
+
+  /// Minimum physical device RAM recommended before loading this model on
+  /// mobile targets, used to prevent silent OOM kills by Android lmkd / iOS
+  /// Jetsam.
+  final int? recommendedDeviceRamBytes;
   final String? imageProjectorArtifactId;
   final List<String> runtimeRequirements;
 
@@ -128,6 +134,8 @@ class ModelDescriptor {
     'languages': languages,
     'supportsImages': supportsImages,
     if (minimumMemoryHint != null) 'minimumMemoryHint': minimumMemoryHint,
+    if (recommendedDeviceRamBytes != null)
+      'recommendedDeviceRamBytes': recommendedDeviceRamBytes,
     if (imageProjectorArtifactId != null)
       'imageProjectorArtifactId': imageProjectorArtifactId,
     'runtimeRequirements': runtimeRequirements,
@@ -157,6 +165,8 @@ class ModelDescriptor {
             .toList(growable: false),
         supportsImages: json['supportsImages'] == true,
         minimumMemoryHint: json['minimumMemoryHint']?.toString(),
+        recommendedDeviceRamBytes:
+            (json['recommendedDeviceRamBytes'] as num?)?.toInt(),
         imageProjectorArtifactId: json['imageProjectorArtifactId']?.toString(),
         runtimeRequirements: (json['runtimeRequirements'] as List? ?? const [])
             .map((Object? value) => value?.toString() ?? '')

@@ -157,7 +157,8 @@ class ReadSetting
   void applyBeanConfig(String configString) {
     Map map = jsonDecode(configString);
 
-    enableImmersiveMode.value = map['enableImmersiveMode'];
+    enableImmersiveMode.value =
+        map['enableImmersiveMode'] ?? enableImmersiveMode.value;
     keepScreenAwakeWhenReading.value =
         map['keepScreenAwakeWhenReading'] ?? keepScreenAwakeWhenReading.value;
     enableCustomReadBrightness.value =
@@ -174,7 +175,8 @@ class ReadSetting
         map['enableBookmarkFloatingBall'] ?? enableBookmarkFloatingBall.value;
     enablePageTurnByVolumeKeys.value =
         map['enablePageTurnByVolumeKeys'] ?? enablePageTurnByVolumeKeys.value;
-    enablePageTurnAnime.value = map['enablePageTurnAnime'];
+    enablePageTurnAnime.value =
+        map['enablePageTurnAnime'] ?? enablePageTurnAnime.value;
     enableDoubleTapToScaleUp.value =
         map['enableDoubleTapToScaleUp'] ?? enableDoubleTapToScaleUp.value;
     enableTapDragToScaleUp.value =
@@ -183,11 +185,21 @@ class ReadSetting
     enableAutoSwitchGallery.value =
         map['enableAutoSwitchGallery'] ?? enableAutoSwitchGallery.value;
     autoModeInterval.value = map['autoModeInterval'] ?? autoModeInterval.value;
-    autoModeStyle.value = AutoModeStyle
-        .values[map['autoModeStyle'] ?? AutoModeStyle.scroll.index];
-    deviceDirection.value = DeviceDirection
-        .values[map['deviceDirection'] ?? DeviceDirection.followSystem.index];
-    readDirection.value = ReadDirection.values[map['readDirection']];
+    autoModeStyle.value = _enumAt(
+      AutoModeStyle.values,
+      map['autoModeStyle'],
+      autoModeStyle.value,
+    );
+    deviceDirection.value = _enumAt(
+      DeviceDirection.values,
+      map['deviceDirection'],
+      deviceDirection.value,
+    );
+    readDirection.value = _enumAt(
+      ReadDirection.values,
+      map['readDirection'],
+      readDirection.value,
+    );
     notchOptimization.value =
         map['notchOptimization'] ?? notchOptimization.value;
     imageRegionWidthRatio.value =
@@ -205,16 +217,26 @@ class ReadSetting
     _cachedTapZoneConfig = null;
     useThirdPartyViewer.value =
         map['useThirdPartyViewer'] ?? useThirdPartyViewer.value;
-    thirdPartyViewerPath.value = map['thirdPartyViewerPath'];
-    turnPageMode.value = TurnPageMode.values[map['turnPageMode']];
-    preloadDistance.value = map['preloadDistance'];
+    thirdPartyViewerPath.value =
+        map.containsKey('thirdPartyViewerPath')
+            ? map['thirdPartyViewerPath']
+            : thirdPartyViewerPath.value;
+    turnPageMode.value = _enumAt(
+      TurnPageMode.values,
+      map['turnPageMode'],
+      turnPageMode.value,
+    );
+    preloadDistance.value = map['preloadDistance'] ?? preloadDistance.value;
     preloadDistanceLocal.value =
         map['preloadDistanceLocal'] ?? preloadDistanceLocal.value;
-    preloadPageCount.value = map['preloadPageCount'];
+    preloadPageCount.value = map['preloadPageCount'] ?? preloadPageCount.value;
     preloadPageCountLocal.value =
         map['preloadPageCountLocal'] ?? preloadPageCountLocal.value;
-    failedImageRetryScope.value = FailedImageRetryScope.values[
-        map['failedImageRetryScope'] ?? failedImageRetryScope.value.index];
+    failedImageRetryScope.value = _enumAt(
+      FailedImageRetryScope.values,
+      map['failedImageRetryScope'],
+      failedImageRetryScope.value,
+    );
     enableImageTimeoutRetry.value =
         map['enableImageTimeoutRetry'] ?? enableImageTimeoutRetry.value;
     final int timeoutRetryCount =
@@ -246,10 +268,24 @@ class ReadSetting
         map['autoDetectWebtoon'] ?? autoDetectWebtoon.value;
 
     /// On first load, migrate existing readDirection to both portrait and landscape
-    portraitReadDirection.value = ReadDirection
-        .values[map['portraitReadDirection'] ?? map['readDirection']];
-    landscapeReadDirection.value = ReadDirection
-        .values[map['landscapeReadDirection'] ?? map['readDirection']];
+    portraitReadDirection.value = _enumAt(
+      ReadDirection.values,
+      map['portraitReadDirection'] ?? map['readDirection'],
+      portraitReadDirection.value,
+    );
+    landscapeReadDirection.value = _enumAt(
+      ReadDirection.values,
+      map['landscapeReadDirection'] ?? map['readDirection'],
+      landscapeReadDirection.value,
+    );
+  }
+
+  static T _enumAt<T extends Enum>(List<T> values, Object? raw, T fallback) {
+    final int? idx = (raw as num?)?.toInt();
+    if (idx != null && idx >= 0 && idx < values.length) {
+      return values[idx];
+    }
+    return fallback;
   }
 
   @override

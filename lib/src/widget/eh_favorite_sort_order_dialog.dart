@@ -3,6 +3,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../model/gallery_page.dart';
@@ -29,7 +30,7 @@ class _EHFavoriteSortOrderDialogState extends State<EHFavoriteSortOrderDialog> {
   @override
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
-      return GlassDialog(
+      return EHGlassDialog(
         settings: UIConfig.glassDialogSettings(context),
         title: 'orderBy'.tr,
         content: RadioGroup<FavoriteSortOrder>(

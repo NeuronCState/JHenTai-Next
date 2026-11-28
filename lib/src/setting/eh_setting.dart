@@ -23,7 +23,7 @@ class EHSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeCircleBe
   void applyBeanConfig(String configString) {
     Map map = jsonDecode(configString);
 
-    site.value = map['site'];
+    site.value = map['site'] as String? ?? site.value;
     redirect2Eh.value = map['redirect2Eh'] ?? redirect2Eh.value;
   }
 

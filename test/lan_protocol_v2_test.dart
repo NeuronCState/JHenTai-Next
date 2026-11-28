@@ -190,4 +190,48 @@ void main() {
     clientEphemeral.destroy();
     serverEphemeral.destroy();
   });
+
+  test('fragment reassembly rejects excessive fragment counts', () async {
+    final X25519 x25519 = X25519();
+    final SimpleKeyPair clientEphemeral = await x25519.newKeyPairFromSeed(
+      List<int>.filled(32, 11),
+    );
+    final SimpleKeyPair serverEphemeral = await x25519.newKeyPairFromSeed(
+      List<int>.filled(32, 12),
+    );
+    final LanSecureSession client = await LanSecureSession.derive(
+      localEphemeralKeyPair: clientEphemeral,
+      remoteEphemeralPublicKey: await serverEphemeral.extractPublicKey(),
+      clientNonce: List<int>.filled(32, 13),
+      serverNonce: List<int>.filled(32, 14),
+      transcript: const <int>[7, 8, 9],
+      isClient: true,
+    );
+    final LanSecureSession server = await LanSecureSession.derive(
+      localEphemeralKeyPair: serverEphemeral,
+      remoteEphemeralPublicKey: await clientEphemeral.extractPublicKey(),
+      clientNonce: List<int>.filled(32, 13),
+      serverNonce: List<int>.filled(32, 14),
+      transcript: const <int>[7, 8, 9],
+      isClient: false,
+    );
+
+    final Map<String, dynamic> validRecord = await client.encrypt({
+      'type': 'ping',
+    });
+    // Spoof header with fragTotal above limit; server rejects either on AEAD
+    // or fragment limit check without buffering unbounded fragments.
+    final Map<String, dynamic> forged = Map<String, dynamic>.from(validRecord)
+      ..['fragIndex'] = 0
+      ..['fragTotal'] = LanSecureSession.maxFragmentCount + 1;
+    await expectLater(
+      server.decrypt(forged),
+      throwsA(isA<LanProtocolException>()),
+    );
+
+    client.close();
+    server.close();
+    clientEphemeral.destroy();
+    serverEphemeral.destroy();
+  });
 }

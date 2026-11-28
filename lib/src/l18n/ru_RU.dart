@@ -585,6 +585,7 @@ class ru_RU {
       'inferenceBackendCuda': 'CUDA (GPU NVIDIA)',
       'inferenceBackendOpenvino': 'OpenVINO',
       'inferenceBackendNnapi': 'NNAPI (Android)',
+      'inferenceBackendQnn': 'QNN (Qualcomm NPU)',
       'inferenceBackendCoreml': 'CoreML (Apple)',
       'inferenceBackendVulkan': 'Vulkan',
       'inferenceBackendXnnpack': 'XNNPACK',
@@ -597,7 +598,7 @@ class ru_RU {
       'onnxModelDescRapidOcrSmall':
           'Полный многоязычный словарь PP-OCRv6 с высокой точностью распознавания при умеренных размере и скорости. Подходит для большинства комиксов и изображений.',
       'onnxModelDescRapidOcrTiny':
-          'Сокращённый словарь и лёгкие сети: самый быстрый и компактный вариант, но с меньшим набором символов и чуть меньшей точностью на сложных глифах. Лучше всего подходит для слабых устройств или максимальной скорости.',
+          'Самая быстрая и компактная модель для текста вроде горизонтального английского. Для японского выберите Small, так как Tiny не содержит каны.',
       'onnxModelDescRealEsrgan6B':
           'Высокое качество: больше всего деталей и лучшее качество, медленнее.',
       'onnxModelDescRealEsrgan4B32F':
@@ -627,6 +628,16 @@ class ru_RU {
 
       /// proxy page
       'proxySetting': 'Настройка прокси',
+      'galleryNetworkDiagnostics': 'Диагностика сети галереи',
+      'systemProxyAutomaticHint': 'Автоматически использует системный прокси',
+      'systemProxyReadFailed': 'Настройки системного прокси недоступны',
+      'systemProxyPacOnly': 'Системный прокси использует неподдерживаемый сценарий автонастройки',
+      'systemProxyUsingLastSnapshot': 'Не удалось прочитать настройки прокси. Используются последние настройки.',
+      'systemNetworkRoute': 'Системный маршрут (включая TUN)',
+      'networkDiagnosticsEmpty': 'Откройте онлайн-галерею, чтобы собрать данные о запросах.',
+      'networkDiagnosticsFailed': 'Ошибка запроса',
+      'networkDiagnosticsHeaders': 'Ответ за @ms мс',
+      'networkDiagnosticsTransfer': 'Передача за @ms мс (@size)',
       'proxyType': 'Тип прокси',
       'systemProxy': 'Системный',
       'httpProxy': 'HTTP',
@@ -749,7 +760,7 @@ class ru_RU {
       'imageTimeoutRetryHint':
           'Автоматически повторять, если онлайн-изображение не отвечает или прогресс не меняется',
       'imageTimeoutRetryCount': 'Число повторов',
-      'imageTimeoutRetryInterval': 'Порог тайм-аута',
+      'imageTimeoutRetryInterval': 'Интервал повторных попыток',
       'retrySingleImage': "Только это изображение",
       'retryCurrentPageAndAfter': "Текущее и последующие",
       'retryAllFailedImages': "Все неудачные изображения",

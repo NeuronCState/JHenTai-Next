@@ -16,10 +16,10 @@ class _SettingAboutPageState extends State<SettingAboutPage> {
   String packageName = '';
   String version = '';
   String buildNumber = '';
-  String author = '酱天小禽兽(JTMonster)';
+  String author = 'NeuronCState (Based on JHenTai by 酱天小禽兽 / JTMonster)';
   String telegram = 'https://t.me/+PindoE9yvIpmOWI9';
-  String gitRepo = 'https://github.com/jiangtian616/JHenTai';
-  String helpPage = 'https://github.com/jiangtian616/JHenTai/wiki';
+  String gitRepo = 'https://github.com/NeuronCState/JHenTai-Next';
+  String helpPage = 'https://github.com/NeuronCState/JHenTai-Next#readme';
 
   @override
   void initState() {
@@ -37,7 +37,7 @@ class _SettingAboutPageState extends State<SettingAboutPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(centerTitle: true, title: const Text('JHenTai')),
+      appBar: AppBar(centerTitle: true, title: const Text('JHenTai-Next')),
       body: EHAppleSettingsListView(
         groups: [
           EHAppleSettingsGroup(

@@ -190,6 +190,9 @@ class _ImageTranslationConfigSheetState
       // of the Apple-styled UI.
       return GlassContainer(
         shape: const LiquidRoundedRectangle(borderRadius: 20),
+        useOwnLayer:
+            context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+            null,
         child: body,
       );
     }

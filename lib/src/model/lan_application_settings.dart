@@ -58,10 +58,13 @@ class LanApplicationSettingsPayload {
     'apikey',
     'api_key',
     'translationapikey',
+    'translatorapikey',
+    'translator_api_key',
     'proxypassword',
     'proxy_password',
     'applockpassword',
     'app_lock_password',
+    'encryptedpassword',
   };
 
   static void _validatePayload(Object? value) {

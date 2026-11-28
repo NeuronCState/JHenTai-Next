@@ -986,9 +986,7 @@ class EHSpiderParser {
   }
 
   static String githubReleasePage2LatestVersion(Headers headers, dynamic data) {
-    List releases = data;
-    Map latestRelease = releases[0];
-    return latestRelease['tag_name'];
+    return (data as Map)['tag_name'] as String;
   }
 
   static String latestReleaseResponse2Tag(Headers headers, dynamic data) {

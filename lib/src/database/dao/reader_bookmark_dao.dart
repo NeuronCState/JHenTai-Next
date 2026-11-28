@@ -2,6 +2,14 @@ import 'package:drift/drift.dart';
 import 'package:jhentai/src/database/database.dart';
 
 class ReaderBookmarkDao {
+  static Future<List<ReaderBookmarkTableData>> selectAll() {
+    return (appDb.select(appDb.readerBookmarkTable)..orderBy([
+          (tbl) => OrderingTerm.asc(tbl.galleryKey),
+          (tbl) => OrderingTerm.asc(tbl.pageIndex),
+        ]))
+        .get();
+  }
+
   static Future<List<ReaderBookmarkTableData>> selectByGalleryKey(
     String galleryKey,
   ) {

@@ -1343,8 +1343,9 @@ class _RecordingUnifiedStateService extends LanUnifiedStateService {
 
   @override
   Future<LanLoginImportResult> importLoginState(
-    LanLoginStateSnapshot snapshot,
-  ) async {
+    LanLoginStateSnapshot snapshot, {
+    String? sourceDeviceId,
+  }) async {
     loginImportCount++;
     lastLoginSnapshot = snapshot;
     return const LanLoginImportResult(LanLoginImportOutcome.imported);

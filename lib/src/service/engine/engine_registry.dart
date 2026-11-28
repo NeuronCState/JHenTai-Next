@@ -1,8 +1,8 @@
 import 'dart:io';
 
-import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:jhentai/src/service/inference_service.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/setting/inference_setting.dart';
 
 import 'api_translation_engine.dart';
 import 'apple_engine_adapters.dart';
@@ -18,13 +18,9 @@ import 'migan_inpaint_engine.dart';
 import 'model_catalog.dart';
 import 'manga_ocr_engine_adapter.dart';
 import 'onnx_engine_adapters.dart';
-import '../inference/inpainting_inference_engine.dart';
-import '../inference/ctd_onnx_inference_engine.dart';
-import '../inference/bubble_segmentation_inference_engine.dart';
 import '../inference/inference_task.dart';
-import '../inference/inference_safety.dart';
 import '../inference/onnx_model_store.dart';
-import '../inference/onnx_runtime.dart';
+import '../inference/onnx_vision_worker.dart';
 
 EnginePlatform get currentEnginePlatform {
   if (Platform.isAndroid) {
@@ -133,32 +129,73 @@ class EngineRegistry {
         resolver: () => _inferenceResolver().superResolutionEngine,
       ),
     );
-    final CtdOnnxInferenceEngine ctdInference = CtdOnnxInferenceEngine(
-      runtime: OnnxRuntime.instance,
-      providerResolver: () {
-        final List<ort.OrtProvider> available =
-            OnnxRuntime.instance.availableProviders;
-        return available.contains(ort.OrtProvider.CPU)
-            ? <ort.OrtProvider>[ort.OrtProvider.CPU]
-            : const <ort.OrtProvider>[];
-      },
-      modelResolver: () {
-        final Map<String, String>? files = OnnxModelStore.instance
-            .manifestFilePaths(OnnxModelStore.ctdDetectionManifestId);
-        return CtdOnnxModelInfo(
-          modelPath: files?['model'],
-          fingerprint:
-              OnnxModelStore.instance.fingerprintOf(
-                OnnxModelStore.ctdDetectionManifestId,
-              ) ??
-              '',
-        );
-      },
+    final OnnxVisionIsolateRunner visionRunner = OnnxVisionIsolateRunner(
+      detectionProviderResolver:
+          () => _inferenceResolver().providersFor(InferenceDomain.detection),
+      inpaintingProviderResolver:
+          () => _inferenceResolver().providersFor(InferenceDomain.inpainting),
+      detectionSafetyConfigResolver:
+          (String hash) =>
+              _inferenceResolver().sessionConfigFor(InferenceDomain.detection, hash),
+      inpaintingSafetyConfigResolver:
+          (String hash) => _inferenceResolver().sessionConfigFor(
+            InferenceDomain.inpainting,
+            hash,
+          ),
+      onDetectionCanaryStarted:
+          (String hash, providers) => _inferenceResolver().recordCanaryStarted(
+            InferenceDomain.detection,
+            hash,
+            providers,
+          ),
+      onDetectionCanarySucceeded:
+          (String hash, providers) => _inferenceResolver()
+              .recordCanarySucceeded(InferenceDomain.detection, hash, providers),
+      onDetectionCanaryFailed:
+          (String hash, providers, Object error) => _inferenceResolver()
+              .recordCanaryFailed(
+                InferenceDomain.detection,
+                hash,
+                providers,
+                error,
+              ),
+      onInpaintingCanaryStarted:
+          (String hash, providers) => _inferenceResolver().recordCanaryStarted(
+            InferenceDomain.inpainting,
+            hash,
+            providers,
+          ),
+      onInpaintingCanarySucceeded:
+          (String hash, providers) =>
+              _inferenceResolver().recordCanarySucceeded(
+                InferenceDomain.inpainting,
+                hash,
+                providers,
+              ),
+      onInpaintingCanaryFailed:
+          (String hash, providers, Object error) => _inferenceResolver()
+              .recordCanaryFailed(
+                InferenceDomain.inpainting,
+                hash,
+                providers,
+                error,
+              ),
+    );
+    _inferenceResolver().registerVisionLifecycle(
+      closeSessions: visionRunner.closeSessions,
+      dispose: visionRunner.dispose,
     );
     registerDetection(
       detectionEngine ??
           CtdDetectionEngineAdapter(
-            ready: ctdRunner == null ? () => ctdInference.isReady : null,
+            ready:
+                ctdRunner == null
+                    ? () =>
+                        visionRunner.isModelReady(
+                          OnnxModelStore.ctdDetectionManifestId,
+                        ) &&
+                        visionRunner.detectionProviderResolver().isNotEmpty
+                    : null,
             runner:
                 ctdRunner ??
                 (
@@ -172,8 +209,8 @@ class EngineRegistry {
                     token.cancel,
                   );
                   try {
-                    return await ctdInference.detect(
-                      imagePath,
+                    return await visionRunner.detectCtd(
+                      imagePath: imagePath,
                       cancellationToken: token,
                       onProgress: onProgress,
                     );
@@ -183,34 +220,17 @@ class EngineRegistry {
                 },
           ),
     );
-    final BubbleSegmentationInferenceEngine bubbleInference =
-        BubbleSegmentationInferenceEngine(
-          runtime: OnnxRuntime.instance,
-          providerResolver: () {
-            final List<ort.OrtProvider> available =
-                OnnxRuntime.instance.availableProviders;
-            return available.contains(ort.OrtProvider.CPU)
-                ? <ort.OrtProvider>[ort.OrtProvider.CPU]
-                : const <ort.OrtProvider>[];
-          },
-          modelResolver: () {
-            final Map<String, String>? files = OnnxModelStore.instance
-                .manifestFilePaths(
-                  OnnxModelStore.bubbleSegmentationManifestId,
-                );
-            return BubbleSegmentationModelInfo(
-              modelPath: files?['model'],
-              fingerprint: OnnxModelStore.instance.fingerprintOf(
-                    OnnxModelStore.bubbleSegmentationManifestId,
-                  ) ??
-                  '',
-            );
-          },
-        );
     registerDetection(
       bubbleDetectionEngine ??
           BubbleSegmentationEngineAdapter(
-            ready: bubbleRunner == null ? () => bubbleInference.isReady : null,
+            ready:
+                bubbleRunner == null
+                    ? () =>
+                        visionRunner.isModelReady(
+                          OnnxModelStore.bubbleSegmentationManifestId,
+                        ) &&
+                        visionRunner.detectionProviderResolver().isNotEmpty
+                    : null,
             runner:
                 bubbleRunner ??
                 (
@@ -224,8 +244,8 @@ class EngineRegistry {
                     token.cancel,
                   );
                   try {
-                    return await bubbleInference.detect(
-                      imagePath,
+                    return await visionRunner.detectBubbles(
+                      imagePath: imagePath,
                       cancellationToken: token,
                       onProgress: onProgress,
                     );
@@ -235,41 +255,8 @@ class EngineRegistry {
                 },
           ),
     );
-    final MiganOnnxInpaintingInferenceEngine miganInference =
-        MiganOnnxInpaintingInferenceEngine(
-          runtime: OnnxRuntime.instance,
-          // CPU is the only provider enabled by this adapter until a CTD/
-          // inpainting-specific canary is wired into InferenceService.
-          providerResolver: () {
-            final List<ort.OrtProvider> available =
-                OnnxRuntime.instance.availableProviders;
-            return available.contains(ort.OrtProvider.CPU)
-                ? <ort.OrtProvider>[ort.OrtProvider.CPU]
-                : const <ort.OrtProvider>[];
-          },
-          modelResolver: () {
-            final Map<String, String>? files = OnnxModelStore.instance
-                .manifestFilePaths(OnnxModelStore.miganInpaintManifestId);
-            return MiganOnnxModelInfo(
-              modelPath: files?['model'],
-              fingerprint:
-                  OnnxModelStore.instance.fingerprintOf(
-                    OnnxModelStore.miganInpaintManifestId,
-                  ) ??
-                  '',
-            );
-          },
-          safetyConfig: const InferenceSessionSafetyConfig(
-            useArena: false,
-            providerOptions: <String, Map<String, String>>{},
-            sessionConfigEntries: <String, String>{
-              'session.enable_cpu_mem_arena': '0',
-            },
-            requireStaticShapes: false,
-            memoryBudgetBytes: 512 * 1024 * 1024,
-            maxInputPixels: 12 * 1024 * 1024,
-          ),
-        );
+    final OnnxVisionInpaintingEngine miganInference =
+        OnnxVisionInpaintingEngine(runner: visionRunner);
     registerInpaint(
       inpaintEngine ??
           MiganOnnxInpaintEngineAdapter(resolver: () => miganInference),

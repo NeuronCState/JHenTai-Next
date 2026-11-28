@@ -412,6 +412,9 @@ class EHAppleTextField extends StatelessWidget {
         onChanged: onChanged,
         placeholder: decoration?.labelText ?? decoration?.hintText,
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        useOwnLayer:
+            context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+            null,
       );
     }
     return TextField(
@@ -536,6 +539,9 @@ class EHAppleCheckbox extends StatelessWidget {
         width: 24,
         height: 24,
         shape: const LiquidRoundedRectangle(borderRadius: 6),
+        useOwnLayer:
+            context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+            null,
         child: checked
             ? Icon(
                 CupertinoIcons.check_mark,
@@ -674,6 +680,10 @@ class EHAppleIconButton extends StatelessWidget {
           shape: GlassIconButtonShape.circle,
           glowColor: glowColor,
           glowRadius: glowRadius ?? 10,
+          useOwnLayer:
+              context
+                  .dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+              null,
           focusNode: focusNode,
           autofocus: autofocus,
         ),

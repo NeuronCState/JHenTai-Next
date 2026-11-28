@@ -30,10 +30,11 @@ class LocalTranslationModelCatalog extends ModelCatalog {
       quantization: 'Q4_K_M',
       languages: <String>['Multilingual (model card)'],
       supportsImages: false,
-      minimumMemoryHint: '约 1 GB；实际取决于上下文和后端',
+      minimumMemoryHint: '约 1 GB；建议设备内存 ≥ 3 GB',
+      recommendedDeviceRamBytes: 3 * 1024 * 1024 * 1024,
       runtimeRequirements: <String>[
         'llama.cpp with Qwen3.5 support (at or after fc0fe40)',
-        'llama-server on desktop or the maintained JHenTai FFI bridge on mobile',
+        'Unified in-process llama.cpp FFI runtime across all platforms',
       ],
       artifacts: <ModelArtifactDescriptor>[
         ModelArtifactDescriptor(
@@ -67,7 +68,8 @@ class LocalTranslationModelCatalog extends ModelCatalog {
       quantization: 'Q4_K_M',
       languages: <String>['Multilingual (official model card list)'],
       supportsImages: false,
-      minimumMemoryHint: '约 2 GB；实际取决于上下文和后端',
+      minimumMemoryHint: '约 2 GB；建议设备内存 ≥ 4 GB',
+      recommendedDeviceRamBytes: 4 * 1024 * 1024 * 1024,
       runtimeRequirements: <String>[
         'llama.cpp Q4_K_M support',
         'Tokenizer vocabulary must be accepted from the GGUF at load time',
@@ -106,7 +108,8 @@ class LocalTranslationModelCatalog extends ModelCatalog {
       quantization: 'Q4_K_M + projector F16',
       languages: <String>['English', '中文', 'Multilingual (model card tags)'],
       supportsImages: true,
-      minimumMemoryHint: '约 3 GB；图片模式还需 projector 和额外上下文内存',
+      minimumMemoryHint: '约 3 GB；图片模式还需 projector，建议设备内存 ≥ 6 GB',
+      recommendedDeviceRamBytes: 6 * 1024 * 1024 * 1024,
       imageProjectorArtifactId: 'mmproj-f16',
       runtimeRequirements: <String>[
         'llama.cpp multimodal support with --mmproj',
@@ -161,7 +164,8 @@ class LocalTranslationModelCatalog extends ModelCatalog {
       quantization: 'Q4_K_M + projector BF16',
       languages: <String>['English', '中文', 'Multilingual (model card tags)'],
       supportsImages: true,
-      minimumMemoryHint: '约 5 GB；图片模式还需 projector 和额外上下文内存',
+      minimumMemoryHint: '约 5 GB；图片模式还需 projector，建议设备内存 ≥ 8 GB',
+      recommendedDeviceRamBytes: 8 * 1024 * 1024 * 1024,
       imageProjectorArtifactId: 'mmproj-bf16',
       runtimeRequirements: <String>[
         'llama.cpp multimodal support with --mmproj',

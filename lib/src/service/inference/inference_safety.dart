@@ -288,6 +288,7 @@ class InferenceProviderPolicy {
   static const Set<String> highRiskBackends = <String>{
     'coreml',
     'nnapi',
+    'qnn',
     'cuda',
     'directml',
     'openvino',
@@ -331,14 +332,17 @@ class InferenceProviderPolicy {
     required int maxInputPixels,
     required int memoryBudgetBytes,
     List<int>? inputShape,
+    bool? requireStaticShapes,
   }) {
     final bool coreMl = backend == 'coreml';
     final Map<String, Map<String, String>> providerOptions =
         <String, Map<String, String>>{};
     if (coreMl) {
+      // ALL lets CoreML dispatch across Metal GPU / MPS, Apple Neural Engine,
+      // and CPU instead of falling back to CPU when ANE lacks an operator.
       providerOptions['CORE_ML'] = <String, String>{
-        'MLComputeUnits': 'CPUAndNeuralEngine',
-        'RequireStaticInputShapes': '1',
+        'MLComputeUnits': 'ALL',
+        'RequireStaticInputShapes': (requireStaticShapes ?? true) ? '1' : '0',
       };
     }
     final bool useArena = !isAccelerated(backend);
@@ -348,8 +352,8 @@ class InferenceProviderPolicy {
       sessionConfigEntries: <String, String>{
         'session.enable_cpu_mem_arena': useArena ? '1' : '0',
       },
-      mlComputeUnits: coreMl ? 'CPUAndNeuralEngine' : null,
-      requireStaticShapes: coreMl ? true : null,
+      mlComputeUnits: coreMl ? 'ALL' : null,
+      requireStaticShapes: coreMl ? (requireStaticShapes ?? true) : null,
       inputShape: inputShape,
       memoryBudgetBytes: memoryBudgetBytes,
       maxInputPixels: maxInputPixels,
@@ -363,8 +367,79 @@ class InferenceProviderPolicy {
         'cuda' => ort.OrtProvider.CUDA,
         'openvino' => ort.OrtProvider.OPEN_VINO,
         'nnapi' => ort.OrtProvider.NNAPI,
+        'qnn' => ort.OrtProvider.QNN,
         'coreml' => ort.OrtProvider.CORE_ML,
         'xnnpack' => ort.OrtProvider.XNNPACK,
         _ => null,
       };
+}
+
+typedef OnnxProviderAttempt<T> =
+    Future<T> Function({
+      required List<ort.OrtProvider> providers,
+      required InferenceSessionSafetyConfig safetyConfig,
+    });
+
+/// Runs one accelerated ONNX attempt and, when that attempt fails in a
+/// catchable way, retries the same public task exactly once on CPU.
+Future<T> runOnnxWithCpuFallback<T>({
+  required List<ort.OrtProvider> primaryProviders,
+  required InferenceSessionSafetyConfig primarySafetyConfig,
+  required Future<T> Function({
+    required List<ort.OrtProvider> providers,
+    required InferenceSessionSafetyConfig safetyConfig,
+  })
+  attempt,
+  required Future<void> Function() resetAcceleratedSessions,
+  required bool Function(Object error) isCancelledError,
+  required void Function() throwIfCancelled,
+  InferenceCanaryLifecycle? onAcceleratorStarted,
+  InferenceCanaryLifecycle? onAcceleratorSucceeded,
+  InferenceCanaryFailureLifecycle? onAcceleratorFailed,
+  required String modelHash,
+}) async {
+  final bool accelerated =
+      primaryProviders.isNotEmpty &&
+      primaryProviders.first != ort.OrtProvider.CPU;
+  if (!accelerated) {
+    return attempt(
+      providers: primaryProviders,
+      safetyConfig: primarySafetyConfig,
+    );
+  }
+
+  await onAcceleratorStarted?.call(modelHash, primaryProviders);
+  try {
+    final T result = await attempt(
+      providers: primaryProviders,
+      safetyConfig: primarySafetyConfig,
+    );
+    await onAcceleratorSucceeded?.call(modelHash, primaryProviders);
+    return result;
+  } catch (error, stackTrace) {
+    if (isCancelledError(error)) {
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+
+    await onAcceleratorFailed?.call(modelHash, primaryProviders, error);
+    if (!primaryProviders.contains(ort.OrtProvider.CPU)) {
+      Error.throwWithStackTrace(error, stackTrace);
+    }
+
+    throwIfCancelled();
+    await resetAcceleratedSessions();
+    throwIfCancelled();
+
+    final InferenceSessionSafetyConfig cpuSafetyConfig =
+        InferenceProviderPolicy.sessionConfig(
+          backend: 'cpu',
+          maxInputPixels: primarySafetyConfig.maxInputPixels,
+          memoryBudgetBytes: primarySafetyConfig.memoryBudgetBytes,
+          inputShape: primarySafetyConfig.inputShape,
+        );
+    return attempt(
+      providers: const <ort.OrtProvider>[ort.OrtProvider.CPU],
+      safetyConfig: cpuSafetyConfig,
+    );
+  }
 }

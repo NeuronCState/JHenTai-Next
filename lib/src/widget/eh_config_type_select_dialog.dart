@@ -5,6 +5,7 @@ import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/enum/config_type_enum.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../utils/route_util.dart';
@@ -24,7 +25,7 @@ class _EHConfigTypeSelectDialogState extends State<EHConfigTypeSelectDialog> {
   @override
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
-      return GlassDialog(
+      return EHGlassDialog(
         settings: UIConfig.glassDialogSettings(context),
         title: widget.title,
         content: Column(

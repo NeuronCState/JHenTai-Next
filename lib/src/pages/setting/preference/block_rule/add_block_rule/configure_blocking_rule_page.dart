@@ -48,7 +48,7 @@ class ConfigureBlockingRulePage extends StatelessWidget {
           controller: state.scrollController,
           children: [
             ...state.rules
-                .map((rule) => _buildRuleForm(rule).marginOnly(bottom: 12))
+                .map((rule) => _buildRuleForm(context, rule).marginOnly(bottom: 12))
                 .toList(),
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -69,7 +69,7 @@ class ConfigureBlockingRulePage extends StatelessWidget {
     );
   }
 
-  Widget _buildRuleForm(LocalBlockRule rule) {
+  Widget _buildRuleForm(BuildContext context, LocalBlockRule rule) {
     final Widget cardContent = Column(
       children: [
         ListTile(
@@ -146,7 +146,15 @@ class ConfigureBlockingRulePage extends StatelessWidget {
       ],
     );
     Widget child = ThemeConfig.isApple
-        ? GlassCard(child: cardContent)
+        ? GlassCard(
+            useOwnLayer:
+                context
+                    .dependOnInheritedWidgetOfExactType<
+                      InheritedLiquidGlass
+                    >() ==
+                null,
+            child: cardContent,
+          )
         : Card(child: cardContent);
     return Row(
       children: [

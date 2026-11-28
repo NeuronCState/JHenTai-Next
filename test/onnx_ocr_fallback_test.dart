@@ -10,14 +10,14 @@ void main() {
         useArena: false,
         providerOptions: <String, Map<String, String>>{
           'CORE_ML': <String, String>{
-            'MLComputeUnits': 'CPUAndNeuralEngine',
+            'MLComputeUnits': 'ALL',
             'RequireStaticInputShapes': '1',
           },
         },
         sessionConfigEntries: <String, String>{
           'session.enable_cpu_mem_arena': '0',
         },
-        mlComputeUnits: 'CPUAndNeuralEngine',
+        mlComputeUnits: 'ALL',
         requireStaticShapes: true,
         memoryBudgetBytes: 128 * 1024 * 1024,
         maxInputPixels: 4 * 1024 * 1024,

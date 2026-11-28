@@ -1255,15 +1255,9 @@ class LanComputeClientRuntime implements LanComputeSession {
       return;
     }
     _removePending(error.taskId, pending);
-    if (error.code == LanComputeErrorCode.cancelled) {
-      pending.completer.completeError(
-        EngineTaskCancelledException(LanComputeCancelReason.user.wireName),
-      );
-    } else {
-      pending.completer.completeError(
-        _clientError(error.code.wireName, 'remote compute failed'),
-      );
-    }
+    pending.completer.completeError(
+      _clientError(error.code.wireName, 'remote compute failed'),
+    );
     _audit(
       taskId: error.taskId,
       capability: error.capability.wireName,

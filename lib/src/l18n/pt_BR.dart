@@ -581,6 +581,7 @@ class pt_BR {
       'inferenceBackendCuda': 'CUDA (GPU NVIDIA)',
       'inferenceBackendOpenvino': 'OpenVINO',
       'inferenceBackendNnapi': 'NNAPI (Android)',
+      'inferenceBackendQnn': 'QNN (Qualcomm NPU)',
       'inferenceBackendCoreml': 'CoreML (Apple)',
       'inferenceBackendVulkan': 'Vulkan',
       'inferenceBackendXnnpack': 'XNNPACK',
@@ -593,7 +594,7 @@ class pt_BR {
       'onnxModelDescRapidOcrSmall':
           'Dicionário multilíngue completo do PP-OCRv6 com alta precisão de reconhecimento em tamanho e velocidade moderados. Bom para a maioria dos quadrinhos e imagens.',
       'onnxModelDescRapidOcrTiny':
-          'Dicionário reduzido e redes leves: a camada mais rápida e menor, mas com um conjunto de caracteres menor e precisão ligeiramente menor em glifos complexos. Ideal para dispositivos fracos ou uso focado em velocidade.',
+          'Modelo menor e mais rápido para textos como inglês na horizontal. Escolha Small para japonês, pois Tiny não inclui kana.',
       'onnxModelDescRealEsrgan6B':
           'Camada de alta qualidade: mais detalhes e melhor qualidade, mais lenta.',
       'onnxModelDescRealEsrgan4B32F':
@@ -621,6 +622,16 @@ class pt_BR {
 
       /// proxy page
       'proxySetting': 'Proxy Setting',
+      'galleryNetworkDiagnostics': 'Diagnóstico de rede da galeria',
+      'systemProxyAutomaticHint': 'Segue automaticamente o proxy do sistema',
+      'systemProxyReadFailed': 'Configuração do proxy do sistema indisponível',
+      'systemProxyPacOnly': 'O proxy do sistema usa um script de configuração automática incompatível',
+      'systemProxyUsingLastSnapshot': 'Não foi possível ler o proxy do sistema. Usando a última configuração.',
+      'systemNetworkRoute': 'Rota de rede do sistema (incluindo TUN)',
+      'networkDiagnosticsEmpty': 'Abra uma galeria online para coletar os tempos das solicitações.',
+      'networkDiagnosticsFailed': 'Falha na solicitação',
+      'networkDiagnosticsHeaders': 'Resposta em @ms ms',
+      'networkDiagnosticsTransfer': 'Transferência em @ms ms (@size)',
       'proxyType': 'Proxy Type',
       'systemProxy': 'System',
       'httpProxy': 'HTTP',
@@ -744,7 +755,7 @@ class pt_BR {
       'imageTimeoutRetryHint':
           'Tentar novamente quando uma imagem online não responder ou o progresso travar',
       'imageTimeoutRetryCount': 'Número de tentativas',
-      'imageTimeoutRetryInterval': 'Limite de tempo',
+      'imageTimeoutRetryInterval': 'Intervalo entre tentativas',
       'retrySingleImage': "Apenas a imagem tocada",
       'retryCurrentPageAndAfter': "Imagem atual e seguintes",
       'retryAllFailedImages': "Todas as imagens com falha",

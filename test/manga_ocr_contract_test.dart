@@ -7,6 +7,77 @@ import 'package:jhentai/src/utils/oriented_rect.dart';
 import 'package:jhentai/src/utils/ocr_layout_protocol.dart';
 
 void main() {
+  test(
+    'mixed layouts keep English rows and Japanese columns in their own reading order',
+    () {
+      final boxes = <OcrLayoutBox>[
+        const OcrLayoutBox(
+          sourceIndex: 4,
+          left: 600,
+          top: 20,
+          width: 25,
+          height: 190,
+        ),
+        const OcrLayoutBox(
+          sourceIndex: 2,
+          left: 20,
+          top: 130,
+          width: 230,
+          height: 25,
+        ),
+        const OcrLayoutBox(
+          sourceIndex: 3,
+          left: 645,
+          top: 35,
+          width: 24,
+          height: 160,
+        ),
+        const OcrLayoutBox(
+          sourceIndex: 1,
+          left: 30,
+          top: 70,
+          width: 300,
+          height: 25,
+        ),
+        const OcrLayoutBox(
+          sourceIndex: 0,
+          left: 30,
+          top: 0,
+          width: 200,
+          height: 15,
+        ),
+      ];
+
+      expect(sortOcrReadingOrder(boxes).map((box) => box.sourceIndex), [
+        0,
+        3,
+        4,
+        1,
+        2,
+      ]);
+    },
+  );
+
+  test('nearby staggered vertical columns retain right-to-left order', () {
+    final boxes = <OcrLayoutBox>[
+      const OcrLayoutBox(
+        sourceIndex: 0,
+        left: 100,
+        top: 0,
+        width: 20,
+        height: 100,
+      ),
+      const OcrLayoutBox(
+        sourceIndex: 1,
+        left: 125,
+        top: 10,
+        width: 20,
+        height: 100,
+      ),
+    ];
+    expect(sortOcrReadingOrder(boxes).map((box) => box.sourceIndex), [1, 0]);
+  });
+
   test('vertical layout is grouped right-to-left then top-to-bottom', () {
     final List<OcrLayoutBox> boxes = <OcrLayoutBox>[
       const OcrLayoutBox(

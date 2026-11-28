@@ -97,6 +97,8 @@ class InferenceService extends GetxController
     implements JHLifeCircleBean {
   OcrInferenceEngine? _ocrEngine;
   SuperResolutionInferenceEngine? _superResolutionEngine;
+  Future<void> Function()? _closeVisionSessions;
+  Future<void> Function()? _disposeVisionWorker;
   final RxList<InferenceBackend> availableBackends = <InferenceBackend>[].obs;
   final RxBool runtimeReady = false.obs;
   final List<Worker> _settingWorkers = <Worker>[];
@@ -228,8 +230,39 @@ class InferenceService extends GetxController
     if (srEngine is OnnxSuperResolutionIsolateEngine) {
       unawaited(srEngine.dispose());
     }
+    final Future<void> Function()? disposeVision = _disposeVisionWorker;
+    if (disposeVision != null) {
+      unawaited(disposeVision());
+    }
     super.onClose();
   }
+
+  void registerVisionLifecycle({
+    required Future<void> Function() closeSessions,
+    required Future<void> Function() dispose,
+  }) {
+    _closeVisionSessions = closeSessions;
+    _disposeVisionWorker = dispose;
+  }
+
+  Future<void> recordCanaryStarted(
+    InferenceDomain domain,
+    String modelHash,
+    List<ort.OrtProvider> providers,
+  ) => _canaryStarted(domain, modelHash, providers);
+
+  Future<void> recordCanarySucceeded(
+    InferenceDomain domain,
+    String modelHash,
+    List<ort.OrtProvider> providers,
+  ) => _canarySucceeded(domain, modelHash, providers);
+
+  Future<void> recordCanaryFailed(
+    InferenceDomain domain,
+    String modelHash,
+    List<ort.OrtProvider> providers,
+    Object error,
+  ) => _canaryFailed(domain, modelHash, providers, error);
 
   OnnxModelStore get onnxModels => OnnxModelStore.instance;
 
@@ -277,6 +310,7 @@ class InferenceService extends GetxController
             : GetPlatform.isAndroid
             ? const <InferenceBackend>[
               InferenceBackend.nnapi,
+              InferenceBackend.qnn,
               InferenceBackend.xnnpack,
               InferenceBackend.cpu,
             ]
@@ -297,20 +331,15 @@ class InferenceService extends GetxController
 
   Set<InferenceBackend> _supportedBy(InferenceDomain domain) =>
       switch (domain) {
-        InferenceDomain.ocr => const <InferenceBackend>{
+        InferenceDomain.ocr ||
+        InferenceDomain.superResolution ||
+        InferenceDomain.detection ||
+        InferenceDomain.inpainting => const <InferenceBackend>{
           InferenceBackend.directml,
           InferenceBackend.cuda,
           InferenceBackend.openvino,
           InferenceBackend.nnapi,
-          InferenceBackend.coreml,
-          InferenceBackend.xnnpack,
-          InferenceBackend.cpu,
-        },
-        InferenceDomain.superResolution => const <InferenceBackend>{
-          InferenceBackend.directml,
-          InferenceBackend.cuda,
-          InferenceBackend.openvino,
-          InferenceBackend.nnapi,
+          InferenceBackend.qnn,
           InferenceBackend.coreml,
           InferenceBackend.xnnpack,
           InferenceBackend.cpu,
@@ -385,14 +414,27 @@ class InferenceService extends GetxController
     final bool mobile = GetPlatform.isAndroid || GetPlatform.isIOS;
     return InferenceProviderPolicy.sessionConfig(
       backend: backend,
-      maxInputPixels:
-          domain == InferenceDomain.ocr
-              ? (mobile ? 4 * 1024 * 1024 : 6 * 1024 * 1024)
-              : (mobile ? 12 * 1024 * 1024 : 24 * 1024 * 1024),
-      memoryBudgetBytes:
-          domain == InferenceDomain.ocr
-              ? (mobile ? 128 : 256) * 1024 * 1024
-              : (mobile ? 192 : 512) * 1024 * 1024,
+      requireStaticShapes: switch (domain) {
+        InferenceDomain.ocr ||
+        InferenceDomain.superResolution ||
+        InferenceDomain.detection => true,
+        InferenceDomain.inpainting => false,
+      },
+      maxInputPixels: switch (domain) {
+        InferenceDomain.ocr => mobile ? 4 * 1024 * 1024 : 6 * 1024 * 1024,
+        InferenceDomain.superResolution =>
+          mobile ? 12 * 1024 * 1024 : 24 * 1024 * 1024,
+        InferenceDomain.detection => 1600 * 1600,
+        InferenceDomain.inpainting =>
+          mobile ? 8 * 1024 * 1024 : 24 * 1024 * 1024,
+      },
+      memoryBudgetBytes: switch (domain) {
+        InferenceDomain.ocr ||
+        InferenceDomain.detection ||
+        InferenceDomain.inpainting =>
+          (mobile ? 128 : 256) * 1024 * 1024,
+        InferenceDomain.superResolution => (mobile ? 192 : 512) * 1024 * 1024,
+      },
     );
   }
 
@@ -519,6 +561,8 @@ class InferenceService extends GetxController
     // Follow the active ONNX model the user selected.
     InferenceDomain.ocr => imageTranslationSetting.onnxModelId.value,
     InferenceDomain.superResolution => superResolutionSetting.onnxModelId.value,
+    InferenceDomain.detection => OnnxModelStore.ctdDetectionManifestId,
+    InferenceDomain.inpainting => OnnxModelStore.miganInpaintManifestId,
   };
 
   List<String> _modelPathsFor(InferenceDomain domain) {
@@ -534,7 +578,9 @@ class InferenceService extends GetxController
         if (files['cls'] case final String path) path,
         if (files['rec'] case final String path) path,
       ],
-      InferenceDomain.superResolution => <String>[
+      InferenceDomain.superResolution ||
+      InferenceDomain.detection ||
+      InferenceDomain.inpainting => <String>[
         if (files['model'] case final String path) path,
       ],
     };
@@ -581,6 +627,10 @@ class InferenceService extends GetxController
     final SuperResolutionInferenceEngine? srEngine = _superResolutionEngine;
     if (srEngine is OnnxSuperResolutionIsolateEngine) {
       closes.add(srEngine.closeSessions());
+    }
+    final Future<void> Function()? closeVision = _closeVisionSessions;
+    if (closeVision != null) {
+      closes.add(closeVision());
     }
     // Re-arm the mirrors only after the workers acknowledge the close, so a
     // racing in-flight success cannot leave the mirror stale once the sessions
@@ -663,6 +713,7 @@ class InferenceService extends GetxController
         ort.OrtProvider.CUDA => InferenceBackend.cuda,
         ort.OrtProvider.OPEN_VINO => InferenceBackend.openvino,
         ort.OrtProvider.NNAPI => InferenceBackend.nnapi,
+        ort.OrtProvider.QNN => InferenceBackend.qnn,
         ort.OrtProvider.CORE_ML => InferenceBackend.coreml,
         ort.OrtProvider.XNNPACK => InferenceBackend.xnnpack,
         _ => null,

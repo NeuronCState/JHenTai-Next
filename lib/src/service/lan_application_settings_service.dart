@@ -1,8 +1,13 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:flutter/material.dart';
+import 'package:get/get.dart';
+import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
+import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
@@ -20,18 +25,33 @@ LanApplicationSettingsService lanApplicationSettingsService =
 class _LanSettingBinding {
   final ConfigEnum key;
   final String Function() export;
-  final Future<void> Function() refresh;
+  final void Function(String) apply;
   final Set<String> omittedFields;
+  final Future<void> Function()? afterImport;
 
   const _LanSettingBinding({
     required this.key,
     required this.export,
-    required this.refresh,
+    required this.apply,
     this.omittedFields = const <String>{},
+    this.afterImport,
   });
 }
 
 class LanApplicationSettingsService {
+  static const Set<String> _secretFields = <String>{
+    'apikey',
+    'api_key',
+    'translationapikey',
+    'translatorapikey',
+    'translator_api_key',
+    'proxypassword',
+    'proxy_password',
+    'applockpassword',
+    'app_lock_password',
+    'encryptedpassword',
+  };
+
   final LocalConfigService _localConfigService;
 
   LanApplicationSettingsService({LocalConfigService? configService})
@@ -41,17 +61,17 @@ class LanApplicationSettingsService {
     _LanSettingBinding(
       key: ConfigEnum.EHSetting,
       export: ehSetting.toConfigString,
-      refresh: ehSetting.refreshBean,
+      apply: ehSetting.applyBeanConfig,
     ),
     _LanSettingBinding(
       key: ConfigEnum.mouseSetting,
       export: mouseSetting.toConfigString,
-      refresh: mouseSetting.refreshBean,
+      apply: mouseSetting.applyBeanConfig,
     ),
     _LanSettingBinding(
       key: ConfigEnum.downloadSetting,
       export: downloadSetting.toConfigString,
-      refresh: downloadSetting.refreshBean,
+      apply: downloadSetting.applyBeanConfig,
       omittedFields: <String>{
         'downloadPath',
         'singleImageSavePath',
@@ -62,39 +82,61 @@ class LanApplicationSettingsService {
     _LanSettingBinding(
       key: ConfigEnum.performanceSetting,
       export: performanceSetting.toConfigString,
-      refresh: performanceSetting.refreshBean,
+      apply: performanceSetting.applyBeanConfig,
     ),
     _LanSettingBinding(
       key: ConfigEnum.preferenceSetting,
       export: preferenceSetting.toConfigString,
-      refresh: preferenceSetting.refreshBean,
+      apply: preferenceSetting.applyBeanConfig,
+      afterImport: _applyPreferenceSideEffects,
     ),
     _LanSettingBinding(
       key: ConfigEnum.readSetting,
       export: readSetting.toConfigString,
-      refresh: readSetting.refreshBean,
-      omittedFields: <String>{'thirdPartyViewerPath'},
+      apply: readSetting.applyBeanConfig,
+      omittedFields: <String>{
+        'thirdPartyViewerPath',
+        'useThirdPartyViewer',
+        'enablePageTurnByVolumeKeys',
+        'notchOptimization',
+      },
     ),
     _LanSettingBinding(
       key: ConfigEnum.siteSetting,
       export: siteSetting.toConfigString,
-      refresh: siteSetting.refreshBean,
+      apply: siteSetting.applyBeanConfig,
     ),
     _LanSettingBinding(
       key: ConfigEnum.styleSetting,
       export: styleSetting.toConfigString,
-      refresh: styleSetting.refreshBean,
+      apply: styleSetting.applyBeanConfig,
+      omittedFields: <String>{
+        'layout',
+        'portraitLayout',
+        'landscapeLayout',
+        'layoutFollowOrientation',
+        'appleVisualStyle',
+        'crossAxisCountInWaterFallFlow',
+        'crossAxisCountInGridDownloadPageForGroup',
+        'crossAxisCountInGridDownloadPageForGallery',
+        'crossAxisCountInDetailPage',
+      },
+      afterImport: _applyStyleSideEffects,
     ),
     _LanSettingBinding(
       key: ConfigEnum.keyboardShortcutSetting,
       export: keyboardShortcutSetting.toConfigString,
-      refresh: keyboardShortcutSetting.refreshBean,
+      apply: keyboardShortcutSetting.applyBeanConfig,
     ),
     _LanSettingBinding(
       key: ConfigEnum.imageTranslationSetting,
       export: imageTranslationSetting.toConfigString,
-      refresh: imageTranslationSetting.refreshBean,
-      omittedFields: <String>{'translatorEndpoint', 'localLlamaServerPath'},
+      apply: imageTranslationSetting.applyBeanConfig,
+      omittedFields: <String>{
+        'translatorEndpoint',
+        'translatorApiKey',
+        'localLlamaServerPath',
+      },
     ),
   ];
 
@@ -104,9 +146,15 @@ class LanApplicationSettingsService {
   }) async {
     final Map<String, String> configs = <String, String>{};
     for (final _LanSettingBinding binding in _bindings) {
-      final String value =
-          await _localConfigService.read(configKey: binding.key) ??
-          binding.export();
+      String? value = await _localConfigService.read(configKey: binding.key);
+      if (value == null) {
+        try {
+          value = binding.export();
+        } on Object {
+          // Skip uninitialized setting singletons without a stored row.
+          continue;
+        }
+      }
       configs[binding.key.key] = _sanitize(value, binding.omittedFields);
     }
     return LanApplicationSettingsPayload(
@@ -128,23 +176,163 @@ class LanApplicationSettingsService {
       if (binding == null) {
         continue;
       }
-      final String value = _sanitize(entry.value, binding.omittedFields);
-      await _localConfigService.write(configKey: binding.key, value: value);
-      await binding.refresh();
+      final String sanitizedIncoming = _sanitize(
+        entry.value,
+        binding.omittedFields,
+      );
+      final String mergedValue = await _mergeWithExisting(
+        binding: binding,
+        incomingJson: sanitizedIncoming,
+      );
+      try {
+        binding.apply(mergedValue);
+      } catch (e, stack) {
+        log.error('Apply imported setting ${binding.key.key} failed', e, stack);
+        continue;
+      }
+      await _localConfigService.write(
+        configKey: binding.key,
+        value: mergedValue,
+      );
+      await binding.afterImport?.call();
       imported++;
     }
     return imported;
   }
 
+  Future<String> _mergeWithExisting({
+    required _LanSettingBinding binding,
+    required String incomingJson,
+  }) async {
+    final dynamic incomingDecoded = jsonDecode(incomingJson);
+    if (incomingDecoded is! Map) {
+      return incomingJson;
+    }
+    final String? existingRaw = await _localConfigService.read(
+      configKey: binding.key,
+    );
+    final Map<String, dynamic> merged = <String, dynamic>{};
+    if (existingRaw != null) {
+      try {
+        final dynamic existingDecoded = jsonDecode(existingRaw);
+        if (existingDecoded is Map) {
+          merged.addAll(Map<String, dynamic>.from(existingDecoded));
+        }
+      } on FormatException {
+        // Ignore corrupted local JSON and rebuild from current in-memory state.
+      }
+    } else {
+      try {
+        final dynamic fallbackDecoded = jsonDecode(binding.export());
+        if (fallbackDecoded is Map) {
+          merged.addAll(Map<String, dynamic>.from(fallbackDecoded));
+        }
+      } on Object {
+        // Ignore if bean has not finished initialization in isolated tests.
+      }
+    }
+
+    final Map<String, dynamic> incoming = Map<String, dynamic>.from(
+      incomingDecoded,
+    );
+    if (binding.key == ConfigEnum.imageTranslationSetting &&
+        !Platform.isIOS &&
+        !Platform.isMacOS) {
+      if (incoming['ocrEngine'] == ImageOcrEngine.appleLiveText.name) {
+        incoming.remove('ocrEngine');
+      }
+      if (incoming['translatorEngine'] ==
+          ImageTranslationEngine.appleOnDevice.name) {
+        incoming.remove('translatorEngine');
+        incoming.remove('appleLiveTextUseThirdPartyApi');
+      }
+    }
+    for (final MapEntry<String, dynamic> entry in incoming.entries) {
+      if (binding.omittedFields.contains(entry.key) ||
+          _secretFields.contains(entry.key.toLowerCase())) {
+        continue;
+      }
+      merged[entry.key] = entry.value;
+    }
+    return jsonEncode(merged);
+  }
+
+  Future<void> _applyPreferenceSideEffects() async {
+    try {
+      if (Get.context != null) {
+        await Get.updateLocale(preferenceSetting.locale.value);
+      }
+    } on Object {
+      // Ignore in headless unit tests without a mounted GetMaterialApp.
+    }
+  }
+
+  Future<void> _applyStyleSideEffects() async {
+    try {
+      if (Get.context != null) {
+        styleSetting.actualLayout = styleSetting.resolveActualLayout(
+          styleSetting.preferredLayout,
+        );
+        Get.rootController.theme = ThemeConfig.theme(
+          styleSetting.lightThemeColor.value,
+          Brightness.light,
+        );
+        Get.rootController.darkTheme = ThemeConfig.theme(
+          styleSetting.darkThemeColor.value,
+          Brightness.dark,
+        );
+        await Get.forceAppUpdate();
+      }
+    } on Object {
+      // Ignore in headless unit tests without a mounted GetMaterialApp.
+    }
+  }
+
   String _sanitize(String value, Set<String> omittedFields) {
     final dynamic decoded = jsonDecode(value);
-    if (decoded is! Map || omittedFields.isEmpty) {
+    if (decoded is! Map) {
       return value;
     }
-    final Map<String, dynamic> sanitized = Map<String, dynamic>.from(decoded);
-    for (final String field in omittedFields) {
-      sanitized.remove(field);
-    }
+    final Map<String, dynamic> sanitized = _stripSecrets(
+      Map<String, dynamic>.from(decoded),
+      omittedFields: omittedFields,
+    );
     return jsonEncode(sanitized);
+  }
+
+  Map<String, dynamic> _stripSecrets(
+    Map<String, dynamic> source, {
+    Set<String> omittedFields = const <String>{},
+  }) {
+    final Map<String, dynamic> result = <String, dynamic>{};
+    for (final MapEntry<String, dynamic> entry in source.entries) {
+      if (omittedFields.contains(entry.key) ||
+          _secretFields.contains(entry.key.toLowerCase())) {
+        continue;
+      }
+      result[entry.key] = _stripSecretValue(entry.value);
+    }
+    return result;
+  }
+
+  dynamic _stripSecretValue(dynamic value) {
+    if (value is Map) {
+      final Map<String, dynamic> nested = <String, dynamic>{};
+      for (final MapEntry<Object?, Object?> entry in value.entries) {
+        if (entry.key is! String) {
+          continue;
+        }
+        final String key = entry.key as String;
+        if (_secretFields.contains(key.toLowerCase())) {
+          continue;
+        }
+        nested[key] = _stripSecretValue(entry.value);
+      }
+      return nested;
+    }
+    if (value is List) {
+      return value.map(_stripSecretValue).toList();
+    }
+    return value;
   }
 }

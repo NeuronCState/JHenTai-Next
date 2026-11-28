@@ -509,13 +509,6 @@ List<RecognizedTextGroup> groupRecognizedTextBlocks(
     return const [];
   }
 
-  // Tategaki (vertical Japanese) pages have tall, narrow columns of text read
-  // right-to-left instead of stacked horizontal lines. Grouping uses a
-  // different proximity rule for those pages (side-by-side columns instead of
-  // stacked lines), so pick the dominant orientation up front — the same
-  // heuristic the ONNX detector uses to choose its reading order.
-  final bool mostlyVertical = _isMostlyVertical(blocks);
-
   final List<List<int>> groupIndices = <List<int>>[];
   final List<double> groupLeft = <double>[];
   final List<double> groupTop = <double>[];
@@ -558,8 +551,14 @@ List<RecognizedTextGroup> groupRecognizedTextBlocks(
       if (last == null || last.width <= 0 || last.height <= 0) {
         continue;
       }
+      // One page can mix tategaki with horizontal captions. A page-wide vote
+      // otherwise joins English lines sideways or splits Japanese columns.
+      final bool vertical = _isVerticalBlock(block);
+      if (_isVerticalBlock(last) != vertical) {
+        continue;
+      }
       final double? score =
-          mostlyVertical
+          vertical
               ? _verticalGroupMatchScore(last, block)
               : _horizontalGroupMatchScore(last, block);
       if (score != null && score > bestScore) {
@@ -587,9 +586,10 @@ List<RecognizedTextGroup> groupRecognizedTextBlocks(
   );
 }
 
-/// Whether the page is dominated by tall, narrow blocks — the signature of
-/// tategaki (vertical Japanese) text columns. Uses the same threshold the ONNX
-/// detector applies when choosing its right-to-left reading order.
+/// Uses the same vertical-column threshold as the OCR reading-order sorter.
+bool _isVerticalBlock(RecognizedTextBlock block) =>
+    block.height > block.width * OcrScoringProtocol.verticalAspectRatio;
+
 bool _isMostlyVertical(List<RecognizedTextBlock> blocks) {
   int total = 0;
   int vertical = 0;

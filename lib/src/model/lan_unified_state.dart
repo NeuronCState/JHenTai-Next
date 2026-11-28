@@ -85,12 +85,18 @@ class LanLoginStateSnapshot {
   final int accountId;
   final List<String> cookies;
   final DateTime exportedAt;
+  final String? userName;
+  final String? nickName;
+  final String? avatarImgUrl;
 
   const LanLoginStateSnapshot({
     required this.sites,
     required this.accountId,
     required this.cookies,
     required this.exportedAt,
+    this.userName,
+    this.nickName,
+    this.avatarImgUrl,
   });
 
   Map<String, dynamic> toJson() => {
@@ -98,6 +104,9 @@ class LanLoginStateSnapshot {
     'accountId': accountId,
     'cookies': cookies,
     'exportedAt': exportedAt.toUtc().toIso8601String(),
+    if (userName != null) 'userName': userName,
+    if (nickName != null) 'nickName': nickName,
+    if (avatarImgUrl != null) 'avatarImgUrl': avatarImgUrl,
   };
 
   factory LanLoginStateSnapshot.fromJson(Map<String, dynamic> json) =>
@@ -108,6 +117,9 @@ class LanLoginStateSnapshot {
         cookies:
             (json['cookies'] as List? ?? const []).whereType<String>().toList(),
         exportedAt: DateTime.parse(json['exportedAt'] as String).toUtc(),
+        userName: json['userName'] as String?,
+        nickName: json['nickName'] as String?,
+        avatarImgUrl: json['avatarImgUrl'] as String?,
       );
 }
 

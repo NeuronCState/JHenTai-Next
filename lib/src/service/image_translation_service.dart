@@ -18,6 +18,9 @@ import '../setting/inference_setting.dart';
 import 'inference/onnx_model_store.dart';
 import 'inference_service.dart';
 import 'jh_service.dart';
+import 'lan_compute_executors.dart';
+import 'lan_compute_protocol.dart';
+import 'lan_sharing_runtime.dart';
 import 'log.dart';
 import 'path_service.dart';
 import '../utils/image_text_grouping.dart';
@@ -93,7 +96,49 @@ class ImageTranslationService extends GetxController
   int _batchGeneration = 0;
   final Set<String> _batchRecordedKeys = <String>{};
   EngineTask<dynamic>? _activeEngineTask;
+  EngineCancellationToken? _activeRemoteCancelToken;
   String? _activeCacheKey;
+  Future<void> _hashIndexTail = Future<void>.value();
+  // Context results have their own durable keys. Keep the link by the full
+  // source/settings key, so viewport release and LRU eviction can rehydrate
+  // them without accepting a result for a changed image or configuration.
+  final Map<String, String> _contextHydrationKeys = <String, String>{};
+
+  Future<void> registerContextHydrationKey(
+    String sourceKey,
+    String contextKey,
+  ) async {
+    _contextHydrationKeys[sourceKey] = contextKey;
+    await _translationCacheDirectory.create(recursive: true);
+    await _contextAliasFile(
+      sourceKey,
+    ).writeAsString(jsonEncode(contextKey), flush: true);
+  }
+
+  File _contextAliasFile(String sourceKey) =>
+      File(join(_translationCacheDirectory.path, '$sourceKey.context.json'));
+
+  Future<String?> _contextHydrationKey(String sourceKey) async {
+    final String? known = _contextHydrationKeys[sourceKey];
+    if (known != null) {
+      return known;
+    }
+    try {
+      final Object? value = jsonDecode(
+        await _contextAliasFile(sourceKey).readAsString(),
+      );
+      if (value is String && RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(value)) {
+        _contextHydrationKeys[sourceKey] = value;
+        return value;
+      }
+    } on FileSystemException {
+      // No alias is the ordinary single-page cache path.
+    } on FormatException {
+      // A partial/corrupt alias must not prevent ordinary cache hydration.
+    }
+    return null;
+  }
+
   final Map<String, Future<bool>> _hydrateTasks = <String, Future<bool>>{};
   Directory? _translationCacheDirectoryOverride;
   final EngineRegistry engineRegistry = EngineRegistry();
@@ -141,6 +186,8 @@ class ImageTranslationService extends GetxController
     }
     _activeEngineTask?.cancel('image translation cancelled');
     _activeEngineTask = null;
+    _activeRemoteCancelToken?.cancel('image translation cancelled');
+    _activeRemoteCancelToken = null;
     update([batchProgressId]);
   }
 
@@ -486,6 +533,28 @@ class ImageTranslationService extends GetxController
         _set(request.cacheKey, cached.copyWith(fromCache: true));
         return null;
       }
+      if (!force) {
+        final ({String persistentKey, ImageTranslationResult result})? remote =
+            await lanSharingRuntime.fetchTranslationResult(
+              sourceHash: imageHash,
+              persistentKey: persistentKey,
+              targetLanguage: imageTranslationSetting.targetLanguage.value,
+            );
+        if (remote != null) {
+          try {
+            await _writePersistentResult(
+              persistentKey,
+              remote.result,
+              sourceHash: imageHash,
+              targetLanguage: imageTranslationSetting.targetLanguage.value,
+            );
+          } on FileSystemException {
+            // Cache write failure must not block displaying the fetched result.
+          }
+          _set(request.cacheKey, remote.result.copyWith(fromCache: true));
+          return null;
+        }
+      }
 
       // Bubble detection is deliberately started before OCR.  OCR still runs
       // on the complete page (the PP-OCRv6 adapter has no region-aware
@@ -497,7 +566,11 @@ class ImageTranslationService extends GetxController
           imageTranslationSetting.enableBubbleDetection.value;
       final DetectionResult? bubbleDetection =
           useBubbleDetection ? await _detectBubbleRegions(imagePath) : null;
-      final _RecognizeResult recognized = await _recognize(imagePath);
+      final _RecognizeResult recognized = await _recognize(
+        imagePath,
+        sourceBytes: sourceBytes,
+        sourceHash: imageHash,
+      );
       final List<RecognizedTextBlock> blocks = recognized.blocks;
       final bool mergeTextBlocks = imageTranslationSetting.autoMergeText.value;
       // Resolve the source dimensions before accepting detector rectangles so
@@ -546,9 +619,13 @@ class ImageTranslationService extends GetxController
       final bool usesLocalTranslation =
           imageTranslationSetting.translatorEngine.value ==
           ImageTranslationEngine.localGguf;
+      final bool hasRemoteTranslation = lanSharingRuntime.hasReadyRemoteCompute(
+        LanComputeCapability.translation,
+      );
       if (!imageTranslationSetting.usesAppleOnDeviceTranslation &&
           !usesLocalTranslation &&
-          !imageTranslationSetting.isTranslatorConfigured) {
+          !imageTranslationSetting.isTranslatorConfigured &&
+          !hasRemoteTranslation) {
         _set(
           request.cacheKey,
           ImageTranslationResult(
@@ -665,52 +742,77 @@ class ImageTranslationService extends GetxController
     final TranslationEngine engine = engineRegistry.selectedTranslation;
     EngineTask<TranslationResult>? task;
     try {
-      await engine.ensureReady();
-      final EngineCapabilityDecision capability =
-          engineRegistry.evaluateSelected();
-      if (!capability.supported) {
-        throw ImageTranslationException(
-          capability.reason.contains('not ready')
-              ? 'ENGINE_NOT_READY'
-              : 'UNSUPPORTED_COMBINATION',
+      final TranslationEngineRequest engineRequest = TranslationEngineRequest(
+        blocks: recognized.blocks,
+        imagePath: recognized.sourcePath,
+        targetLanguage:
+            engine.descriptor.id == 'apple-translation'
+                ? _appleTargetLanguage()
+                : imageTranslationSetting.targetLanguage.value,
+        sourceLanguage: _appleSourceLanguage(),
+        mergeTextBlocks: recognized.mergeTextBlocks,
+        containers: recognized.containers,
+        configuration: <String, dynamic>{
+          'provider': imageTranslationSetting.translatorProvider.value.name,
+          'model':
+              imageTranslationSetting.translatorEngine.value ==
+                      ImageTranslationEngine.localGguf
+                  ? imageTranslationSetting.localModelId.value
+                  : imageTranslationSetting.translatorModel.value,
+          'thinking': imageTranslationSetting.enableThinking.value,
+        },
+        // Group-level translation is a semantic prompt change. Bumping the
+        // version prevents old line-by-line results from being reused as if
+        // they had been produced by the new bubble-aware contract.
+        promptVersion: 4,
+      );
+      TranslationResult? translation;
+      if (lanSharingRuntime.hasReadyRemoteCompute(
+        LanComputeCapability.translation,
+      )) {
+        _setStage(ImageTranslationStage.translating);
+        final EngineCancellationToken remoteCancelToken =
+            EngineCancellationToken();
+        _activeRemoteCancelToken = remoteCancelToken;
+        try {
+          translation = await lanSharingRuntime.executeRemoteTranslation(
+            request: engineRequest,
+            cancellationToken: remoteCancelToken,
+          );
+        } finally {
+          if (identical(_activeRemoteCancelToken, remoteCancelToken)) {
+            _activeRemoteCancelToken = null;
+          }
+        }
+        if (_cancelRequested) {
+          throw ImageTranslationException('CANCELED');
+        }
+      }
+      if (translation == null) {
+        await engine.ensureReady();
+        final EngineCapabilityDecision capability =
+            engineRegistry.evaluateSelected();
+        if (!capability.supported) {
+          throw ImageTranslationException(
+            capability.reason.contains('not ready')
+                ? 'ENGINE_NOT_READY'
+                : 'UNSUPPORTED_COMBINATION',
+          );
+        }
+        final EngineTask<TranslationResult> activeTask = engine.translate(
+          engineRequest,
+        );
+        task = activeTask;
+        _activeEngineTask = activeTask;
+        _setStage(ImageTranslationStage.translating);
+        translation = await activeTask.future.timeout(
+          const Duration(minutes: 2),
+          onTimeout: () {
+            activeTask.cancel('translation timeout');
+            throw const ImageTranslationException('TRANSLATION_TIMEOUT');
+          },
         );
       }
-      final EngineTask<TranslationResult> activeTask = engine.translate(
-        TranslationEngineRequest(
-          blocks: recognized.blocks,
-          imagePath: recognized.sourcePath,
-          targetLanguage:
-              engine.descriptor.id == 'apple-translation'
-                  ? _appleTargetLanguage()
-                  : imageTranslationSetting.targetLanguage.value,
-          sourceLanguage: _appleSourceLanguage(),
-          mergeTextBlocks: recognized.mergeTextBlocks,
-          containers: recognized.containers,
-          configuration: <String, dynamic>{
-            'provider': imageTranslationSetting.translatorProvider.value.name,
-            'model':
-                imageTranslationSetting.translatorEngine.value ==
-                        ImageTranslationEngine.localGguf
-                    ? imageTranslationSetting.localModelId.value
-                    : imageTranslationSetting.translatorModel.value,
-            'thinking': imageTranslationSetting.enableThinking.value,
-          },
-          // Group-level translation is a semantic prompt change. Bumping the
-          // version prevents old line-by-line results from being reused as if
-          // they had been produced by the new bubble-aware contract.
-          promptVersion: 4,
-        ),
-      );
-      task = activeTask;
-      _activeEngineTask = activeTask;
-      _setStage(ImageTranslationStage.translating);
-      final TranslationResult translation = await activeTask.future.timeout(
-        const Duration(minutes: 2),
-        onTimeout: () {
-          activeTask.cancel('translation timeout');
-          throw const ImageTranslationException('TRANSLATION_TIMEOUT');
-        },
-      );
       final String translatedText = translation.translatedText;
       if (_cancelRequested) {
         markCanceled(request.cacheKey);
@@ -738,6 +840,8 @@ class ImageTranslationService extends GetxController
         await _writePersistentResult(
           recognized.persistentKey,
           resultFor(request.cacheKey),
+          sourceHash: recognized.sourceHash,
+          targetLanguage: imageTranslationSetting.targetLanguage.value,
         );
       } on FileSystemException catch (e, stack) {
         // The visible result is already complete. A cache write failure must
@@ -874,9 +978,8 @@ class ImageTranslationService extends GetxController
         'mergeTextBlocks': imageTranslationSetting.autoMergeText.value,
       },
       promptVersion: promptVersion,
-      // v3 adds speech-bubble model identity to the cache key.  A result
-      // generated before/after toggling bubble detection has different
-      // container geometry and must never be reused for the other mode.
+      // Retain existing translations across OCR improvements; force retry
+      // regenerates a page using the corrected recognition/layout pipeline.
       pipelineVersion: 'image-translation-v3',
     ).value;
   }
@@ -917,11 +1020,12 @@ class ImageTranslationService extends GetxController
           imageTranslationSetting.appleLiveTextUseThirdPartyApi.value,
       'mangaOcrAutoSuggest': imageTranslationSetting.mangaOcrAutoSuggest.value,
       'bubbleDetection': imageTranslationSetting.enableBubbleDetection.value,
-      'bubbleModel': imageTranslationSetting.enableBubbleDetection.value
-          ? OnnxModelStore.instance.fingerprintOf(
-              OnnxModelStore.bubbleSegmentationManifestId,
-            )
-          : null,
+      'bubbleModel':
+          imageTranslationSetting.enableBubbleDetection.value
+              ? OnnxModelStore.instance.fingerprintOf(
+                OnnxModelStore.bubbleSegmentationManifestId,
+              )
+              : null,
       if (imageTranslationSetting.ocrEngine.value == ImageOcrEngine.onnx) ...{
         'onnxModel': OnnxModelStore.instance.fingerprintOf(
           imageTranslationSetting.onnxModelId.value,
@@ -966,6 +1070,16 @@ class ImageTranslationService extends GetxController
   ) async {
     final List<String> keys = _persistentCacheKeysForHash(request, imageHash);
     final String currentKey = keys.first;
+    final String? contextKey = await _contextHydrationKey(currentKey);
+    if (contextKey != null) {
+      final ImageTranslationResult? contextResult = await _readPersistentResult(
+        contextKey,
+      );
+      if (contextResult != null) {
+        return contextResult;
+      }
+      _contextHydrationKeys.remove(currentKey);
+    }
     for (final String key in keys) {
       final ImageTranslationResult? cached = await _readPersistentResult(key);
       if (cached == null) continue;
@@ -1009,10 +1123,31 @@ class ImageTranslationService extends GetxController
       request,
       imageHash,
     );
-    if (cached == null) {
+    if (cached != null) {
+      _set(request.cacheKey, cached.copyWith(fromCache: true));
+      return true;
+    }
+    final String persistentKey = _persistentCacheKey(request, imageHash);
+    final ({String persistentKey, ImageTranslationResult result})? remote =
+        await lanSharingRuntime.fetchTranslationResult(
+          sourceHash: imageHash,
+          persistentKey: persistentKey,
+          targetLanguage: imageTranslationSetting.targetLanguage.value,
+        );
+    if (remote == null) {
       return false;
     }
-    _set(request.cacheKey, cached.copyWith(fromCache: true));
+    try {
+      await _writePersistentResult(
+        persistentKey,
+        remote.result,
+        sourceHash: imageHash,
+        targetLanguage: imageTranslationSetting.targetLanguage.value,
+      );
+    } on FileSystemException {
+      // Best-effort cache persistence.
+    }
+    _set(request.cacheKey, remote.result.copyWith(fromCache: true));
     return true;
   }
 
@@ -1072,10 +1207,116 @@ class ImageTranslationService extends GetxController
           .replaceAll(RegExp(r'\n\s*\n+'), '\n')
           .trim();
 
+  File get _hashIndexFile =>
+      File(join(_translationCacheDirectory.path, 'hash-index.json'));
+
+  Future<({String persistentKey, ImageTranslationResult result})?>
+  findSharedResult({
+    required String sourceHash,
+    String? persistentKey,
+    String? targetLanguage,
+  }) async {
+    if (persistentKey != null &&
+        RegExp(r'^[0-9a-f]{64}$').hasMatch(persistentKey)) {
+      final ImageTranslationResult? exact = await _readPersistentResult(
+        persistentKey,
+      );
+      if (exact != null) {
+        return (persistentKey: persistentKey, result: exact);
+      }
+    }
+    final Map<String, List<Map<String, String>>> index = await _readHashIndex();
+    final List<Map<String, String>>? entries = index[sourceHash];
+    if (entries == null || entries.isEmpty) {
+      return null;
+    }
+    final Iterable<Map<String, String>> ordered =
+        targetLanguage == null || targetLanguage.isEmpty
+            ? entries.reversed
+            : entries.reversed.where(
+              (entry) => entry['targetLanguage'] == targetLanguage,
+            );
+    for (final Map<String, String> entry in ordered) {
+      final String? key = entry['key'];
+      if (key == null || key.isEmpty) {
+        continue;
+      }
+      final ImageTranslationResult? loaded = await _readPersistentResult(key);
+      if (loaded != null) {
+        return (persistentKey: key, result: loaded);
+      }
+    }
+    return null;
+  }
+
+  Future<Map<String, List<Map<String, String>>>> _readHashIndex() async {
+    final File file = _hashIndexFile;
+    if (!await file.exists()) {
+      return <String, List<Map<String, String>>>{};
+    }
+    try {
+      final dynamic decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map) {
+        return <String, List<Map<String, String>>>{};
+      }
+      final Map<String, List<Map<String, String>>> result =
+          <String, List<Map<String, String>>>{};
+      for (final MapEntry<Object?, Object?> entry in decoded.entries) {
+        if (entry.key is! String || entry.value is! List) {
+          continue;
+        }
+        final List<Map<String, String>> items = <Map<String, String>>[];
+        for (final dynamic item in entry.value as List) {
+          if (item is Map && item['key'] is String) {
+            items.add(<String, String>{
+              'key': item['key'] as String,
+              if (item['targetLanguage'] is String)
+                'targetLanguage': item['targetLanguage'] as String,
+            });
+          }
+        }
+        if (items.isNotEmpty) {
+          result[entry.key as String] = items;
+        }
+      }
+      return result;
+    } on Object {
+      return <String, List<Map<String, String>>>{};
+    }
+  }
+
+  Future<void> _recordHashIndex({
+    required String sourceHash,
+    required String key,
+    String? targetLanguage,
+  }) {
+    final Future<void> next = _hashIndexTail.then((_) async {
+      final Map<String, List<Map<String, String>>> index =
+          await _readHashIndex();
+      index.remove(sourceHash);
+      final List<Map<String, String>> list =
+          index[sourceHash] = <Map<String, String>>[];
+      list.add(<String, String>{
+        'key': key,
+        if (targetLanguage != null && targetLanguage.isNotEmpty)
+          'targetLanguage': targetLanguage,
+      });
+      while (index.length > 2000) {
+        index.remove(index.keys.first);
+      }
+      await _translationCacheDirectory.create(recursive: true);
+      await _hashIndexFile.writeAsString(jsonEncode(index), flush: true);
+    });
+    _hashIndexTail = next.catchError((Object _) {});
+    return next;
+  }
+
   Future<void> _writePersistentResult(
     String key,
-    ImageTranslationResult result,
-  ) async {
+    ImageTranslationResult result, {
+    String? sourceHash,
+    String? targetLanguage,
+  }) async {
     if (result.status != ImageTranslationStatus.success) {
       return;
     }
@@ -1088,6 +1329,19 @@ class ImageTranslationService extends GetxController
       await compute(_compressJson, jsonEncode(result.toJson())),
       flush: true,
     );
+    if (sourceHash != null && RegExp(r'^[0-9a-f]{64}$').hasMatch(sourceHash)) {
+      await _recordHashIndex(
+        sourceHash: sourceHash,
+        key: key,
+        targetLanguage: targetLanguage,
+      );
+    }
+    // A fresh single-page result supersedes any older context-derived alias.
+    _contextHydrationKeys.remove(key);
+    final File alias = _contextAliasFile(key);
+    if (await alias.exists()) {
+      await alias.delete();
+    }
   }
 
   /// Compresses persistent-translation JSON with gzip on a background isolate
@@ -1109,7 +1363,42 @@ class ImageTranslationService extends GetxController
   /// [compute] so hashing a multi-MB page never blocks frame production.
   static String _sha256Hex(List<int> bytes) => sha256.convert(bytes).toString();
 
-  Future<_RecognizeResult> _recognize(String imagePath) async {
+  Future<_RecognizeResult> _recognize(
+    String imagePath, {
+    Uint8List? sourceBytes,
+    String? sourceHash,
+  }) async {
+    if (sourceBytes != null &&
+        sourceHash != null &&
+        lanSharingRuntime.hasReadyRemoteCompute(LanComputeCapability.ocr)) {
+      _setStage(ImageTranslationStage.recognizing);
+      final EngineCancellationToken remoteCancelToken =
+          EngineCancellationToken();
+      _activeRemoteCancelToken = remoteCancelToken;
+      final ({
+        List<RecognizedTextBlock> blocks,
+        int? imageWidth,
+        int? imageHeight,
+      })?
+      remoteOcr;
+      try {
+        remoteOcr = await lanSharingRuntime.executeRemoteOcr(
+          imageBytes: sourceBytes,
+          sourceHash: sourceHash,
+          cancellationToken: remoteCancelToken,
+        );
+      } finally {
+        if (identical(_activeRemoteCancelToken, remoteCancelToken)) {
+          _activeRemoteCancelToken = null;
+        }
+      }
+      if (_cancelRequested) {
+        throw ImageTranslationException('CANCELED');
+      }
+      if (remoteOcr != null) {
+        return remoteOcr;
+      }
+    }
     final OcrEngine engine = engineRegistry.selectedOcr;
     final EngineTask<OcrResult> task = engine.recognize(
       OcrEngineRequest(
@@ -1679,26 +1968,10 @@ class ImageTranslationService extends GetxController
 
   /// Maps the [ImageTranslationSetting.targetLanguage] display string to a
   /// BCP-47 language code understood by Apple's Translation framework.
-  String _appleTargetLanguage() {
-    switch (imageTranslationSetting.targetLanguage.value) {
-      case '简体中文':
-        return 'zh-Hans';
-      case '繁體中文':
-        return 'zh-Hant';
-      case 'English':
-        return 'en';
-      case '日本語':
-        return 'ja';
-      case '한국어':
-        return 'ko';
-      case 'Português':
-        return 'pt';
-      case 'Русский':
-        return 'ru';
-      default:
-        return 'zh-Hans';
-    }
-  }
+  String _appleTargetLanguage() =>
+      LanTranslationComputeExecutor.appleLanguageCodeFor(
+        imageTranslationSetting.targetLanguage.value,
+      );
 
   /// Optional BCP-47 source language for Apple on-device translation, taken
   /// from the Apple Live Text recognition language. Null lets the native side
