@@ -179,6 +179,7 @@ final Map<int, String> _materialCodePointSymbols = <int, String>{
   Icons.vertical_align_top.codePoint: 'arrow.up.to.line',
   Icons.fullscreen.codePoint: 'arrow.up.left.and.arrow.down.right',
   Icons.fullscreen_exit.codePoint: 'arrow.down.right.and.arrow.up.left',
+  Icons.door_front_door_outlined.codePoint: 'sidebar.right',
   Icons.comment_outlined.codePoint: 'bubble.left',
   Icons.thumb_up_outlined.codePoint: 'hand.thumbsup',
 };

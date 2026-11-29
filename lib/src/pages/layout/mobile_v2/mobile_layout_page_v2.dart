@@ -182,6 +182,7 @@ class MobileLayoutPageV2 extends StatelessWidget {
   /// deeper layer underneath, and a shadow separates the two surfaces.
   Widget _buildAppleBody(BuildContext context) {
     final bool keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
+    AppleNativeShellService.instance.setHomeActive(true);
     AppleNativeShellService.instance.setKeyboardOpen(keyboardVisible);
     AppleNativeShellService.instance.setSelectedIndex(
       state.selectedNavigationIndex,
