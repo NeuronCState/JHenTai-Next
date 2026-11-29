@@ -216,7 +216,7 @@ jobs:
           cd macos
           pod update
           cd ..
-          sh dmg.sh
+          bash dmg.sh
       # Build Windows .zip
       - name: Build Windows
         if: matrix.target == 'Windows'

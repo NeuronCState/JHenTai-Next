@@ -7,6 +7,7 @@ import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/pages/base/base_page.dart';
 import 'package:jhentai/src/pages/gallery/dashboard/dashboard_page_state.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/search_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
@@ -67,7 +68,7 @@ class DashboardPage extends BasePage {
     // Apple style: plain pull-out icons (no glass circle) so the four function
     // buttons (menu, search, more, plus bottom nav) stay compact.
     return [
-      if (ThemeConfig.isApple)
+      if (ThemeConfig.isApple && !AppleNativeShellService.useNativeControls)
         IconButton(
           onPressed: _toggleSearch,
           icon: const Icon(Icons.search, size: 24),
@@ -78,9 +79,12 @@ class DashboardPage extends BasePage {
       else
         EHAppleIconButton(
           icon: const Icon(Icons.search),
-          onPressed: () => toRoute(Routes.mobileV2Search),
+          onPressed:
+              ThemeConfig.isApple
+                  ? _toggleSearch
+                  : () => toRoute(Routes.mobileV2Search),
         ),
-      if (ThemeConfig.isApple)
+      if (ThemeConfig.isApple && !AppleNativeShellService.useNativeControls)
         IconButton(
           onPressed:
               MobileLayoutPageV2State.scaffoldKey.currentState?.openEndDrawer,
@@ -91,7 +95,11 @@ class DashboardPage extends BasePage {
         )
       else
         EHAppleIconButton(
-          icon: const Icon(Icons.more_vert),
+          icon: Icon(
+            ThemeConfig.isApple
+                ? Icons.door_front_door_outlined
+                : Icons.more_vert,
+          ),
           onPressed:
               MobileLayoutPageV2State.scaffoldKey.currentState?.openEndDrawer,
         ),

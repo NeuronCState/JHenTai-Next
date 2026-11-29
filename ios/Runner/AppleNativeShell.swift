@@ -4,8 +4,8 @@ import UIKit
 /// Bridges Flutter's Apple visual mode to real UIKit system chrome and controls
 /// on iOS:
 /// - Floating UITabBar overlay (`jhentai/apple_native_shell`) that keeps the
-///   host FlutterViewController attached at all times (avoiding freezes when
-///   toggling styles) and pins to bottom-right on iPhone Duo / wide layouts
+///   host FlutterViewController attached at all times and adapts placement for
+///   compact portrait vs iPhone Duo / wide layouts
 /// - System `UIAlertController` alerts (`showAlert` on the shell channel)
 /// - `UISwitch` PlatformView (`jhentai/apple_native_switch`)
 /// - `UISlider` PlatformView (`jhentai/apple_native_slider`)
@@ -21,7 +21,6 @@ final class AppleNativeShell: NSObject {
   static let shared = AppleNativeShell()
 
   private var channel: FlutterMethodChannel?
-  private weak var messenger: FlutterBinaryMessenger?
   private weak var tabHostView: AppleNativeTabBarHostView?
   private var lastSelectedIndex: Int = 0
   private var lastShouldShowTabBar: Bool = false
@@ -31,41 +30,33 @@ final class AppleNativeShell: NSObject {
   }
 
   static func register(with registry: FlutterPluginRegistry) {
-    let messenger = registry.registrar(forPlugin: "AppleNativeShellPlugin")?.messenger()
-      ?? (UIApplication.shared.connectedScenes
-        .compactMap { $0 as? UIWindowScene }
-        .flatMap { $0.windows }
-        .compactMap { $0.rootViewController as? FlutterViewController }
-        .first?.binaryMessenger)
-
-    guard let binaryMessenger = messenger else {
+    // Register the plugin key once; calling `registrar(forPlugin:)` twice with
+    // the same key triggers Flutter's Duplicate plugin key assertion on iOS.
+    guard let registrar = registry.registrar(forPlugin: "AppleNativeShell") else {
       return
     }
-
+    let binaryMessenger = registrar.messenger()
     shared.attach(messenger: binaryMessenger)
 
-    if let registrar = registry.registrar(forPlugin: "AppleNativeShellPlugin") {
-      registrar.register(
-        AppleNativeSwitchFactory(messenger: binaryMessenger),
-        withId: switchViewType
-      )
-      registrar.register(
-        AppleNativeSliderFactory(messenger: binaryMessenger),
-        withId: sliderViewType
-      )
-      registrar.register(
-        AppleNativeButtonFactory(messenger: binaryMessenger),
-        withId: buttonViewType
-      )
-      registrar.register(
-        AppleNativeMenuButtonFactory(messenger: binaryMessenger),
-        withId: menuButtonViewType
-      )
-    }
+    registrar.register(
+      AppleNativeSwitchFactory(messenger: binaryMessenger),
+      withId: switchViewType
+    )
+    registrar.register(
+      AppleNativeSliderFactory(messenger: binaryMessenger),
+      withId: sliderViewType
+    )
+    registrar.register(
+      AppleNativeButtonFactory(messenger: binaryMessenger),
+      withId: buttonViewType
+    )
+    registrar.register(
+      AppleNativeMenuButtonFactory(messenger: binaryMessenger),
+      withId: menuButtonViewType
+    )
   }
 
   func attach(messenger: FlutterBinaryMessenger) {
-    self.messenger = messenger
     let methodChannel = FlutterMethodChannel(
       name: Self.shellChannelName,
       binaryMessenger: messenger
@@ -78,7 +69,7 @@ final class AppleNativeShell: NSObject {
         return
       }
       switch call.method {
-      case "syncShell":
+      case "syncTabShell", "syncShell":
         self.handleSyncShell(call.arguments, result: result)
       case "showAlert":
         self.handleShowAlert(call.arguments, result: result)
@@ -89,15 +80,18 @@ final class AppleNativeShell: NSObject {
   }
 
   private func keyWindowAndFlutterController() -> (UIWindow, FlutterViewController)? {
-    let windows = UIApplication.shared.connectedScenes
+    let scenes = UIApplication.shared.connectedScenes
       .compactMap { $0 as? UIWindowScene }
-      .flatMap { $0.windows }
-
-    let orderedWindows = windows.sorted { lhs, rhs in
+    let orderedScenes = scenes.sorted { lhs, rhs in
+      let lhsActive = lhs.activationState == .foregroundActive ? 1 : 0
+      let rhsActive = rhs.activationState == .foregroundActive ? 1 : 0
+      return lhsActive > rhsActive
+    }
+    let windows = orderedScenes.flatMap { $0.windows }.sorted { lhs, rhs in
       (lhs.isKeyWindow ? 1 : 0) > (rhs.isKeyWindow ? 1 : 0)
     }
 
-    for window in orderedWindows {
+    for window in windows {
       if let fvc = window.rootViewController as? FlutterViewController {
         return (window, fvc)
       }
@@ -124,7 +118,9 @@ final class AppleNativeShell: NSObject {
 
   private func ensureTabHostView(in window: UIWindow) -> AppleNativeTabBarHostView {
     if let existing = tabHostView, existing.superview === window {
-      window.bringSubviewToFront(existing)
+      if window.subviews.last !== existing {
+        window.bringSubviewToFront(existing)
+      }
       return existing
     }
     tabHostView?.removeFromSuperview()
@@ -184,7 +180,7 @@ final class AppleNativeShell: NSObject {
 
   func notifyTabSelected(_ index: Int) {
     lastSelectedIndex = index
-    channel?.invokeMethod("selectTab", arguments: ["index": index])
+    channel?.invokeMethod("onTabSelected", arguments: index)
   }
 
   private func handleShowAlert(_ args: Any?, result: @escaping FlutterResult) {
@@ -274,8 +270,9 @@ final class AppleNativeShell: NSObject {
     }
   }
 
-  static func color(from argb: Int?) -> UIColor? {
-    guard let argb = argb else { return nil }
+  static func color(from raw: Any?) -> UIColor? {
+    guard let number = raw as? NSNumber else { return nil }
+    let argb = UInt64(bitPattern: number.int64Value)
     let alpha = CGFloat((argb >> 24) & 0xFF) / 255.0
     let red = CGFloat((argb >> 16) & 0xFF) / 255.0
     let green = CGFloat((argb >> 8) & 0xFF) / 255.0
@@ -286,15 +283,14 @@ final class AppleNativeShell: NSObject {
 
 /// Transparent pass-through host overlay carrying a real UIKit `UITabBar`.
 /// Never detaches `FlutterViewController` from `window.rootViewController`, and
-/// adapts placement automatically:
-/// - Compact portrait: centered bottom floating/inset `UITabBar`
+/// positions the bar with pure frame geometry in `layoutSubviews()`:
+/// - Compact portrait: centered floating `UITabBar` along the bottom safe area
 /// - iPhone Duo (asymmetric left/right safe area bar with top==0) or wide
 ///   regular layouts: pinned compactly in the bottom-right corner
 final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
   private let containerView = UIView()
   private let tabBar = UITabBar()
   private var tabKeys: [String] = []
-  private var barConstraints: [NSLayoutConstraint] = []
 
   var onSelectTab: ((Int) -> Void)?
 
@@ -304,14 +300,12 @@ final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
     isOpaque = false
     isHidden = true
 
-    containerView.translatesAutoresizingMaskIntoConstraints = false
     containerView.backgroundColor = .clear
     containerView.layer.shadowColor = UIColor.black.cgColor
     containerView.layer.shadowOpacity = 0.14
     containerView.layer.shadowRadius = 18
     containerView.layer.shadowOffset = CGSize(width: 0, height: 6)
 
-    tabBar.translatesAutoresizingMaskIntoConstraints = false
     tabBar.delegate = self
     tabBar.layer.cornerRadius = 28
     tabBar.layer.masksToBounds = true
@@ -319,21 +313,10 @@ final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
     let appearance = UITabBarAppearance()
     appearance.configureWithDefaultBackground()
     tabBar.standardAppearance = appearance
-    if #available(iOS 15.0, *) {
-      tabBar.scrollEdgeAppearance = appearance
-    }
+    tabBar.scrollEdgeAppearance = appearance
 
     containerView.addSubview(tabBar)
     addSubview(containerView)
-
-    NSLayoutConstraint.activate([
-      tabBar.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-      tabBar.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-      tabBar.topAnchor.constraint(equalTo: containerView.topAnchor),
-      tabBar.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-    ])
-
-    updatePlacementConstraints()
   }
 
   required init?(coder: NSCoder) {
@@ -351,21 +334,6 @@ final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
     return super.hitTest(point, with: event)
   }
 
-  override func layoutSubviews() {
-    super.layoutSubviews()
-    updatePlacementConstraints()
-  }
-
-  override func safeAreaInsetsDidChange() {
-    super.safeAreaInsetsDidChange()
-    updatePlacementConstraints()
-  }
-
-  override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
-    super.traitCollectionDidChange(previousTraitCollection)
-    updatePlacementConstraints()
-  }
-
   private var isDuoOrWideLayout: Bool {
     let insets = safeAreaInsets
     let asymmetricSideBar = insets.top == 0 && ((insets.left > 0) != (insets.right > 0))
@@ -373,36 +341,41 @@ final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
     return asymmetricSideBar || wideBounds || traitCollection.horizontalSizeClass == .regular
   }
 
-  private func updatePlacementConstraints() {
-    guard superview != nil else { return }
-    NSLayoutConstraint.deactivate(barConstraints)
-    barConstraints.removeAll()
-
-    let safe = safeAreaLayoutGuide
-    let barHeight = max(54.0, tabBar.sizeThatFits(CGSize(width: 320, height: 64)).height)
-    let cornerRadius = min(28.0, barHeight / 2.0)
-    tabBar.layer.cornerRadius = cornerRadius
-
-    if isDuoOrWideLayout {
-      let availableWidth = max(240.0, bounds.width - safeAreaInsets.left - safeAreaInsets.right - 32.0)
-      let targetWidth = min(312.0, availableWidth)
-      barConstraints = [
-        containerView.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
-        containerView.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -6),
-        containerView.widthAnchor.constraint(equalToConstant: targetWidth),
-        containerView.heightAnchor.constraint(equalToConstant: barHeight),
-      ]
-    } else {
-      let availableWidth = max(260.0, bounds.width - safeAreaInsets.left - safeAreaInsets.right - 32.0)
-      let targetWidth = min(380.0, availableWidth)
-      barConstraints = [
-        containerView.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
-        containerView.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -6),
-        containerView.widthAnchor.constraint(equalToConstant: targetWidth),
-        containerView.heightAnchor.constraint(equalToConstant: barHeight),
-      ]
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    guard bounds.width > 0, bounds.height > 0 else {
+      return
     }
-    NSLayoutConstraint.activate(barConstraints)
+    let insets = safeAreaInsets
+    let fittedHeight = tabBar.sizeThatFits(CGSize(width: 320, height: 64)).height
+    let barHeight = max(54.0, fittedHeight.isFinite ? fittedHeight : 54.0)
+    tabBar.layer.cornerRadius = min(28.0, barHeight / 2.0)
+
+    let availableWidth = max(240.0, bounds.width - insets.left - insets.right - 32.0)
+    let targetWidth = isDuoOrWideLayout
+      ? min(312.0, availableWidth)
+      : min(380.0, availableWidth)
+
+    let x: CGFloat
+    if isDuoOrWideLayout {
+      x = max(insets.left + 16.0, bounds.width - insets.right - 16.0 - targetWidth)
+    } else {
+      x = insets.left + max(16.0, (bounds.width - insets.left - insets.right - targetWidth) / 2.0)
+    }
+    let y = max(insets.top + 8.0, bounds.height - insets.bottom - 6.0 - barHeight)
+
+    containerView.frame = CGRect(x: x, y: y, width: targetWidth, height: barHeight)
+    tabBar.frame = containerView.bounds
+  }
+
+  override func safeAreaInsetsDidChange() {
+    super.safeAreaInsetsDidChange()
+    setNeedsLayout()
+  }
+
+  override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+    super.traitCollectionDidChange(previousTraitCollection)
+    setNeedsLayout()
   }
 
   func update(tabs: [[String: Any]], selectedIndex: Int, visible: Bool) {
@@ -412,7 +385,7 @@ final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
 
     if incomingKeys != tabKeys {
       tabKeys = incomingKeys
-      let items: [UITabBarItem] = tabs.enumerated().map { index, spec in
+      let items: [UITabBarItem] = tabs.enumerated().map { _, spec in
         let title = (spec["title"] as? String) ?? ""
         let symbol = (spec["symbol"] as? String) ?? "circle"
         let selectedSymbol = (spec["selectedSymbol"] as? String) ?? symbol
@@ -434,8 +407,7 @@ final class AppleNativeTabBarHostView: UIView, UITabBarDelegate {
 
     isHidden = !visible
     if visible {
-      superview?.bringSubviewToFront(self)
-      updatePlacementConstraints()
+      setNeedsLayout()
     }
   }
 
@@ -524,7 +496,7 @@ private final class AppleNativeSwitchView: NSObject, FlutterPlatformView {
     let value = (args["value"] as? Bool) ?? false
     let enabled = (args["enabled"] as? Bool) ?? true
     let themeMode = (args["themeMode"] as? String) ?? "system"
-    let tintColor = AppleNativeShell.color(from: args["tintArgb"] as? Int)
+    let tintColor = AppleNativeShell.color(from: args["tintArgb"])
 
     containerView.overrideUserInterfaceStyle = AppleNativeShell.userInterfaceStyle(for: themeMode)
     if uiSwitch.isOn != value {
@@ -652,7 +624,7 @@ private final class AppleNativeSliderView: NSObject, FlutterPlatformView {
     divisions = (args["divisions"] as? Int) ?? 0
     let enabled = (args["enabled"] as? Bool) ?? true
     let themeMode = (args["themeMode"] as? String) ?? "system"
-    let tintColor = AppleNativeShell.color(from: args["tintArgb"] as? Int)
+    let tintColor = AppleNativeShell.color(from: args["tintArgb"])
 
     containerView.overrideUserInterfaceStyle = AppleNativeShell.userInterfaceStyle(for: themeMode)
     slider.minimumValue = minVal
@@ -695,7 +667,7 @@ final class AppleNativeButtonFactory: NSObject, FlutterPlatformViewFactory {
 
 private final class AppleNativeButtonView: NSObject, FlutterPlatformView {
   private let containerView: UIView
-  private let button = UIButton(type: .system)
+  private let button: UIButton
   private let channel: FlutterMethodChannel
 
   init(
@@ -707,21 +679,21 @@ private final class AppleNativeButtonView: NSObject, FlutterPlatformView {
     containerView = UIView(frame: frame)
     containerView.backgroundColor = .clear
     containerView.isOpaque = false
+    let initialKind = (args?["kind"] as? String) ?? "text"
+    let initialCompact = (args?["compact"] as? Bool) ?? false
+    button = UIButton(
+      configuration: Self.makeConfiguration(kind: initialKind, compact: initialCompact)
+    )
     channel = FlutterMethodChannel(
       name: "jhentai/apple_native_button_\(viewId)",
       binaryMessenger: messenger
     )
     super.init()
 
-    button.translatesAutoresizingMaskIntoConstraints = false
+    button.frame = containerView.bounds
+    button.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     button.backgroundColor = .clear
     containerView.addSubview(button)
-    NSLayoutConstraint.activate([
-      button.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-      button.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-      button.topAnchor.constraint(equalTo: containerView.topAnchor),
-      button.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-    ])
 
     button.addTarget(self, action: #selector(handlePressed), for: .touchUpInside)
     apply(args: args)
@@ -751,13 +723,13 @@ private final class AppleNativeButtonView: NSObject, FlutterPlatformView {
     let compact = (args["compact"] as? Bool) ?? false
     let enabled = (args["enabled"] as? Bool) ?? true
     let themeMode = (args["themeMode"] as? String) ?? "system"
-    let tintColor = AppleNativeShell.color(from: args["tintArgb"] as? Int)
-    let foregroundColor = AppleNativeShell.color(from: args["foregroundArgb"] as? Int)
+    let tintColor = AppleNativeShell.color(from: args["tintArgb"])
+    let foregroundColor = AppleNativeShell.color(from: args["foregroundArgb"])
 
     containerView.overrideUserInterfaceStyle = AppleNativeShell.userInterfaceStyle(for: themeMode)
     button.isEnabled = enabled
 
-    var config = makeConfiguration(kind: kind, compact: compact)
+    var config = Self.makeConfiguration(kind: kind, compact: compact)
 
     if let title = title, !title.isEmpty {
       config.title = title
@@ -815,7 +787,7 @@ private final class AppleNativeButtonView: NSObject, FlutterPlatformView {
     button.configuration = config
   }
 
-  private func makeConfiguration(kind: String, compact: Bool) -> UIButton.Configuration {
+  private static func makeConfiguration(kind: String, compact: Bool) -> UIButton.Configuration {
     if #available(iOS 26.0, *) {
       switch kind {
       case "filled":
@@ -890,16 +862,11 @@ private final class AppleNativeMenuButtonView: NSObject, FlutterPlatformView {
     )
     super.init()
 
-    button.translatesAutoresizingMaskIntoConstraints = false
+    button.frame = containerView.bounds
+    button.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     button.showsMenuAsPrimaryAction = true
     button.backgroundColor = .clear
     containerView.addSubview(button)
-    NSLayoutConstraint.activate([
-      button.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-      button.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-      button.topAnchor.constraint(equalTo: containerView.topAnchor),
-      button.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
-    ])
 
     apply(args: args)
 
@@ -924,7 +891,7 @@ private final class AppleNativeMenuButtonView: NSObject, FlutterPlatformView {
     containerView.overrideUserInterfaceStyle = AppleNativeShell.userInterfaceStyle(for: themeMode)
     button.isEnabled = enabled
 
-    let actions: [UIAction] = rawItems.enumerated().map { _, spec in
+    let actions: [UIAction] = rawItems.map { spec in
       let index = (spec["index"] as? Int) ?? 0
       let title = (spec["title"] as? String) ?? ""
       let symbol = spec["symbol"] as? String
