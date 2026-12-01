@@ -34,6 +34,10 @@ class TrustedLanDevice {
   final String identityFingerprint;
   final Set<LanSharePermission> permissions;
   final bool autoConnect;
+
+  /// Explicit native sync review makes the grant apply to both imports and
+  /// exports. Older saved devices keep their existing behavior until reviewed.
+  final bool syncSelectionReviewed;
   final DateTime pairedAt;
   final DateTime lastSeenAt;
   final DateTime? lastConnectedAt;
@@ -46,6 +50,7 @@ class TrustedLanDevice {
     required this.identityFingerprint,
     required this.permissions,
     required this.autoConnect,
+    this.syncSelectionReviewed = false,
     required this.pairedAt,
     required this.lastSeenAt,
     this.lastConnectedAt,
@@ -58,6 +63,7 @@ class TrustedLanDevice {
     String? identityFingerprint,
     Set<LanSharePermission>? permissions,
     bool? autoConnect,
+    bool? syncSelectionReviewed,
     DateTime? lastSeenAt,
     DateTime? lastConnectedAt,
     int? protocolVersion,
@@ -69,6 +75,8 @@ class TrustedLanDevice {
       identityFingerprint: identityFingerprint ?? this.identityFingerprint,
       permissions: permissions ?? this.permissions,
       autoConnect: autoConnect ?? this.autoConnect,
+      syncSelectionReviewed:
+          syncSelectionReviewed ?? this.syncSelectionReviewed,
       pairedAt: pairedAt,
       lastSeenAt: lastSeenAt ?? this.lastSeenAt,
       lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
@@ -81,9 +89,10 @@ class TrustedLanDevice {
     'displayName': displayName,
     'identityPublicKey': identityPublicKey,
     'identityFingerprint': identityFingerprint,
-    'permissions': permissions.map((permission) => permission.name).toList()
-      ..sort(),
+    'permissions':
+        permissions.map((permission) => permission.name).toList()..sort(),
     'autoConnect': autoConnect,
+    'syncSelectionReviewed': syncSelectionReviewed,
     'pairedAt': pairedAt.toUtc().toIso8601String(),
     'lastSeenAt': lastSeenAt.toUtc().toIso8601String(),
     if (lastConnectedAt != null)
@@ -94,8 +103,8 @@ class TrustedLanDevice {
   factory TrustedLanDevice.fromJson(Map<String, dynamic> json) {
     final String deviceId = json['deviceId'] as String? ?? '';
     final String publicKey = json['identityPublicKey'] as String? ?? '';
-    final String fingerprint = (json['identityFingerprint'] as String? ?? '')
-        .toLowerCase();
+    final String fingerprint =
+        (json['identityFingerprint'] as String? ?? '').toLowerCase();
     if (!deviceIdPattern.hasMatch(deviceId)) {
       throw const FormatException('Invalid LAN device id');
     }
@@ -109,9 +118,10 @@ class TrustedLanDevice {
         (json['permissions'] as List? ?? const [])
             .whereType<String>()
             .map(
-              (name) => LanSharePermission.values
-                  .where((permission) => permission.name == name)
-                  .firstOrNull,
+              (name) =>
+                  LanSharePermission.values
+                      .where((permission) => permission.name == name)
+                      .firstOrNull,
             )
             .whereType<LanSharePermission>()
             .toSet();
@@ -123,18 +133,21 @@ class TrustedLanDevice {
       identityFingerprint: fingerprint,
       permissions: permissions,
       autoConnect: json['autoConnect'] as bool? ?? true,
+      syncSelectionReviewed: json['syncSelectionReviewed'] == true,
       pairedAt: DateTime.parse(json['pairedAt'] as String).toUtc(),
       lastSeenAt: DateTime.parse(json['lastSeenAt'] as String).toUtc(),
-      lastConnectedAt: json['lastConnectedAt'] == null
-          ? null
-          : DateTime.parse(json['lastConnectedAt'] as String).toUtc(),
+      lastConnectedAt:
+          json['lastConnectedAt'] == null
+              ? null
+              : DateTime.parse(json['lastConnectedAt'] as String).toUtc(),
       protocolVersion: json['protocolVersion'] as int? ?? 1,
     );
   }
 
-  static String fingerprintForPublicKey(String publicKey) => sha256
-      .convert(base64Url.decode(base64Url.normalize(publicKey)))
-      .toString();
+  static String fingerprintForPublicKey(String publicKey) =>
+      sha256
+          .convert(base64Url.decode(base64Url.normalize(publicKey)))
+          .toString();
 
   static bool _isValidPublicKey(String publicKey) {
     try {
@@ -227,21 +240,21 @@ class LanGalleryManifest {
     'pages': pages.map((LanGalleryManifestPage page) => page.toJson()).toList(),
   };
 
-  factory LanGalleryManifest.fromJson(Map<String, dynamic> json) =>
-      LanGalleryManifest(
-        galleryUrl: json['galleryUrl'] as String? ?? '',
-        pageCount: (json['pageCount'] as num?)?.toInt() ?? 0,
-        thumbnailsCountPerPage:
-            (json['thumbnailsCountPerPage'] as num?)?.toInt() ?? 0,
-        pages: (json['pages'] as List? ?? const [])
-            .whereType<Map>()
-            .map(
-              (Map page) => LanGalleryManifestPage.fromJson(
-                Map<String, dynamic>.from(page),
-              ),
-            )
-            .toList(growable: false),
-      );
+  factory LanGalleryManifest.fromJson(
+    Map<String, dynamic> json,
+  ) => LanGalleryManifest(
+    galleryUrl: json['galleryUrl'] as String? ?? '',
+    pageCount: (json['pageCount'] as num?)?.toInt() ?? 0,
+    thumbnailsCountPerPage:
+        (json['thumbnailsCountPerPage'] as num?)?.toInt() ?? 0,
+    pages: (json['pages'] as List? ?? const [])
+        .whereType<Map>()
+        .map(
+          (Map page) =>
+              LanGalleryManifestPage.fromJson(Map<String, dynamic>.from(page)),
+        )
+        .toList(growable: false),
+  );
 }
 
 class LanPairingAcceptance {
@@ -418,14 +431,15 @@ class LanSharedGalleryPage {
         revision: json['revision'] as String? ?? '',
         nextCursor: json['nextCursor'] as String?,
         incremental: json['incremental'] as bool? ?? false,
-        galleries: (json['galleries'] as List? ?? const [])
-            .whereType<Map>()
-            .map(
-              (gallery) => LanSharedGallerySummary.fromJson(
-                Map<String, dynamic>.from(gallery),
-              ),
-            )
-            .toList(),
+        galleries:
+            (json['galleries'] as List? ?? const [])
+                .whereType<Map>()
+                .map(
+                  (gallery) => LanSharedGallerySummary.fromJson(
+                    Map<String, dynamic>.from(gallery),
+                  ),
+                )
+                .toList(),
       );
 }
 

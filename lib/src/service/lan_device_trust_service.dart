@@ -131,9 +131,7 @@ abstract interface class LanComputeArtifactSession {
     required List<int> bytes,
   });
 
-  Future<List<int>?> getComputeArtifact({
-    required String hash,
-  });
+  Future<List<int>?> getComputeArtifact({required String hash});
 }
 
 abstract interface class LanPeerBroadcaster {
@@ -257,6 +255,7 @@ class LanDeviceTrustService extends GetxController
   /// Devices already shown the global trust dialog this session, so a
   /// re-broadcast heartbeat does not re-prompt.
   final Set<String> _promptedDeviceIds = <String>{};
+
   /// Incoming pairing dialogs are serialized so simultaneous requests do not
   /// stack multiple modal routes on top of each other.
   final Set<String> _promptingIncomingPairingDeviceIds = <String>{};
@@ -272,7 +271,7 @@ class LanDeviceTrustService extends GetxController
   final Duration _incomingPairingDelay;
   final Set<String> _disconnectRequested = {};
   final Future<LanTrustDecision?> Function(LanDiscoveredPeer peer)
-      _trustDialogPresenter;
+  _trustDialogPresenter;
   bool _globalDialogReady = false;
 
   late LanTrustRepository _repository;
@@ -400,17 +399,34 @@ class LanDeviceTrustService extends GetxController
     return null;
   }
 
+  bool allowsSync(String deviceId, LanSharePermission permission) {
+    final TrustedLanDevice? device = deviceById(deviceId);
+    return device != null &&
+        (!device.syncSelectionReviewed ||
+            device.permissions.contains(permission));
+  }
+
   /// Returns the compute surface only for an already-authenticated session.
   /// The caller still supplies the task hashes and commit gate; permissions
   /// are checked again by the host runtime at request time.
   LanComputeSession? computeSession(String deviceId) {
+    if (!allowsSync(deviceId, LanSharePermission.ocrCompute) &&
+        !allowsSync(deviceId, LanSharePermission.translationCompute)) {
+      return null;
+    }
     final LanPeerSession? session = _sessions[deviceId];
     return session is LanComputeSession ? session as LanComputeSession : null;
   }
 
   /// Returns connected sessions that currently advertise [capability] as
   /// ready, ordered with the user's preferred server first when configured.
-  List<({String deviceId, LanComputeSession session, LanComputeArtifactSession? artifacts})>
+  List<
+    ({
+      String deviceId,
+      LanComputeSession session,
+      LanComputeArtifactSession? artifacts,
+    })
+  >
   readyComputeSessions(LanComputeCapability capability) {
     final String preferred = advancedSetting.lanPreferredServerDeviceId.value;
     final List<MapEntry<String, LanPeerSession>> entries =
@@ -431,6 +447,14 @@ class LanDeviceTrustService extends GetxController
     >
     result = [];
     for (final MapEntry<String, LanPeerSession> entry in entries) {
+      if (!allowsSync(
+        entry.key,
+        capability == LanComputeCapability.ocr
+            ? LanSharePermission.ocrCompute
+            : LanSharePermission.translationCompute,
+      )) {
+        continue;
+      }
       final LanPeerSession session = entry.value;
       if (session is! LanComputeSession) {
         continue;
@@ -466,6 +490,9 @@ class LanDeviceTrustService extends GetxController
             ? _sessions.entries
             : _sessions.entries.where((entry) => entry.key == preferred);
     for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.translationResults)) {
+        continue;
+      }
       final LanPeerSession session = entry.value;
       if (session is! LanTranslationResultsSession) {
         continue;
@@ -503,6 +530,11 @@ class LanDeviceTrustService extends GetxController
             ? _sessions.entries
             : _sessions.entries.where((entry) => entry.key == preferred);
     for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.imageCache) &&
+          !(galleryUrl?.isNotEmpty == true &&
+              allowsSync(entry.key, LanSharePermission.downloads))) {
+        continue;
+      }
       try {
         // No fixed outer deadline here: a chunked image transfer can legitimately
         // take far longer than peerRequestTimeout, and the session keeps the
@@ -528,6 +560,7 @@ class LanDeviceTrustService extends GetxController
   }) async {
     final List<LanPeerSession> entries = _sessions.entries
         .where((entry) => sourceDeviceId == null || entry.key == sourceDeviceId)
+        .where((entry) => allowsSync(entry.key, LanSharePermission.loginState))
         .map((entry) => entry.value)
         .toList(growable: false);
     for (final LanPeerSession session in entries) {
@@ -555,6 +588,10 @@ class LanDeviceTrustService extends GetxController
   }) async {
     final List<LanPeerSession> entries = _sessions.entries
         .where((entry) => sourceDeviceId == null || entry.key == sourceDeviceId)
+        .where(
+          (entry) =>
+              allowsSync(entry.key, LanSharePermission.applicationHistory),
+        )
         .map((entry) => entry.value)
         .toList(growable: false);
     for (final LanPeerSession session in entries) {
@@ -582,6 +619,10 @@ class LanDeviceTrustService extends GetxController
   }) async {
     final List<LanPeerSession> entries = _sessions.entries
         .where((entry) => sourceDeviceId == null || entry.key == sourceDeviceId)
+        .where(
+          (entry) =>
+              allowsSync(entry.key, LanSharePermission.applicationSettings),
+        )
         .map((entry) => entry.value)
         .toList(growable: false);
     for (final LanPeerSession session in entries) {
@@ -616,6 +657,9 @@ class LanDeviceTrustService extends GetxController
             ? _sessions.entries
             : _sessions.entries.where((entry) => entry.key == preferred);
     for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.downloads)) {
+        continue;
+      }
       try {
         String? cursor;
         String? revision;
@@ -652,6 +696,9 @@ class LanDeviceTrustService extends GetxController
             ? _sessions.entries
             : _sessions.entries.where((entry) => entry.key == preferred);
     for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.downloads)) {
+        continue;
+      }
       final LanPeerSession session = entry.value;
       if (session is! LanGalleryManifestSession) {
         continue;
@@ -678,6 +725,9 @@ class LanDeviceTrustService extends GetxController
     String deviceId,
     LanRemoteDownloadRequest request,
   ) async {
+    if (!allowsSync(deviceId, LanSharePermission.downloads)) {
+      return false;
+    }
     final LanPeerSession? session = _sessions[deviceId];
     if (session == null) {
       log.warning('LAN remote download request: no session for $deviceId');
@@ -713,6 +763,9 @@ class LanDeviceTrustService extends GetxController
             ? _sessions.entries
             : _sessions.entries.where((entry) => entry.key == preferred);
     for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.imageCache)) {
+        continue;
+      }
       try {
         final bool ok = await entry.value.pushCacheFile(key, bytes);
         if (ok) {
@@ -737,9 +790,12 @@ class LanDeviceTrustService extends GetxController
     final String? preferred = advancedSetting.lanPreferredServerDeviceId.value;
     final Iterable<MapEntry<String, LanPeerSession>> entries =
         preferred == null || preferred.isEmpty
-        ? _sessions.entries
-        : _sessions.entries.where((entry) => entry.key == preferred);
+            ? _sessions.entries
+            : _sessions.entries.where((entry) => entry.key == preferred);
     for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.imageCache)) {
+        continue;
+      }
       final LanPeerSession session = entry.value;
       if (session is! LanIndexedCacheSession) {
         continue;
@@ -876,6 +932,7 @@ class LanDeviceTrustService extends GetxController
     required String remoteAccessToken,
     required Set<LanSharePermission> permissions,
     bool autoConnect = true,
+    bool syncSelectionReviewed = false,
     String? localInboundAccessToken,
   }) async {
     if (!isEnabled) {
@@ -896,6 +953,7 @@ class LanDeviceTrustService extends GetxController
       identityFingerprint: peer.identityFingerprint.toLowerCase(),
       permissions: Set.unmodifiable(permissions),
       autoConnect: autoConnect,
+      syncSelectionReviewed: syncSelectionReviewed,
       pairedAt: now,
       lastSeenAt: now,
       protocolVersion: peer.protocolVersion,
@@ -923,6 +981,7 @@ class LanDeviceTrustService extends GetxController
     required String deviceId,
     required Set<LanSharePermission> permissions,
     bool autoConnect = true,
+    bool syncSelectionReviewed = false,
   }) async {
     if (!isEnabled) {
       throw StateError('LAN sharing is disabled');
@@ -952,6 +1011,7 @@ class LanDeviceTrustService extends GetxController
         remoteAccessToken: exchange.remoteAccessToken,
         permissions: permissions,
         autoConnect: autoConnect,
+        syncSelectionReviewed: syncSelectionReviewed,
         localInboundAccessToken: exchange.localInboundAccessToken,
       );
       _discoveredPeers.remove(deviceId);
@@ -1052,6 +1112,7 @@ class LanDeviceTrustService extends GetxController
     required String deviceId,
     required Set<LanSharePermission> permissions,
     bool autoConnect = true,
+    bool syncSelectionReviewed = false,
   }) async {
     final _PendingIncomingPairing? pending = _incomingPairings[deviceId];
     if (pending == null || pending.completer.isCompleted) {
@@ -1063,6 +1124,7 @@ class LanDeviceTrustService extends GetxController
         remoteAccessToken: pending.remoteAccessToken,
         permissions: permissions,
         autoConnect: autoConnect,
+        syncSelectionReviewed: syncSelectionReviewed,
       );
       pending.completer.complete(acceptance);
     } on Object catch (error, stack) {
@@ -1120,14 +1182,16 @@ class LanDeviceTrustService extends GetxController
   /// sync; a future reconnect observes the persisted permission set.
   Future<void> setPermissions(
     String deviceId,
-    Set<LanSharePermission> permissions,
-  ) async {
+    Set<LanSharePermission> permissions, {
+    bool? syncSelectionReviewed,
+  }) async {
     final TrustedLanDevice? existing = deviceById(deviceId);
     if (existing == null) {
       return;
     }
     final TrustedLanDevice updated = existing.copyWith(
       permissions: Set.unmodifiable(permissions),
+      syncSelectionReviewed: syncSelectionReviewed,
     );
     await _repository.updateDevice(updated);
     _replaceDevice(updated);
@@ -1222,7 +1286,10 @@ class LanDeviceTrustService extends GetxController
     }
   }
 
-  Future<void> handlePeerDiscovered(LanDiscoveredPeer peer) async {
+  Future<void> handlePeerDiscovered(
+    LanDiscoveredPeer peer, {
+    bool connectNow = false,
+  }) async {
     if (!isEnabled) {
       return;
     }
@@ -1297,7 +1364,7 @@ class LanDeviceTrustService extends GetxController
     if (now.difference(device.lastSeenAt).abs() > const Duration(minutes: 5)) {
       await _repository.updateDevice(seen);
     }
-    if (!seen.autoConnect ||
+    if ((!seen.autoConnect && !connectNow) ||
         _connector == null ||
         _sessions.containsKey(peer.deviceId) ||
         _connecting.containsKey(peer.deviceId)) {
@@ -1371,7 +1438,9 @@ class LanDeviceTrustService extends GetxController
         !_promptingIncomingPairingDeviceIds.add(request.peer.deviceId)) {
       return;
     }
-    _incomingPairingPromptQueue = _incomingPairingPromptQueue.then<void>((_) async {
+    _incomingPairingPromptQueue = _incomingPairingPromptQueue.then<void>((
+      _,
+    ) async {
       try {
         final LanTrustDecision? decision = await _trustDialogPresenter(
           request.peer,
@@ -1411,8 +1480,7 @@ class LanDeviceTrustService extends GetxController
         _promptingIncomingPairingDeviceIds.remove(request.peer.deviceId);
         final _PendingIncomingPairing? current =
             _incomingPairings[request.peer.deviceId];
-        if (current != null &&
-            current.request.requestId != request.requestId) {
+        if (current != null && current.request.requestId != request.requestId) {
           _scheduleIncomingPairingPrompt(current.request);
         }
       }
@@ -1425,8 +1493,7 @@ class LanDeviceTrustService extends GetxController
   Future<void> _autoPairDiscovered(LanDiscoveredPeer peer) async {
     final DateTime now = _now;
     final DateTime? last = _autoPairCooldown[peer.deviceId];
-    if (last != null &&
-        now.difference(last) < const Duration(minutes: 1)) {
+    if (last != null && now.difference(last) < const Duration(minutes: 1)) {
       return;
     }
     _autoPairCooldown[peer.deviceId] = now;
@@ -1573,89 +1640,97 @@ class LanDeviceTrustService extends GetxController
     }
     final LanUnifiedStateService unifiedState =
         _unifiedStateOverride ?? lanUnifiedStateService;
-    if (!userSetting.hasLoggedIn()) {
+    if (allowsSync(deviceId, LanSharePermission.loginState)) {
+      if (!userSetting.hasLoggedIn()) {
+        try {
+          final LanLoginStateSnapshot? snapshot = await requestLoginState(
+            sourceDeviceId: deviceId,
+          );
+          if (snapshot == null) {
+            _logSyncWarning(
+              'LAN login-state sync: peer $deviceId returned no snapshot '
+              '(permission denied, peer not logged in, or no response)',
+            );
+          } else {
+            _logSyncInfo(
+              'LAN login-state sync: received snapshot from $deviceId',
+            );
+            final LanLoginImportResult result = await unifiedState
+                .importLoginState(snapshot, sourceDeviceId: deviceId);
+            _logSyncInfo(
+              'LAN login-state sync: import ${result.outcome.name} '
+              'from $deviceId${result.failureReason == null ? '' : ' (${result.failureReason})'}',
+            );
+          }
+        } on Object catch (error) {
+          _logSyncWarning('LAN login-state sync failed: $error');
+        }
+      } else {
+        // This device is logged in: push its login state to the peer so an
+        // unlogged device adopts the account even when this device initiated
+        // the connection (the sync must work in both directions).
+        final bool pushed = await _pushLoginStateTo(deviceId, unifiedState);
+        _logSyncInfo(
+          pushed
+              ? 'LAN login-state sync: pushed login state to $deviceId'
+              : 'LAN login-state sync: login push to $deviceId not supported',
+        );
+      }
+    }
+    if (allowsSync(deviceId, LanSharePermission.applicationHistory)) {
       try {
-        final LanLoginStateSnapshot? snapshot = await requestLoginState(
+        final LanUnifiedStatePayload? payload = await requestApplicationHistory(
           sourceDeviceId: deviceId,
         );
-        if (snapshot == null) {
+        if (payload == null) {
           _logSyncWarning(
-            'LAN login-state sync: peer $deviceId returned no snapshot '
-            '(permission denied, peer not logged in, or no response)',
+            'LAN history sync: peer $deviceId returned no payload '
+            '(permission denied or no response)',
           );
         } else {
-          _logSyncInfo('LAN login-state sync: received snapshot from $deviceId');
-          final LanLoginImportResult result = await unifiedState
-              .importLoginState(snapshot, sourceDeviceId: deviceId);
           _logSyncInfo(
-            'LAN login-state sync: import ${result.outcome.name} '
-            'from $deviceId${result.failureReason == null ? '' : ' (${result.failureReason})'}',
+            'LAN history sync: received ${payload.records.length} records '
+            'from $deviceId',
+          );
+          final int imported = await unifiedState.importHistory(payload);
+          _logSyncInfo(
+            'LAN history sync: imported $imported records from $deviceId',
+          );
+          // Push the merged history back so the peer ALSO ends up with both
+          // sides' histories — the sync must be bidirectional even though only
+          // the connecting device pulls.
+          final bool pushed = await _pushHistoryBack(deviceId, unifiedState);
+          _logSyncInfo(
+            pushed
+                ? 'LAN history sync: pushed merged history back to $deviceId'
+                : 'LAN history sync: push-back to $deviceId not supported',
           );
         }
       } on Object catch (error) {
-        _logSyncWarning('LAN login-state sync failed: $error');
+        _logSyncWarning('LAN history sync failed: $error');
       }
-    } else {
-      // This device is logged in: push its login state to the peer so an
-      // unlogged device adopts the account even when this device initiated
-      // the connection (the sync must work in both directions).
-      final bool pushed = await _pushLoginStateTo(deviceId, unifiedState);
-      _logSyncInfo(
-        pushed
-            ? 'LAN login-state sync: pushed login state to $deviceId'
-            : 'LAN login-state sync: login push to $deviceId not supported',
-      );
     }
-    try {
-      final LanUnifiedStatePayload? payload = await requestApplicationHistory(
-        sourceDeviceId: deviceId,
-      );
-      if (payload == null) {
-        _logSyncWarning(
-          'LAN history sync: peer $deviceId returned no payload '
-          '(permission denied or no response)',
-        );
-      } else {
-        _logSyncInfo(
-          'LAN history sync: received ${payload.records.length} records '
-          'from $deviceId',
-        );
-        final int imported = await unifiedState.importHistory(payload);
-        _logSyncInfo(
-          'LAN history sync: imported $imported records from $deviceId',
-        );
-        // Push the merged history back so the peer ALSO ends up with both
-        // sides' histories — the sync must be bidirectional even though only
-        // the connecting device pulls.
-        final bool pushed = await _pushHistoryBack(deviceId, unifiedState);
-        _logSyncInfo(
-          pushed
-              ? 'LAN history sync: pushed merged history back to $deviceId'
-              : 'LAN history sync: push-back to $deviceId not supported',
-        );
+    if (allowsSync(deviceId, LanSharePermission.applicationSettings)) {
+      try {
+        final LanApplicationSettingsPayload? payload =
+            await requestApplicationSettings(sourceDeviceId: deviceId);
+        if (payload == null) {
+          _logSyncWarning(
+            'LAN application-settings sync: peer $deviceId returned no payload '
+            '(permission denied, unsupported, or no response)',
+          );
+        } else {
+          final int imported = await unifiedState.importApplicationSettings(
+            payload,
+          );
+          _logSyncInfo(
+            'LAN application-settings sync: imported $imported configs from '
+            '$deviceId',
+          );
+        }
+      } on Object catch (error) {
+        _logSyncWarning('LAN application-settings sync failed: $error');
       }
-    } on Object catch (error) {
-      _logSyncWarning('LAN history sync failed: $error');
-    }
-    try {
-      final LanApplicationSettingsPayload? payload =
-          await requestApplicationSettings(sourceDeviceId: deviceId);
-      if (payload == null) {
-        _logSyncWarning(
-          'LAN application-settings sync: peer $deviceId returned no payload '
-          '(permission denied, unsupported, or no response)',
-        );
-      } else {
-        final int imported = await unifiedState.importApplicationSettings(
-          payload,
-        );
-        _logSyncInfo(
-          'LAN application-settings sync: imported $imported configs from '
-          '$deviceId',
-        );
-      }
-    } on Object catch (error) {
-      _logSyncWarning('LAN application-settings sync failed: $error');
     }
   }
 
@@ -1691,9 +1766,8 @@ class LanDeviceTrustService extends GetxController
       return false;
     }
     try {
-      final LanLoginStateSnapshot? snapshot = await unifiedState.exportLoginState(
-        sourceDeviceId: localDeviceId,
-      );
+      final LanLoginStateSnapshot? snapshot = await unifiedState
+          .exportLoginState(sourceDeviceId: localDeviceId);
       if (snapshot == null) {
         return false;
       }
@@ -1709,16 +1783,20 @@ class LanDeviceTrustService extends GetxController
   /// yet when the first LAN connection completes during startup. `log.warning`
   /// is async, so its failure must be caught on the returned future.
   void _logSyncWarning(String message) {
-    unawaited(log.warning(message).catchError((Object _) {
-      // Logging is best-effort here; swallow so the sync can continue.
-    }));
+    unawaited(
+      log.warning(message).catchError((Object _) {
+        // Logging is best-effort here; swallow so the sync can continue.
+      }),
+    );
   }
 
   /// Like [_logSyncWarning], for informational sync messages.
   void _logSyncInfo(String message) {
-    unawaited(log.info(message).catchError((Object _) {
-      // Logging is best-effort here; swallow so the sync can continue.
-    }));
+    unawaited(
+      log.info(message).catchError((Object _) {
+        // Logging is best-effort here; swallow so the sync can continue.
+      }),
+    );
   }
 
   void _scheduleRetry(String deviceId) {
@@ -1900,9 +1978,9 @@ class LanDeviceTrustService extends GetxController
     // next unrelated rebuild. Refresh the identity + device sections directly.
     update([identityChangedId, devicesChangedId]);
     unawaited(
-      (_broadcaster?.refreshBroadcast() ?? Future<void>.value()).catchError((
-        Object _,
-      ) {}),
+      (_broadcaster?.refreshBroadcast() ?? Future<void>.value()).catchError(
+        (Object _) {},
+      ),
     );
     return null;
   }

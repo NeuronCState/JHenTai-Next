@@ -1,0 +1,1888 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_models.dart';
+import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
+import 'package:jhentai/src/bridge/native_image_resolver.dart';
+import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
+import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/l18n/locale_text.dart';
+import 'package:jhentai/src/model/gallery.dart';
+import 'package:jhentai/src/model/gallery_comment.dart';
+import 'package:jhentai/src/model/gallery_detail.dart';
+import 'package:jhentai/src/model/gallery_history_model.dart';
+import 'package:jhentai/src/model/gallery_page.dart';
+import 'package:jhentai/src/model/gallery_thumbnail.dart';
+import 'package:jhentai/src/model/gallery_url.dart';
+import 'package:jhentai/src/model/search_config.dart';
+import 'package:jhentai/src/network/eh_request.dart';
+import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
+import 'package:jhentai/src/service/archive_download_service.dart';
+import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
+import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/local_gallery_service.dart';
+import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/quick_search_service.dart';
+import 'package:jhentai/src/service/search_history_service.dart';
+import 'package:jhentai/src/service/tag_translation_service.dart';
+import 'package:jhentai/src/setting/archive_bot_setting.dart';
+import 'package:jhentai/src/setting/download_setting.dart';
+import 'package:jhentai/src/setting/eh_setting.dart';
+import 'package:jhentai/src/setting/favorite_setting.dart';
+import 'package:jhentai/src/setting/network_setting.dart';
+import 'package:jhentai/src/setting/preference_setting.dart';
+import 'package:jhentai/src/setting/read_setting.dart';
+import 'package:jhentai/src/setting/security_setting.dart';
+import 'package:jhentai/src/setting/site_setting.dart';
+import 'package:jhentai/src/setting/style_setting.dart';
+import 'package:jhentai/src/setting/user_setting.dart';
+import 'package:jhentai/src/utils/convert_util.dart';
+import 'package:jhentai/src/utils/eh_spider_parser.dart';
+import 'package:jhentai/src/utils/locale_util.dart';
+
+NativeBridgeService nativeBridgeService = NativeBridgeService();
+
+typedef NativeEventSink = Future<void> Function(Map<String, dynamic> event);
+
+/// Dart-side headless engine bridge connecting JHenTai's shared Dart backend
+/// to pure native SwiftUI (iOS/macOS 26+ & iPhone Duo) via
+/// [kNativeBridgeChannelName] (MethodChannel) and
+/// [kNativeEventsChannelName] (BasicMessageChannel).
+class NativeBridgeService {
+  static const int _maxStoredSnackActions = 32;
+
+  final MethodChannel _methodChannel;
+  final BasicMessageChannel<dynamic> _eventsChannel;
+  final NativeImageResolver imageResolver;
+  late final NativeReaderSessionManager readerSessionManager;
+  final NativeBridgeV3Handlers v3Handlers;
+  final NativeEventSink? _customEventSink;
+
+  /// Cached EH API keys (gid -> apikey) populated by `details.fetch` so
+  /// `details.rate` and `details.voteComment` avoid redundant detail requests.
+  final Map<int, String> _galleryApikeyCache = <int, String>{};
+
+  bool _initialized = false;
+  bool _nativeMode = false;
+  bool _engineReady = false;
+  bool _flutterUiMounted = false;
+  Future<void> Function()? _mountFlutterUiCallback;
+
+  final List<Worker> _workers = <Worker>[];
+  Timer? _downloadProgressTimer;
+  VoidCallback? _lanPairingListenerDisposer;
+  final Set<String> _emittedPairingRequestIds = <String>{};
+
+  int _snackActionSeq = 0;
+  final Map<String, VoidCallback> _snackActions = <String, VoidCallback>{};
+
+  bool get isInitialized => _initialized;
+  bool get isNativeMode => _nativeMode;
+  bool get isEngineReady => _engineReady;
+  bool get isFlutterUiMounted => _flutterUiMounted;
+
+  NativeBridgeService({
+    MethodChannel? methodChannel,
+    BasicMessageChannel<dynamic>? eventsChannel,
+    NativeImageResolver? imageResolver,
+    NativeReaderSessionManager? readerSessionManager,
+    NativeBridgeV3Handlers? v3Handlers,
+    NativeEventSink? customEventSink,
+  })  : _methodChannel =
+            methodChannel ?? const MethodChannel(kNativeBridgeChannelName),
+        _eventsChannel = eventsChannel ??
+            const BasicMessageChannel<dynamic>(
+              kNativeEventsChannelName,
+              StandardMessageCodec(),
+            ),
+        imageResolver = imageResolver ?? NativeImageResolver(),
+        v3Handlers = v3Handlers ?? NativeBridgeV3Handlers(),
+        _customEventSink = customEventSink {
+    this.readerSessionManager = readerSessionManager ??
+        NativeReaderSessionManager(
+          imageResolver: this.imageResolver,
+          nativeReadPrefsLoader: this.v3Handlers.getNativeReadPrefs,
+        );
+    this.v3Handlers.attachEventEmitter(emitEvent);
+  }
+
+  /// Registers the platform channel handler. Safe to call multiple times;
+  /// updates flags/callbacks on repeat calls.
+  void initialize({
+    bool nativeMode = false,
+    bool flutterUiMounted = false,
+    Future<void> Function()? mountFlutterUiCallback,
+  }) {
+    _nativeMode = nativeMode;
+    _flutterUiMounted = flutterUiMounted;
+    if (mountFlutterUiCallback != null) {
+      _mountFlutterUiCallback = mountFlutterUiCallback;
+    }
+
+    if (!_initialized) {
+      _methodChannel.setMethodCallHandler(_handleMethodCall);
+      _initialized = true;
+    }
+  }
+
+  /// Marks Flutter UI as mounted (called from `main.dart` when `runApp` runs).
+  void markFlutterUiMounted() {
+    _flutterUiMounted = true;
+  }
+
+  /// Called once all [JHLifeCircleBean]s have completed `initBean()` and
+  /// `afterBeanReady()`. Attaches reactive observers and emits `engine.ready`.
+  void markEngineReady() {
+    if (_engineReady) {
+      return;
+    }
+    _engineReady = true;
+    _attachReactiveObservers();
+    emitEvent(NativeBridgeEvent.engineReady, buildBootstrapState());
+  }
+
+  void _attachReactiveObservers() {
+    if (_workers.isNotEmpty) {
+      return;
+    }
+    _workers.addAll(<Worker>[
+      ever(styleSetting.appleVisualStyle, (bool enabled) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'style',
+          'key': 'appleVisualStyle',
+          'value': enabled,
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+      ever(styleSetting.themeMode, (ThemeMode mode) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'style',
+          'key': 'themeMode',
+          'value': themeModeToBridgeString(mode),
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+      ever(styleSetting.listMode, (ListMode mode) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'style',
+          'key': 'listMode',
+          'value': mode.name,
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+      ever(styleSetting.pageListMode, (_) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'style',
+          'key': 'pageListMode',
+          'value': styleSetting.pageListMode
+              .map((String route, ListMode mode) => MapEntry(route, mode.name)),
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+      ever(preferenceSetting.locale, (Locale locale) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'preference',
+          'key': 'locale',
+          'value': locale.toString(),
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+      ever(ehSetting.site, (String site) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'eh',
+          'key': 'site',
+          'value': site,
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+    ]);
+
+    _downloadProgressTimer?.cancel();
+    _downloadProgressTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _emitActiveDownloadProgress(),
+    );
+
+    _lanPairingListenerDisposer?.call();
+    _lanPairingListenerDisposer = lanDeviceTrustService.addListenerId(
+      LanDeviceTrustService.incomingPairingsChangedId,
+      _emitPendingLanPairingRequests,
+    );
+  }
+
+  void _emitPendingLanPairingRequests() {
+    final Set<String> activeIds = <String>{};
+    for (final LanIncomingPairingRequest req
+        in lanDeviceTrustService.incomingPairingRequests) {
+      activeIds.add(req.requestId);
+      if (_emittedPairingRequestIds.add(req.requestId)) {
+        emitEvent(NativeBridgeEvent.lanPairingRequest, <String, dynamic>{
+          'requestId': req.requestId,
+          'deviceId': req.peer.deviceId,
+          'deviceName': req.peer.displayName,
+          'host': req.peer.host,
+          'permissions': const <String>[
+            'downloads',
+            'imageCache',
+            'translationResults',
+            'translationCompute',
+            'ocrCompute',
+            'loginState',
+            'applicationHistory',
+            'applicationSettings',
+          ],
+        });
+      }
+    }
+    _emittedPairingRequestIds.retainAll(activeIds);
+  }
+
+  void _emitActiveDownloadProgress() {
+    if (!_nativeMode || !_engineReady) {
+      return;
+    }
+    try {
+      for (final GalleryDownloadInfo info
+          in galleryDownloadService.galleryDownloadInfos.values) {
+        final DownloadStatus status = info.downloadProgress.downloadStatus;
+        if (status == DownloadStatus.downloading) {
+          final int total = info.downloadProgress.totalCount;
+          final int cur = info.downloadProgress.curCount;
+          emitEvent(NativeBridgeEvent.downloadProgress, <String, dynamic>{
+            'kind': 'gallery',
+            'gid': info.gid,
+            'status': status.name,
+            'downloadedCount': cur,
+            'totalCount': total,
+            'speed': info.speedComputer.speed,
+            'progress': total > 0 ? cur / total : 0.0,
+          });
+        }
+      }
+      for (final ArchiveDownloadedData archive
+          in archiveDownloadService.archives) {
+        final ArchiveDownloadInfo? info =
+            archiveDownloadService.archiveDownloadInfos[archive.gid];
+        if (info == null) {
+          continue;
+        }
+        final ArchiveStatus status = info.archiveStatus;
+        if (status.code >= ArchiveStatus.unlocking.code &&
+            status.code <= ArchiveStatus.unpacking.code) {
+          final int total = info.size > 0 ? info.size : archive.size;
+          final int downloaded = info.speedComputer.downloadedBytes;
+          emitEvent(NativeBridgeEvent.downloadProgress, <String, dynamic>{
+            'kind': 'archive',
+            'gid': archive.gid,
+            'status': status.name,
+            'downloadedCount': downloaded,
+            'totalCount': total,
+            'speed': info.speedComputer.speed,
+            'progress': total > 0 ? (downloaded / total).clamp(0.0, 1.0) : 0.0,
+          });
+        }
+      }
+    } catch (_) {
+      // Download services may not be initialized in isolated unit tests.
+    }
+  }
+
+  /// Emits a structured event over `jhentai/native_events`.
+  void emitEvent(String type, Map<String, dynamic> payload) {
+    final Map<String, dynamic> message = <String, dynamic>{
+      'type': type,
+      'payload': payload,
+    };
+    final NativeEventSink? sink = _customEventSink;
+    if (sink != null) {
+      unawaited(sink(message));
+      return;
+    }
+    unawaited(
+      _eventsChannel.send(message).catchError((Object _) {
+        // Ignore if host hasn't attached a listener yet (e.g. non-Apple OS).
+        return null;
+      }),
+    );
+  }
+
+  /// Emits a `ui.toast` event for native SwiftUI presentation.
+  void emitToast(
+    String message, {
+    bool isCenter = true,
+    bool isShort = true,
+  }) {
+    emitEvent(NativeBridgeEvent.uiToast, <String, dynamic>{
+      'message': message,
+      'isCenter': isCenter,
+      'isShort': isShort,
+    });
+  }
+
+  /// Emits a `ui.snack` event for native SwiftUI presentation and optionally
+  /// registers [onPressed] so Swift can invoke it via `ui.invokeSnackAction`.
+  void emitSnack(
+    String title,
+    String message, {
+    bool isShort = true,
+    VoidCallback? onPressed,
+  }) {
+    String? actionId;
+    if (onPressed != null) {
+      _snackActionSeq++;
+      actionId = 'snack_$_snackActionSeq';
+      _snackActions[actionId] = onPressed;
+      while (_snackActions.length > _maxStoredSnackActions) {
+        _snackActions.remove(_snackActions.keys.first);
+      }
+    }
+    emitEvent(NativeBridgeEvent.uiSnack, <String, dynamic>{
+      'title': title,
+      'message': message,
+      'isShort': isShort,
+      'hasAction': onPressed != null,
+      'actionId': actionId,
+    });
+  }
+
+  /// Builds the bootstrap state map returned by `app.getBootstrapState` and
+  /// emitted in `engine.ready`.
+  Map<String, dynamic> buildBootstrapState() {
+    return <String, dynamic>{
+      'protocolVersion': kNativeBridgeProtocolVersion,
+      'ready': _engineReady,
+      'nativeMode': _nativeMode,
+      'appleVisualStyle': styleSetting.appleVisualStyle.value,
+      'themeMode': themeModeToBridgeString(styleSetting.themeMode.value),
+      'locale': preferenceSetting.locale.value.toString(),
+      'hasLoggedIn': userSetting.hasLoggedIn(),
+      'userName': userSetting.nickName.value ?? userSetting.userName.value,
+      'lockEnabled': securitySetting.enablePasswordAuth.isTrue ||
+          securitySetting.enableBiometricAuth.isTrue,
+      'isOS26Plus': StyleSetting.isAppleOS26Plus,
+      'site': ehSetting.site.value,
+      'listMode': styleSetting.listMode.value.name,
+      'pageListMode': styleSetting.pageListMode
+          .map((String route, ListMode mode) => MapEntry(route, mode.name)),
+      'favoriteTagNames': List<String>.from(favoriteSetting.favoriteTagNames),
+    };
+  }
+
+  /// Public dispatcher entry point (also directly callable from unit tests).
+  Future<Map<String, dynamic>> dispatch(
+    String method, [
+    Map<String, dynamic>? arguments,
+  ]) async {
+    final Map<String, dynamic> args = arguments ?? const <String, dynamic>{};
+
+    switch (method) {
+      // App & Bootstrap
+      case NativeBridgeMethod.appGetBootstrapState:
+        return buildBootstrapState();
+      case NativeBridgeMethod.appSetNativeMode:
+        return _handleSetNativeMode(args);
+      case NativeBridgeMethod.appSetAppleVisualStyle:
+        return _handleSetAppleVisualStyle(args);
+      case NativeBridgeMethod.appSetThemeMode:
+        return _handleSetThemeMode(args);
+      case NativeBridgeMethod.appGetLocalizedStrings:
+        return _handleGetLocalizedStrings(args);
+      case NativeBridgeMethod.uiInvokeSnackAction:
+        return _handleInvokeSnackAction(args);
+
+      // Images
+      case NativeBridgeMethod.imageResolveImagePath:
+        return _handleResolveImagePath(args);
+
+      // Gallery & Search
+      case NativeBridgeMethod.galleryFetchList:
+        return _handleGalleryFetchList(args);
+      case NativeBridgeMethod.galleryGetQuickSearches:
+        return _handleGetQuickSearches();
+      case NativeBridgeMethod.galleryGetSearchHistory:
+        return _handleGetSearchHistory();
+      case NativeBridgeMethod.galleryGetTagSuggestions:
+        return _handleGetTagSuggestions(args);
+      case NativeBridgeMethod.galleryClearSearchHistory:
+        return _handleClearSearchHistory();
+      case NativeBridgeMethod.galleryDeleteSearchHistoryItem:
+        return _handleDeleteSearchHistoryItem(args);
+      case NativeBridgeMethod.gallerySaveQuickSearch:
+        return _handleSaveQuickSearch(args);
+      case NativeBridgeMethod.galleryDeleteQuickSearch:
+        return _handleDeleteQuickSearch(args);
+
+      // Details
+      case NativeBridgeMethod.detailsFetch:
+        return _handleDetailsFetch(args);
+      case NativeBridgeMethod.detailsFetchThumbnails:
+        return _handleDetailsFetchThumbnails(args);
+      case NativeBridgeMethod.detailsFetchComments:
+        return _handleDetailsFetchComments(args);
+      case NativeBridgeMethod.detailsToggleFavorite:
+        return _handleDetailsToggleFavorite(args);
+      case NativeBridgeMethod.detailsRate:
+        return _handleDetailsRate(args);
+      case NativeBridgeMethod.detailsPostComment:
+        return _handleDetailsPostComment(args);
+      case NativeBridgeMethod.detailsVoteComment:
+        return _handleDetailsVoteComment(args);
+      case NativeBridgeMethod.detailsStartDownload:
+        return _handleDetailsStartDownload(args);
+      case NativeBridgeMethod.detailsStartArchiveDownload:
+        return _handleDetailsStartArchiveDownload(args);
+
+      // Reader (v2)
+      case NativeBridgeMethod.readerOpenSession:
+        return readerSessionManager.openSession(args);
+      case NativeBridgeMethod.readerGetPageImage:
+        return readerSessionManager.getPageImage(args);
+      case NativeBridgeMethod.readerPrefetchPages:
+        return readerSessionManager.prefetchPages(args);
+      case NativeBridgeMethod.readerSaveProgress:
+        return readerSessionManager.saveProgress(args);
+      case NativeBridgeMethod.readerToggleBookmark:
+        return readerSessionManager.toggleBookmark(args);
+      case NativeBridgeMethod.readerCloseSession:
+        return readerSessionManager.closeSession(args);
+
+      // Downloads
+      case NativeBridgeMethod.downloadGetSummary:
+        return _handleDownloadGetSummary();
+      case NativeBridgeMethod.downloadPauseGallery:
+        return _handleDownloadPauseGallery(args);
+      case NativeBridgeMethod.downloadResumeGallery:
+        return _handleDownloadResumeGallery(args);
+      case NativeBridgeMethod.downloadRetryGallery:
+        return _handleDownloadRetryGallery(args);
+      case NativeBridgeMethod.downloadReDownloadGallery:
+        return _handleDownloadReDownloadGallery(args);
+      case NativeBridgeMethod.downloadDeleteGallery:
+        return _handleDownloadDeleteGallery(args);
+      case NativeBridgeMethod.downloadChangeGalleryGroup:
+        return _handleDownloadChangeGalleryGroup(args);
+      case NativeBridgeMethod.downloadGetGroups:
+        return _handleDownloadGetGroups();
+      case NativeBridgeMethod.downloadPauseAll:
+        return _handleDownloadPauseAll();
+      case NativeBridgeMethod.downloadResumeAll:
+        return _handleDownloadResumeAll();
+      case NativeBridgeMethod.downloadPauseArchive:
+        return _handleDownloadPauseArchive(args);
+      case NativeBridgeMethod.downloadResumeArchive:
+        return _handleDownloadResumeArchive(args);
+      case NativeBridgeMethod.downloadDeleteArchive:
+        return _handleDownloadDeleteArchive(args);
+      case NativeBridgeMethod.downloadRefreshLocalGalleries:
+        return _handleDownloadRefreshLocalGalleries();
+      case NativeBridgeMethod.downloadSearchDownloads:
+        return _handleDownloadSearchDownloads(args);
+
+      // Settings
+      case NativeBridgeMethod.settingsGetSnapshot:
+        return _handleSettingsGetSnapshot();
+      case NativeBridgeMethod.settingsUpdate:
+        return _handleSettingsUpdate(args);
+      case NativeBridgeMethod.settingsGetDetailedSection:
+        return v3Handlers.handleSettingsGetDetailedSection(args);
+      case NativeBridgeMethod.settingsUpdateDetailedSection:
+        return v3Handlers.handleSettingsUpdateDetailedSection(args);
+
+      // Account & Auth (v3)
+      case NativeBridgeMethod.accountGetStatus:
+        return v3Handlers.handleAccountGetStatus();
+      case NativeBridgeMethod.accountLoginWithCookies:
+        return v3Handlers.handleAccountLoginWithCookies(args);
+      case NativeBridgeMethod.accountGetCookies:
+        return v3Handlers.handleAccountGetCookies();
+      case NativeBridgeMethod.accountLogout:
+        return v3Handlers.handleAccountLogout();
+
+      // EH & Tag Sets (v3)
+      case NativeBridgeMethod.ehGetTagSets:
+        return v3Handlers.handleEHGetTagSets(args);
+      case NativeBridgeMethod.ehUpdateTagSet:
+        return v3Handlers.handleEHUpdateTagSet(args);
+      case NativeBridgeMethod.ehDeleteTagSet:
+        return v3Handlers.handleEHDeleteTagSet(args);
+
+      // Blocking Rules (v3)
+      case NativeBridgeMethod.blockingGetRules:
+        return v3Handlers.handleBlockingGetRules();
+      case NativeBridgeMethod.blockingAddRule:
+        return v3Handlers.handleBlockingAddRule(args);
+      case NativeBridgeMethod.blockingDeleteRule:
+        return v3Handlers.handleBlockingDeleteRule(args);
+      case NativeBridgeMethod.blockingToggleRule:
+        return v3Handlers.handleBlockingToggleRule(args);
+
+      // Network & Proxy (v3)
+      case NativeBridgeMethod.networkGetProxyConfig:
+        return v3Handlers.handleNetworkGetProxyConfig();
+      case NativeBridgeMethod.networkSaveProxyConfig:
+        return v3Handlers.handleNetworkSaveProxyConfig(args);
+
+      // LAN Sharing (v3 + Handoff)
+      case NativeBridgeMethod.lanGetStatus:
+        return v3Handlers.handleLanGetStatus();
+      case NativeBridgeMethod.lanSetEnabled:
+        return v3Handlers.handleLanSetEnabled(args);
+      case NativeBridgeMethod.lanUpdateConfig:
+        return v3Handlers.handleLanUpdateConfig(args);
+      case NativeBridgeMethod.lanFetchPeerGalleries:
+        return v3Handlers.handleLanFetchPeerGalleries(args);
+      case NativeBridgeMethod.lanTrustPeer:
+        return v3Handlers.handleLanTrustPeer(args);
+      case NativeBridgeMethod.lanRevokePeer:
+        return v3Handlers.handleLanRevokePeer(args);
+      case NativeBridgeMethod.lanRespondPairingRequest:
+        return v3Handlers.handleLanRespondPairingRequest(args);
+      case NativeBridgeMethod.lanTriggerHandoffSync:
+        return v3Handlers.handleLanTriggerHandoffSync();
+
+      // Download Subpages & Archive Bot (v3)
+      case NativeBridgeMethod.downloadGetExtraScanPaths:
+        return v3Handlers.handleDownloadGetExtraScanPaths();
+      case NativeBridgeMethod.downloadAddExtraScanPath:
+        return v3Handlers.handleDownloadAddExtraScanPath(args);
+      case NativeBridgeMethod.downloadRemoveExtraScanPath:
+        return v3Handlers.handleDownloadRemoveExtraScanPath(args);
+      case NativeBridgeMethod.archiveBotGetStatus:
+        return v3Handlers.handleArchiveBotGetStatus();
+      case NativeBridgeMethod.archiveBotSaveConfig:
+        return v3Handlers.handleArchiveBotSaveConfig(args);
+      case NativeBridgeMethod.archiveBotCheckIn:
+        return v3Handlers.handleArchiveBotCheckIn();
+
+      // AI / Inference / Translation / Super-Res (v3 + Model Management)
+      case NativeBridgeMethod.aiGetStatus:
+        return v3Handlers.handleAIGetStatus();
+      case NativeBridgeMethod.aiUpdateConfig:
+        return v3Handlers.handleAIUpdateConfig(args);
+      case NativeBridgeMethod.aiListModels:
+        return v3Handlers.handleAIListModels();
+      case NativeBridgeMethod.aiDownloadModel:
+        return v3Handlers.handleAIDownloadModel(args);
+      case NativeBridgeMethod.aiDeleteModel:
+        return v3Handlers.handleAIDeleteModel(args);
+
+      // Cloud Sync, Logs & Deep Links (v3)
+      case NativeBridgeMethod.cloudGetStatus:
+        return v3Handlers.handleCloudGetStatus();
+      case NativeBridgeMethod.cloudListConfigs:
+        return v3Handlers.handleCloudListConfigs();
+      case NativeBridgeMethod.cloudUploadConfig:
+        return v3Handlers.handleCloudUploadConfig(args);
+      case NativeBridgeMethod.cloudDownloadConfig:
+        return v3Handlers.handleCloudDownloadConfig(args);
+      case NativeBridgeMethod.logsListFiles:
+        return v3Handlers.handleLogsListFiles();
+      case NativeBridgeMethod.logsReadFile:
+        return v3Handlers.handleLogsReadFile(args);
+      case NativeBridgeMethod.logsClearAll:
+        return v3Handlers.handleLogsClearAll();
+      case NativeBridgeMethod.galleryResolveImagePageUrl:
+        return v3Handlers.handleGalleryResolveImagePageUrl(args);
+
+      default:
+        throw PlatformException(
+          code: 'UNIMPLEMENTED',
+          message: 'Unknown native bridge method: $method',
+        );
+    }
+  }
+
+  Future<dynamic> _handleMethodCall(MethodCall call) async {
+    try {
+      final Map<String, dynamic> args = coerceBridgeMap(call.arguments);
+      return await dispatch(call.method, args);
+    } on PlatformException {
+      rethrow;
+    } catch (e, stack) {
+      try {
+        log.error('NativeBridge RPC failed: ${call.method}', e, stack);
+      } catch (_) {
+        // Log bean may not be initialized in unit tests.
+      }
+      throw PlatformException(
+        code: 'BRIDGE_ERROR',
+        message: e.toString(),
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // App & Bootstrap handlers
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> _handleSetNativeMode(
+    Map<String, dynamic> args,
+  ) async {
+    final bool enabled = args['enabled'] == true;
+    _nativeMode = enabled;
+    if (!enabled && !_flutterUiMounted && _mountFlutterUiCallback != null) {
+      await _mountFlutterUiCallback!();
+      _flutterUiMounted = true;
+    }
+    return <String, dynamic>{
+      'nativeMode': _nativeMode,
+      'flutterUiMounted': _flutterUiMounted,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleSetAppleVisualStyle(
+    Map<String, dynamic> args,
+  ) async {
+    final bool enabled = args['enabled'] == true;
+    await styleSetting.saveAppleVisualStyle(enabled);
+    return <String, dynamic>{
+      'appleVisualStyle': styleSetting.appleVisualStyle.value,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleSetThemeMode(
+    Map<String, dynamic> args,
+  ) async {
+    final ThemeMode mode = parseBridgeThemeMode(args['themeMode']);
+    await styleSetting.saveThemeMode(mode);
+    return <String, dynamic>{
+      'themeMode': themeModeToBridgeString(styleSetting.themeMode.value),
+    };
+  }
+
+  Map<String, dynamic> _handleGetLocalizedStrings(Map<String, dynamic> args) {
+    final String localeKey = preferenceSetting.locale.value.toString();
+    final Map<String, Map<String, String>> allTranslations = LocaleText().keys;
+    final Map<String, String> fallback =
+        allTranslations['en_US'] ?? const <String, String>{};
+    final Map<String, String> active = allTranslations[localeKey] ?? fallback;
+
+    final Object? requestedKeys = args['keys'];
+    final Map<String, String> strings = <String, String>{};
+    if (requestedKeys is List && requestedKeys.isNotEmpty) {
+      for (final Object? rawKey in requestedKeys) {
+        if (rawKey == null) {
+          continue;
+        }
+        final String key = rawKey.toString();
+        strings[key] = active[key] ?? fallback[key] ?? key;
+      }
+    } else {
+      strings.addAll(fallback);
+      strings.addAll(active);
+    }
+
+    return <String, dynamic>{
+      'locale': localeKey,
+      'strings': strings,
+    };
+  }
+
+  Map<String, dynamic> _handleInvokeSnackAction(Map<String, dynamic> args) {
+    final String? actionId = args['actionId']?.toString();
+    if (actionId == null || !_snackActions.containsKey(actionId)) {
+      return <String, dynamic>{'invoked': false};
+    }
+    final VoidCallback? cb = _snackActions.remove(actionId);
+    cb?.call();
+    return <String, dynamic>{'invoked': cb != null};
+  }
+
+  // ---------------------------------------------------------------------------
+  // Image resolution handler
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> _handleResolveImagePath(
+    Map<String, dynamic> args,
+  ) async {
+    final String url = args['url']?.toString() ?? '';
+    Map<String, String>? headers;
+    if (args['headers'] is Map) {
+      headers = <String, String>{};
+      (args['headers'] as Map).forEach((Object? k, Object? v) {
+        if (k != null && v != null) {
+          headers![k.toString()] = v.toString();
+        }
+      });
+    }
+    final int? galleryId = (args['galleryId'] as num?)?.toInt();
+    final int? pageIndex = (args['pageIndex'] as num?)?.toInt();
+    final bool forceRefresh = args['forceRefresh'] == true;
+
+    final NativeImageResolveResult result =
+        await imageResolver.resolveImagePath(
+      url: url,
+      headers: headers,
+      galleryId: galleryId,
+      pageIndex: pageIndex,
+      forceRefresh: forceRefresh,
+    );
+    return result.toMap();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gallery & Search handlers
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> _handleGalleryFetchList(
+    Map<String, dynamic> args,
+  ) async {
+    final String source = (args['source']?.toString() ?? 'gallery').toLowerCase();
+    final String? prevGid = args['prevGid']?.toString();
+    final String? nextGid = args['nextGid']?.toString();
+    final int pageIndex = (args['pageIndex'] as num?)?.toInt() ?? 0;
+    final String? category = args['category']?.toString();
+    final Map<String, dynamic>? rawSearchConfig = args['searchConfig'] is Map
+        ? coerceBridgeMap(args['searchConfig'])
+        : null;
+
+    if (source == 'history') {
+      final int totalPages = await historyService.getPageCount();
+      final List<GalleryHistoryModel> items =
+          await historyService.getByPageIndex(pageIndex);
+      final bool hasMore = pageIndex + 1 < totalPages;
+      return <String, dynamic>{
+        'source': source,
+        'galleries': items.map(galleryHistoryToBridgeMap).toList(),
+        'prevGid': pageIndex > 0 ? (pageIndex - 1).toString() : null,
+        'nextGid': hasMore ? (pageIndex + 1).toString() : null,
+        'totalCount': null,
+        'totalCountDisplay': null,
+        'hasMore': hasMore,
+      };
+    }
+
+    if (source == 'ranklist') {
+      final RanklistType ranklistType =
+          parseBridgeRanklistType(args['ranklistType']?.toString());
+      final List<dynamic> result = await ehRequest.requestRanklistPage(
+        ranklistType: ranklistType,
+        pageNo: pageIndex,
+        parser: EHSpiderParser.ranklistPage2GalleryPageInfo,
+      );
+      final List<Gallery> galleries =
+          (result[0] as List).cast<Gallery>();
+      final int? prevPage = result[2] as int?;
+      final int? nextPage = result[3] as int?;
+      final int? parsedTotal = parseBridgeTotalCount(result[1]);
+      return <String, dynamic>{
+        'source': source,
+        'galleries': galleries.map(galleryToBridgeMap).toList(),
+        'prevGid': prevPage?.toString(),
+        'nextGid': nextPage?.toString(),
+        'totalCount': parsedTotal,
+        'totalCountDisplay': parsedTotal?.toString(),
+        'hasMore': nextPage != null,
+      };
+    }
+
+    SearchType defaultType;
+    switch (source) {
+      case 'popular':
+        defaultType = SearchType.popular;
+        break;
+      case 'favorite':
+        defaultType = SearchType.favorite;
+        break;
+      case 'watched':
+        defaultType = SearchType.watched;
+        break;
+      case 'search':
+      case 'gallery':
+      default:
+        defaultType = SearchType.gallery;
+        break;
+    }
+
+    final SearchConfig searchConfig = parseBridgeSearchConfig(
+      rawSearchConfig,
+      defaultSearchType: defaultType,
+      categoryFilter: category,
+    );
+    if (source == 'favorite' && args['favcat'] is num) {
+      searchConfig.searchFavoriteCategoryIndex =
+          (args['favcat'] as num).toInt();
+    }
+
+    final GalleryPageInfo pageInfo =
+        await ehRequest.requestGalleryPage<GalleryPageInfo>(
+      prevGid: prevGid,
+      nextGid: nextGid,
+      searchConfig: searchConfig,
+      parser: EHSpiderParser.galleryPage2GalleryPageInfo,
+    );
+
+    if (source == 'search' &&
+        searchConfig.keyword != null &&
+        searchConfig.keyword!.trim().isNotEmpty) {
+      unawaited(searchHistoryService.writeHistory(searchConfig.keyword!.trim()));
+    }
+
+    final String? totalCountDisplay = pageInfo.totalCount?.count;
+    return <String, dynamic>{
+      'source': source,
+      'galleries': pageInfo.galleries.map(galleryToBridgeMap).toList(),
+      'prevGid': pageInfo.prevGid,
+      'nextGid': pageInfo.nextGid,
+      'totalCount': parseBridgeTotalCount(totalCountDisplay),
+      'totalCountDisplay': totalCountDisplay,
+      'hasMore': pageInfo.nextGid != null,
+    };
+  }
+
+  Map<String, dynamic> _handleGetQuickSearches() {
+    final List<Map<String, dynamic>> items = quickSearchService
+        .quickSearchConfigs.entries
+        .map(
+          (MapEntry<String, SearchConfig> entry) => <String, dynamic>{
+            'name': entry.key,
+            'searchConfig': searchConfigToBridgeMap(entry.value),
+          },
+        )
+        .toList();
+    return <String, dynamic>{'items': items};
+  }
+
+  Map<String, dynamic> _handleGetSearchHistory() {
+    final List<Map<String, dynamic>> items = searchHistoryService.histories
+        .map(
+          (history) => <String, dynamic>{
+            'rawKeyword': history.rawKeyword,
+            'translatedKeyword': history.translatedKeyword,
+          },
+        )
+        .toList();
+    return <String, dynamic>{'items': items};
+  }
+
+  Future<Map<String, dynamic>> _handleGetTagSuggestions(
+    Map<String, dynamic> args,
+  ) async {
+    final String query = args['query']?.toString().trim() ?? '';
+    final int limit = (args['limit'] as num?)?.toInt() ?? 20;
+    if (query.isEmpty) {
+      return <String, dynamic>{'items': const <Map<String, dynamic>>[]};
+    }
+
+    final List<TagAutoCompletionMatch> matches =
+        await tagTranslationService.searchTags(query, limit: limit);
+    return <String, dynamic>{
+      'items': matches.map((m) => tagDataToBridgeMap(m.tagData)).toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleClearSearchHistory() async {
+    await searchHistoryService.clearHistory();
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> _handleDeleteSearchHistoryItem(
+    Map<String, dynamic> args,
+  ) async {
+    final String rawKeyword = args['rawKeyword']?.toString() ?? '';
+    if (rawKeyword.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'gallery.deleteSearchHistoryItem requires rawKeyword',
+      );
+    }
+    final matching = searchHistoryService.histories
+        .where((h) => h.rawKeyword == rawKeyword)
+        .toList();
+    for (final item in matching) {
+      await searchHistoryService.deleteHistory(item);
+    }
+    return <String, dynamic>{'ok': matching.isNotEmpty};
+  }
+
+  Future<Map<String, dynamic>> _handleSaveQuickSearch(
+    Map<String, dynamic> args,
+  ) async {
+    final String name = args['name']?.toString().trim() ?? '';
+    if (name.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'gallery.saveQuickSearch requires non-empty name',
+      );
+    }
+    final Map<String, dynamic>? rawConfig = args['searchConfig'] is Map
+        ? coerceBridgeMap(args['searchConfig'])
+        : null;
+    final SearchConfig config = parseBridgeSearchConfig(rawConfig);
+    await quickSearchService.addQuickSearch(name, config);
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> _handleDeleteQuickSearch(
+    Map<String, dynamic> args,
+  ) async {
+    final String name = args['name']?.toString().trim() ?? '';
+    if (name.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'gallery.deleteQuickSearch requires non-empty name',
+      );
+    }
+    final bool existed = quickSearchService.quickSearchConfigs.containsKey(name);
+    if (existed) {
+      await quickSearchService.removeQuickSearch(name);
+    }
+    return <String, dynamic>{'ok': existed};
+  }
+
+  // ---------------------------------------------------------------------------
+  // Details handlers
+  // ---------------------------------------------------------------------------
+
+  String _resolveGalleryUrl(Map<String, dynamic> args) {
+    final String? explicitUrl = args['galleryUrl']?.toString();
+    if (explicitUrl != null && explicitUrl.isNotEmpty) {
+      return explicitUrl;
+    }
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    if (gid == null || token == null || token.length != 10) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'Requires valid galleryUrl or (gid, 10-char token)',
+      );
+    }
+    final GalleryUrl galleryUrl = GalleryUrl(
+      isEH: ehSetting.site.value == 'EH',
+      gid: gid,
+      token: token,
+    );
+    return galleryUrl.url;
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsFetch(
+    Map<String, dynamic> args,
+  ) async {
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final ({GalleryDetail galleryDetails, String apikey}) parsed =
+        await ehRequest.requestDetailPage(
+      galleryUrl: galleryUrl,
+      thumbnailsPageIndex: 0,
+      parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
+    );
+    if (parsed.apikey.isNotEmpty) {
+      _galleryApikeyCache[parsed.galleryDetails.galleryUrl.gid] = parsed.apikey;
+    }
+    final Map<String, dynamic> map =
+        galleryDetailToBridgeMap(parsed.galleryDetails);
+    map['favoriteTagNames'] = List<String>.from(favoriteSetting.favoriteTagNames);
+    return map;
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsFetchThumbnails(
+    Map<String, dynamic> args,
+  ) async {
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final int pageIndex = (args['pageIndex'] as num?)?.toInt() ?? 0;
+    final List<GalleryThumbnail> thumbnails =
+        await ehRequest.requestDetailPage<List<GalleryThumbnail>>(
+      galleryUrl: galleryUrl,
+      thumbnailsPageIndex: pageIndex,
+      parser: EHSpiderParser.detailPage2Thumbnails,
+    );
+    return <String, dynamic>{
+      'pageIndex': pageIndex,
+      'thumbnails': thumbnails.map(thumbnailToBridgeMap).toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsFetchComments(
+    Map<String, dynamic> args,
+  ) async {
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final List<GalleryComment> comments =
+        await ehRequest.requestDetailPage<List<GalleryComment>>(
+      galleryUrl: galleryUrl,
+      thumbnailsPageIndex: 0,
+      parser: EHSpiderParser.detailPage2Comments,
+    );
+    return <String, dynamic>{
+      'comments': comments.map(commentToBridgeMap).toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsToggleFavorite(
+    Map<String, dynamic> args,
+  ) async {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    if (gid == null || token == null || token.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.toggleFavorite requires gid and token',
+      );
+    }
+    final int? favIndex = (args['favIndex'] as num?)?.toInt();
+    final String note = args['note']?.toString() ?? '';
+
+    if (favIndex == null) {
+      await ehRequest.requestRemoveFavorite(gid, token);
+      return <String, dynamic>{
+        'gid': gid,
+        'isFavorite': false,
+        'favoriteTagIndex': null,
+        'favoriteTagName': null,
+      };
+    }
+
+    await ehRequest.requestAddFavorite(gid, token, favIndex, note);
+    favoriteSetting.incrementFavByIndex(favIndex);
+    final String? tagName = favIndex >= 0 &&
+            favIndex < favoriteSetting.favoriteTagNames.length
+        ? favoriteSetting.favoriteTagNames[favIndex]
+        : null;
+    return <String, dynamic>{
+      'gid': gid,
+      'isFavorite': true,
+      'favoriteTagIndex': favIndex,
+      'favoriteTagName': tagName,
+    };
+  }
+
+  Future<String> _resolveGalleryApikey(int gid, String galleryUrl) async {
+    final String? cached = _galleryApikeyCache[gid];
+    if (cached != null && cached.isNotEmpty) {
+      return cached;
+    }
+    final ({GalleryDetail galleryDetails, String apikey}) parsed =
+        await ehRequest.requestDetailPage(
+      galleryUrl: galleryUrl,
+      thumbnailsPageIndex: 0,
+      parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
+    );
+    if (parsed.apikey.isEmpty) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Could not obtain gallery apikey (login required)',
+      );
+    }
+    _galleryApikeyCache[gid] = parsed.apikey;
+    return parsed.apikey;
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsRate(
+    Map<String, dynamic> args,
+  ) async {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    final double? rating = (args['rating'] as num?)?.toDouble();
+    final int? apiuid = userSetting.ipbMemberId.value;
+    if (gid == null || token == null || token.isEmpty || rating == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.rate requires gid, token, and rating',
+      );
+    }
+    if (apiuid == null) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required to rate a gallery',
+      );
+    }
+
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final String apikey = await _resolveGalleryApikey(gid, galleryUrl);
+    final int ehRating = (rating * 2).round().clamp(1, 10);
+
+    final Map<String, dynamic> info =
+        await ehRequest.requestSubmitRating<Map<String, dynamic>>(
+      gid,
+      token,
+      apiuid,
+      apikey,
+      ehRating,
+      EHSpiderParser.galleryRatingResponse2RatingInfo,
+    );
+
+    return <String, dynamic>{
+      'gid': gid,
+      'rating': (info['rating_avg'] as num?)?.toDouble() ?? rating,
+      'ratingCount': (info['rating_cnt'] as num?)?.toInt(),
+      'hasRated': true,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsPostComment(
+    Map<String, dynamic> args,
+  ) async {
+    final String content = args['content']?.toString().trim() ?? '';
+    if (content.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.postComment requires non-empty content',
+      );
+    }
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final String? errorMsg = await ehRequest.requestSendComment<String?>(
+      galleryUrl: galleryUrl,
+      content: content,
+      parser: EHSpiderParser.sendComment2ErrorMsg,
+    );
+    return <String, dynamic>{
+      'ok': errorMsg == null || errorMsg.isEmpty,
+      'errorMessage': errorMsg,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsVoteComment(
+    Map<String, dynamic> args,
+  ) async {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    final int? commentId = (args['commentId'] as num?)?.toInt();
+    final bool isVoteUp = args['isVoteUp'] == true;
+    final int? apiuid = userSetting.ipbMemberId.value;
+    if (gid == null || token == null || token.isEmpty || commentId == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.voteComment requires gid, token, and commentId',
+      );
+    }
+    if (apiuid == null) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required to vote on comments',
+      );
+    }
+
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final String apikey = await _resolveGalleryApikey(gid, galleryUrl);
+
+    final int? score = await ehRequest.voteComment<int?>(
+      gid,
+      token,
+      apiuid,
+      apikey,
+      commentId,
+      isVoteUp,
+      parser: EHSpiderParser.votingCommentResponse2Score,
+    );
+
+    return <String, dynamic>{
+      'commentId': commentId,
+      'score': score,
+      'votedUp': isVoteUp,
+      'votedDown': !isVoteUp,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsStartDownload(
+    Map<String, dynamic> args,
+  ) async {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    if (gid == null || token == null || token.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.startDownload requires gid and token',
+      );
+    }
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final String group = args['group']?.toString().isNotEmpty == true
+        ? args['group'].toString()
+        : 'default'.tr;
+    final bool downloadOriginal = args['downloadOriginal'] is bool
+        ? args['downloadOriginal'] as bool
+        : downloadSetting.downloadOriginalImageByDefault.value;
+
+    String title = args['title']?.toString() ?? '';
+    String category = args['category']?.toString() ?? 'Misc';
+    int pageCount = (args['pageCount'] as num?)?.toInt() ?? 0;
+    String? uploader;
+    String publishTime = DateTime.now().toString();
+    String tags = '';
+
+    if (title.isEmpty || pageCount <= 0) {
+      final ({GalleryDetail galleryDetails, String apikey}) parsed =
+          await ehRequest.requestDetailPage(
+        galleryUrl: galleryUrl,
+        thumbnailsPageIndex: 0,
+        parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
+      );
+      final GalleryDetail d = parsed.galleryDetails;
+      title = title.isEmpty ? (d.japaneseTitle ?? d.rawTitle) : title;
+      category = d.category;
+      pageCount = d.pageCount;
+      uploader = d.uploader;
+      publishTime = d.publishTime;
+      tags = tagMap2TagString(d.tags);
+    }
+
+    final GalleryDownloadRequest request = GalleryDownloadRequest(
+      gid: gid,
+      token: token,
+      title: title,
+      category: category,
+      pageCount: pageCount,
+      galleryUrl: galleryUrl,
+      uploader: uploader,
+      publishTime: publishTime,
+      downloadOriginalImage: downloadOriginal,
+      group: group,
+      tags: tags,
+      tagRefreshTime: DateTime.now().toString(),
+    );
+
+    unawaited(galleryDownloadService.downloadGallery(request));
+    return <String, dynamic>{
+      'started': true,
+      'gid': gid,
+      'group': group,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsStartArchiveDownload(
+    Map<String, dynamic> args,
+  ) async {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    if (gid == null || token == null || token.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.startArchiveDownload requires gid and token',
+      );
+    }
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final String group = args['group']?.toString().isNotEmpty == true
+        ? args['group'].toString()
+        : 'default'.tr;
+    final bool isOriginal = args['isOriginal'] != false;
+    final bool useArchiveBot = args['useArchiveBot'] == true &&
+        archiveBotSetting.isReady;
+
+    final ({GalleryDetail galleryDetails, String apikey}) parsed =
+        await ehRequest.requestDetailPage(
+      galleryUrl: galleryUrl,
+      thumbnailsPageIndex: 0,
+      parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
+    );
+    final GalleryDetail d = parsed.galleryDetails;
+    final String title =
+        args['title']?.toString().isNotEmpty == true
+            ? args['title'].toString()
+            : (d.japaneseTitle ?? d.rawTitle);
+
+    final ArchiveDownloadedData archive = ArchiveDownloadedData(
+      gid: gid,
+      token: token,
+      title: title,
+      category: d.category,
+      pageCount: d.pageCount,
+      galleryUrl: d.galleryUrl.url,
+      uploader: d.uploader,
+      size: 0,
+      coverUrl: d.cover.url,
+      publishTime: d.publishTime,
+      archiveStatusCode: ArchiveStatus.unlocking.code,
+      archivePageUrl: d.archivePageUrl,
+      isOriginal: isOriginal,
+      insertTime: DateTime.now().toString(),
+      sortOrder: 0,
+      groupName: group,
+      tags: tagMap2TagString(d.tags),
+      tagRefreshTime: DateTime.now().toString(),
+      parseSource: useArchiveBot
+          ? ArchiveParseSource.bot.code
+          : ArchiveParseSource.official.code,
+    );
+
+    unawaited(archiveDownloadService.downloadArchive(archive));
+    return <String, dynamic>{
+      'started': true,
+      'gid': gid,
+      'group': group,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Download summary handler
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> _handleDownloadGetSummary() {
+    final List<Map<String, dynamic>> galleries = galleryDownloadService
+        .galleries
+        .map(downloadedGalleryToBridgeMap)
+        .toList();
+
+    final List<Map<String, dynamic>> archives = archiveDownloadService.archives
+        .map(
+          (ArchiveDownloadedData a) => downloadedArchiveToBridgeMap(
+            a,
+            archiveDownloadService.archiveDownloadInfos[a.gid],
+          ),
+        )
+        .toList();
+
+    final List<Map<String, dynamic>> localGalleries = localGalleryService
+        .allGalleries
+        .map(
+          (LocalGallery g) => localGalleryToBridgeMap(
+            g,
+            isFromEHViewer:
+                localGalleryService.gid2EHViewerGallery.values.contains(g),
+          ),
+        )
+        .toList();
+
+    final Set<String> groups = <String>{
+      ...galleryDownloadService.allGroups,
+      ...archiveDownloadService.allGroups,
+    };
+
+    return <String, dynamic>{
+      'galleries': galleries,
+      'archives': archives,
+      'localGalleries': localGalleries,
+      'groups': groups.toList(),
+    };
+  }
+
+  int _requireGid(Map<String, dynamic> args, String method) {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    if (gid == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: '$method requires integer gid',
+      );
+    }
+    return gid;
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadPauseGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadPauseGallery);
+    await galleryDownloadService.pauseDownloadGalleryByGid(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadResumeGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadResumeGallery);
+    await galleryDownloadService.resumeDownloadGalleryByGid(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadRetryGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadRetryGallery);
+    await galleryDownloadService.pauseDownloadGalleryByGid(gid);
+    await galleryDownloadService.resumeDownloadGalleryByGid(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadReDownloadGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid =
+        _requireGid(args, NativeBridgeMethod.downloadReDownloadGallery);
+    await galleryDownloadService.reDownloadGalleryByGid(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadDeleteGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadDeleteGallery);
+    final bool deleteImages = args['deleteImages'] != false;
+    final GalleryDownloadInfo? info =
+        galleryDownloadService.galleryDownloadInfos[gid];
+    if (info != null) {
+      await galleryDownloadService.deleteGallery(
+        info,
+        deleteImages: deleteImages,
+      );
+    }
+    return <String, dynamic>{'ok': info != null, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadChangeGalleryGroup(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid =
+        _requireGid(args, NativeBridgeMethod.downloadChangeGalleryGroup);
+    final String group = args['group']?.toString().trim() ?? '';
+    if (group.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'download.changeGalleryGroup requires non-empty group',
+      );
+    }
+    final bool ok = await galleryDownloadService.updateGroupByGid(gid, group);
+    return <String, dynamic>{'ok': ok, 'gid': gid, 'group': group};
+  }
+
+  Map<String, dynamic> _handleDownloadGetGroups() {
+    final List<String> galleryGroups =
+        List<String>.from(galleryDownloadService.allGroups);
+    final List<String> archiveGroups =
+        List<String>.from(archiveDownloadService.allGroups);
+    final List<String> allGroups = <String>{
+      ...galleryGroups,
+      ...archiveGroups,
+    }.toList();
+    return <String, dynamic>{
+      'galleryGroups': galleryGroups,
+      'archiveGroups': archiveGroups,
+      'allGroups': allGroups,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadPauseAll() async {
+    await galleryDownloadService.pauseAllDownloadGallery();
+    await archiveDownloadService.pauseAllDownloadArchive();
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadResumeAll() async {
+    await galleryDownloadService.resumeAllDownloadGallery();
+    await archiveDownloadService.resumeAllDownloadArchive();
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadPauseArchive(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadPauseArchive);
+    await archiveDownloadService.pauseDownloadArchive(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadResumeArchive(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadResumeArchive);
+    await archiveDownloadService.resumeDownloadArchive(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadDeleteArchive(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(args, NativeBridgeMethod.downloadDeleteArchive);
+    await archiveDownloadService.deleteArchive(gid);
+    return <String, dynamic>{'ok': true, 'gid': gid};
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadRefreshLocalGalleries() async {
+    await localGalleryService.refreshLocalGalleries();
+    return <String, dynamic>{
+      'ok': true,
+      'count': localGalleryService.allGalleries.length,
+    };
+  }
+
+  Map<String, dynamic> _handleDownloadSearchDownloads(
+    Map<String, dynamic> args,
+  ) {
+    final String query = (args['query']?.toString() ?? '').trim().toLowerCase();
+    final String? groupFilter = args['group']?.toString();
+    final String kind = (args['kind']?.toString() ?? 'all').toLowerCase();
+
+    bool matchesText(Iterable<String?> fields) {
+      if (query.isEmpty) {
+        return true;
+      }
+      final List<String> terms = query
+          .split(RegExp(r'\s+'))
+          .where((t) => t.isNotEmpty)
+          .toList();
+      final String combined = fields
+          .whereType<String>()
+          .join(' ')
+          .toLowerCase();
+      return terms.every(combined.contains);
+    }
+
+    final List<Map<String, dynamic>> galleries =
+        (kind == 'all' || kind == 'gallery')
+            ? galleryDownloadService.galleries
+                .where((GalleryDownloadInfo info) {
+                  if (groupFilter != null &&
+                      groupFilter.isNotEmpty &&
+                      info.group != groupFilter) {
+                    return false;
+                  }
+                  return matchesText(<String?>[
+                    info.title,
+                    info.tags,
+                    info.uploader,
+                    info.category,
+                    info.group,
+                    info.gid.toString(),
+                  ]);
+                })
+                .map(downloadedGalleryToBridgeMap)
+                .toList()
+            : <Map<String, dynamic>>[];
+
+    final List<Map<String, dynamic>> archives =
+        (kind == 'all' || kind == 'archive')
+            ? archiveDownloadService.archives
+                .where((ArchiveDownloadedData archive) {
+                  final ArchiveDownloadInfo? info =
+                      archiveDownloadService.archiveDownloadInfos[archive.gid];
+                  final String effectiveGroup =
+                      info?.group ?? archive.groupName;
+                  if (groupFilter != null &&
+                      groupFilter.isNotEmpty &&
+                      effectiveGroup != groupFilter) {
+                    return false;
+                  }
+                  return matchesText(<String?>[
+                    archive.title,
+                    archive.tags,
+                    archive.uploader,
+                    archive.category,
+                    effectiveGroup,
+                    archive.gid.toString(),
+                  ]);
+                })
+                .map(
+                  (ArchiveDownloadedData archive) =>
+                      downloadedArchiveToBridgeMap(
+                    archive,
+                    archiveDownloadService.archiveDownloadInfos[archive.gid],
+                  ),
+                )
+                .toList()
+            : <Map<String, dynamic>>[];
+
+    final List<Map<String, dynamic>> localGalleries =
+        (kind == 'all' || kind == 'local')
+            ? localGalleryService.allGalleries
+                .where((LocalGallery g) {
+                  return matchesText(<String?>[g.title, g.path]);
+                })
+                .map(
+                  (LocalGallery g) => localGalleryToBridgeMap(
+                    g,
+                    isFromEHViewer: localGalleryService
+                        .gid2EHViewerGallery.values
+                        .contains(g),
+                  ),
+                )
+                .toList()
+            : <Map<String, dynamic>>[];
+
+    return <String, dynamic>{
+      'galleries': galleries,
+      'archives': archives,
+      'localGalleries': localGalleries,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings handlers
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> _safeDecodeConfig(String Function() encoder) {
+    try {
+      final dynamic decoded = jsonDecode(encoder());
+      if (decoded is Map) {
+        return coerceBridgeMap(decoded);
+      }
+    } catch (_) {}
+    return <String, dynamic>{};
+  }
+
+  Map<String, dynamic> _handleSettingsGetSnapshot() {
+    final Map<String, dynamic> styleMap =
+        _safeDecodeConfig(styleSetting.toConfigString);
+    styleMap['themeMode'] =
+        themeModeToBridgeString(styleSetting.themeMode.value);
+    styleMap['listMode'] = styleSetting.listMode.value.name;
+
+    final Map<String, dynamic> userMap = <String, dynamic>{
+      'hasLoggedIn': userSetting.hasLoggedIn(),
+      'userName': userSetting.userName.value,
+      'nickName': userSetting.nickName.value,
+      'ipbMemberId': userSetting.ipbMemberId.value,
+      'avatarImgUrl': userSetting.avatarImgUrl.value,
+      'defaultFavoriteIndex': userSetting.defaultFavoriteIndex.value,
+    };
+
+    final Map<String, dynamic> securityMap = <String, dynamic>{
+      'enableBlur': securitySetting.enableBlur.value,
+      'enablePasswordAuth': securitySetting.enablePasswordAuth.value,
+      'enableBiometricAuth': securitySetting.enableBiometricAuth.value,
+      'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
+      'hideImagesInAlbum': securitySetting.hideImagesInAlbum.value,
+      'supportBiometricAuth': securitySetting.supportBiometricAuth,
+    };
+
+    return <String, dynamic>{
+      'style': styleMap,
+      'preference': _safeDecodeConfig(preferenceSetting.toConfigString),
+      'site': _safeDecodeConfig(siteSetting.toConfigString),
+      'eh': _safeDecodeConfig(ehSetting.toConfigString),
+      'network': _safeDecodeConfig(networkSetting.toConfigString)
+        ..remove('proxyPassword'),
+      'download': _safeDecodeConfig(downloadSetting.toConfigString),
+      'read': _safeDecodeConfig(readSetting.toConfigString),
+      'security': securityMap,
+      'user': userMap,
+    };
+  }
+
+  static const Set<String> _reactiveObservedSettingKeys = <String>{
+    'style.appleVisualStyle',
+    'style.themeMode',
+    'style.listMode',
+    'preference.locale',
+    'eh.site',
+  };
+
+  Future<Map<String, dynamic>> _handleSettingsUpdate(
+    Map<String, dynamic> args,
+  ) async {
+    final String section = args['section']?.toString() ?? '';
+    final String key = args['key']?.toString() ?? '';
+    final Object? value = args['value'];
+
+    final bool observedByWorker = _workers.isNotEmpty &&
+        _reactiveObservedSettingKeys.contains('$section.$key');
+    final Object? previousObservedValue =
+        observedByWorker ? _readObservedSettingValue(section, key) : null;
+
+    bool updated = false;
+
+    switch (section) {
+      case 'style':
+        updated = await _updateStyleSetting(key, value);
+        break;
+      case 'preference':
+        updated = await _updatePreferenceSetting(key, value);
+        break;
+      case 'eh':
+        updated = await _updateEHSetting(key, value);
+        break;
+      case 'network':
+        updated = await _updateNetworkSetting(key, value);
+        break;
+      case 'read':
+        updated = await _updateReadSetting(key, value);
+        break;
+      case 'security':
+        updated = await _updateSecuritySetting(key, value);
+        break;
+      default:
+        throw PlatformException(
+          code: 'INVALID_SECTION',
+          message: 'Unsupported settings section: $section',
+        );
+    }
+
+    if (!updated) {
+      throw PlatformException(
+        code: 'INVALID_KEY',
+        message: 'Unsupported setting key: $section.$key',
+      );
+    }
+
+    // Reactive `ever(...)` workers already emit `settings.changed` when an
+    // observed Rx value changes. Only emit here for non-observed keys (or if
+    // workers are not yet attached / the value did not change).
+    final bool workerAlreadyEmitted = observedByWorker &&
+        _readObservedSettingValue(section, key) != previousObservedValue;
+    if (!workerAlreadyEmitted) {
+      emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+        'section': section,
+        'key': key,
+        'value': value,
+        'bootstrapState': buildBootstrapState(),
+      });
+    }
+
+    return <String, dynamic>{
+      'ok': true,
+      'section': section,
+      'key': key,
+      'value': value,
+    };
+  }
+
+  Object? _readObservedSettingValue(String section, String key) {
+    switch ('$section.$key') {
+      case 'style.appleVisualStyle':
+        return styleSetting.appleVisualStyle.value;
+      case 'style.themeMode':
+        return styleSetting.themeMode.value;
+      case 'style.listMode':
+        return styleSetting.listMode.value;
+      case 'preference.locale':
+        return preferenceSetting.locale.value;
+      case 'eh.site':
+        return ehSetting.site.value;
+      default:
+        return null;
+    }
+  }
+
+  Future<bool> _updateStyleSetting(String key, Object? value) async {
+    switch (key) {
+      case 'appleVisualStyle':
+        await styleSetting.saveAppleVisualStyle(value == true);
+        return true;
+      case 'themeMode':
+        await styleSetting.saveThemeMode(parseBridgeThemeMode(value));
+        return true;
+      case 'listMode':
+        if (value is String) {
+          for (final ListMode mode in ListMode.values) {
+            if (mode.name == value) {
+              await styleSetting.saveListMode(mode);
+              return true;
+            }
+          }
+        } else if (value is int &&
+            value >= 0 &&
+            value < ListMode.values.length) {
+          await styleSetting.saveListMode(ListMode.values[value]);
+          return true;
+        }
+        return false;
+      case 'moveCover2RightSide':
+        await styleSetting.saveMoveCover2RightSide(value == true);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  Future<bool> _updatePreferenceSetting(String key, Object? value) async {
+    switch (key) {
+      case 'locale':
+        if (value is String) {
+          await preferenceSetting.saveLanguage(localeCode2Locale(value));
+          return true;
+        }
+        return false;
+      case 'enableTagZHTranslation':
+        await preferenceSetting.saveEnableTagZHTranslation(value == true);
+        return true;
+      case 'showAllGalleryTitles':
+        await preferenceSetting.saveShowAllGalleryTitles(value == true);
+        return true;
+      case 'showComments':
+        await preferenceSetting.saveShowComments(value == true);
+        return true;
+      case 'showAllComments':
+        await preferenceSetting.saveShowAllComments(value == true);
+        return true;
+      case 'showUtcTime':
+        await preferenceSetting.saveShowUtcTime(value == true);
+        return true;
+      case 'showR18GImageDirectly':
+        await preferenceSetting.saveShowR18GImageDirectly(value == true);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  Future<bool> _updateEHSetting(String key, Object? value) async {
+    switch (key) {
+      case 'site':
+        final String site = value?.toString().toUpperCase() ?? 'EH';
+        if (site == 'EH' || site == 'EX') {
+          await ehSetting.saveSite(site);
+          return true;
+        }
+        return false;
+      case 'redirect2Eh':
+        await ehSetting.saveRedirect2Eh(value == true);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  Future<bool> _updateNetworkSetting(String key, Object? value) async {
+    switch (key) {
+      case 'enableDomainFronting':
+        await networkSetting.saveEnableDomainFronting(value == true);
+        return true;
+      case 'enableSmartCache':
+        await networkSetting.saveEnableSmartCache(value == true);
+        return true;
+      case 'connectTimeout':
+        if (value is num) {
+          await networkSetting.saveConnectTimeout(value.toInt());
+          return true;
+        }
+        return false;
+      case 'receiveTimeout':
+        if (value is num) {
+          await networkSetting.saveReceiveTimeout(value.toInt());
+          return true;
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  Future<bool> _updateReadSetting(String key, Object? value) async {
+    switch (key) {
+      case 'enableImmersiveMode':
+        await readSetting.saveEnableImmersiveMode(value == true);
+        return true;
+      case 'keepScreenAwakeWhenReading':
+        await readSetting.saveKeepScreenAwakeWhenReading(value == true);
+        return true;
+      case 'showThumbnails':
+        await readSetting.saveShowThumbnails(value == true);
+        return true;
+      case 'showStatusInfo':
+        await readSetting.saveShowStatusInfo(value == true);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  Future<bool> _updateSecuritySetting(String key, Object? value) async {
+    switch (key) {
+      case 'enableBlur':
+        await securitySetting.saveEnableBlur(value == true);
+        return true;
+      case 'enableBiometricAuth':
+        await securitySetting.saveEnableBiometricAuth(value == true);
+        return true;
+      case 'enableAuthOnResume':
+        await securitySetting.saveEnableAuthOnResume(value == true);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void dispose() {
+    readerSessionManager.closeAllSessions();
+    for (final Worker worker in _workers) {
+      worker.dispose();
+    }
+    _workers.clear();
+    _downloadProgressTimer?.cancel();
+    _downloadProgressTimer = null;
+    _lanPairingListenerDisposer?.call();
+    _lanPairingListenerDisposer = null;
+    _emittedPairingRequestIds.clear();
+    if (_initialized) {
+      _methodChannel.setMethodCallHandler(null);
+      _initialized = false;
+    }
+  }
+}

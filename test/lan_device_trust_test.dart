@@ -7,9 +7,11 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/l18n/en_US.dart';
+import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
 import 'package:jhentai/src/l18n/zh_CN.dart';
 import 'package:jhentai/src/l18n/zh_TW.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
+import 'package:jhentai/src/model/lan_application_settings.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_trust_repository.dart';
@@ -466,6 +468,112 @@ void main() {
         service.connectionFor(_peerId).state,
         LanPeerConnectionState.identityMismatch,
       );
+    },
+  );
+
+  test(
+    'native sync review updates grants and manually connects without enabling auto-connect',
+    () async {
+      final _MemoryTrustRepository repository = _MemoryTrustRepository();
+      final _RecordingConnector connector = _RecordingConnector();
+      final _RecordingPairer pairer = _RecordingPairer();
+      final LanDeviceTrustService service = LanDeviceTrustService(
+        repository: repository,
+        connector: connector,
+        pairer: pairer,
+        secureRandom: Random(4),
+      );
+      await service.doInitBean();
+      await service.completePairing(
+        peer: _peer(),
+        remoteAccessToken: _remoteToken,
+        permissions: const {LanSharePermission.downloads},
+        autoConnect: false,
+      );
+      await service.handlePeerDiscovered(_peer());
+      expect(connector.connectCount, 0);
+      final LanDeviceTrustService previous = lanDeviceTrustService;
+      lanDeviceTrustService = service;
+      try {
+        final result = await NativeBridgeV3Handlers().handleLanTrustPeer({
+          'peerId': _peerId,
+          'permissions': ['imageCache'],
+          'reviewSyncOptions': true,
+        });
+        expect(result['ok'], isTrue);
+        expect(connector.connectCount, 1);
+        expect(pairer.requestCount, 0);
+        expect(service.deviceById(_peerId)!.permissions, {
+          LanSharePermission.imageCache,
+        });
+        expect(service.deviceById(_peerId)!.autoConnect, isFalse);
+        expect(service.deviceById(_peerId)!.syncSelectionReviewed, isTrue);
+        expect(
+          service.allowsSync(_peerId, LanSharePermission.imageCache),
+          isTrue,
+        );
+        expect(
+          service.allowsSync(_peerId, LanSharePermission.loginState),
+          isFalse,
+        );
+        final persisted = TrustedLanDevice.fromJson(
+          service.deviceById(_peerId)!.toJson(),
+        );
+        expect(persisted.syncSelectionReviewed, isTrue);
+        expect(
+          service.connectionFor(_peerId).state,
+          LanPeerConnectionState.connected,
+        );
+      } finally {
+        lanDeviceTrustService = previous;
+        await service.disconnect(_peerId);
+      }
+    },
+  );
+
+  test(
+    'reviewed sync selection suppresses unselected login, history, and settings requests',
+    () async {
+      for (final selected in [
+        {LanSharePermission.imageCache},
+        {LanSharePermission.applicationHistory},
+      ]) {
+        final session = _ReviewedSyncSession();
+        final service = LanDeviceTrustService(
+          repository: _MemoryTrustRepository(),
+          connector: _UnifiedStateConnector(session),
+          registerWithGet: false,
+        );
+        await service.doInitBean();
+        await service.completePairing(
+          peer: _peer(),
+          remoteAccessToken: _remoteToken,
+          permissions: selected,
+          syncSelectionReviewed: true,
+        );
+        await service.handlePeerDiscovered(_peer());
+        for (int i = 0; i < 10; i++) {
+          await _flushMicrotasks();
+        }
+        expect(session.loginStateRequests, 0);
+        expect(
+          session.historyRequests,
+          selected.contains(LanSharePermission.applicationHistory) ? 1 : 0,
+        );
+        expect(session.settingsRequests, 0);
+        expect(session.historyPushes, 0);
+        expect(
+          await service.requestLoginState(sourceDeviceId: _peerId),
+          isNull,
+        );
+        expect(
+          await service.requestApplicationSettings(sourceDeviceId: _peerId),
+          isNull,
+        );
+        expect(session.loginStateRequests, 0);
+        expect(session.settingsRequests, 0);
+        await service.close();
+      }
     },
   );
 
@@ -1370,5 +1478,15 @@ class _RecordingUnifiedStateService extends LanUnifiedStateService {
       generatedAt: DateTime.utc(2026, 1, 1),
       records: const <LanUnifiedRecord>[],
     );
+  }
+}
+
+class _ReviewedSyncSession extends _UnifiedStateSession
+    implements LanApplicationSettingsSession {
+  int settingsRequests = 0;
+  @override
+  Future<LanApplicationSettingsPayload?> requestApplicationSettings() async {
+    settingsRequests++;
+    return null;
   }
 }

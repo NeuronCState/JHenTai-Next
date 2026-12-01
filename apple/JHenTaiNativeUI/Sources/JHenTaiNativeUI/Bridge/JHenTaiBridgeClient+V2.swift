@@ -1,0 +1,283 @@
+import Foundation
+
+public extension JHenTaiBridgeClient {
+    // MARK: - Reader v2 RPCs
+
+    func openReaderSession(request: ReaderLaunchRequest) async throws -> ReaderSessionDTO {
+        var args: [String: any Sendable] = [
+            "source": request.source.rawValue,
+            "title": request.title,
+        ]
+        if let initialIndex = request.initialIndex { args["initialIndex"] = initialIndex }
+        if let gid = request.gid { args["gid"] = gid }
+        if let token = request.token { args["token"] = token }
+        if let galleryUrl = request.galleryUrl { args["galleryUrl"] = galleryUrl }
+        if let localPath = request.localPath { args["localPath"] = localPath }
+        if let pageCount = request.pageCount { args["pageCount"] = pageCount }
+
+        let box = try await transport.invoke(method: "reader.openSession", arguments: args)
+        return try box.decode(ReaderSessionDTO.self)
+    }
+
+    func getReaderPageImage(
+        sessionId: String,
+        pageIndex: Int,
+        preferSuperResolution: Bool = false,
+        preferTranslation: Bool = false,
+        forceRefresh: Bool = false
+    ) async throws -> ReaderPageImageDTO {
+        let args: [String: any Sendable] = [
+            "sessionId": sessionId,
+            "pageIndex": pageIndex,
+            "preferSuperResolution": preferSuperResolution,
+            "preferTranslation": preferTranslation,
+            "forceRefresh": forceRefresh,
+        ]
+        let box = try await transport.invoke(method: "reader.getPageImage", arguments: args)
+        return try box.decode(ReaderPageImageDTO.self)
+    }
+
+    @discardableResult
+    func prefetchReaderPages(
+        sessionId: String,
+        pageIndices: [Int],
+        preferSuperResolution: Bool = false,
+        preferTranslation: Bool = false
+    ) async throws -> ReaderPrefetchResponse {
+        let args: [String: any Sendable] = [
+            "sessionId": sessionId,
+            "pageIndices": pageIndices,
+            "preferSuperResolution": preferSuperResolution,
+            "preferTranslation": preferTranslation,
+        ]
+        let box = try await transport.invoke(method: "reader.prefetchPages", arguments: args)
+        return try box.decode(ReaderPrefetchResponse.self)
+    }
+
+    @discardableResult
+    func saveReaderProgress(sessionId: String, pageIndex: Int) async throws -> ReaderSaveProgressResponse {
+        let box = try await transport.invoke(
+            method: "reader.saveProgress",
+            arguments: ["sessionId": sessionId, "pageIndex": pageIndex]
+        )
+        return try box.decode(ReaderSaveProgressResponse.self)
+    }
+
+    func toggleReaderBookmark(sessionId: String, pageIndex: Int) async throws -> ReaderToggleBookmarkResponse {
+        let box = try await transport.invoke(
+            method: "reader.toggleBookmark",
+            arguments: ["sessionId": sessionId, "pageIndex": pageIndex]
+        )
+        return try box.decode(ReaderToggleBookmarkResponse.self)
+    }
+
+    @discardableResult
+    func closeReaderSession(sessionId: String) async throws -> ReaderCloseSessionResponse {
+        let box = try await transport.invoke(
+            method: "reader.closeSession",
+            arguments: ["sessionId": sessionId]
+        )
+        return try box.decode(ReaderCloseSessionResponse.self)
+    }
+
+    // MARK: - Details Action v2 RPCs
+
+    func rateGallery(
+        gid: Int,
+        token: String,
+        rating: Double,
+        galleryUrl: String? = nil
+    ) async throws -> RateGalleryResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+            "rating": rating,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        let box = try await transport.invoke(method: "details.rate", arguments: args)
+        return try box.decode(RateGalleryResponse.self)
+    }
+
+    func postComment(
+        gid: Int,
+        token: String,
+        content: String,
+        galleryUrl: String? = nil
+    ) async throws -> PostCommentResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+            "content": content,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        let box = try await transport.invoke(method: "details.postComment", arguments: args)
+        return try box.decode(PostCommentResponse.self)
+    }
+
+    func voteComment(
+        gid: Int,
+        token: String,
+        commentId: Int,
+        isVoteUp: Bool,
+        galleryUrl: String? = nil
+    ) async throws -> VoteCommentResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+            "commentId": commentId,
+            "isVoteUp": isVoteUp,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        let box = try await transport.invoke(method: "details.voteComment", arguments: args)
+        return try box.decode(VoteCommentResponse.self)
+    }
+
+    func startGalleryDownload(
+        gid: Int,
+        token: String,
+        galleryUrl: String? = nil,
+        title: String? = nil,
+        category: String? = nil,
+        pageCount: Int? = nil,
+        group: String? = nil,
+        downloadOriginal: Bool? = nil
+    ) async throws -> StartDownloadResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        if let title { args["title"] = title }
+        if let category { args["category"] = category }
+        if let pageCount { args["pageCount"] = pageCount }
+        if let group { args["group"] = group }
+        if let downloadOriginal { args["downloadOriginal"] = downloadOriginal }
+        let box = try await transport.invoke(method: "details.startDownload", arguments: args)
+        return try box.decode(StartDownloadResponse.self)
+    }
+
+    func startArchiveDownload(
+        gid: Int,
+        token: String,
+        galleryUrl: String? = nil,
+        title: String? = nil,
+        category: String? = nil,
+        pageCount: Int? = nil,
+        group: String? = nil,
+        isOriginal: Bool = true,
+        useArchiveBot: Bool? = nil
+    ) async throws -> StartDownloadResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+            "isOriginal": isOriginal,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        if let title { args["title"] = title }
+        if let category { args["category"] = category }
+        if let pageCount { args["pageCount"] = pageCount }
+        if let group { args["group"] = group }
+        if let useArchiveBot { args["useArchiveBot"] = useArchiveBot }
+        let box = try await transport.invoke(method: "details.startArchiveDownload", arguments: args)
+        return try box.decode(StartDownloadResponse.self)
+    }
+
+    // MARK: - Download Management & Search v2 RPCs
+
+    @discardableResult
+    func pauseGalleryDownload(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.pauseGallery", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func resumeGalleryDownload(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.resumeGallery", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func retryGalleryDownload(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.retryGallery", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func reDownloadGallery(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.reDownloadGallery", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func deleteGalleryDownload(gid: Int, deleteImages: Bool = true) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(
+            method: "download.deleteGallery",
+            arguments: ["gid": gid, "deleteImages": deleteImages]
+        )
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func changeGalleryGroup(gid: Int, group: String) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(
+            method: "download.changeGalleryGroup",
+            arguments: ["gid": gid, "group": group]
+        )
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    func getDownloadGroups() async throws -> DownloadGroupsResponse {
+        let box = try await transport.invoke(method: "download.getGroups", arguments: [:])
+        return try box.decode(DownloadGroupsResponse.self)
+    }
+
+    @discardableResult
+    func pauseArchiveDownload(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.pauseArchive", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func resumeArchiveDownload(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.resumeArchive", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func deleteArchiveDownload(gid: Int) async throws -> DownloadActionResponse {
+        let box = try await transport.invoke(method: "download.deleteArchive", arguments: ["gid": gid])
+        return try box.decode(DownloadActionResponse.self)
+    }
+
+    @discardableResult
+    func pauseAllDownloads() async throws -> Bool {
+        let box = try await transport.invoke(method: "download.pauseAll", arguments: [:])
+        return (box.dictionary?["ok"] as? Bool) ?? true
+    }
+
+    @discardableResult
+    func resumeAllDownloads() async throws -> Bool {
+        let box = try await transport.invoke(method: "download.resumeAll", arguments: [:])
+        return (box.dictionary?["ok"] as? Bool) ?? true
+    }
+
+    @discardableResult
+    func refreshLocalGalleries() async throws -> RefreshLocalGalleriesResponse {
+        let box = try await transport.invoke(method: "download.refreshLocalGalleries", arguments: [:])
+        return try box.decode(RefreshLocalGalleriesResponse.self)
+    }
+
+    func searchDownloads(
+        query: String,
+        group: String? = nil,
+        kind: String = "all"
+    ) async throws -> DownloadSearchResponse {
+        var args: [String: any Sendable] = [
+            "query": query,
+            "kind": kind,
+        ]
+        if let group { args["group"] = group }
+        let box = try await transport.invoke(method: "download.searchDownloads", arguments: args)
+        return try box.decode(DownloadSearchResponse.self)
+    }
+}

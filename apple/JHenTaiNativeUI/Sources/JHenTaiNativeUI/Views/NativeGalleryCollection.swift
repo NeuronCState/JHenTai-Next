@@ -1,0 +1,63 @@
+import SwiftUI
+
+/// Keeps each waterfall column independent so covers retain their aspect ratio.
+/// Assigning to the shortest estimated column also preserves placement on append.
+enum NativeGalleryWaterfall {
+    static func columns(_ galleries: [GalleryDTO], count: Int, cardWidth: CGFloat) -> [[GalleryDTO]] {
+        var columns = Array(repeating: [GalleryDTO](), count: max(1, count))
+        var heights = Array(repeating: CGFloat.zero, count: columns.count)
+        for gallery in galleries {
+            let index = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+            columns[index].append(gallery)
+            heights[index] += max(1, cardWidth - 20) / coverAspectRatio(gallery) + 100
+        }
+        return columns
+    }
+
+    static func coverAspectRatio(_ gallery: GalleryDTO) -> CGFloat {
+        guard let width = gallery.coverWidth, let height = gallery.coverHeight,
+              width.isFinite, height.isFinite, width > 0, height > 0 else { return 0.72 }
+        return min(2, max(0.35, width / height))
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+struct NativeGalleryCollection: View {
+    let galleries: [GalleryDTO]
+    let mode: NativeGalleryListMode
+    let onOpen: (GalleryDTO) -> Void
+    let onAppear: (GalleryDTO) -> Void
+    @State private var availableWidth: CGFloat = 600
+
+    var body: some View {
+        Group {
+            if mode.isList {
+                LazyVStack(spacing: mode.isFlat ? 0 : 12) {
+                    ForEach(galleries) { gallery in
+                        GalleryRowCard(gallery: gallery, mode: mode)
+                            .onTapGesture { onOpen(gallery) }
+                            .onAppear { onAppear(gallery) }
+                    }
+                }
+            } else {
+                let count = mode.columnCount(availableWidth: availableWidth)
+                let width = (availableWidth - CGFloat(count - 1) * 12) / CGFloat(count)
+                let columns = NativeGalleryWaterfall.columns(galleries, count: count, cardWidth: width)
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(columns.indices, id: \.self) { index in
+                        LazyVStack(spacing: 14) {
+                            ForEach(columns[index]) { gallery in
+                                GalleryGridCard(gallery: gallery)
+                                    .onTapGesture { onOpen(gallery) }
+                                    .onAppear { onAppear(gallery) }
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+    }
+}

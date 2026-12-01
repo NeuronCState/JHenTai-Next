@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -87,6 +88,9 @@ class QuickSearchService extends GetxController with JHLifeCircleBeanWithConfigS
   }
 
   Future<void> handleUpdateQuickSearch(MapEntry<String, SearchConfig> oldConfig) async {
+    if (nativeBridgeService.isNativeMode || Get.context == null) {
+      return;
+    }
     Map<String, dynamic>? result = await Get.dialog(
       EHSearchConfigDialog(
         type: EHSearchConfigDialogType.update,

@@ -1,0 +1,1005 @@
+import SwiftUI
+
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+/// Flow-wrapping tag layout for Gallery Details tags.
+@available(iOS 16.0, macOS 14.0, *)
+struct TagFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            currentX += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : currentX, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + verticalSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + horizontalSpacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
+/// Native Gallery Detail page with edge-to-edge hero backdrop extending under iPhone Duo's
+/// vertical bar, safe-area-aligned Liquid Glass chrome, Reader launch, single-image cover viewer,
+/// rating sheet, Download / Archive / ArchiveBot triggers, flow-wrapped tags, and interactive comments.
+@available(iOS 26.0, macOS 26.0, *)
+public struct GalleryDetailView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    public let gallery: GalleryDTO
+    public let onOpenReader: (ReaderLaunchRequest) -> Void
+    public let onTagSelected: (String) -> Void
+    public let onBack: () -> Void
+
+    @Environment(\.duoLayoutMetrics) private var duo
+
+    @State private var detail: GalleryDetailDTO?
+    @State private var thumbnails: [ThumbnailDTO] = []
+    @State private var comments: [CommentDTO] = []
+    @State private var currentThumbPage: Int = 0
+    @State private var isLoading: Bool = true
+    @State private var isLoadingMoreThumbs: Bool = false
+    @State private var isTogglingFavorite: Bool = false
+    @State private var isFavorite: Bool
+    @State private var favoriteTagName: String?
+    @State private var displayedRating: Double
+    @State private var hasRated: Bool
+    @State private var ratingCount: Int?
+    @State private var errorMessage: String?
+
+    @State private var isCommentsSheetPresented: Bool = false
+    @State private var isFavoritePickerPresented: Bool = false
+    @State private var isRatingSheetPresented: Bool = false
+    @State private var isCoverViewerPresented: Bool = false
+    @State private var pendingRating: Double = 4.0
+    @State private var isSubmittingRating: Bool = false
+
+    public init(
+        client: JHenTaiBridgeClient,
+        gallery: GalleryDTO,
+        onOpenReader: @escaping (ReaderLaunchRequest) -> Void = { _ in },
+        onTagSelected: @escaping (String) -> Void,
+        onBack: @escaping () -> Void
+    ) {
+        self.client = client
+        self.gallery = gallery
+        self.onOpenReader = onOpenReader
+        self.onTagSelected = onTagSelected
+        self.onBack = onBack
+        _isFavorite = State(initialValue: gallery.isFavorite)
+        _favoriteTagName = State(initialValue: gallery.favoriteTagName)
+        _displayedRating = State(initialValue: gallery.rating)
+        _hasRated = State(initialValue: gallery.hasRated)
+        _pendingRating = State(initialValue: max(0.5, min(5.0, (gallery.rating * 2).rounded() / 2)))
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                headerCard
+
+                actionBar
+
+                if let errorMessage, detail == nil {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
+                        .padding()
+                        .jhGlassCard(cornerRadius: 16)
+                }
+
+                if let detail {
+                    if !detail.tags.isEmpty {
+                        tagsSection(detail.tags)
+                    }
+
+                    thumbnailsSection(detail)
+                } else if isLoading {
+                    HStack {
+                        Spacer()
+                        ProgressView(client.t("loadingDetails"))
+                        Spacer()
+                    }
+                    .padding(.vertical, 32)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
+        }
+        .background(alignment: .top) {
+            // Edge-to-edge ambient hero background that never widens the ScrollView.
+            heroBackdrop
+                .ignoresSafeArea(edges: [.top, .horizontal])
+        }
+        .navigationTitle(gallery.category)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Button {
+                        searchSimilarGalleries()
+                    } label: {
+                        Label(client.t("searchSimilarGalleries"), systemImage: "sparkle.magnifyingglass")
+                    }
+
+                    if let shareURL = URL(string: detail?.galleryUrl ?? gallery.galleryUrl) {
+                        ShareLink(item: shareURL) {
+                            Label(client.t("shareGalleryLink"), systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    Button {
+                        copyGalleryURL()
+                    } label: {
+                        Label(client.t("copyGalleryLink"), systemImage: "doc.on.doc")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .sheet(isPresented: $isCommentsSheetPresented) {
+            CommentsSheetView(
+                client: client,
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: gallery.galleryUrl,
+                initialComments: comments
+            )
+        }
+        .sheet(isPresented: $isRatingSheetPresented) {
+            ratingSheet
+        }
+        .sheet(isPresented: $isCoverViewerPresented) {
+            SingleImageView(
+                title: detail?.rawTitle ?? gallery.title,
+                url: detail?.coverUrl ?? gallery.coverUrl,
+                localPath: gallery.coverPath,
+                galleryId: gallery.gid
+            )
+        }
+        .confirmationDialog(
+            client.t("chooseFavoriteCategory"),
+            isPresented: $isFavoritePickerPresented,
+            titleVisibility: .visible
+        ) {
+            let tagNames = resolvedFavoriteTagNames
+            ForEach(0..<10, id: \.self) { index in
+                Button(tagNames.indices.contains(index) ? tagNames[index] : "\(client.t("favoriteSlot")) \(index)") {
+                    Task { await performToggleFavorite(favIndex: index) }
+                }
+            }
+            if isFavorite {
+                Button(client.t("removeFromFavorites"), role: .destructive) {
+                    Task { await performToggleFavorite(favIndex: nil) }
+                }
+            }
+            Button(client.t("cancel"), role: .cancel) {}
+        }
+        .task(id: gallery.gid) {
+            await loadDetail()
+        }
+    }
+
+    // MARK: - Hero Backdrop
+
+    private var heroBackdrop: some View {
+        EHNativeImage(
+            url: detail?.coverUrl ?? gallery.coverUrl,
+            localPath: gallery.coverPath,
+            galleryId: gallery.gid,
+            maxPixelSize: 400
+        )
+        .frame(maxWidth: .infinity)
+        .frame(height: 420)
+        .clipped()
+        .blur(radius: 40)
+        .opacity(0.32)
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0.0),
+                    .init(color: .black.opacity(0.55), location: 0.45),
+                    .init(color: .clear, location: 0.90),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var platformBackground: Color {
+        #if os(macOS)
+        return Color(nsColor: .windowBackgroundColor)
+        #else
+        return Color(uiColor: .systemBackground)
+        #endif
+    }
+
+    // MARK: - Header Card
+
+    private var headerCard: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Button {
+                isCoverViewerPresented = true
+            } label: {
+                EHNativeImage(
+                    url: detail?.coverUrl ?? gallery.coverUrl,
+                    localPath: gallery.coverPath,
+                    galleryId: gallery.gid,
+                    maxPixelSize: 720
+                )
+                .frame(width: 118, height: 168)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 8) {
+                CategoryBadge(category: detail?.category ?? gallery.category)
+
+                Text(detail?.rawTitle ?? gallery.title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let jp = detail?.japaneseTitle, !jp.isEmpty, jp != detail?.rawTitle {
+                    Text(jp)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if let uploader = detail?.uploader ?? gallery.uploader, !uploader.isEmpty {
+                    Button {
+                        onTagSelected("uploader:\"\(uploader)\"")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.circle")
+                                .font(.caption)
+                            Text(uploader)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !conciseMetadataLine.isEmpty {
+                    Text(conciseMetadataLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if let detail {
+                    HStack(spacing: 10) {
+                        if !detail.size.isEmpty {
+                            Label(detail.size, systemImage: "internaldrive")
+                        }
+                        Label("\(detail.favoriteCount)", systemImage: "heart")
+                        if !detail.torrentCount.isEmpty && detail.torrentCount != "0" {
+                            Label(detail.torrentCount, systemImage: "arrow.down.doc")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    isRatingSheetPresented = true
+                } label: {
+                    HStack(spacing: 6) {
+                        RatingBadgeView(rating: displayedRating, hasRated: hasRated)
+                        if let ratingCount {
+                            Text("(\(ratingCount))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(client.t("rateGallery"))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var resolvedFavoriteTagNames: [String] {
+        if let names = detail?.favoriteTagNames, names.count >= 10 {
+            return names
+        }
+        if let names = client.bootstrapState.favoriteTagNames, names.count >= 10 {
+            return names
+        }
+        return (0..<10).map { "\(client.t("favoriteSlot")) \($0)" }
+    }
+
+    private var conciseMetadataLine: String {
+        var parts: [String] = []
+        if let pages = detail?.pageCount ?? gallery.pageCount {
+            parts.append("\(pages)P")
+        }
+        if let lang = detail?.language ?? gallery.language, !lang.isEmpty {
+            parts.append(lang)
+        }
+        let published = detail?.publishTime ?? gallery.publishTime
+        if !published.isEmpty {
+            parts.append(published)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Action Bar
+
+    private var actionBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                launchReader(at: nil)
+            } label: {
+                Label(client.t("read"), systemImage: "book.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Color.accentColor, in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                isFavoritePickerPresented = true
+            } label: {
+                Image(systemName: isFavorite ? "heart.fill" : "heart")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(isFavorite ? .pink : .primary)
+                    .frame(width: 44, height: 44)
+            }
+            .disabled(isTogglingFavorite)
+            .jhGlassCapsule(interactive: true)
+            .accessibilityLabel(isFavorite ? client.t("favorited") : client.t("favorite"))
+
+            Menu {
+                Button {
+                    Task { await triggerGalleryDownload(original: false) }
+                } label: {
+                    Label(client.t("downloadGallery"), systemImage: "arrow.down.circle")
+                }
+                Button {
+                    Task { await triggerGalleryDownload(original: true) }
+                } label: {
+                    Label(client.t("downloadOriginalImages"), systemImage: "arrow.down.circle.fill")
+                }
+                Divider()
+                Button {
+                    Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: false) }
+                } label: {
+                    Label(client.t("downloadArchiveOriginal"), systemImage: "archivebox.fill")
+                }
+                Button {
+                    Task { await triggerArchiveDownload(isOriginal: false, useArchiveBot: false) }
+                } label: {
+                    Label(client.t("downloadArchiveResample"), systemImage: "archivebox")
+                }
+                Button {
+                    Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: true) }
+                } label: {
+                    Label(client.t("downloadArchiveBot"), systemImage: "bolt.circle")
+                }
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+            }
+            .jhGlassCapsule(interactive: true)
+            .accessibilityLabel(client.t("download"))
+
+            Button {
+                isCommentsSheetPresented = true
+            } label: {
+                Image(systemName: "bubble.right")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+            }
+            .jhGlassCapsule(interactive: true)
+            .accessibilityLabel(client.t("comments"))
+        }
+    }
+
+    // MARK: - Tags Section
+
+    private func tagsSection(_ tagGroups: [String: [TagDTO]]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(client.t("tags"))
+                .font(.title3.weight(.semibold))
+
+            ForEach(tagGroups.keys.sorted(), id: \.self) { namespace in
+                if let tags = tagGroups[namespace], !tags.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(tags.first?.translatedNamespace ?? namespace)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        TagFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                            ForEach(tags) { tag in
+                                Button {
+                                    let query = tag.key.contains(" ")
+                                        ? "\(tag.namespace):\"\(tag.key)$\""
+                                        : "\(tag.namespace):\(tag.key)$"
+                                    onTagSelected(query)
+                                } label: {
+                                    TagPillView(tag: tag)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Thumbnails Grid
+
+    private func thumbnailsSection(_ detail: GalleryDetailDTO) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(client.t("thumbnails"))
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Text("\(thumbnails.count) / \(detail.pageCount)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            let columns = Array(
+                repeating: GridItem(.flexible(), spacing: 10),
+                count: max(3, duo.recommendedGridColumns + 1)
+            )
+            LazyVGrid(columns: columns, spacing: 10) {
+                ForEach(Array(thumbnails.enumerated()), id: \.element.id) { index, thumb in
+                    Button {
+                        launchReader(at: index)
+                    } label: {
+                        VStack(spacing: 4) {
+                            EHNativeImage(
+                                url: thumb.thumbUrl,
+                                galleryId: gallery.gid,
+                                pageIndex: index,
+                                maxPixelSize: 360,
+                                spriteCropRect: spriteRect(for: thumb),
+                                contentMode: .fill
+                            )
+                            .frame(height: 140)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            Text("\(index + 1)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if currentThumbPage + 1 < detail.thumbnailsPageCount {
+                Button {
+                    Task { await loadNextThumbnailsPage() }
+                } label: {
+                    HStack {
+                        Spacer()
+                        if isLoadingMoreThumbs {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(client.t("loadMoreThumbnails"))
+                                .font(.subheadline.weight(.medium))
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 10)
+                }
+                .disabled(isLoadingMoreThumbs)
+                .jhGlassCapsule(interactive: true)
+            }
+        }
+    }
+
+    // MARK: - Rating Sheet
+
+    private var ratingSheet: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Text(String(format: "%.1f ★", pendingRating))
+                    .font(.largeTitle.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.orange)
+
+                Slider(value: $pendingRating, in: 0.5...5.0, step: 0.5)
+                    .padding(.horizontal, 24)
+
+                Button {
+                    Task { await submitRating() }
+                } label: {
+                    if isSubmittingRating {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        Text(client.t("submitRating"))
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSubmittingRating)
+                .padding(.horizontal, 24)
+            }
+            .padding(.vertical, 24)
+            .navigationTitle(client.t("rateGallery"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(client.t("cancel")) { isRatingSheetPresented = false }
+                }
+            }
+        }
+        .presentationDetents([.height(260)])
+    }
+
+    private func spriteRect(for thumb: ThumbnailDTO) -> CGRect? {
+        guard !thumb.isLarge,
+              let offset = thumb.offset,
+              let width = thumb.thumbWidth,
+              let height = thumb.thumbHeight,
+              width > 0, height > 0 else {
+            return nil
+        }
+        return CGRect(x: offset, y: 0, width: width, height: height)
+    }
+
+    // MARK: - Actions & Networking
+
+    private func launchReader(at index: Int?) {
+        var thumbMap: [Int: ThumbnailDTO] = [:]
+        for (idx, thumb) in thumbnails.enumerated() where !thumb.thumbUrl.isEmpty {
+            thumbMap[idx] = thumb
+        }
+        onOpenReader(
+            ReaderLaunchRequest(
+                source: .online,
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl,
+                title: detail?.rawTitle ?? gallery.title,
+                initialIndex: index,
+                pageCount: detail?.pageCount ?? gallery.pageCount,
+                thumbnails: thumbMap
+            )
+        )
+    }
+
+    private func loadDetail() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            let fetched = try await client.fetchGalleryDetail(
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: gallery.galleryUrl
+            )
+            detail = fetched
+            thumbnails = fetched.thumbnails
+            comments = fetched.comments
+            isFavorite = fetched.isFavorite
+            favoriteTagName = fetched.favoriteTagName
+            displayedRating = fetched.realRating
+            hasRated = fetched.hasRated
+            ratingCount = fetched.ratingCount
+            currentThumbPage = 0
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func searchSimilarGalleries() {
+        let raw = detail?.rawTitle ?? gallery.title
+        // Strip bracketed metadata prefixes/suffixes like [Artist] or (C103) for cleaner similarity search.
+        let cleaned = raw
+            .replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\([^\)]*\)"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\{[^\}]*\}"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        onTagSelected(cleaned.isEmpty ? raw : cleaned)
+    }
+
+    private func copyGalleryURL() {
+        let urlStr = detail?.galleryUrl ?? gallery.galleryUrl
+        #if canImport(UIKit)
+        UIPasteboard.general.string = urlStr
+        #elseif canImport(AppKit)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(urlStr, forType: .string)
+        #endif
+        client.showLocalToast(client.t("copiedGalleryLink"))
+    }
+
+    private func loadNextThumbnailsPage() async {
+        guard !isLoadingMoreThumbs else { return }
+        isLoadingMoreThumbs = true
+        defer { isLoadingMoreThumbs = false }
+
+        let nextPage = currentThumbPage + 1
+        do {
+            let response = try await client.fetchThumbnails(
+                gid: gallery.gid,
+                token: gallery.token,
+                pageIndex: nextPage,
+                galleryUrl: gallery.galleryUrl
+            )
+            let existing = Set(thumbnails.map(\.href))
+            let newThumbs = response.thumbnails.filter { !existing.contains($0.href) }
+            thumbnails.append(contentsOf: newThumbs)
+            currentThumbPage = response.pageIndex
+        } catch {
+            client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+        }
+    }
+
+    private func performToggleFavorite(favIndex: Int?) async {
+        isTogglingFavorite = true
+        defer { isTogglingFavorite = false }
+        do {
+            let response = try await client.toggleFavorite(
+                gid: gallery.gid,
+                token: gallery.token,
+                favIndex: favIndex
+            )
+            isFavorite = response.isFavorite
+            favoriteTagName = response.favoriteTagName
+            client.showLocalToast(response.isFavorite ? client.t("favoriteAdded") : client.t("favoriteRemoved"))
+        } catch {
+            client.showLocalToast("\(client.t("favoriteFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func submitRating() async {
+        isSubmittingRating = true
+        defer { isSubmittingRating = false }
+        do {
+            let response = try await client.rateGallery(
+                gid: gallery.gid,
+                token: gallery.token,
+                rating: pendingRating,
+                galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl
+            )
+            displayedRating = response.rating
+            hasRated = response.hasRated
+            if let count = response.ratingCount {
+                ratingCount = count
+            }
+            isRatingSheetPresented = false
+            client.showLocalToast("\(client.t("ratedGallery")) \(String(format: "%.1f", pendingRating)) ★")
+        } catch {
+            client.showLocalToast("\(client.t("ratingFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func triggerGalleryDownload(original: Bool) async {
+        do {
+            let response = try await client.startGalleryDownload(
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl,
+                title: detail?.rawTitle ?? gallery.title,
+                category: detail?.category ?? gallery.category,
+                pageCount: detail?.pageCount ?? gallery.pageCount,
+                downloadOriginal: original
+            )
+            client.showLocalToast(
+                response.started
+                    ? "\(client.t("downloadStarted")) (\(response.group))"
+                    : client.t("downloadStarted")
+            )
+        } catch {
+            client.showLocalToast("\(client.t("downloadFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func triggerArchiveDownload(isOriginal: Bool, useArchiveBot: Bool = false) async {
+        do {
+            let response = try await client.startArchiveDownload(
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl,
+                title: detail?.rawTitle ?? gallery.title,
+                category: detail?.category ?? gallery.category,
+                pageCount: detail?.pageCount ?? gallery.pageCount,
+                isOriginal: isOriginal,
+                useArchiveBot: useArchiveBot ? true : nil
+            )
+            client.showLocalToast(
+                response.started
+                    ? client.t("archiveDownloadStarted")
+                    : client.t("downloadStarted")
+            )
+        } catch {
+            client.showLocalToast("\(client.t("downloadFailed")): \(error.localizedDescription)")
+        }
+    }
+}
+
+/// Interactive comments sheet supporting `details.fetchComments`, `details.postComment`,
+/// and `details.voteComment`.
+@available(iOS 26.0, macOS 26.0, *)
+public struct CommentsSheetView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let gid: Int
+    let token: String
+    let galleryUrl: String
+    @State private var comments: [CommentDTO]
+    @State private var isRefreshing = false
+    @State private var newCommentText = ""
+    @State private var isPosting = false
+
+    @Environment(\.dismiss) private var dismiss
+
+    public init(
+        client: JHenTaiBridgeClient,
+        gid: Int,
+        token: String,
+        galleryUrl: String,
+        initialComments: [CommentDTO]
+    ) {
+        self.client = client
+        self.gid = gid
+        self.token = token
+        self.galleryUrl = galleryUrl
+        _comments = State(initialValue: initialComments)
+    }
+
+    public var body: some View {
+        let trimmed = newCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !trimmed.isEmpty && !isPosting
+
+        NavigationStack {
+            Group {
+                if comments.isEmpty && isRefreshing {
+                    ProgressView(client.t("loadingComments"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if comments.isEmpty {
+                    ContentUnavailableView(
+                        client.t("noComments"),
+                        systemImage: "bubble.left",
+                        description: Text(client.t("noCommentsHint"))
+                    )
+                } else {
+                    List(comments) { comment in
+                        commentRow(comment)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                GlassEffectContainer(spacing: 10) {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        TextField(client.t("writeComment"), text: $newCommentText, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .lineLimit(1...4)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .jhGlassCapsule(interactive: true)
+
+                        Button {
+                            Task { await submitComment() }
+                        } label: {
+                            Group {
+                                if isPosting {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.up")
+                                        .font(.body.weight(.semibold))
+                                }
+                            }
+                            .foregroundStyle(canSend ? .white : .secondary)
+                            .frame(width: 38, height: 38)
+                            .background(canSend ? Color.accentColor : Color.clear, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .disabled(!canSend)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+                .padding(.top, 6)
+            }
+            .navigationTitle("\(client.t("comments")) (\(comments.count))")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(client.t("done")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .task {
+            await refreshComments()
+        }
+    }
+
+    private func commentRow(_ comment: CommentDTO) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(comment.username ?? client.t("anonymous"))
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await vote(comment: comment, isUp: true) }
+                    } label: {
+                        Image(systemName: comment.votedUp ? "hand.thumbsup.fill" : "hand.thumbsup")
+                            .font(.caption)
+                            .foregroundStyle(comment.votedUp ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Text(comment.score)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        Task { await vote(comment: comment, isUp: false) }
+                    } label: {
+                        Image(systemName: comment.votedDown ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                            .font(.caption)
+                            .foregroundStyle(comment.votedDown ? Color.red : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text(renderedCommentAttributedString(for: comment))
+                .font(.body)
+            HStack(spacing: 8) {
+                Text(comment.time)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                if let edited = comment.lastEditTime, !edited.isEmpty {
+                    Text("· \(client.t("editedAt")) \(edited)")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func renderedCommentAttributedString(for comment: CommentDTO) -> AttributedString {
+        let html = comment.contentHtml.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !html.isEmpty else {
+            return AttributedString(comment.contentText)
+        }
+        // Convert <br> to newlines and <a href="url">label</a> to markdown links so
+        // SwiftUI renders clickable links cleanly without raw HTML tags.
+        var md = html
+            .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"<a\s+[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>"#, with: "[$2]($1)", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if md.isEmpty {
+            md = comment.contentText
+        }
+        if let parsed = try? AttributedString(
+            markdown: md,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return parsed
+        }
+        return AttributedString(comment.contentText)
+    }
+
+    private func refreshComments() async {
+        isRefreshing = true
+        defer { isRefreshing = false }
+        if let fresh = try? await client.fetchComments(gid: gid, token: token, galleryUrl: galleryUrl) {
+            comments = fresh
+        }
+    }
+
+    private func submitComment() async {
+        let trimmed = newCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isPosting = true
+        defer { isPosting = false }
+        do {
+            let response = try await client.postComment(
+                gid: gid,
+                token: token,
+                content: trimmed,
+                galleryUrl: galleryUrl
+            )
+            if response.ok {
+                newCommentText = ""
+                await refreshComments()
+                client.showLocalToast(client.t("commentPosted"))
+            } else {
+                client.showLocalToast(response.errorMessage ?? client.t("commentFailed"))
+            }
+        } catch {
+            client.showLocalToast("\(client.t("commentFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func vote(comment: CommentDTO, isUp: Bool) async {
+        do {
+            let response = try await client.voteComment(
+                gid: gid,
+                token: token,
+                commentId: comment.id,
+                isVoteUp: isUp,
+                galleryUrl: galleryUrl
+            )
+            if let idx = comments.firstIndex(where: { $0.id == comment.id }) {
+                let old = comments[idx]
+                let newScore = response.score.map { $0 >= 0 ? "+\($0)" : "\($0)" } ?? old.score
+                comments[idx] = CommentDTO(
+                    id: old.id,
+                    username: old.username,
+                    score: newScore,
+                    contentText: old.contentText,
+                    contentHtml: old.contentHtml,
+                    time: old.time,
+                    lastEditTime: old.lastEditTime,
+                    fromMe: old.fromMe,
+                    votedUp: response.votedUp,
+                    votedDown: response.votedDown
+                )
+            }
+        } catch {
+            client.showLocalToast("\(client.t("voteFailed")): \(error.localizedDescription)")
+        }
+    }
+}

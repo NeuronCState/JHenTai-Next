@@ -68,12 +68,18 @@ class ReadSetting
   RxBool displayFirstPageAlone = true.obs;
   RxBool portraitDisplayFirstPageAlone = true.obs;
   RxBool landscapeDisplayFirstPageAlone = true.obs;
-  RxBool enableMaxImageKilobyte = (GetPlatform.isDesktop ||
-          PlatformDispatcher.instance.views.first.physicalSize.width /
-                  PlatformDispatcher.instance.views.first.devicePixelRatio >=
-              600)
-      ? false.obs
-      : true.obs;
+  static bool _isWideInitialView() {
+    if (GetPlatform.isDesktop) {
+      return true;
+    }
+    final FlutterView? view = PlatformDispatcher.instance.views.firstOrNull;
+    if (view == null || view.devicePixelRatio <= 0) {
+      return false;
+    }
+    return view.physicalSize.width / view.devicePixelRatio >= 600;
+  }
+
+  RxBool enableMaxImageKilobyte = _isWideInitialView() ? false.obs : true.obs;
   RxInt maxImageKilobyte = (1024 * 5).obs;
   RxBool autoDetectWebtoon = false.obs;
 

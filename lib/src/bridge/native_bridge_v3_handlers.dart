@@ -1,0 +1,2279 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:jhentai/src/bridge/native_bridge_models.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/enum/config_type_enum.dart';
+import 'package:jhentai/src/model/archive_bot_response/archive_bot_response.dart';
+import 'package:jhentai/src/model/config.dart';
+import 'package:jhentai/src/model/gallery_history_model.dart';
+import 'package:jhentai/src/model/gallery_url.dart';
+import 'package:jhentai/src/model/jh_response/jh_response.dart';
+import 'package:jhentai/src/model/lan_device_trust.dart';
+import 'package:jhentai/src/model/lan_unified_state.dart';
+import 'package:jhentai/src/model/tag_set.dart';
+import 'package:jhentai/src/model/tap_zone_config.dart';
+import 'package:jhentai/src/network/archive_bot_request.dart';
+import 'package:jhentai/src/network/eh_request.dart';
+import 'package:jhentai/src/network/jh_request.dart';
+import 'package:jhentai/src/service/cloud_service.dart';
+import 'package:jhentai/src/service/engine/gguf_model_store.dart';
+import 'package:jhentai/src/service/engine/model_catalog.dart';
+import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/lan_sharing_runtime.dart';
+import 'package:jhentai/src/service/lan_unified_state_service.dart';
+import 'package:jhentai/src/service/local_block_rule_service.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
+import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/setting/advanced_setting.dart';
+import 'package:jhentai/src/setting/archive_bot_setting.dart';
+import 'package:jhentai/src/setting/download_setting.dart';
+import 'package:jhentai/src/setting/eh_setting.dart';
+import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/setting/inference_setting.dart';
+import 'package:jhentai/src/setting/keyboard_shortcut_setting.dart';
+import 'package:jhentai/src/setting/mouse_setting.dart';
+import 'package:jhentai/src/setting/network_setting.dart';
+import 'package:jhentai/src/setting/performance_setting.dart';
+import 'package:jhentai/src/setting/preference_setting.dart';
+import 'package:jhentai/src/setting/read_setting.dart';
+import 'package:jhentai/src/setting/security_setting.dart';
+import 'package:jhentai/src/setting/site_setting.dart';
+import 'package:jhentai/src/setting/style_setting.dart';
+import 'package:jhentai/src/setting/super_resolution_setting.dart';
+import 'package:jhentai/src/setting/user_setting.dart';
+import 'package:jhentai/src/utils/eh_spider_parser.dart';
+import 'package:jhentai/src/utils/jh_response_parser.dart';
+import 'package:jhentai/src/utils/locale_util.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path/path.dart' as p;
+
+typedef NativeBridgeEventEmitter =
+    void Function(String type, Map<String, dynamic> payload);
+
+/// Modular v3/v4 RPC handlers covering Account/Auth, EH Tag Sets, Blocking
+/// Rules, Network/Proxy, Full LAN Sharing & Handoff, Extra Scan Paths,
+/// Archive Bot, AI Model Download & Config, Cloud Sync, Logs, Detailed
+/// Settings sections, and Image-Page Deep Links.
+class NativeBridgeV3Handlers {
+  final Future<Directory?> Function()? _logsDirectoryProvider;
+  NativeBridgeEventEmitter? _eventEmitter;
+
+  /// Active model downloads & progress (`modelId -> 0.0..1.0`).
+  final Map<String, double> _activeModelDownloads = <String, double>{};
+
+  static const String _nativeLanPrefsSubKey = 'nativeLanPrefs';
+  static const String _nativeReadPrefsSubKey = 'nativeReadPrefs';
+
+  /// User-facing LAN sharing capability preferences persisted in
+  /// [localConfigService] under `(ConfigEnum.advancedSetting, 'nativeLanPrefs')`.
+  /// Covers all 8 [LanSharePermission] capabilities.
+  bool _lanPrefsLoaded = false;
+  bool _shareDownloads = true;
+  bool _shareImageCache = true;
+  bool _shareTranslationResults = true;
+  bool _shareTranslationCompute = true;
+  bool _shareOcrCompute = true;
+  bool _shareLoginState = false;
+  bool _shareApplicationHistory = true;
+  bool _shareApplicationSettings = true;
+
+  /// Native reader preferences persisted in [localConfigService] under
+  /// `(ConfigEnum.readSetting, 'nativeReadPrefs')`.
+  bool _readPrefsLoaded = false;
+  bool _enableTappingToTurnPage = true;
+  bool _reverseTurnPageDirection = false;
+  bool _enableKeyboardNavigation = true;
+
+  Future<Map<String, bool>> getNativeReadPrefs() async {
+    await _ensureReadPrefsLoaded();
+    return <String, bool>{
+      'enableTappingToTurnPage': _enableTappingToTurnPage,
+      'reverseTurnPageDirection': _reverseTurnPageDirection,
+      'enableKeyboardNavigation': _enableKeyboardNavigation,
+    };
+  }
+
+  Future<void> _ensureLanPrefsLoaded() async {
+    if (_lanPrefsLoaded) {
+      return;
+    }
+    _lanPrefsLoaded = true;
+    try {
+      final String? raw = await localConfigService.read(
+        configKey: ConfigEnum.advancedSetting,
+        subConfigKey: _nativeLanPrefsSubKey,
+      );
+      if (raw != null && raw.isNotEmpty) {
+        final Map<String, dynamic> map = coerceBridgeMap(jsonDecode(raw));
+        if (map['shareDownloads'] is bool) {
+          _shareDownloads = map['shareDownloads'] as bool;
+        }
+        if (map['shareImageCache'] is bool) {
+          _shareImageCache = map['shareImageCache'] as bool;
+        }
+        if (map['shareTranslationResults'] is bool) {
+          _shareTranslationResults = map['shareTranslationResults'] as bool;
+        }
+        if (map['shareTranslationCompute'] is bool) {
+          _shareTranslationCompute = map['shareTranslationCompute'] as bool;
+        } else if (map['computeWorkerEnabled'] is bool) {
+          _shareTranslationCompute = map['computeWorkerEnabled'] as bool;
+        }
+        if (map['shareOcrCompute'] is bool) {
+          _shareOcrCompute = map['shareOcrCompute'] as bool;
+        } else if (map['computeWorkerEnabled'] is bool) {
+          _shareOcrCompute = map['computeWorkerEnabled'] as bool;
+        }
+        if (map['shareLoginState'] is bool) {
+          _shareLoginState = map['shareLoginState'] as bool;
+        }
+        if (map['shareApplicationHistory'] is bool) {
+          _shareApplicationHistory = map['shareApplicationHistory'] as bool;
+        } else if (map['shareReadProgress'] is bool) {
+          _shareApplicationHistory = map['shareReadProgress'] as bool;
+        }
+        if (map['shareApplicationSettings'] is bool) {
+          _shareApplicationSettings = map['shareApplicationSettings'] as bool;
+        }
+      }
+    } catch (_) {
+      // Safe fallback when DB is not initialized in isolated unit tests.
+    }
+  }
+
+  Future<void> _persistLanPrefs() async {
+    try {
+      await localConfigService.write(
+        configKey: ConfigEnum.advancedSetting,
+        subConfigKey: _nativeLanPrefsSubKey,
+        value: jsonEncode(<String, dynamic>{
+          'shareDownloads': _shareDownloads,
+          'shareImageCache': _shareImageCache,
+          'shareTranslationResults': _shareTranslationResults,
+          'shareTranslationCompute': _shareTranslationCompute,
+          'shareOcrCompute': _shareOcrCompute,
+          'shareLoginState': _shareLoginState,
+          'shareApplicationHistory': _shareApplicationHistory,
+          'shareApplicationSettings': _shareApplicationSettings,
+          'computeWorkerEnabled': _shareTranslationCompute || _shareOcrCompute,
+          'shareReadProgress': _shareApplicationHistory,
+        }),
+      );
+    } catch (_) {
+      // Safe fallback in isolated unit tests.
+    }
+  }
+
+  Future<void> _ensureReadPrefsLoaded() async {
+    if (_readPrefsLoaded) {
+      return;
+    }
+    _readPrefsLoaded = true;
+    try {
+      final String? raw = await localConfigService.read(
+        configKey: ConfigEnum.readSetting,
+        subConfigKey: _nativeReadPrefsSubKey,
+      );
+      if (raw != null && raw.isNotEmpty) {
+        final Map<String, dynamic> map = coerceBridgeMap(jsonDecode(raw));
+        if (map['enableTappingToTurnPage'] is bool) {
+          _enableTappingToTurnPage = map['enableTappingToTurnPage'] as bool;
+        }
+        if (map['reverseTurnPageDirection'] is bool) {
+          _reverseTurnPageDirection = map['reverseTurnPageDirection'] as bool;
+        }
+        if (map['enableKeyboardNavigation'] is bool) {
+          _enableKeyboardNavigation = map['enableKeyboardNavigation'] as bool;
+        }
+      }
+    } catch (_) {
+      // Safe fallback when DB is not initialized in isolated unit tests.
+    }
+  }
+
+  Future<void> _persistReadPrefs() async {
+    try {
+      await localConfigService.write(
+        configKey: ConfigEnum.readSetting,
+        subConfigKey: _nativeReadPrefsSubKey,
+        value: jsonEncode(<String, dynamic>{
+          'enableTappingToTurnPage': _enableTappingToTurnPage,
+          'reverseTurnPageDirection': _reverseTurnPageDirection,
+          'enableKeyboardNavigation': _enableKeyboardNavigation,
+        }),
+      );
+    } catch (_) {
+      // Safe fallback in isolated unit tests.
+    }
+  }
+
+  NativeBridgeV3Handlers({
+    Future<Directory?> Function()? logsDirectoryProvider,
+    NativeBridgeEventEmitter? eventEmitter,
+  }) : _logsDirectoryProvider = logsDirectoryProvider,
+       _eventEmitter = eventEmitter;
+
+  void attachEventEmitter(NativeBridgeEventEmitter emitter) {
+    _eventEmitter = emitter;
+  }
+
+  void _emit(String type, Map<String, dynamic> payload) {
+    _eventEmitter?.call(type, payload);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Account & Auth
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> handleAccountGetStatus() {
+    int cookieCount = 0;
+    try {
+      cookieCount = ehRequest.cookies.length;
+    } catch (_) {}
+
+    return <String, dynamic>{
+      'hasLoggedIn': userSetting.hasLoggedIn(),
+      'userName': userSetting.userName.value,
+      'nickName': userSetting.nickName.value,
+      'ipbMemberId': userSetting.ipbMemberId.value,
+      'avatarImgUrl': userSetting.avatarImgUrl.value,
+      'site': ehSetting.site.value,
+      'cookieCount': cookieCount,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleAccountLoginWithCookies(
+    Map<String, dynamic> args,
+  ) async {
+    final Object? rawCookies = args['cookies'];
+    final List<Cookie> cookies = <Cookie>[];
+
+    if (rawCookies is List) {
+      for (final Object? item in rawCookies) {
+        if (item is Map) {
+          final String name = item['name']?.toString().trim() ?? '';
+          final String value = item['value']?.toString() ?? '';
+          if (name.isEmpty) {
+            continue;
+          }
+          final Cookie cookie = Cookie(name, value);
+          final String? domain = item['domain']?.toString();
+          if (domain != null && domain.isNotEmpty) {
+            cookie.domain = domain;
+          }
+          final String? path = item['path']?.toString();
+          if (path != null && path.isNotEmpty) {
+            cookie.path = path;
+          }
+          cookies.add(cookie);
+        }
+      }
+    } else if (rawCookies is Map) {
+      rawCookies.forEach((Object? key, Object? value) {
+        final String name = key?.toString().trim() ?? '';
+        if (name.isNotEmpty && value != null) {
+          cookies.add(Cookie(name, value.toString()));
+        }
+      });
+    }
+
+    if (cookies.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'account.loginWithCookies requires non-empty cookies',
+      );
+    }
+
+    int? ipbMemberId;
+    String? ipbPassHash;
+    for (final Cookie c in cookies) {
+      if (c.name == 'ipb_member_id') {
+        ipbMemberId = int.tryParse(c.value);
+      } else if (c.name == 'ipb_pass_hash') {
+        ipbPassHash = c.value;
+      }
+    }
+
+    if (ipbMemberId == null || ipbPassHash == null || ipbPassHash.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_COOKIES',
+        message: 'Cookies must include ipb_member_id and ipb_pass_hash',
+      );
+    }
+
+    await ehRequest.storeEHCookies(cookies);
+    await userSetting.saveUserInfo(
+      userName: userSetting.userName.value ?? 'EHUser',
+      ipbMemberId: ipbMemberId,
+      ipbPassHash: ipbPassHash,
+    );
+
+    // Best-effort profile lookup for display name / avatar.
+    try {
+      final Map<String, String?>? profile = await ehRequest.requestForum(
+        ipbMemberId,
+        EHSpiderParser.profilePage2UserInfo,
+      );
+      if (profile != null) {
+        await userSetting.saveUserNameAndAvatarAndNickName(
+          userName:
+              profile['userName'] ?? userSetting.userName.value ?? 'EHUser',
+          avatarImgUrl: profile['avatarImgUrl'],
+          nickName:
+              profile['nickName'] ??
+              profile['userName'] ??
+              userSetting.userName.value ??
+              'EHUser',
+        );
+      }
+    } catch (_) {}
+
+    return <String, dynamic>{
+      'ok': true,
+      'hasLoggedIn': userSetting.hasLoggedIn(),
+      'userName': userSetting.nickName.value ?? userSetting.userName.value,
+      'ipbMemberId': userSetting.ipbMemberId.value,
+    };
+  }
+
+  Map<String, dynamic> handleAccountGetCookies() {
+    List<Cookie> cookies = <Cookie>[];
+    try {
+      cookies = ehRequest.cookies;
+    } catch (_) {}
+
+    return <String, dynamic>{
+      'cookies':
+          cookies
+              .map(
+                (Cookie c) => <String, dynamic>{
+                  'name': c.name,
+                  'value': c.value,
+                  'domain': c.domain,
+                  'path': c.path,
+                },
+              )
+              .toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> handleAccountLogout() async {
+    await ehRequest.requestLogout();
+    return <String, dynamic>{'ok': true};
+  }
+
+  // ---------------------------------------------------------------------------
+  // EH & Tag Sets
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> handleEHGetTagSets(
+    Map<String, dynamic> args,
+  ) async {
+    final int tagSetNo = (args['tagSetNo'] as num?)?.toInt() ?? 1;
+    final parsed = await ehRequest.requestMyTagsPage(
+      tagSetNo: tagSetNo,
+      parser: EHSpiderParser.myTagsPage2TagSetNamesAndTagSetsAndApikey,
+    );
+
+    final List<String> names =
+        parsed.tagSets.map((({String name, int number}) s) => s.name).toList();
+    final bool enabled = parsed.tagSetEnable;
+    final String? color = parsed.tagSetBackgroundColor
+        ?.toARGB32()
+        .toRadixString(16);
+    final List<WatchedTag> tagSets = parsed.tags;
+
+    return <String, dynamic>{
+      'tagSetNo': tagSetNo,
+      'tagSetNames': names,
+      'enabled': enabled,
+      'color': color,
+      'tags':
+          tagSets
+              .map(
+                (WatchedTag t) => <String, dynamic>{
+                  'tagId': t.tagId,
+                  'namespace': t.tagData.namespace,
+                  'key': t.tagData.key,
+                  'translatedNamespace': t.tagData.translatedNamespace,
+                  'tagName': t.tagData.tagName,
+                  'color': t.backgroundColor?.toARGB32().toRadixString(16),
+                  'weight': t.weight,
+                  'watched': t.watched,
+                  'hidden': t.hidden,
+                },
+              )
+              .toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> handleEHUpdateTagSet(
+    Map<String, dynamic> args,
+  ) async {
+    final int tagSetNo = (args['tagSetNo'] as num?)?.toInt() ?? 1;
+    final int? tagId = (args['tagId'] as num?)?.toInt();
+
+    if (tagId != null) {
+      final int? apiuid = userSetting.ipbMemberId.value;
+      if (apiuid == null) {
+        throw PlatformException(
+          code: 'AUTH_REQUIRED',
+          message: 'Login required to update watched tag',
+        );
+      }
+      final parsed = await ehRequest.requestMyTagsPage(
+        tagSetNo: tagSetNo,
+        parser: EHSpiderParser.myTagsPage2TagSetNamesAndTagSetsAndApikey,
+      );
+      await ehRequest.requestUpdateWatchedTag(
+        apiuid: apiuid,
+        apikey: parsed.apikey,
+        tagId: tagId,
+        tagColor: args['tagColor']?.toString(),
+        tagWeight: (args['weight'] as num?)?.toInt() ?? 10,
+        watch: args['watched'] == true,
+        hidden: args['hidden'] == true,
+      );
+      return <String, dynamic>{'ok': true};
+    }
+
+    await ehRequest.requestUpdateTagSet(
+      tagSetNo: tagSetNo,
+      enable: args['enable'] != false,
+      color: args['color']?.toString(),
+    );
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleEHDeleteTagSet(
+    Map<String, dynamic> args,
+  ) async {
+    final int tagSetNo = (args['tagSetNo'] as num?)?.toInt() ?? 1;
+    final int? watchedTagId = (args['watchedTagId'] as num?)?.toInt();
+    if (watchedTagId == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'eh.deleteTagSet requires watchedTagId',
+      );
+    }
+    await ehRequest.requestDeleteWatchedTag(
+      watchedTagId: watchedTagId,
+      tagSetNo: tagSetNo,
+    );
+    return <String, dynamic>{'ok': true};
+  }
+
+  // ---------------------------------------------------------------------------
+  // Blocking Rules
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> handleBlockingGetRules() async {
+    final List<LocalBlockRule> allRules =
+        await localBlockRuleService.getBlockRules();
+    final Map<String, List<Map<String, dynamic>>> grouped =
+        <String, List<Map<String, dynamic>>>{};
+
+    for (final LocalBlockRule r in allRules) {
+      final String groupId = r.groupId ?? 'default';
+      (grouped[groupId] ??= <Map<String, dynamic>>[]).add(<String, dynamic>{
+        'id': r.id,
+        'groupId': groupId,
+        'target': r.target.name,
+        'attribute': r.attribute.name,
+        'pattern': r.pattern.name,
+        'expression': r.expression,
+      });
+    }
+
+    final List<Map<String, dynamic>> groups =
+        grouped.entries
+            .map(
+              (MapEntry<String, List<Map<String, dynamic>>> e) =>
+                  <String, dynamic>{'groupId': e.key, 'rules': e.value},
+            )
+            .toList();
+
+    return <String, dynamic>{'groups': groups};
+  }
+
+  Future<Map<String, dynamic>> handleBlockingAddRule(
+    Map<String, dynamic> args,
+  ) async {
+    final String expression = args['expression']?.toString().trim() ?? '';
+    if (expression.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'blocking.addRule requires non-empty expression',
+      );
+    }
+
+    final String groupId =
+        args['groupId']?.toString().isNotEmpty == true
+            ? args['groupId'].toString()
+            : 'group_${DateTime.now().microsecondsSinceEpoch}';
+
+    final LocalBlockTargetEnum target = _parseEnumByName(
+      LocalBlockTargetEnum.values,
+      args['target']?.toString(),
+      LocalBlockTargetEnum.gallery,
+    );
+    final LocalBlockAttributeEnum attribute = _parseEnumByName(
+      LocalBlockAttributeEnum.values,
+      args['attribute']?.toString(),
+      LocalBlockAttributeEnum.title,
+    );
+    final LocalBlockPatternEnum pattern = _parseEnumByName(
+      LocalBlockPatternEnum.values,
+      args['pattern']?.toString(),
+      LocalBlockPatternEnum.like,
+    );
+
+    final ({bool success, String? msg}) result = await localBlockRuleService
+        .upsertBlockRule(
+          LocalBlockRule(
+            groupId: groupId,
+            target: target,
+            attribute: attribute,
+            pattern: pattern,
+            expression: expression,
+          ),
+        );
+
+    if (!result.success) {
+      throw PlatformException(
+        code: 'INVALID_RULE',
+        message: result.msg ?? 'Invalid blocking rule',
+      );
+    }
+
+    return <String, dynamic>{'ok': true, 'groupId': groupId};
+  }
+
+  Future<Map<String, dynamic>> handleBlockingDeleteRule(
+    Map<String, dynamic> args,
+  ) async {
+    final String groupId = args['groupId']?.toString() ?? '';
+    if (groupId.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'blocking.deleteRule requires groupId',
+      );
+    }
+    final ({bool success, String? msg}) res = await localBlockRuleService
+        .removeLocalBlockRulesByGroupId(groupId);
+    return <String, dynamic>{'ok': res.success};
+  }
+
+  Map<String, dynamic> handleBlockingToggleRule(Map<String, dynamic> args) {
+    throw PlatformException(
+      code: 'UNSUPPORTED',
+      message:
+          'Local blocking rules are always active when persisted; delete a rule group to disable it',
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Network & Proxy
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> handleNetworkGetProxyConfig() {
+    return <String, dynamic>{
+      'proxyType': networkSetting.proxyType.value.name,
+      'proxyAddress': networkSetting.proxyAddress.value,
+      'proxyUsername': networkSetting.proxyUsername.value,
+      'hasProxyPassword':
+          networkSetting.proxyPassword.value?.isNotEmpty == true,
+      'enableDomainFronting': networkSetting.enableDomainFronting.value,
+      'connectTimeout': networkSetting.connectTimeout.value,
+      'receiveTimeout': networkSetting.receiveTimeout.value,
+      'enableSmartCache': networkSetting.enableSmartCache.value,
+      'smartCacheMaxSizeMB': networkSetting.smartCacheMaxSizeMB.value,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleNetworkSaveProxyConfig(
+    Map<String, dynamic> args,
+  ) async {
+    if (args.containsKey('proxyType') ||
+        args.containsKey('proxyAddress') ||
+        args.containsKey('proxyUsername') ||
+        args.containsKey('proxyPassword')) {
+      final JProxyType type = _parseEnumByName(
+        JProxyType.values,
+        args['proxyType']?.toString(),
+        networkSetting.proxyType.value,
+      );
+      await networkSetting.saveProxy(
+        type,
+        args['proxyAddress']?.toString() ?? networkSetting.proxyAddress.value,
+        args.containsKey('proxyUsername')
+            ? args['proxyUsername']?.toString()
+            : networkSetting.proxyUsername.value,
+        args.containsKey('proxyPassword')
+            ? args['proxyPassword']?.toString()
+            : networkSetting.proxyPassword.value,
+      );
+    }
+    if (args['enableDomainFronting'] is bool) {
+      await networkSetting.saveEnableDomainFronting(
+        args['enableDomainFronting'] as bool,
+      );
+    }
+    if (args['connectTimeout'] is num) {
+      await networkSetting.saveConnectTimeout(
+        (args['connectTimeout'] as num).toInt(),
+      );
+    }
+    if (args['receiveTimeout'] is num) {
+      await networkSetting.saveReceiveTimeout(
+        (args['receiveTimeout'] as num).toInt(),
+      );
+    }
+    if (args['enableSmartCache'] is bool) {
+      await networkSetting.saveEnableSmartCache(
+        args['enableSmartCache'] as bool,
+      );
+    }
+    if (args['smartCacheMaxSizeMB'] is num) {
+      await networkSetting.saveSmartCacheMaxSizeMB(
+        (args['smartCacheMaxSizeMB'] as num).toInt(),
+      );
+    }
+    return <String, dynamic>{'ok': true};
+  }
+
+  // ---------------------------------------------------------------------------
+  // LAN Sharing & LAN Handoff (局域网接力与共享)
+  // ---------------------------------------------------------------------------
+
+  List<String> _permissionsToBridgeKeys(Set<LanSharePermission> perms) {
+    final List<String> keys =
+        perms.map((LanSharePermission p) => p.name).toList()..sort();
+    return keys;
+  }
+
+  Set<LanSharePermission> _bridgeKeysToPermissions(Object? raw) {
+    if (raw is! List || raw.isEmpty) {
+      return <LanSharePermission>{
+        if (_shareDownloads) LanSharePermission.downloads,
+        if (_shareImageCache) LanSharePermission.imageCache,
+        if (_shareTranslationResults) LanSharePermission.translationResults,
+        if (_shareTranslationCompute) LanSharePermission.translationCompute,
+        if (_shareOcrCompute) LanSharePermission.ocrCompute,
+        if (_shareLoginState) LanSharePermission.loginState,
+        if (_shareApplicationHistory) LanSharePermission.applicationHistory,
+        if (_shareApplicationSettings) LanSharePermission.applicationSettings,
+      };
+    }
+    final Set<LanSharePermission> result = <LanSharePermission>{};
+    for (final Object? item in raw) {
+      switch (item?.toString()) {
+        case 'downloads':
+          result.add(LanSharePermission.downloads);
+          break;
+        case 'imageCache':
+          result.add(LanSharePermission.imageCache);
+          break;
+        case 'translationResults':
+          result.add(LanSharePermission.translationResults);
+          break;
+        case 'translationCompute':
+          result.add(LanSharePermission.translationCompute);
+          break;
+        case 'ocrCompute':
+          result.add(LanSharePermission.ocrCompute);
+          break;
+        case 'compute':
+          result.add(LanSharePermission.translationCompute);
+          result.add(LanSharePermission.ocrCompute);
+          break;
+        case 'loginState':
+          result.add(LanSharePermission.loginState);
+          break;
+        case 'readProgress':
+        case 'applicationHistory':
+          result.add(LanSharePermission.applicationHistory);
+          break;
+        case 'applicationSettings':
+          result.add(LanSharePermission.applicationSettings);
+          break;
+      }
+    }
+    return result;
+  }
+
+  Future<List<Map<String, dynamic>>> _collectHandoffItems() async {
+    final List<Map<String, dynamic>> items = <Map<String, dynamic>>[];
+    if (!_shareApplicationHistory) {
+      return items;
+    }
+    try {
+      final List<GalleryHistoryModel> recent = await historyService
+          .getByPageIndex(0);
+      final String deviceId = lanDeviceTrustService.localDeviceId;
+      final String deviceName =
+          lanDeviceTrustService.localDisplayName.isEmpty
+              ? 'This Device'
+              : lanDeviceTrustService.localDisplayName;
+      for (final GalleryHistoryModel h in recent.take(8)) {
+        final int pageIndex = await readProgressService.getReadProgress(
+          h.galleryUrl.gid,
+        );
+        items.add(<String, dynamic>{
+          'deviceId': deviceId,
+          'deviceName': deviceName,
+          'gid': h.galleryUrl.gid,
+          'token': h.galleryUrl.token,
+          'title': h.title,
+          'coverUrl': h.coverUrl,
+          'pageIndex': pageIndex,
+          'totalPages': h.pageCount,
+          'updatedAt': h.publishTime,
+        });
+      }
+    } catch (_) {
+      // History/DB may not be initialized in isolated unit tests.
+    }
+    return items;
+  }
+
+  Future<Map<String, dynamic>> handleLanGetStatus() async {
+    await _ensureLanPrefsLoaded();
+    final List<Map<String, dynamic>> peers =
+        lanDeviceTrustService.discoveredPeers
+            .map(
+              (LanDiscoveredPeer peer) => <String, dynamic>{
+                'peerId': peer.deviceId,
+                'name': peer.displayName,
+                'host': peer.host,
+                'port': peer.port,
+                'trusted': lanDeviceTrustService.trustedDevices.any(
+                  (d) => d.deviceId == peer.deviceId,
+                ),
+                'galleryCount': null,
+              },
+            )
+            .toList();
+
+    final List<Map<String, dynamic>> trusted =
+        lanDeviceTrustService.trustedDevices
+            .map(
+              (TrustedLanDevice d) => <String, dynamic>{
+                'deviceId': d.deviceId,
+                'name': d.displayName,
+                'trustedAt': d.pairedAt.toUtc().toIso8601String(),
+                'permissions': _permissionsToBridgeKeys(d.permissions),
+              },
+            )
+            .toList();
+
+    final List<Map<String, dynamic>> pendingPairings =
+        lanDeviceTrustService.incomingPairingRequests
+            .map(
+              (LanIncomingPairingRequest req) => <String, dynamic>{
+                'requestId': req.requestId,
+                'deviceId': req.peer.deviceId,
+                'deviceName': req.peer.displayName,
+                'host': req.peer.host,
+                'permissions': const <String>[
+                  'downloads',
+                  'imageCache',
+                  'translationResults',
+                  'translationCompute',
+                  'ocrCompute',
+                  'loginState',
+                  'applicationHistory',
+                  'applicationSettings',
+                ],
+              },
+            )
+            .toList();
+
+    final List<Map<String, dynamic>> handoffItems =
+        await _collectHandoffItems();
+
+    return <String, dynamic>{
+      'enabled': advancedSetting.enableLanSharing.value,
+      'serverRunning': lanSharingRuntime.isRunning,
+      'serverPort': lanSharingRuntime.serverPort,
+      'deviceName': lanDeviceTrustService.localDisplayName,
+      'deviceId': lanDeviceTrustService.localDeviceId,
+      'hostRoleEnabled': advancedSetting.lanServerMode.value,
+      'computeWorkerEnabled': _shareTranslationCompute || _shareOcrCompute,
+      'shareDownloads': _shareDownloads,
+      'shareImageCache': _shareImageCache,
+      'shareTranslationResults': _shareTranslationResults,
+      'shareTranslationCompute': _shareTranslationCompute,
+      'shareOcrCompute': _shareOcrCompute,
+      'shareLoginState': _shareLoginState,
+      'shareApplicationHistory': _shareApplicationHistory,
+      'shareApplicationSettings': _shareApplicationSettings,
+      'shareReadProgress': _shareApplicationHistory,
+      'peers': peers,
+      'trustedDevices': trusted,
+      'pendingPairingRequests': pendingPairings,
+      'handoffItems': handoffItems,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLanSetEnabled(
+    Map<String, dynamic> args,
+  ) async {
+    final bool enabled = args['enabled'] == true;
+    await advancedSetting.saveEnableLanSharing(enabled);
+    if (enabled) {
+      await lanSharingRuntime.start();
+    } else {
+      await lanSharingRuntime.stop();
+    }
+    return <String, dynamic>{
+      'ok': true,
+      'enabled': advancedSetting.enableLanSharing.value,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLanUpdateConfig(
+    Map<String, dynamic> args,
+  ) async {
+    await _ensureLanPrefsLoaded();
+    bool lanPrefsChanged = false;
+    if (args['hostRoleEnabled'] is bool) {
+      await advancedSetting.saveLanServerMode(args['hostRoleEnabled'] as bool);
+    }
+    if (args['computeWorkerEnabled'] is bool) {
+      final bool enabled = args['computeWorkerEnabled'] as bool;
+      _shareTranslationCompute = enabled;
+      _shareOcrCompute = enabled;
+      lanPrefsChanged = true;
+    }
+    if (args['shareDownloads'] is bool) {
+      _shareDownloads = args['shareDownloads'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareImageCache'] is bool) {
+      _shareImageCache = args['shareImageCache'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareTranslationResults'] is bool) {
+      _shareTranslationResults = args['shareTranslationResults'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareTranslationCompute'] is bool) {
+      _shareTranslationCompute = args['shareTranslationCompute'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareOcrCompute'] is bool) {
+      _shareOcrCompute = args['shareOcrCompute'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareLoginState'] is bool) {
+      _shareLoginState = args['shareLoginState'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareApplicationHistory'] is bool) {
+      _shareApplicationHistory = args['shareApplicationHistory'] as bool;
+      lanPrefsChanged = true;
+    } else if (args['shareReadProgress'] is bool) {
+      _shareApplicationHistory = args['shareReadProgress'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareApplicationSettings'] is bool) {
+      _shareApplicationSettings = args['shareApplicationSettings'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (lanPrefsChanged) {
+      await _persistLanPrefs();
+    }
+    if (args['deviceName'] is String) {
+      final String name = (args['deviceName'] as String).trim();
+      if (name.isNotEmpty) {
+        await lanDeviceTrustService.setLocalDisplayName(name);
+      }
+    }
+    return <String, dynamic>{'ok': true, 'status': await handleLanGetStatus()};
+  }
+
+  Future<Map<String, dynamic>> handleLanFetchPeerGalleries(
+    Map<String, dynamic> args,
+  ) async {
+    final String peerId = args['peerId']?.toString() ?? '';
+    if (peerId.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'lan.fetchPeerGalleries requires peerId',
+      );
+    }
+
+    final List<LanSharedGallerySummary> allShared =
+        await lanDeviceTrustService.listDownloadedGalleries();
+    final List<LanSharedGallerySummary> shared =
+        allShared
+            .where((LanSharedGallerySummary g) => g.deviceId == peerId)
+            .toList();
+
+    final List<Map<String, dynamic>> galleries =
+        shared
+            .map(
+              (LanSharedGallerySummary g) => <String, dynamic>{
+                'gid': g.gid,
+                'token': g.token,
+                'galleryUrl': g.galleryUrl,
+                'title': g.title,
+                'category': g.category,
+                'coverUrl': g.coverUrl ?? '',
+                'coverWidth': null,
+                'coverHeight': null,
+                'coverPath': g.coverCachePath,
+                'pageCount': g.pageCount,
+                'rating': 0.0,
+                'hasRated': false,
+                'isFavorite': false,
+                'favoriteTagIndex': null,
+                'favoriteTagName': null,
+                'language': null,
+                'uploader': g.deviceName,
+                'publishTime': g.publishTime,
+                'isExpunged': false,
+                'tags': const <Map<String, dynamic>>[],
+              },
+            )
+            .toList();
+
+    return <String, dynamic>{'peerId': peerId, 'galleries': galleries};
+  }
+
+  Future<Map<String, dynamic>> handleLanTrustPeer(
+    Map<String, dynamic> args,
+  ) async {
+    final String peerId = args['peerId']?.toString() ?? '';
+    if (peerId.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'lan.trustPeer requires peerId',
+      );
+    }
+    final bool reviewSyncOptions = args['reviewSyncOptions'] == true;
+    if (reviewSyncOptions &&
+        (args['permissions'] is! List ||
+            (args['permissions'] as List).isEmpty)) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'Select at least one sync capability',
+      );
+    }
+    final Set<LanSharePermission> permissions = _bridgeKeysToPermissions(
+      args['permissions'],
+    );
+    if (reviewSyncOptions && permissions.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'No valid sync capabilities selected',
+      );
+    }
+    if (reviewSyncOptions && lanDeviceTrustService.deviceById(peerId) != null) {
+      final LanDiscoveredPeer? peer = lanDeviceTrustService.discoveredPeers
+          .cast<LanDiscoveredPeer?>()
+          .firstWhere((peer) => peer?.deviceId == peerId, orElse: () => null);
+      if (peer == null) {
+        throw PlatformException(
+          code: 'NOT_FOUND',
+          message: 'LAN device is no longer available',
+        );
+      }
+      // A paired device needs new grants and a fresh authenticated session,
+      // rather than another pairing exchange. Keep its auto-connect preference.
+      await lanDeviceTrustService.setPermissions(
+        peerId,
+        permissions,
+        syncSelectionReviewed: true,
+      );
+      await lanDeviceTrustService.handlePeerDiscovered(peer, connectNow: true);
+      return <String, dynamic>{'ok': true};
+    }
+    await lanDeviceTrustService.trustDiscoveredDevice(
+      deviceId: peerId,
+      permissions: permissions,
+      syncSelectionReviewed: reviewSyncOptions,
+    );
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleLanRevokePeer(
+    Map<String, dynamic> args,
+  ) async {
+    final String deviceId = args['deviceId']?.toString() ?? '';
+    if (deviceId.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'lan.revokePeer requires deviceId',
+      );
+    }
+    await lanDeviceTrustService.revokeTrust(deviceId);
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleLanRespondPairingRequest(
+    Map<String, dynamic> args,
+  ) async {
+    final String requestId = args['requestId']?.toString() ?? '';
+    if (requestId.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'lan.respondPairingRequest requires requestId',
+      );
+    }
+    final bool approve = args['approve'] == true;
+    final LanIncomingPairingRequest? matching = lanDeviceTrustService
+        .incomingPairingRequests
+        .cast<LanIncomingPairingRequest?>()
+        .firstWhere(
+          (LanIncomingPairingRequest? r) =>
+              r != null &&
+              (r.requestId == requestId || r.peer.deviceId == requestId),
+          orElse: () => null,
+        );
+    if (matching == null) {
+      throw PlatformException(
+        code: 'NOT_FOUND',
+        message: 'Pending pairing request not found: $requestId',
+      );
+    }
+
+    if (approve) {
+      if (args['reviewSyncOptions'] == true &&
+          (args['permissions'] is! List ||
+              (args['permissions'] as List).isEmpty)) {
+        throw PlatformException(
+          code: 'INVALID_ARGS',
+          message: 'Select at least one sync capability',
+        );
+      }
+      final Set<LanSharePermission> permissions = _bridgeKeysToPermissions(
+        args['permissions'],
+      );
+      await lanDeviceTrustService.acceptIncomingPairing(
+        deviceId: matching.peer.deviceId,
+        permissions: permissions,
+        syncSelectionReviewed: args['reviewSyncOptions'] == true,
+      );
+    } else {
+      lanDeviceTrustService.declineIncomingPairing(matching.peer.deviceId);
+    }
+
+    return <String, dynamic>{'ok': true, 'approved': approve};
+  }
+
+  Future<Map<String, dynamic>> handleLanTriggerHandoffSync() async {
+    if (lanDeviceTrustService.localDeviceId.isEmpty) {
+      return <String, dynamic>{'ok': true, 'syncedCount': 0};
+    }
+    int syncedCount = 0;
+    try {
+      final LanUnifiedStatePayload payload = await lanUnifiedStateService
+          .exportHistory(sourceDeviceId: lanDeviceTrustService.localDeviceId);
+      syncedCount = payload.records.length;
+    } catch (_) {
+      // Safe fallback when DB/runtime is not initialized in unit tests.
+    }
+    return <String, dynamic>{'ok': true, 'syncedCount': syncedCount};
+  }
+
+  // ---------------------------------------------------------------------------
+  // Download Subpages & Archive Bot
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> handleDownloadGetExtraScanPaths() {
+    List<String> paths = <String>[];
+    try {
+      paths = List<String>.from(downloadSetting.extraGalleryScanPath);
+    } catch (_) {}
+    return <String, dynamic>{'paths': paths};
+  }
+
+  Future<Map<String, dynamic>> handleDownloadAddExtraScanPath(
+    Map<String, dynamic> args,
+  ) async {
+    final String newPath = args['path']?.toString().trim() ?? '';
+    if (newPath.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'download.addExtraScanPath requires non-empty path',
+      );
+    }
+    await downloadSetting.addExtraGalleryScanPath(newPath);
+    return <String, dynamic>{
+      'ok': true,
+      'paths': List<String>.from(downloadSetting.extraGalleryScanPath),
+    };
+  }
+
+  Future<Map<String, dynamic>> handleDownloadRemoveExtraScanPath(
+    Map<String, dynamic> args,
+  ) async {
+    final String targetPath = args['path']?.toString().trim() ?? '';
+    if (targetPath.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'download.removeExtraScanPath requires non-empty path',
+      );
+    }
+    await downloadSetting.removeExtraGalleryScanPath(targetPath);
+    return <String, dynamic>{
+      'ok': true,
+      'paths': List<String>.from(downloadSetting.extraGalleryScanPath),
+    };
+  }
+
+  Map<String, dynamic> handleArchiveBotGetStatus() {
+    return <String, dynamic>{
+      'botType': archiveBotSetting.botType.value.name,
+      'apiAddress': archiveBotSetting.apiAddress.value,
+      'hasApiKey': archiveBotSetting.apiKey.value?.isNotEmpty == true,
+      'isReady': archiveBotSetting.isReady,
+      'useProxyServer': archiveBotSetting.preferBotSource.value,
+      'supportsCheckIn': archiveBotSetting.botType.value.supportsCheckIn,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleArchiveBotSaveConfig(
+    Map<String, dynamic> args,
+  ) async {
+    final ArchiveBotType type = _parseEnumByName(
+      ArchiveBotType.values,
+      args['botType']?.toString(),
+      archiveBotSetting.botType.value,
+    );
+    final String? address =
+        args.containsKey('apiAddress')
+            ? args['apiAddress']?.toString()
+            : archiveBotSetting.apiAddress.value;
+    final String? apiKey =
+        args.containsKey('apiKey')
+            ? args['apiKey']?.toString()
+            : archiveBotSetting.apiKey.value;
+
+    await archiveBotSetting.saveConfig(
+      type: type,
+      address: address,
+      key: apiKey,
+    );
+    if (args['useProxyServer'] is bool) {
+      await archiveBotSetting.savePreferBotSource(
+        args['useProxyServer'] as bool,
+      );
+    }
+    return <String, dynamic>{'ok': true, 'isReady': archiveBotSetting.isReady};
+  }
+
+  Future<Map<String, dynamic>> handleArchiveBotCheckIn() async {
+    if (!archiveBotSetting.isReady) {
+      throw PlatformException(
+        code: 'NOT_CONFIGURED',
+        message: 'Archive bot is not configured',
+      );
+    }
+    final ArchiveBotResponse response = await archiveBotRequest.requestCheckIn(
+      botType: archiveBotSetting.botType.value,
+      apiAddress: archiveBotSetting.apiAddress.value!,
+      apiKey: archiveBotSetting.apiKey.value!,
+    );
+    if (!response.isSuccess) {
+      return <String, dynamic>{
+        'ok': false,
+        'message': response.errorMessage,
+        'getGP': null,
+        'currentGP': null,
+      };
+    }
+    final checkIn = archiveBotSetting.botType.value.parseCheckIn(response.data);
+    return <String, dynamic>{
+      'ok': true,
+      'message': null,
+      'getGP': checkIn.getGP,
+      'currentGP': checkIn.currentGP,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // AI / Inference / Translation / Super-Res
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> handleAIGetStatus() {
+    final Map<String, dynamic> translationMap = _safeDecodeConfig(
+      imageTranslationSetting.toConfigString,
+    )..remove('translatorApiKey');
+    return <String, dynamic>{
+      'inference': _safeDecodeConfig(inferenceSetting.toConfigString),
+      'imageTranslation': translationMap,
+      'superResolution': _safeDecodeConfig(
+        superResolutionSetting.toConfigString,
+      ),
+    };
+  }
+
+  Future<Map<String, dynamic>> handleAIUpdateConfig(
+    Map<String, dynamic> args,
+  ) async {
+    final String area = args['area']?.toString() ?? '';
+    final Map<String, dynamic> values = coerceBridgeMap(args['values']);
+    if (values.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'ai.updateConfig requires non-empty values',
+      );
+    }
+
+    switch (area) {
+      case 'inference':
+        final Map<String, dynamic> merged = _safeDecodeConfig(
+          inferenceSetting.toConfigString,
+        )..addAll(values);
+        inferenceSetting.applyBeanConfig(jsonEncode(merged));
+        await inferenceSetting.saveBeanConfig();
+        return <String, dynamic>{'ok': true, 'area': area};
+      case 'imageTranslation':
+        final Map<String, dynamic> merged = _safeDecodeConfig(
+          imageTranslationSetting.toConfigString,
+        )..addAll(values);
+        imageTranslationSetting.applyBeanConfig(jsonEncode(merged));
+        await imageTranslationSetting.saveBeanConfig();
+        return <String, dynamic>{'ok': true, 'area': area};
+      case 'superResolution':
+        final Map<String, dynamic> merged = _safeDecodeConfig(
+          superResolutionSetting.toConfigString,
+        )..addAll(values);
+        superResolutionSetting.applyBeanConfig(jsonEncode(merged));
+        await superResolutionSetting.saveBeanConfig();
+        return <String, dynamic>{'ok': true, 'area': area};
+      default:
+        throw PlatformException(
+          code: 'INVALID_AREA',
+          message: 'Unsupported AI config area: $area',
+        );
+    }
+  }
+
+  String _formatSizeLabel(int bytes) {
+    if (bytes <= 0) {
+      return '';
+    }
+    final double mb = bytes / (1024 * 1024);
+    if (mb >= 1024) {
+      return '${(mb / 1024).toStringAsFixed(2)} GB';
+    }
+    return '${mb.toStringAsFixed(1)} MB';
+  }
+
+  String _mapOnnxKindToArea(String kind) {
+    switch (kind) {
+      case 'ocr':
+        return 'ocr';
+      case 'superResolution':
+        return 'superResolution';
+      case 'inpaint':
+      case 'detection':
+      case 'segmentation':
+      default:
+        return 'inpaint';
+    }
+  }
+
+  Future<Map<String, dynamic>> handleAIListModels() async {
+    final List<Map<String, dynamic>> models = <Map<String, dynamic>>[];
+
+    for (final OnnxModelManifest manifest in OnnxModelStore.manifests) {
+      final int totalBytes = manifest.files.fold<int>(
+        0,
+        (int sum, OnnxModelFile f) => sum + f.sizeBytes,
+      );
+      final OnnxModelInstallState state =
+          OnnxModelStore.instance.installStates[manifest.id] ??
+          OnnxModelInstallState.notInstalled;
+      final bool isDownloading = _activeModelDownloads.containsKey(manifest.id);
+      models.add(<String, dynamic>{
+        'id': manifest.id,
+        'area': _mapOnnxKindToArea(manifest.kind),
+        'name': manifest.displayName,
+        'description': manifest.description,
+        'sizeLabel': _formatSizeLabel(totalBytes),
+        'isInstalled': state == OnnxModelInstallState.ready,
+        'isDownloading': isDownloading,
+        'progress':
+            _activeModelDownloads[manifest.id] ??
+            (state == OnnxModelInstallState.ready ? 1.0 : 0.0),
+      });
+    }
+
+    for (final ModelDescriptor model
+        in GgufModelStore.instance.catalog.models) {
+      bool installed = false;
+      try {
+        installed =
+            await GgufModelStore.instance.installState(model.id) ==
+            ModelInstallState.ready;
+      } catch (_) {
+        // PathService may not be initialized in unit tests.
+      }
+      final String sizeLabel =
+          model.totalBytes > 0
+              ? _formatSizeLabel(model.totalBytes)
+              : (model.artifacts.firstOrNull?.sizeLabel ?? '');
+      final bool isDownloading = _activeModelDownloads.containsKey(model.id);
+      models.add(<String, dynamic>{
+        'id': model.id,
+        'area': 'translation',
+        'name': model.displayName,
+        'description': model.description,
+        'sizeLabel': sizeLabel.isEmpty ? null : sizeLabel,
+        'isInstalled': installed,
+        'isDownloading': isDownloading,
+        'progress': _activeModelDownloads[model.id] ?? (installed ? 1.0 : 0.0),
+      });
+    }
+
+    return <String, dynamic>{'models': models};
+  }
+
+  Future<Map<String, dynamic>> handleAIDownloadModel(
+    Map<String, dynamic> args,
+  ) async {
+    final String id = args['id']?.toString().trim() ?? '';
+    final String area = args['area']?.toString().trim() ?? '';
+    if (id.isEmpty || area.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'ai.downloadModel requires id and area',
+      );
+    }
+
+    if (_activeModelDownloads.containsKey(id)) {
+      return <String, dynamic>{
+        'ok': true,
+        'started': false,
+        'id': id,
+        'area': area,
+      };
+    }
+
+    final OnnxModelManifest? onnx = OnnxModelStore.instance.manifestOf(id);
+    if (onnx != null) {
+      _activeModelDownloads[id] = 0.0;
+      _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+        'id': id,
+        'area': area,
+        'progress': 0.0,
+        'status': 'downloading',
+        'error': null,
+      });
+
+      final int totalManifestBytes = onnx.files.fold<int>(
+        0,
+        (int sum, OnnxModelFile f) => sum + f.sizeBytes,
+      );
+      final Map<String, int> perFileReceived = <String, int>{};
+
+      unawaited(
+        OnnxModelStore.instance
+            .downloadManifest(
+              id,
+              onProgress: (String fileId, int received, int total) {
+                perFileReceived[fileId] = received;
+                final int summed = perFileReceived.values.fold<int>(
+                  0,
+                  (int a, int b) => a + b,
+                );
+                final double progress =
+                    totalManifestBytes > 0
+                        ? (summed / totalManifestBytes).clamp(0.0, 0.99)
+                        : (total > 0
+                            ? (received / total).clamp(0.0, 0.99)
+                            : 0.0);
+                _activeModelDownloads[id] = progress;
+                _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                  'id': id,
+                  'area': area,
+                  'progress': progress,
+                  'status': 'downloading',
+                  'error': null,
+                });
+              },
+            )
+            .then((_) {
+              _activeModelDownloads.remove(id);
+              _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                'id': id,
+                'area': area,
+                'progress': 1.0,
+                'status': 'installed',
+                'error': null,
+              });
+            })
+            .catchError((Object error) {
+              _activeModelDownloads.remove(id);
+              _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                'id': id,
+                'area': area,
+                'progress': 0.0,
+                'status': 'failed',
+                'error': error.toString(),
+              });
+            }),
+      );
+
+      return <String, dynamic>{
+        'ok': true,
+        'started': true,
+        'id': id,
+        'area': area,
+      };
+    }
+
+    final bool isGguf = GgufModelStore.instance.catalog.models.any(
+      (ModelDescriptor m) => m.id == id,
+    );
+    if (isGguf) {
+      _activeModelDownloads[id] = 0.0;
+      _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+        'id': id,
+        'area': area,
+        'progress': 0.0,
+        'status': 'downloading',
+        'error': null,
+      });
+
+      unawaited(
+        GgufModelStore.instance
+            .download(
+              id,
+              onProgress: (GgufDownloadProgress p) {
+                final double progress =
+                    p.totalBytes > 0
+                        ? (p.totalReceivedBytes / p.totalBytes).clamp(0.0, 0.99)
+                        : 0.0;
+                _activeModelDownloads[id] = progress;
+                _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                  'id': id,
+                  'area': area,
+                  'progress': progress,
+                  'status': 'downloading',
+                  'error': null,
+                });
+              },
+            )
+            .then((_) {
+              _activeModelDownloads.remove(id);
+              _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                'id': id,
+                'area': area,
+                'progress': 1.0,
+                'status': 'installed',
+                'error': null,
+              });
+            })
+            .catchError((Object error) {
+              _activeModelDownloads.remove(id);
+              _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                'id': id,
+                'area': area,
+                'progress': 0.0,
+                'status': 'failed',
+                'error': error.toString(),
+              });
+            }),
+      );
+
+      return <String, dynamic>{
+        'ok': true,
+        'started': true,
+        'id': id,
+        'area': area,
+      };
+    }
+
+    throw PlatformException(
+      code: 'NOT_FOUND',
+      message: 'Unknown AI model id: $id',
+    );
+  }
+
+  Future<Map<String, dynamic>> handleAIDeleteModel(
+    Map<String, dynamic> args,
+  ) async {
+    final String id = args['id']?.toString().trim() ?? '';
+    final String area = args['area']?.toString().trim() ?? '';
+    if (id.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'ai.deleteModel requires id',
+      );
+    }
+
+    if (OnnxModelStore.instance.manifestOf(id) != null) {
+      await OnnxModelStore.instance.deleteManifest(id);
+      return <String, dynamic>{'ok': true, 'id': id, 'area': area};
+    }
+
+    final bool isGguf = GgufModelStore.instance.catalog.models.any(
+      (ModelDescriptor m) => m.id == id,
+    );
+    if (isGguf) {
+      await GgufModelStore.instance.delete(id);
+      return <String, dynamic>{'ok': true, 'id': id, 'area': area};
+    }
+
+    throw PlatformException(
+      code: 'NOT_FOUND',
+      message: 'Unknown AI model id: $id',
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cloud Sync
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> handleCloudGetStatus() {
+    return <String, dynamic>{
+      'hasLoggedIn': userSetting.hasLoggedIn(),
+      'configCount': CloudConfigService.configTypeVersionMap.length,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleCloudListConfigs() async {
+    final JHResponse response = await jhRequest.requestListConfig(
+      parser: JHResponseParser.commonParse,
+    );
+    final List<dynamic> rows =
+        response.data is List ? response.data as List : [];
+    final List<Map<String, dynamic>> configs =
+        rows.whereType<Map>().map((Map raw) {
+          final Map<String, dynamic> m = coerceBridgeMap(raw);
+          return <String, dynamic>{
+            'id': (m['id'] as num?)?.toInt() ?? 0,
+            'shareCode': m['shareCode']?.toString() ?? '',
+            'type': m['type']?.toString() ?? '',
+            'version': m['version']?.toString() ?? '',
+            'ctime': m['ctime']?.toString() ?? '',
+          };
+        }).toList();
+    return <String, dynamic>{'configs': configs};
+  }
+
+  Future<Map<String, dynamic>> handleCloudUploadConfig(
+    Map<String, dynamic> args,
+  ) async {
+    final String rawType = args['type']?.toString() ?? '';
+    final CloudConfigTypeEnum type = _parseEnumByName(
+      CloudConfigTypeEnum.values,
+      rawType,
+      CloudConfigTypeEnum.quickSearch,
+    );
+    final CloudConfig? local = await cloudConfigService.getLocalConfig(type);
+    if (local == null) {
+      return <String, dynamic>{'ok': false, 'shareCode': null};
+    }
+    final JHResponse response = await jhRequest.requestBatchUploadConfig(
+      configs: <({int type, String version, String config})>[
+        (type: local.type.code, version: local.version, config: local.config),
+      ],
+      parser: JHResponseParser.commonParse,
+    );
+    return <String, dynamic>{
+      'ok': response.isSuccess,
+      'shareCode': response.data?.toString(),
+    };
+  }
+
+  Future<Map<String, dynamic>> handleCloudDownloadConfig(
+    Map<String, dynamic> args,
+  ) async {
+    final String shareCode = args['shareCode']?.toString().trim() ?? '';
+    if (shareCode.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'cloud.downloadConfig requires shareCode',
+      );
+    }
+    final JHResponse response = await jhRequest.requestConfigByShareCode(
+      shareCode: shareCode,
+      parser: JHResponseParser.commonParse,
+    );
+    if (!response.isSuccess || response.data is! Map) {
+      return <String, dynamic>{'ok': false};
+    }
+    final CloudConfig config = CloudConfig.fromJson(
+      coerceBridgeMap(response.data),
+    );
+    await cloudConfigService.importConfig(config);
+    return <String, dynamic>{'ok': true};
+  }
+
+  // ---------------------------------------------------------------------------
+  // Logs
+  // ---------------------------------------------------------------------------
+
+  Future<Directory?> _resolveLogsDir() async {
+    final Future<Directory?> Function()? custom = _logsDirectoryProvider;
+    if (custom != null) {
+      return custom();
+    }
+    final String? dirPath = log.logDirPath;
+    if (dirPath == null || dirPath.isEmpty) {
+      return null;
+    }
+    return Directory(dirPath);
+  }
+
+  Future<Map<String, dynamic>> handleLogsListFiles() async {
+    final Directory? dir = await _resolveLogsDir();
+    if (dir == null || !await dir.exists()) {
+      return <String, dynamic>{'files': const <Map<String, dynamic>>[]};
+    }
+
+    final List<File> logFiles =
+        dir.listSync().whereType<File>().toList()..sort(
+          (File a, File b) =>
+              b.statSync().modified.compareTo(a.statSync().modified),
+        );
+
+    return <String, dynamic>{
+      'files':
+          logFiles.map((File f) {
+            final FileStat st = f.statSync();
+            return <String, dynamic>{
+              'name': p.basename(f.path),
+              'path': f.path,
+              'sizeBytes': st.size,
+              'modifiedAt': st.modified.toUtc().toIso8601String(),
+            };
+          }).toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLogsReadFile(
+    Map<String, dynamic> args,
+  ) async {
+    final String filePath = args['path']?.toString() ?? '';
+    final int maxBytes = (args['maxBytes'] as num?)?.toInt() ?? 262144;
+    if (filePath.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'logs.readFile requires path',
+      );
+    }
+
+    final Directory? logsDir = await _resolveLogsDir();
+    if (logsDir != null) {
+      final String canonicalDir = p.canonicalize(logsDir.path);
+      final String canonicalTarget = p.canonicalize(filePath);
+      if (!p.isWithin(canonicalDir, canonicalTarget)) {
+        throw PlatformException(
+          code: 'FORBIDDEN',
+          message: 'Log path outside log directory',
+        );
+      }
+    }
+
+    final File file = File(filePath);
+    if (!await file.exists()) {
+      throw PlatformException(
+        code: 'NOT_FOUND',
+        message: 'Log file not found: $filePath',
+      );
+    }
+
+    final List<int> bytes = await file.readAsBytes();
+    final bool truncated = bytes.length > maxBytes;
+    final List<int> slice =
+        truncated ? bytes.sublist(bytes.length - maxBytes) : bytes;
+
+    return <String, dynamic>{
+      'path': filePath,
+      'content': utf8.decode(slice, allowMalformed: true),
+      'truncated': truncated,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLogsClearAll() async {
+    final Directory? dir = await _resolveLogsDir();
+    if (dir == null || !await dir.exists()) {
+      return <String, dynamic>{'ok': true, 'deletedCount': 0};
+    }
+
+    int deleted = 0;
+    for (final FileSystemEntity entity in dir.listSync()) {
+      if (entity is File) {
+        await entity.delete();
+        deleted++;
+      }
+    }
+    return <String, dynamic>{'ok': true, 'deletedCount': deleted};
+  }
+
+  // ---------------------------------------------------------------------------
+  // Detailed Settings Sections
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> handleSettingsGetDetailedSection(
+    Map<String, dynamic> args,
+  ) async {
+    final String section = (args['section']?.toString() ?? '').toLowerCase();
+    Map<String, dynamic> values;
+
+    switch (section) {
+      case 'style':
+        values = _safeDecodeConfig(styleSetting.toConfigString);
+        values['themeMode'] = themeModeToBridgeString(
+          styleSetting.themeMode.value,
+        );
+        values['listMode'] = styleSetting.listMode.value.name;
+        values['lightThemeColor'] =
+            styleSetting.lightThemeColor.value.toARGB32();
+        values['darkThemeColor'] = styleSetting.darkThemeColor.value.toARGB32();
+        values['pageListMode'] = styleSetting.pageListMode.map(
+          (String route, ListMode mode) => MapEntry(route, mode.name),
+        );
+        break;
+      case 'read':
+        await _ensureReadPrefsLoaded();
+        values = _safeDecodeConfig(readSetting.toConfigString);
+        values['readDirection'] = readSetting.readDirection.value.name;
+        values['preloadPageCount'] = readSetting.preloadPageCount.value;
+        values['displayFirstPageAlone'] =
+            readSetting.displayFirstPageAlone.value;
+        values['enablePageTurnByVolumeKeys'] =
+            readSetting.enablePageTurnByVolumeKeys.value;
+        values['enableDoubleTapToScaleUp'] =
+            readSetting.enableDoubleTapToScaleUp.value;
+        values['showThumbnails'] = readSetting.showThumbnails.value;
+        values['showStatusInfo'] = readSetting.showStatusInfo.value;
+        values['autoModeInterval'] = readSetting.autoModeInterval.value;
+        values['enableImmersiveMode'] = readSetting.enableImmersiveMode.value;
+        values['keepScreenAwakeWhenReading'] =
+            readSetting.keepScreenAwakeWhenReading.value;
+        values['enableTappingToTurnPage'] = _enableTappingToTurnPage;
+        values['reverseTurnPageDirection'] = _reverseTurnPageDirection;
+        values['enableKeyboardNavigation'] = _enableKeyboardNavigation;
+        values['wheelScrollSpeed'] = mouseSetting.wheelScrollSpeed.value;
+        values['keyboardShortcuts'] = _safeDecodeConfig(
+          keyboardShortcutSetting.toConfigString,
+        );
+        break;
+      case 'preference':
+        values = _safeDecodeConfig(preferenceSetting.toConfigString);
+        break;
+      case 'performance':
+        values = _safeDecodeConfig(performanceSetting.toConfigString);
+        break;
+      case 'security':
+        values = <String, dynamic>{
+          'enableBlur': securitySetting.enableBlur.value,
+          'enablePasswordAuth': securitySetting.enablePasswordAuth.value,
+          'enableBiometricAuth': securitySetting.enableBiometricAuth.value,
+          'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
+          'hideImagesInAlbum': securitySetting.hideImagesInAlbum.value,
+          'supportBiometricAuth': securitySetting.supportBiometricAuth,
+        };
+        break;
+      case 'advanced':
+        values = _safeDecodeConfig(advancedSetting.toConfigString);
+        break;
+      case 'network':
+        values = handleNetworkGetProxyConfig();
+        break;
+      case 'download':
+        values = _safeDecodeConfig(downloadSetting.toConfigString);
+        values['downloadOriginalImageByDefault'] =
+            downloadSetting.downloadOriginalImageByDefault.value;
+        values['downloadTaskConcurrency'] =
+            downloadSetting.downloadTaskConcurrency.value;
+        values['maximum'] = downloadSetting.maximum.value;
+        values['periodMs'] = downloadSetting.period.value.inMilliseconds;
+        values['downloadAllGalleriesOfSamePriority'] =
+            downloadSetting.downloadAllGalleriesOfSamePriority.value;
+        values['restoreTasksAutomatically'] =
+            downloadSetting.restoreTasksAutomatically.value;
+        values['deleteArchiveFileAfterDownload'] =
+            downloadSetting.deleteArchiveFileAfterDownload.value;
+        values['archiveDownloadIsolateCount'] =
+            downloadSetting.archiveDownloadIsolateCount.value;
+        break;
+      case 'eh':
+        values =
+            _safeDecodeConfig(ehSetting.toConfigString)
+              ..addAll(_safeDecodeConfig(siteSetting.toConfigString))
+              ..['enableTagTranslation'] =
+                  preferenceSetting.enableTagZHTranslation.value;
+        break;
+      case 'about':
+        String version = 'unknown';
+        String buildNumber = '0';
+        try {
+          final PackageInfo info = await PackageInfo.fromPlatform();
+          version = info.version;
+          buildNumber = info.buildNumber;
+        } catch (_) {}
+        values = <String, dynamic>{
+          'appName': 'JHenTai-Next',
+          'version': version,
+          'buildNumber': buildNumber,
+          'protocolVersion': kNativeBridgeProtocolVersion,
+          'repositoryUrl': 'https://github.com/jiangtian616/JHenTai',
+        };
+        break;
+      default:
+        throw PlatformException(
+          code: 'INVALID_SECTION',
+          message: 'Unsupported detailed settings section: $section',
+        );
+    }
+
+    return <String, dynamic>{'section': section, 'values': values};
+  }
+
+  Future<Map<String, dynamic>> handleSettingsUpdateDetailedSection(
+    Map<String, dynamic> args,
+  ) async {
+    final String section = (args['section']?.toString() ?? '').toLowerCase();
+    final Map<String, dynamic> values = coerceBridgeMap(args['values']);
+    final List<String> updatedKeys = <String>[];
+
+    switch (section) {
+      case 'style':
+        if (values['lightThemeColor'] is num) {
+          await styleSetting.saveLightThemeColor(
+            Color((values['lightThemeColor'] as num).toInt()),
+          );
+          updatedKeys.add('lightThemeColor');
+        }
+        if (values['darkThemeColor'] is num) {
+          await styleSetting.saveDarkThemeColor(
+            Color((values['darkThemeColor'] as num).toInt()),
+          );
+          updatedKeys.add('darkThemeColor');
+        }
+        if (values['themeMode'] != null) {
+          await styleSetting.saveThemeMode(
+            parseBridgeThemeMode(values['themeMode']),
+          );
+          updatedKeys.add('themeMode');
+        }
+        if (values['appleVisualStyle'] is bool) {
+          await styleSetting.saveAppleVisualStyle(
+            values['appleVisualStyle'] as bool,
+          );
+          updatedKeys.add('appleVisualStyle');
+        }
+        if (values['listMode'] != null) {
+          final ListMode mode =
+              values['listMode'] is int &&
+                      (values['listMode'] as int) >= 0 &&
+                      (values['listMode'] as int) < ListMode.values.length
+                  ? ListMode.values[values['listMode'] as int]
+                  : _parseEnumByName(
+                    ListMode.values,
+                    values['listMode'].toString(),
+                    styleSetting.listMode.value,
+                  );
+          await styleSetting.saveListMode(mode);
+          updatedKeys.add('listMode');
+        }
+        if (values['pageListMode'] is Map) {
+          final Map<String, dynamic> rawModes = coerceBridgeMap(
+            values['pageListMode'],
+          );
+          for (final MapEntry<String, dynamic> entry in rawModes.entries) {
+            // Native JSON transport strips nulls; 'global' explicitly clears
+            // an override while retaining compatibility with null callers.
+            if (entry.value == null || entry.value == 'global') {
+              await styleSetting.savePageListMode(entry.key, null);
+            } else {
+              final ListMode mode = _parseEnumByName(
+                ListMode.values,
+                entry.value.toString(),
+                styleSetting.listMode.value,
+              );
+              await styleSetting.savePageListMode(entry.key, mode);
+            }
+          }
+          updatedKeys.add('pageListMode');
+        }
+        break;
+
+      case 'read':
+        if (values['readDirection'] is String) {
+          final ReadDirection dir = _parseEnumByName(
+            ReadDirection.values,
+            values['readDirection'] as String,
+            readSetting.readDirection.value,
+          );
+          await readSetting.saveReadDirection(dir);
+          updatedKeys.add('readDirection');
+        }
+        if (values['preloadPageCount'] is num) {
+          await readSetting.savePreloadPageCount(
+            (values['preloadPageCount'] as num).toInt(),
+          );
+          updatedKeys.add('preloadPageCount');
+        }
+        if (values['displayFirstPageAlone'] is bool) {
+          await readSetting.saveDisplayFirstPageAlone(
+            values['displayFirstPageAlone'] as bool,
+          );
+          updatedKeys.add('displayFirstPageAlone');
+        }
+        if (values['enablePageTurnByVolumeKeys'] is bool) {
+          await readSetting.saveEnablePageTurnByVolumeKeys(
+            values['enablePageTurnByVolumeKeys'] as bool,
+          );
+          updatedKeys.add('enablePageTurnByVolumeKeys');
+        }
+        if (values['enableDoubleTapToScaleUp'] is bool) {
+          await readSetting.saveEnableDoubleTapToScaleUp(
+            values['enableDoubleTapToScaleUp'] as bool,
+          );
+          updatedKeys.add('enableDoubleTapToScaleUp');
+        }
+        if (values['showThumbnails'] is bool) {
+          await readSetting.saveShowThumbnails(
+            values['showThumbnails'] as bool,
+          );
+          updatedKeys.add('showThumbnails');
+        }
+        if (values['showStatusInfo'] is bool) {
+          await readSetting.saveShowStatusInfo(
+            values['showStatusInfo'] as bool,
+          );
+          updatedKeys.add('showStatusInfo');
+        }
+        if (values['wheelScrollSpeed'] is num) {
+          await mouseSetting.saveWheelScrollSpeed(
+            (values['wheelScrollSpeed'] as num).toDouble(),
+          );
+          updatedKeys.add('wheelScrollSpeed');
+        }
+        if (values['enableImmersiveMode'] is bool) {
+          await readSetting.saveEnableImmersiveMode(
+            values['enableImmersiveMode'] as bool,
+          );
+          updatedKeys.add('enableImmersiveMode');
+        }
+        if (values['keepScreenAwakeWhenReading'] is bool) {
+          await readSetting.saveKeepScreenAwakeWhenReading(
+            values['keepScreenAwakeWhenReading'] as bool,
+          );
+          updatedKeys.add('keepScreenAwakeWhenReading');
+        }
+        if (values['tapZoneConfigJson'] is String) {
+          final TapZoneConfig parsed = TapZoneConfig.fromJsonString(
+            values['tapZoneConfigJson'] as String,
+          );
+          await readSetting.saveTapZoneConfig(parsed);
+          updatedKeys.add('tapZoneConfigJson');
+        }
+        if (values['autoModeInterval'] is num) {
+          await readSetting.saveAutoModeInterval(
+            (values['autoModeInterval'] as num).toDouble(),
+          );
+          updatedKeys.add('autoModeInterval');
+        }
+        {
+          await _ensureReadPrefsLoaded();
+          bool readPrefsChanged = false;
+          if (values['enableTappingToTurnPage'] is bool) {
+            _enableTappingToTurnPage =
+                values['enableTappingToTurnPage'] as bool;
+            readPrefsChanged = true;
+            updatedKeys.add('enableTappingToTurnPage');
+          }
+          if (values['reverseTurnPageDirection'] is bool) {
+            _reverseTurnPageDirection =
+                values['reverseTurnPageDirection'] as bool;
+            readPrefsChanged = true;
+            updatedKeys.add('reverseTurnPageDirection');
+          }
+          if (values['enableKeyboardNavigation'] is bool) {
+            _enableKeyboardNavigation =
+                values['enableKeyboardNavigation'] as bool;
+            readPrefsChanged = true;
+            updatedKeys.add('enableKeyboardNavigation');
+          }
+          if (readPrefsChanged) {
+            await _persistReadPrefs();
+          }
+        }
+        break;
+
+      case 'eh':
+        if (values['site'] is String) {
+          final String site = (values['site'] as String).toUpperCase();
+          if (site == 'EH' || site == 'EX') {
+            await ehSetting.saveSite(site);
+            updatedKeys.add('site');
+          }
+        }
+        if (values['redirect2Eh'] is bool) {
+          await ehSetting.saveRedirect2Eh(values['redirect2Eh'] as bool);
+          updatedKeys.add('redirect2Eh');
+        }
+        if (values['enableTagTranslation'] is bool) {
+          await preferenceSetting.saveEnableTagZHTranslation(
+            values['enableTagTranslation'] as bool,
+          );
+          updatedKeys.add('enableTagTranslation');
+        }
+        break;
+
+      case 'download':
+        if (values['downloadOriginalImageByDefault'] is bool) {
+          await downloadSetting.saveDownloadOriginalImageByDefault(
+            values['downloadOriginalImageByDefault'] as bool,
+          );
+          updatedKeys.add('downloadOriginalImageByDefault');
+        }
+        if (values['downloadTaskConcurrency'] is num) {
+          await downloadSetting.saveDownloadTaskConcurrency(
+            (values['downloadTaskConcurrency'] as num).toInt().clamp(1, 20),
+          );
+          updatedKeys.add('downloadTaskConcurrency');
+        }
+        if (values['maximum'] is num) {
+          await downloadSetting.saveMaximum(
+            (values['maximum'] as num).toInt().clamp(1, 20),
+          );
+          updatedKeys.add('maximum');
+        }
+        if (values['periodMs'] is num) {
+          await downloadSetting.savePeriod(
+            Duration(
+              milliseconds: (values['periodMs'] as num).toInt().clamp(
+                100,
+                60000,
+              ),
+            ),
+          );
+          updatedKeys.add('periodMs');
+        }
+        if (values['downloadAllGalleriesOfSamePriority'] is bool) {
+          await downloadSetting.saveDownloadAllGalleriesOfSamePriority(
+            values['downloadAllGalleriesOfSamePriority'] as bool,
+          );
+          updatedKeys.add('downloadAllGalleriesOfSamePriority');
+        }
+        if (values['restoreTasksAutomatically'] is bool) {
+          await downloadSetting.saveRestoreTasksAutomatically(
+            values['restoreTasksAutomatically'] as bool,
+          );
+          updatedKeys.add('restoreTasksAutomatically');
+        }
+        if (values['deleteArchiveFileAfterDownload'] is bool) {
+          await downloadSetting.saveDeleteArchiveFileAfterDownload(
+            values['deleteArchiveFileAfterDownload'] as bool,
+          );
+          updatedKeys.add('deleteArchiveFileAfterDownload');
+        }
+        if (values['archiveDownloadIsolateCount'] is num) {
+          await downloadSetting.saveArchiveDownloadIsolateCount(
+            (values['archiveDownloadIsolateCount'] as num).toInt().clamp(1, 10),
+          );
+          updatedKeys.add('archiveDownloadIsolateCount');
+        }
+        break;
+
+      case 'preference':
+        if (values['locale'] is String) {
+          await preferenceSetting.saveLanguage(
+            localeCode2Locale(values['locale'] as String),
+          );
+          updatedKeys.add('locale');
+        }
+        if (values['enableTagZHTranslation'] is bool) {
+          await preferenceSetting.saveEnableTagZHTranslation(
+            values['enableTagZHTranslation'] as bool,
+          );
+          updatedKeys.add('enableTagZHTranslation');
+        }
+        if (values['showAllGalleryTitles'] is bool) {
+          await preferenceSetting.saveShowAllGalleryTitles(
+            values['showAllGalleryTitles'] as bool,
+          );
+          updatedKeys.add('showAllGalleryTitles');
+        }
+        if (values['showComments'] is bool) {
+          await preferenceSetting.saveShowComments(
+            values['showComments'] as bool,
+          );
+          updatedKeys.add('showComments');
+        }
+        break;
+
+      case 'performance':
+        if (values['maxGalleryNum4Animation'] is num) {
+          await performanceSetting.setMaxGalleryNum4Animation(
+            (values['maxGalleryNum4Animation'] as num).toInt(),
+          );
+          updatedKeys.add('maxGalleryNum4Animation');
+        }
+        if (values['enableCoverDecodeOptimization'] is bool) {
+          await performanceSetting.setEnableCoverDecodeOptimization(
+            values['enableCoverDecodeOptimization'] as bool,
+          );
+          updatedKeys.add('enableCoverDecodeOptimization');
+        }
+        break;
+
+      case 'security':
+        if (values['enableBlur'] is bool) {
+          await securitySetting.saveEnableBlur(values['enableBlur'] as bool);
+          updatedKeys.add('enableBlur');
+        }
+        if (values['enableBiometricAuth'] is bool) {
+          await securitySetting.saveEnableBiometricAuth(
+            values['enableBiometricAuth'] as bool,
+          );
+          updatedKeys.add('enableBiometricAuth');
+        }
+        if (values['enablePasswordAuth'] is bool) {
+          await securitySetting.saveEnablePasswordAuth(
+            values['enablePasswordAuth'] as bool,
+          );
+          updatedKeys.add('enablePasswordAuth');
+        }
+        if (values['enableAuthOnResume'] is bool) {
+          await securitySetting.saveEnableAuthOnResume(
+            values['enableAuthOnResume'] as bool,
+          );
+          updatedKeys.add('enableAuthOnResume');
+        }
+        if (values['password'] is String &&
+            (values['password'] as String).isNotEmpty) {
+          await securitySetting.savePassword(values['password'] as String);
+          updatedKeys.add('password');
+        }
+        break;
+
+      case 'advanced':
+        if (values['enableLogging'] is bool) {
+          await advancedSetting.saveEnableLogging(
+            values['enableLogging'] as bool,
+          );
+          updatedKeys.add('enableLogging');
+        }
+        if (values['enableVerboseLogging'] is bool) {
+          await advancedSetting.saveEnableVerboseLogging(
+            values['enableVerboseLogging'] as bool,
+          );
+          updatedKeys.add('enableVerboseLogging');
+        }
+        if (values['enableCheckUpdate'] is bool) {
+          await advancedSetting.saveEnableCheckUpdate(
+            values['enableCheckUpdate'] as bool,
+          );
+          updatedKeys.add('enableCheckUpdate');
+        }
+        if (values['enableCheckClipboard'] is bool) {
+          await advancedSetting.saveEnableCheckClipboard(
+            values['enableCheckClipboard'] as bool,
+          );
+          updatedKeys.add('enableCheckClipboard');
+        }
+        if (values['inNoImageMode'] is bool) {
+          await advancedSetting.saveInNoImageMode(
+            values['inNoImageMode'] as bool,
+          );
+          updatedKeys.add('inNoImageMode');
+        }
+        break;
+
+      default:
+        throw PlatformException(
+          code: 'INVALID_SECTION',
+          message: 'Unsupported detailed settings section: $section',
+        );
+    }
+
+    return <String, dynamic>{
+      'ok': true,
+      'section': section,
+      'updatedKeys': updatedKeys,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gallery Image Page Deep Link Resolution
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> handleGalleryResolveImagePageUrl(
+    Map<String, dynamic> args,
+  ) async {
+    final String url = args['url']?.toString().trim() ?? '';
+    if (url.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'gallery.resolveImagePageUrl requires non-empty url',
+      );
+    }
+
+    // Direct gallery URL: https://e-hentai.org/g/<gid>/<token>/
+    final GalleryUrl? direct = GalleryUrl.tryParse(url);
+    if (direct != null) {
+      return <String, dynamic>{
+        'gid': direct.gid,
+        'token': direct.token,
+        'galleryUrl': direct.url,
+        'pageIndex': null,
+      };
+    }
+
+    // Image page URL: https://e-hentai.org/s/<hash>/<gid>-<pageNo>
+    final RegExpMatch? pageMatch = RegExp(
+      r'https://e[-x]hentai\.org/s/[a-z0-9]+/(\d+)-(\d+)',
+    ).firstMatch(url);
+    final int? pageIndex =
+        pageMatch != null ? (int.tryParse(pageMatch.group(2)!) ?? 1) - 1 : null;
+
+    final GalleryUrl resolved = await ehRequest.requestImagePage<GalleryUrl>(
+      url,
+      parser: EHSpiderParser.imagePage2GalleryUrl,
+    );
+
+    return <String, dynamic>{
+      'gid': resolved.gid,
+      'token': resolved.token,
+      'galleryUrl': resolved.url,
+      'pageIndex': pageIndex != null && pageIndex >= 0 ? pageIndex : null,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  Map<String, dynamic> _safeDecodeConfig(String Function() encoder) {
+    try {
+      final dynamic decoded = jsonDecode(encoder());
+      if (decoded is Map) {
+        return coerceBridgeMap(decoded);
+      }
+    } catch (_) {}
+    return <String, dynamic>{};
+  }
+
+  T _parseEnumByName<T extends Enum>(List<T> values, String? raw, T fallback) {
+    if (raw == null || raw.isEmpty) {
+      return fallback;
+    }
+    final String lower = raw.toLowerCase();
+    for (final T v in values) {
+      if (v.name.toLowerCase() == lower) {
+        return v;
+      }
+    }
+    return fallback;
+  }
+}
