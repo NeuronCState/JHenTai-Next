@@ -44,6 +44,11 @@ public struct ReaderView: View {
     @State private var enableKeyboardNavigation: Bool = true
     @State private var preferSuperResolution: Bool = false
     @State private var preferTranslation: Bool = false
+    @State private var showTranslationOverlay: Bool = true
+    @State private var translatingPages: Set<Int> = []
+    @State private var translateBatchProgress: (completed: Int, total: Int)? = nil
+    @State private var batchTranslateTask: Task<Void, Never>? = nil
+    @AppStorage("jhentai.reader.translateBatchCount") private var translateBatchCount: Int = 3
     @State private var hasLoadedSessionSettings: Bool = false
 
     @State private var isHUDVisible: Bool = true
@@ -158,6 +163,26 @@ public struct ReaderView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
                     .allowsHitTesting(false)
+                }
+
+                // Non-blocking floating translation progress pill over the live page image.
+                if let progress = translateBatchProgress {
+                    VStack {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("\(client.t("translatingProgress")) \(progress.completed)/\(progress.total)…")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .jhGlassCapsule()
+                        .padding(.top, 12)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
 
                 // Bottom scrubber HUD anchored cleanly at the bottom edge when visible.
@@ -285,6 +310,8 @@ public struct ReaderView: View {
         }
         .onDisappear {
             stopAutoTurn()
+            batchTranslateTask?.cancel()
+            batchTranslateTask = nil
             applyKeepAwake(false)
             hostHooks?.setVolumeKeyPagingEnabled?(false, nil)
             if let sessionId = session?.sessionId {
@@ -296,11 +323,10 @@ public struct ReaderView: View {
         .onChange(of: currentPage) { _, newPage in
             onPageChanged(to: newPage)
         }
-        .onChange(of: preferSuperResolution) { _, _ in
-            reloadVisiblePages()
-        }
-        .onChange(of: preferTranslation) { _, _ in
-            reloadVisiblePages()
+        .onChange(of: preferSuperResolution) { _, enabled in
+            if enabled {
+                enhanceVisiblePagesInPlace()
+            }
         }
         .onChange(of: baseMode) { _, newMode in
             persistReadSetting("readDirection", value: .string(newMode.dartReadDirection))
@@ -507,6 +533,7 @@ public struct ReaderView: View {
             enableTappingToTurnPage: enableTappingToTurnPage,
             reverseTurnPageDirection: reverseTurnPageDirection,
             isVerticalFit: isVerticalFit,
+            showTranslationOverlay: showTranslationOverlay,
             retryLabel: client.t("retry"),
             aiProcessingLabel: activeAIProcessingLabel,
             shareLabel: client.t("shareCurrentPage"),
@@ -525,6 +552,22 @@ public struct ReaderView: View {
 
     @ViewBuilder
     private var readerToolbarTrailingItems: some View {
+        let isCurrentTranslated: Bool = {
+            if case .loaded(let dto) = pageStates[currentPage] {
+                return dto.isTranslated && showTranslationOverlay
+            }
+            return false
+        }()
+        let isTranslatingNow = !translatingPages.isEmpty
+
+        Button {
+            handleTranslateButtonTap()
+        } label: {
+            Image(systemName: "translate")
+                .foregroundStyle((isCurrentTranslated || isTranslatingNow) ? Color.accentColor : Color.primary)
+        }
+        .accessibilityLabel(client.t("aiImageTranslation"))
+
         Button {
             Task { await toggleBookmark() }
         } label: {
@@ -542,12 +585,21 @@ public struct ReaderView: View {
                 )
             }
 
-            Button {
-                preferTranslation.toggle()
+            Menu {
+                ForEach([1, 3, 5, 10], id: \.self) { count in
+                    Button {
+                        translateBatchCount = count
+                    } label: {
+                        Label(
+                            "\(count) \(client.t("pagesUnit"))",
+                            systemImage: translateBatchCount == count ? "checkmark" : ""
+                        )
+                    }
+                }
             } label: {
                 Label(
-                    client.t("aiImageTranslation"),
-                    systemImage: preferTranslation ? "checkmark" : "translate"
+                    "\(client.t("translateBatchCount")) (\(translateBatchCount) \(client.t("pagesUnit")))",
+                    systemImage: "square.stack.3d.up"
                 )
             }
 
@@ -720,6 +772,12 @@ public struct ReaderView: View {
                 Toggle(l10n.t("smartAutoSpread"), isOn: $smartAutoSpread)
                 Toggle(l10n.t("displayFirstPageAlone"), isOn: $displayFirstPageAlone)
                 Toggle(l10n.t("showStatusInfo"), isOn: $showStatusInfo)
+
+                Picker(l10n.t("translateBatchCount"), selection: $translateBatchCount) {
+                    ForEach([1, 3, 5, 10], id: \.self) { count in
+                        Text("\(count) \(l10n.t("pagesUnit"))").tag(count)
+                    }
+                }
             }
 
             Section(l10n.t("autoTurnPages")) {
@@ -843,33 +901,120 @@ public struct ReaderView: View {
         }
     }
 
-    private func loadPage(_ index: Int, forceRefresh: Bool = false) async {
+    private func loadPage(
+        _ index: Int,
+        forceRefresh: Bool = false,
+        requestTranslation: Bool? = nil,
+        requestSuperResolution: Bool? = nil
+    ) async {
         guard let sessionId = session?.sessionId, index >= 0, index < totalPages else { return }
+        let useTranslation = requestTranslation ?? preferTranslation
+        let useSuperRes = requestSuperResolution ?? preferSuperResolution
+        let alreadyLoaded: Bool = {
+            if case .loaded = pageStates[index] { return true }
+            return false
+        }()
+
         if !forceRefresh {
-            if case .loaded = pageStates[index] { return }
+            if case .loaded(let existing) = pageStates[index] {
+                let needsTranslation = useTranslation && !existing.isTranslated
+                let needsSuperRes = useSuperRes && !existing.isSuperResolved
+                if !needsTranslation && !needsSuperRes { return }
+            }
             if inFlightPages.contains(index) { return }
         }
         inFlightPages.insert(index)
-        pageStates[index] = .loading
+        // NEVER blank out or overwrite an already-loaded image with `.loading`!
+        if !alreadyLoaded {
+            pageStates[index] = .loading
+        }
         defer { inFlightPages.remove(index) }
 
         do {
             let dto = try await client.getReaderPageImage(
                 sessionId: sessionId,
                 pageIndex: index,
-                preferSuperResolution: preferSuperResolution,
-                preferTranslation: preferTranslation,
+                preferSuperResolution: useSuperRes,
+                preferTranslation: useTranslation,
                 forceRefresh: forceRefresh
             )
             pageStates[index] = .loaded(dto)
         } catch {
-            pageStates[index] = .failed(error.localizedDescription)
+            if !alreadyLoaded {
+                pageStates[index] = .failed(error.localizedDescription)
+            } else {
+                client.showLocalToast(error.localizedDescription)
+            }
         }
     }
 
-    private func reloadVisiblePages() {
-        pageStates.removeAll()
-        Task { await loadVisibleAndPrefetch(for: currentPage) }
+    private func handleTranslateButtonTap() {
+        // If current page already has a translation, toggle overlay visibility in-place without re-fetching.
+        if case .loaded(let dto) = pageStates[currentPage], dto.isTranslated {
+            showTranslationOverlay.toggle()
+            client.showLocalToast(
+                showTranslationOverlay ? client.t("translationShown") : client.t("translationHidden")
+            )
+            return
+        }
+
+        showTranslationOverlay = true
+        let count = max(1, translateBatchCount)
+        startBatchTranslation(startingAt: currentPage, count: count)
+    }
+
+    private func startBatchTranslation(startingAt startPage: Int, count: Int) {
+        batchTranslateTask?.cancel()
+        let endPage = min(totalPages, startPage + max(1, count))
+        guard startPage < endPage else { return }
+        let targets = Array(startPage..<endPage)
+
+        batchTranslateTask = Task {
+            let total = targets.count
+            for (offset, pageIdx) in targets.enumerated() {
+                guard !Task.isCancelled else { break }
+                translatingPages.insert(pageIdx)
+                translateBatchProgress = (completed: offset + 1, total: total)
+                await loadPage(
+                    pageIdx,
+                    forceRefresh: false,
+                    requestTranslation: true,
+                    requestSuperResolution: preferSuperResolution
+                )
+                translatingPages.remove(pageIdx)
+            }
+            if !Task.isCancelled {
+                translateBatchProgress = nil
+                client.showLocalToast(client.t("translationBatchDone"))
+            } else {
+                translateBatchProgress = nil
+            }
+        }
+    }
+
+    private func enhanceVisiblePagesInPlace() {
+        Task {
+            var visible: [Int] = [currentPage]
+            if activeMode.isDoublePage {
+                let spreads = ReaderSpreadLayout.computeSpreads(
+                    totalPages: totalPages,
+                    displayFirstPageAlone: displayFirstPageAlone,
+                    isRTL: activeMode.isRTL
+                )
+                let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
+                if spreads.indices.contains(spreadIdx) {
+                    visible = spreads[spreadIdx]
+                }
+            }
+            for idx in visible {
+                await loadPage(
+                    idx,
+                    forceRefresh: false,
+                    requestTranslation: preferTranslation,
+                    requestSuperResolution: preferSuperResolution
+                )
+            }
+        }
     }
 
     private func toggleBookmark() async {
@@ -1008,6 +1153,8 @@ public struct ReaderView: View {
 
     private func closeAndDismiss() {
         stopAutoTurn()
+        batchTranslateTask?.cancel()
+        batchTranslateTask = nil
         onDismiss()
     }
 

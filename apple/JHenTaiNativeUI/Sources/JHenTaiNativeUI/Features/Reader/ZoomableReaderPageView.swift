@@ -17,6 +17,7 @@ public struct ZoomableReaderPageView: View {
     public let enableTappingToTurnPage: Bool
     public let reverseTurnPageDirection: Bool
     public let isVerticalFit: Bool
+    public let showTranslationOverlay: Bool
     public let retryLabel: String
     public let aiProcessingLabel: String?
     public let shareLabel: String
@@ -40,6 +41,7 @@ public struct ZoomableReaderPageView: View {
         enableTappingToTurnPage: Bool = true,
         reverseTurnPageDirection: Bool = false,
         isVerticalFit: Bool = false,
+        showTranslationOverlay: Bool = true,
         retryLabel: String? = nil,
         aiProcessingLabel: String? = nil,
         shareLabel: String? = nil,
@@ -56,6 +58,7 @@ public struct ZoomableReaderPageView: View {
         self.enableTappingToTurnPage = enableTappingToTurnPage
         self.reverseTurnPageDirection = reverseTurnPageDirection
         self.isVerticalFit = isVerticalFit
+        self.showTranslationOverlay = showTranslationOverlay
         self.retryLabel = retryLabel ?? fallback.t("retry")
         self.aiProcessingLabel = aiProcessingLabel
         self.shareLabel = shareLabel ?? fallback.t("shareCurrentPage")
@@ -115,7 +118,7 @@ public struct ZoomableReaderPageView: View {
                                 .aspectRatio(contentMode: .fit)
                                 .frame(width: proxy.size.width, height: proxy.size.height)
 
-                            if let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                            if showTranslationOverlay, let blocks = dto.translatedBlocks, !blocks.isEmpty {
                                 translatedBlocksOverlay(blocks: blocks, imageRect: fittedRect)
                             }
                         }
@@ -194,7 +197,7 @@ public struct ZoomableReaderPageView: View {
                         .scaledToFit()
                         .frame(maxWidth: .infinity)
                         .overlay {
-                            if let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                            if showTranslationOverlay, let blocks = dto.translatedBlocks, !blocks.isEmpty {
                                 GeometryReader { imgProxy in
                                     let rect = CGRect(origin: .zero, size: imgProxy.size)
                                     translatedBlocksOverlay(blocks: blocks, imageRect: rect)
@@ -265,7 +268,8 @@ public struct ZoomableReaderPageView: View {
 
     @ViewBuilder
     private func aiStatusBadges(for dto: ReaderPageImageDTO) -> some View {
-        if dto.isSuperResolved || dto.isTranslated {
+        let showAIBadge = showTranslationOverlay && dto.isTranslated
+        if dto.isSuperResolved || showAIBadge {
             HStack(spacing: 6) {
                 if dto.isSuperResolved {
                     Text("SR")
@@ -275,7 +279,7 @@ public struct ZoomableReaderPageView: View {
                         .padding(.vertical, 3)
                         .jhGlassCapsule()
                 }
-                if dto.isTranslated {
+                if showAIBadge {
                     Text("AI")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.white)
@@ -345,7 +349,9 @@ public struct ZoomableReaderPageView: View {
 
     private var decodeKey: String {
         if case .loaded(let dto) = pageState {
-            return "\(dto.filePath)|\(dto.isSuperResolved)|\(dto.isTranslated)|\(dto.translatedBlocks?.count ?? 0)"
+            // Only re-decode when the underlying file path actually changes so adding
+            // translatedBlocks in-place never flickers or reloads the displayed image.
+            return dto.filePath
         }
         return "none-\(pageIndex)"
     }
