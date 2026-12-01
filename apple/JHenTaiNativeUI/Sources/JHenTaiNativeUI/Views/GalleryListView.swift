@@ -1,0 +1,398 @@
+import SwiftUI
+
+/// Adaptive Gallery list/grid view supporting Home, Popular, Ranklist, Watched, Favorite, and History.
+@available(iOS 26.0, macOS 26.0, *)
+public struct GalleryListView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    public let source: GallerySource
+    @ObservedObject var navModel: JHenTaiNavigationModel
+
+    @Environment(\.duoLayoutMetrics) private var duo
+
+    @State private var galleries: [GalleryDTO] = []
+    @State private var nextGid: String?
+    @State private var pageIndex: Int = 0
+    @State private var hasMore: Bool = false
+    @State private var isLoading: Bool = false
+    @State private var isLoadingMore: Bool = false
+    @State private var errorMessage: String?
+    @State private var selectedRanklist: RanklistType = .allTime
+    @State private var selectedFavCat: Int? = nil
+    private var listMode: NativeGalleryListMode {
+        client.bootstrapState.galleryListMode(for: source)
+    }
+
+    public init(
+        client: JHenTaiBridgeClient,
+        source: GallerySource,
+        navModel: JHenTaiNavigationModel
+    ) {
+        self.client = client
+        self.source = source
+        self.navModel = navModel
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        Group {
+            if isLoading && galleries.isEmpty {
+                ProgressView(l10n.t("loading"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, galleries.isEmpty {
+                ContentUnavailableView {
+                    Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button(l10n.t("retry")) {
+                        Task { await loadInitial() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else if galleries.isEmpty {
+                ContentUnavailableView(
+                    l10n.t("noGalleries"),
+                    systemImage: source.systemImage,
+                    description: Text(l10n.t("pullToRefresh"))
+                )
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        if source == .ranklist {
+                            Picker(l10n.t("ranklist"), selection: $selectedRanklist) {
+                                ForEach(RanklistType.allCases) { type in
+                                    Text(l10n.ranklistTitle(type)).tag(type)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                        }
+
+                        if source == .favorite {
+                            favoriteCategoryFilterBar(l10n: l10n)
+                        }
+
+                        NativeGalleryCollection(
+                            galleries: galleries,
+                            mode: listMode,
+                            onOpen: { navModel.openGallery($0) },
+                            onAppear: { triggerLoadMoreIfNeeded(current: $0) }
+                        )
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+
+                        if isLoadingMore {
+                            ProgressView()
+                                .padding(.vertical, 16)
+                        }
+                    }
+                }
+                .refreshable {
+                    await loadInitial()
+                }
+            }
+        }
+        .navigationTitle(l10n.sourceTitle(source))
+        .toolbar {
+            if !duo.layoutMode.usesSplitView && navModel.detailPath.isEmpty {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        navModel.toggleCompactDrawer()
+                    } label: {
+                        Label(l10n.t("channels"), systemImage: "line.3.horizontal")
+                    }
+                }
+                #else
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        navModel.toggleCompactDrawer()
+                    } label: {
+                        Label(l10n.t("channels"), systemImage: "line.3.horizontal")
+                    }
+                }
+                #endif
+            }
+
+            ToolbarItemGroup(placement: .automatic) {
+                Button {
+                    navModel.isQuickSearchPresented = true
+                } label: {
+                    Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
+                }
+
+                Menu {
+                    ForEach(NativeGalleryListMode.allCases) { mode in
+                        Button {
+                            Task {
+                                do {
+                                    try await client.updateDetailedSettingsSection(
+                                        "style", values: ["pageListMode": .object([source.styleRoute: .string(mode.rawValue)])]
+                                    )
+                                } catch { client.showLocalToast(error.localizedDescription) }
+                            }
+                        } label: {
+                            if mode == listMode {
+                                Label(l10n.t(mode.titleKey), systemImage: "checkmark")
+                            } else {
+                                Text(l10n.t(mode.titleKey))
+                            }
+                        }
+                    }
+                } label: {
+                    Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
+                }
+            }
+        }
+        .task(id: "\(source.rawValue)-\(selectedRanklist.rawValue)-\(selectedFavCat.map(String.init) ?? "all")") {
+            await loadInitial()
+        }
+    }
+
+    private func favoriteCategoryFilterBar(l10n: JHL10n) -> some View {
+        let names = client.bootstrapState.favoriteTagNames ?? (0..<10).map { "\(l10n.t("favorite")) \($0)" }
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                favFilterChip(title: l10n.t("allFavorites"), isSelected: selectedFavCat == nil) {
+                    selectedFavCat = nil
+                }
+                ForEach(0..<min(10, names.count), id: \.self) { idx in
+                    favFilterChip(title: names[idx], isSelected: selectedFavCat == idx) {
+                        selectedFavCat = idx
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+        }
+    }
+
+    private func favFilterChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? .white : .primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    isSelected ? Color.accentColor : Color.secondary.opacity(0.12),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func loadInitial() async {
+        isLoading = true
+        errorMessage = nil
+        pageIndex = 0
+        nextGid = nil
+        defer { isLoading = false }
+
+        do {
+            let response = try await client.fetchGalleryList(
+                source: source,
+                pageIndex: source == .ranklist || source == .history ? 0 : nil,
+                ranklistType: source == .ranklist ? selectedRanklist : nil,
+                favcat: source == .favorite ? selectedFavCat : nil
+            )
+            galleries = response.galleries
+            nextGid = response.nextGid
+            hasMore = response.hasMore
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
+        guard hasMore, !isLoadingMore, !isLoading else { return }
+        guard let idx = galleries.firstIndex(where: { $0.gid == current.gid }),
+              idx >= galleries.count - 4 else {
+            return
+        }
+
+        Task {
+            await loadMore()
+        }
+    }
+
+    private func loadMore() async {
+        guard hasMore, !isLoadingMore else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+
+        let nextPage = pageIndex + 1
+        do {
+            let response = try await client.fetchGalleryList(
+                source: source,
+                nextGid: nextGid,
+                pageIndex: (source == .ranklist || source == .history) ? nextPage : nil,
+                ranklistType: source == .ranklist ? selectedRanklist : nil,
+                favcat: source == .favorite ? selectedFavCat : nil
+            )
+            let existingIDs = Set(galleries.map(\.gid))
+            let newItems = response.galleries.filter { !existingIDs.contains($0.gid) }
+            galleries.append(contentsOf: newItems)
+            nextGid = response.nextGid
+            pageIndex = nextPage
+            hasMore = response.hasMore && !newItems.isEmpty
+        } catch {
+            client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+        }
+    }
+}
+
+/// Waterfall/Grid gallery card with cover, category badge, rating, and favorite badge.
+@available(iOS 26.0, macOS 26.0, *)
+public struct GalleryGridCard: View {
+    public let gallery: GalleryDTO
+
+    public init(gallery: GalleryDTO) {
+        self.gallery = gallery
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                Color.clear
+                    .aspectRatio(NativeGalleryWaterfall.coverAspectRatio(gallery), contentMode: .fit)
+                    .overlay {
+                        EHNativeImage(
+                            url: gallery.coverUrl,
+                            localPath: gallery.coverPath,
+                            galleryId: gallery.gid,
+                            maxPixelSize: 640
+                        )
+                    }
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                HStack {
+                    CategoryBadge(category: gallery.category)
+                    Spacer()
+                    if gallery.isFavorite {
+                        Image(systemName: "heart.fill")
+                            .font(.caption)
+                            .foregroundStyle(.pink)
+                            .padding(5)
+                            .jhGlassCapsule()
+                    }
+                }
+                .padding(8)
+            }
+
+            Text(gallery.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            HStack(spacing: 6) {
+                RatingBadgeView(rating: gallery.rating, hasRated: gallery.hasRated)
+                Spacer()
+                if let pageCount = gallery.pageCount {
+                    Text("\(pageCount)P")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if let language = gallery.language, !language.isEmpty {
+                    Text(Self.languageCode(for: language))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private static func languageCode(for raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "chinese", "zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant": return "ZH"
+        case "japanese", "ja", "jp": return "JA"
+        case "english", "en": return "EN"
+        case "korean", "ko", "kr": return "KO"
+        case "french", "fr": return "FR"
+        case "german", "de": return "DE"
+        case "spanish", "es": return "ES"
+        case "russian", "ru": return "RU"
+        case "italian", "it": return "IT"
+        case "portuguese", "pt": return "PT"
+        default: return String(raw.prefix(2)).uppercased()
+        }
+    }
+}
+
+/// Horizontal list gallery card with tags preview.
+@available(iOS 26.0, macOS 26.0, *)
+public struct GalleryRowCard: View {
+    public let gallery: GalleryDTO
+    public let mode: NativeGalleryListMode
+
+    public init(gallery: GalleryDTO, mode: NativeGalleryListMode = .listWithTags) {
+        self.gallery = gallery
+        self.mode = mode
+    }
+
+    public var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            EHNativeImage(
+                url: gallery.coverUrl,
+                localPath: gallery.coverPath,
+                galleryId: gallery.gid,
+                maxPixelSize: 480
+            )
+            .frame(width: mode.showsTags ? 96 : 72, height: mode.showsTags ? 136 : 102)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(gallery.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+
+                if let uploader = gallery.uploader, !uploader.isEmpty {
+                    Text(uploader)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if mode.showsTags && !gallery.tags.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(gallery.tags.prefix(6)) { tag in
+                                TagPillView(tag: tag)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(minLength: 2)
+
+                HStack(spacing: 8) {
+                    CategoryBadge(category: gallery.category)
+                    RatingBadgeView(rating: gallery.rating, hasRated: gallery.hasRated)
+                    Spacer()
+                    if gallery.isFavorite {
+                        Image(systemName: "heart.fill")
+                            .font(.caption)
+                            .foregroundStyle(.pink)
+                    }
+                    if let pageCount = gallery.pageCount {
+                        Text("\(pageCount)P")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(mode.isFlat ? Color.clear : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: mode.isFlat ? 0 : 16, style: .continuous))
+        .overlay(alignment: .bottom) {
+            if mode.isFlat { Divider() }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}

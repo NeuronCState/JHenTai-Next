@@ -1,13 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
+import 'package:jhentai/src/service/local_block_rule_service.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/quick_search_service.dart';
+import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
@@ -138,7 +143,21 @@ class LanApplicationSettingsService {
         'localLlamaServerPath',
       },
     ),
+    _LanSettingBinding(
+      key: ConfigEnum.quickSearch,
+      export: quickSearchService.toConfigString,
+      apply: quickSearchService.applyBeanConfig,
+    ),
+    _LanSettingBinding(
+      key: ConfigEnum.searchHistory,
+      export: searchHistoryService.toConfigString,
+      apply: (String raw) {
+        searchHistoryService.applyBeanConfig(raw);
+      },
+    ),
   ];
+
+  static const String blockRulesConfigKey = 'blockRules';
 
   Future<LanApplicationSettingsPayload> exportSettings({
     required String sourceDeviceId,
@@ -157,6 +176,17 @@ class LanApplicationSettingsService {
       }
       configs[binding.key.key] = _sanitize(value, binding.omittedFields);
     }
+    try {
+      final List<LocalBlockRule> rules =
+          await localBlockRuleService.getBlockRules();
+      if (rules.isNotEmpty) {
+        configs[blockRulesConfigKey] = jsonEncode(
+          rules.map((LocalBlockRule r) => r.toJson()).toList(),
+        );
+      }
+    } on Object {
+      // Skip block rules in isolated unit tests without an open DB.
+    }
     return LanApplicationSettingsPayload(
       sourceDeviceId: sourceDeviceId,
       generatedAt: generatedAt,
@@ -172,6 +202,37 @@ class LanApplicationSettingsService {
         };
     int imported = 0;
     for (final MapEntry<String, String> entry in payload.configs.entries) {
+      if (entry.key == blockRulesConfigKey) {
+        try {
+          final dynamic decoded = jsonDecode(entry.value);
+          if (decoded is List) {
+            final List<LocalBlockRule> incomingRules = decoded
+                .whereType<Map>()
+                .map(
+                  (Map raw) => LocalBlockRule.fromJson(
+                    Map<String, dynamic>.from(raw),
+                  )..id = null,
+                )
+                .where((LocalBlockRule r) => r.groupId != null)
+                .toList();
+            for (final MapEntry<String, List<LocalBlockRule>> group
+                in incomingRules
+                    .groupListsBy((LocalBlockRule r) => r.groupId!)
+                    .entries) {
+              if (!await localBlockRuleService.existsGroup(group.key)) {
+                await localBlockRuleService.replaceBlockRulesByGroup(
+                  group.key,
+                  group.value,
+                );
+              }
+            }
+            imported++;
+          }
+        } catch (e, stack) {
+          log.error('Apply imported blockRules failed', e, stack);
+        }
+        continue;
+      }
       final _LanSettingBinding? binding = bindings[entry.key];
       if (binding == null) {
         continue;
@@ -259,7 +320,7 @@ class LanApplicationSettingsService {
 
   Future<void> _applyPreferenceSideEffects() async {
     try {
-      if (Get.context != null) {
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
         await Get.updateLocale(preferenceSetting.locale.value);
       }
     } on Object {
@@ -269,7 +330,7 @@ class LanApplicationSettingsService {
 
   Future<void> _applyStyleSideEffects() async {
     try {
-      if (Get.context != null) {
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
         styleSetting.actualLayout = styleSetting.resolveActualLayout(
           styleSetting.preferredLayout,
         );

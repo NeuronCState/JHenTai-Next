@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_models.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/network/jh_request.dart';
@@ -126,14 +128,25 @@ List<JHLifeCircleBean> lifeCircleBeans = [
   builtInBlockedUserService,
 ];
 
-void main(List<String> args) async {
-  launchArguments = args;
+bool _flutterUiResourcesInitialized = false;
+bool _afterBeanReadyDispatched = false;
 
-  if (GetPlatform.isDesktop && runWebViewTitleBarWidget(args)) {
+void _dispatchAfterBeanReadyOnce() {
+  if (_afterBeanReadyDispatched) {
     return;
   }
+  _afterBeanReadyDispatched = true;
+  for (JHLifeCircleBean bean in lifeCircleBeans) {
+    bean.afterBeanReady();
+  }
+  nativeBridgeService.markEngineReady();
+}
 
-  WidgetsFlutterBinding.ensureInitialized();
+Future<void> _initializeFlutterUiResourcesOnce() async {
+  if (_flutterUiResourcesInitialized) {
+    return;
+  }
+  _flutterUiResourcesInitialized = true;
 
   // Pre-warm the liquid-glass shaders once before the first frame.
   await LiquidGlassWidgets.initialize(warmUpImpellerPipeline: !GetPlatform.isMacOS);
@@ -150,13 +163,10 @@ void main(List<String> args) async {
       statusBarColor: Colors.transparent,
     ),
   );
+}
 
-  lifeCircleBeans = topologicalSort(lifeCircleBeans);
-
-  // Keep the Flutter splash mounted while the life-circle beans initialize.
-  // AppLaunchSplash then animates the handoff to the real app instead of
-  // replacing the whole widget tree abruptly with a second runApp call.
-  final Future<void> initialization = _initBeansInParallel(lifeCircleBeans);
+void _mountFlutterApp(Future<void> initialization) {
+  nativeBridgeService.markFlutterUiMounted();
   runApp(
     AppLaunchSplash(
       initialization: initialization,
@@ -171,6 +181,45 @@ void main(List<String> args) async {
       ),
     ),
   );
+}
+
+void main(List<String> args) async {
+  launchArguments = args;
+
+  if (GetPlatform.isDesktop && runWebViewTitleBarWidget(args)) {
+    return;
+  }
+
+  WidgetsFlutterBinding.ensureInitialized();
+
+  final bool startInNativeMode = args.contains(kNativeUiLaunchArg);
+  lifeCircleBeans = topologicalSort(lifeCircleBeans);
+  late final Future<void> initialization;
+
+  nativeBridgeService.initialize(
+    nativeMode: startInNativeMode,
+    flutterUiMounted: !startInNativeMode,
+    mountFlutterUiCallback: () async {
+      await _initializeFlutterUiResourcesOnce();
+      await windowService.initializeFlutterWindow();
+      _mountFlutterApp(initialization);
+    },
+  );
+
+  if (startInNativeMode) {
+    initialization = _initBeansInParallel(lifeCircleBeans);
+    await initialization;
+    _dispatchAfterBeanReadyOnce();
+    return;
+  }
+
+  await _initializeFlutterUiResourcesOnce();
+
+  // Keep the Flutter splash mounted while the life-circle beans initialize.
+  // AppLaunchSplash then animates the handoff to the real app instead of
+  // replacing the whole widget tree abruptly with a second runApp call.
+  initialization = _initBeansInParallel(lifeCircleBeans);
+  _mountFlutterApp(initialization);
 }
 
 /// iOS 26 liquid-glass theme mapped to JHenTai's Apple palette: neutral white
@@ -301,11 +350,7 @@ class MyApp extends StatelessWidget {
 
       /// enable swipe back feature
       popGesture: preferenceSetting.enableSwipeBackGesture.isTrue,
-      onReady: () {
-        for (JHLifeCircleBean bean in lifeCircleBeans) {
-          bean.afterBeanReady();
-        }
-      },
+      onReady: _dispatchAfterBeanReadyOnce,
     );
 
     /// https://github.com/flutter/flutter/issues/182444

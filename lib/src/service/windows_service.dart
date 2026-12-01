@@ -7,6 +7,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
@@ -82,7 +83,13 @@ class WindowService
             value != null ? double.parse(value) : leftColumnWidthRatio);
     leftColumnWidthRatio = max(0.01, leftColumnWidthRatio);
 
-    if (GetPlatform.isDesktop) {
+    if (GetPlatform.isDesktop && !nativeBridgeService.isNativeMode) {
+      await initializeFlutterWindow();
+    }
+  }
+
+  Future<void> initializeFlutterWindow() async {
+    if (GetPlatform.isDesktop && !windowManagerInited) {
       await windowManager.ensureInitialized();
 
       WindowOptions windowOptions = WindowOptions(

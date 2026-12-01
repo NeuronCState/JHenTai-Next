@@ -1,0 +1,456 @@
+import SwiftUI
+
+/// Dedicated slide-up Login & User Profile sheet presented from the side drawer footer
+/// (separate from the Settings tab), styled after native Apple Account sheets.
+@available(iOS 26.0, macOS 26.0, *)
+public struct UserProfileSheetView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @ObservedObject var navModel: JHenTaiNavigationModel
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var status: AccountStatusDTO?
+    @State private var lanStatus: LanStatusDTO?
+    @State private var isLoading = true
+    @State private var isWorking = false
+    @State private var isSyncingHandoff = false
+    @State private var isWebLoginPresented = false
+    @State private var isCookieImportPresented = false
+    @State private var rawCookieInput = ""
+
+    public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
+        self.client = client
+        self.navModel = navModel
+    }
+
+    private var isLoggedIn: Bool {
+        status?.hasLoggedIn ?? client.bootstrapState.hasLoggedIn
+    }
+
+    private var displayName: String {
+        status?.nickName ?? status?.userName ?? client.bootstrapState.userName ?? client.t("memberFallback")
+    }
+
+    private var activeSite: String {
+        status?.site ?? client.bootstrapState.site
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        NavigationStack {
+            Group {
+                if isLoading && status == nil {
+                    ProgressView(l10n.t("loading"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if isLoggedIn {
+                    loggedInBody
+                } else {
+                    loggedOutBody
+                }
+            }
+            .navigationTitle(isLoggedIn ? l10n.t("account") : l10n.t("signIn"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(l10n.t("done")) { dismiss() }
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        #if os(iOS)
+        .sheet(item: $client.incomingPairingRequest) { request in
+            LanSyncOptionsSheet(client: client, request: request) { _ in
+                client.incomingPairingRequest = nil
+                Task { await reload() }
+            }
+        }
+        #endif
+        .sheet(isPresented: $isWebLoginPresented) {
+            NativeWebLoginSheet(client: client) {
+                isWebLoginPresented = false
+                Task { await reload() }
+            }
+        }
+        .sheet(isPresented: $isCookieImportPresented) {
+            cookieImportSheet
+        }
+        .task {
+            await reload()
+        }
+    }
+
+    // MARK: - Logged Out
+
+    private var loggedOutBody: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.14))
+                    .frame(width: 72, height: 72)
+                    .overlay {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 40))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .padding(.top, 12)
+
+                VStack(spacing: 6) {
+                    Text(client.t("signInTitle"))
+                        .font(.title3.weight(.semibold))
+                    Text(client.t("signInHint"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                }
+
+                VStack(spacing: 12) {
+                    Button {
+                        isWebLoginPresented = true
+                    } label: {
+                        Label(client.t("webLogin"), systemImage: "safari")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Color.accentColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        isCookieImportPresented = true
+                    } label: {
+                        Label(client.t("cookieLogin"), systemImage: "key.horizontal")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                    }
+                    .jhGlassCapsule(interactive: true)
+
+                    NavigationLink {
+                        CookieSettingsView(client: client)
+                    } label: {
+                        Label(client.t("manageCookies"), systemImage: "list.bullet.rectangle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    }
+                }
+                .padding(.horizontal, 20)
+
+                lanStatusCard
+                    .padding(.horizontal, 20)
+            }
+            .padding(.bottom, 24)
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var lanStatusCard: some View {
+        let l10n = client.l10n
+        let lan = lanStatus ?? client.cachedLanStatus
+        let isActive = (lan?.enabled ?? false) || (lan?.serverRunning ?? false)
+        let peerNames = lan?.peers.map(\.name) ?? []
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(l10n.t("lanHandoffAndSharing"), systemImage: "wifi")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Circle()
+                    .fill(isActive ? Color.green : Color.secondary.opacity(0.4))
+                    .frame(width: 8, height: 8)
+            }
+
+            Text(
+                peerNames.isEmpty
+                    ? l10n.t("lanNoConnectedDevices")
+                    : "\(l10n.t("lanConnectedDevices")): \(peerNames.joined(separator: "、"))"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await syncHandoff() }
+                } label: {
+                    if isSyncingHandoff {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label(l10n.t("lanSyncNow"), systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isSyncingHandoff)
+
+                NavigationLink {
+                    LanSharingSettingsView(client: client, navModel: navModel)
+                } label: {
+                    Text(l10n.t("lanSettingsEntry"))
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .jhGlassCard(cornerRadius: 16)
+    }
+
+    // MARK: - Logged In
+
+    private var loggedInBody: some View {
+        JHSettingsForm {
+            Section {
+                HStack(spacing: 14) {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.16))
+                        .frame(width: 52, height: 52)
+                        .overlay {
+                            Text(String(displayName.prefix(1)).uppercased())
+                                .font(.title2.weight(.bold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayName)
+                            .font(.headline)
+                        if let memberId = status?.ipbMemberId {
+                            Text("\(client.t("memberId")) #\(memberId)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(activeSite == "EX" ? "ExHentai" : "E-Hentai")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section(client.t("site")) {
+                Picker(
+                    client.t("site"),
+                    selection: Binding(
+                        get: { activeSite },
+                        set: { newSite in
+                            Task {
+                                _ = try? await client.updateSetting(section: "eh", key: "site", value: newSite)
+                                await reload()
+                            }
+                        }
+                    )
+                ) {
+                    Text("E-Hentai").tag("EH")
+                    Text("ExHentai").tag("EX")
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section(client.t("account")) {
+                NavigationLink {
+                    TagSetsView(client: client)
+                } label: {
+                    Label(client.t("myTagSets"), systemImage: "tag.fill")
+                }
+
+                NavigationLink {
+                    CookieSettingsView(client: client)
+                } label: {
+                    HStack {
+                        Label(client.t("manageCookies"), systemImage: "key.horizontal")
+                        Spacer()
+                        if let count = status?.cookieCount {
+                            Text("\(count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section(client.t("lanHandoffAndSharing")) {
+                let l10n = client.l10n
+                let lan = lanStatus ?? client.cachedLanStatus
+                let isActive = (lan?.enabled ?? false) || (lan?.serverRunning ?? false)
+                let peerNames = lan?.peers.map(\.name) ?? []
+                let activeScopes = activeLanScopes(lan, l10n: l10n)
+
+                LabeledContent(
+                    l10n.t("status"),
+                    value: isActive ? l10n.t("running") : l10n.t("stopped")
+                )
+
+                profileDetail(
+                    l10n.t("lanConnectedDevices"),
+                    value: peerNames.isEmpty ? l10n.t("lanNoConnectedDevices") : peerNames.joined(separator: "、")
+                )
+
+                if !activeScopes.isEmpty {
+                    profileDetail(
+                        l10n.t("lanActiveSyncScope"),
+                        value: activeScopes.joined(separator: " · ")
+                    )
+                }
+
+                Button {
+                    Task { await syncHandoff() }
+                } label: {
+                    HStack {
+                        Label(l10n.t("lanSyncNow"), systemImage: "arrow.triangle.2.circlepath")
+                        Spacer()
+                        if isSyncingHandoff {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(isSyncingHandoff)
+
+                NavigationLink {
+                    LanSharingSettingsView(client: client, navModel: navModel)
+                } label: {
+                    Label(l10n.t("lanSettingsEntry"), systemImage: "wifi.circle")
+                }
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    Task { await performLogout() }
+                } label: {
+                    HStack {
+                        Spacer()
+                        if isWorking {
+                            ProgressView()
+                        } else {
+                            Text(client.t("signOut"))
+                                .font(.body.weight(.semibold))
+                        }
+                        Spacer()
+                    }
+                }
+                .disabled(isWorking)
+            }
+        }
+    }
+
+    private func profileDetail(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline).foregroundStyle(.secondary)
+            Text(value)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Cookie Import Sheet
+
+    private var cookieImportSheet: some View {
+        let l10n = client.l10n
+        return NavigationStack {
+            JHSettingsForm {
+                Section(l10n.t("pasteCookieHeader")) {
+                    TextEditor(text: $rawCookieInput)
+                        .frame(minHeight: 120)
+                        .font(.caption.monospaced())
+                }
+                Section {
+                    Button(l10n.t("importAndSignIn")) {
+                        Task { await importManualCookies() }
+                    }
+                    .disabled(rawCookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWorking)
+                }
+            }
+            .navigationTitle(l10n.t("cookieLogin"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(l10n.t("cancel")) { isCookieImportPresented = false }
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium])
+    }
+
+    // MARK: - Actions
+
+    private func reload() async {
+        isLoading = true
+        defer { isLoading = false }
+        status = try? await client.getAccountStatus()
+        await client.refreshLanStatus()
+        lanStatus = client.cachedLanStatus
+    }
+
+    private func activeLanScopes(_ lan: LanStatusDTO?, l10n: JHL10n) -> [String] {
+        guard let lan else { return [] }
+        var scopes: [String] = []
+        if lan.shareDownloads ?? false { scopes.append(l10n.t("lanPermDownloads")) }
+        if lan.shareImageCache ?? false { scopes.append(l10n.t("lanPermImageCache")) }
+        if lan.shareTranslationResults ?? false { scopes.append(l10n.t("lanPermTranslationResults")) }
+        if lan.shareTranslationCompute ?? false { scopes.append(l10n.t("lanPermTranslationCompute")) }
+        if lan.shareOcrCompute ?? false { scopes.append(l10n.t("lanPermOcrCompute")) }
+        if lan.shareLoginState ?? false { scopes.append(l10n.t("lanPermLoginState")) }
+        if (lan.shareApplicationHistory ?? lan.shareReadProgress) ?? false {
+            scopes.append(l10n.t("lanPermApplicationHistory"))
+        }
+        if lan.shareApplicationSettings ?? false { scopes.append(l10n.t("lanPermApplicationSettings")) }
+        return scopes
+    }
+
+    private func syncHandoff() async {
+        isSyncingHandoff = true
+        defer { isSyncingHandoff = false }
+        do {
+            let res = try await client.triggerLanHandoffSync()
+            await client.refreshLanStatus()
+            lanStatus = client.cachedLanStatus
+            client.showLocalToast("\(client.t("lanSyncNow")): \(res.syncedCount)")
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func performLogout() async {
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            _ = try await client.logoutAccount()
+            client.showLocalToast(client.t("signedOut"))
+            await reload()
+        } catch {
+            client.showLocalToast("\(client.t("logoutFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func importManualCookies() async {
+        isWorking = true
+        defer { isWorking = false }
+        let parsed = AccountSettingsView.parseCookieHeader(rawCookieInput)
+        guard !parsed.isEmpty else {
+            client.showLocalToast(client.t("invalidCookiePairs"))
+            return
+        }
+        do {
+            let res = try await client.loginWithCookies(parsed)
+            if res.ok {
+                isCookieImportPresented = false
+                rawCookieInput = ""
+                client.showLocalToast("\(client.t("signedInAs")) \(res.userName ?? client.t("memberFallback"))")
+                await reload()
+            } else {
+                client.showLocalToast(client.t("cookieLoginRejected"))
+            }
+        } catch {
+            client.showLocalToast("\(client.t("importFailed")): \(error.localizedDescription)")
+        }
+    }
+}

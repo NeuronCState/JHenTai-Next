@@ -1,0 +1,686 @@
+import SwiftUI
+
+/// Public entry view hosted by `UIHostingController` (iOS) or `NSHostingController` (macOS).
+///
+/// Works on the package's base deployment targets (`.iOS(.v16)`, `.macOS(.v14)`),
+/// automatically rendering the full iOS/macOS 26+ Liquid Glass UI when running on OS 26+
+/// and providing a graceful fallback notice on older OS versions.
+public struct JHenTaiNativeEntryView: View {
+    @StateObject private var bridgeClient: JHenTaiBridgeClient
+    @StateObject private var navModel = JHenTaiNavigationModel()
+    @AppStorage(JHAccentColorPreset.storageKey) private var accentColorKey: String = JHAccentColorPreset.system.rawValue
+    private let imageLoader: NativeImageLoader
+    private let readerHooks: NativeReaderHostHooks?
+    private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
+
+    public init(
+        transport: any NativeBridgeTransport,
+        initialBootstrap: NativeBootstrapState? = nil,
+        readerHooks: NativeReaderHostHooks? = nil,
+        onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        _bridgeClient = StateObject(
+            wrappedValue: JHenTaiBridgeClient(
+                transport: transport,
+                initialBootstrap: initialBootstrap,
+                onRequestSwitchToFlutter: onRequestSwitchToFlutter
+            )
+        )
+        self.imageLoader = NativeImageLoader(transport: transport)
+        self.readerHooks = readerHooks
+        self.onRequestSwitchToFlutter = onRequestSwitchToFlutter
+    }
+
+    public var body: some View {
+        Group {
+            if #available(iOS 26.0, macOS 26.0, *) {
+                DuoEnvironmentProvider {
+                    JHenTaiRootView(
+                        client: bridgeClient,
+                        navModel: navModel,
+                        onRequestSwitchToFlutter: onRequestSwitchToFlutter
+                    )
+                }
+                .environment(\.nativeImageLoader, imageLoader)
+                .environment(\.nativeReaderHostHooks, readerHooks)
+                .tint(JHAccentColorPreset.resolve(accentColorKey))
+                .preferredColorScheme(bridgeClient.preferredColorScheme)
+                .onAppear {
+                    bridgeClient.start()
+                }
+            } else {
+                let l10n = bridgeClient.l10n
+                VStack(spacing: 16) {
+                    Image(systemName: "sparkles")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text(l10n.t("requiresOS26"))
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                    if let onRequestSwitchToFlutter {
+                        Button(l10n.t("switchToFlutterUI")) {
+                            onRequestSwitchToFlutter()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(32)
+            }
+        }
+    }
+}
+
+/// Adaptive root shell for iOS 26+, iPhone Duo, iPadOS 26+, and macOS 26+.
+///
+/// - Compact iPhone portrait / folded Duo: native Liquid Glass `TabView`.
+/// - iPhone Duo unfolded / iPadOS / macOS 26+: native Liquid Glass `NavigationSplitView`.
+/// - Preserves `JHenTaiNavigationModel` across fold/unfold/rotation transitions.
+@available(iOS 26.0, macOS 26.0, *)
+public struct JHenTaiRootView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @ObservedObject var navModel: JHenTaiNavigationModel
+    let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
+
+    @Environment(\.duoLayoutMetrics) private var duo
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var wasBackgrounded = false
+
+    public init(
+        client: JHenTaiBridgeClient,
+        navModel: JHenTaiNavigationModel,
+        onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        self.client = client
+        self.navModel = navModel
+        self.onRequestSwitchToFlutter = onRequestSwitchToFlutter
+    }
+
+    public var body: some View {
+        ZStack {
+            if !client.isEngineReady {
+                engineBootPlaceholder
+            } else if duo.layoutMode.usesSplitView {
+                splitViewShell
+            } else {
+                compactTabShell
+            }
+
+            if let readerRequest = navModel.activeReaderRequest {
+                ReaderView(
+                    client: client,
+                    request: readerRequest,
+                    onDismiss: {
+                        navModel.closeReader()
+                    }
+                )
+                .zIndex(50)
+                .transition(.opacity)
+            }
+
+            ToastSnackOverlayView(client: client)
+                .zIndex(60)
+
+            if client.isLocked {
+                AppLockOverlayView(l10n: client.l10n) {
+                    client.unlock()
+                }
+                .zIndex(70)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: client.isEngineReady)
+        .animation(.easeInOut(duration: 0.20), value: client.isLocked)
+        .animation(.easeInOut(duration: 0.20), value: navModel.activeReaderRequest?.id)
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                wasBackgrounded = true
+            } else if newPhase == .active, wasBackgrounded {
+                wasBackgrounded = false
+                client.lockIfEnabled()
+            }
+        }
+        .sheet(isPresented: $navModel.isQuickSearchPresented) {
+            QuickSearchSheet(client: client) { item in
+                navModel.isQuickSearchPresented = false
+                let keyword = item.searchConfig["keyword"]?.stringValue ?? ""
+                navModel.navigateToSearch(keyword: keyword, searchConfig: item.searchConfig)
+            }
+        }
+        .sheet(isPresented: $navModel.isUserProfileSheetPresented) {
+            UserProfileSheetView(client: client, navModel: navModel)
+        }
+        .onChange(of: navModel.isCompactDrawerOpen) { _, isOpen in
+            if isOpen {
+                Task { await client.refreshLanStatus() }
+            }
+        }
+        #if os(iOS)
+        .sheet(item: Binding(
+            get: { navModel.isUserProfileSheetPresented ? nil : client.incomingPairingRequest },
+            set: { client.incomingPairingRequest = $0 }
+        )) { request in
+            LanSyncOptionsSheet(client: client, request: request) { _ in
+                client.incomingPairingRequest = nil
+                Task { await client.refreshLanStatus() }
+            }
+        }
+        #else
+        .alert(
+            client.t("lanPairingRequestTitle"),
+            isPresented: Binding(
+                get: { client.incomingPairingRequest != nil },
+                set: { if !$0 { client.incomingPairingRequest = nil } }
+            ),
+            presenting: client.incomingPairingRequest
+        ) { req in
+            Button(client.t("lanAllow")) {
+                Task {
+                    _ = try? await client.respondLanPairingRequest(
+                        requestId: req.requestId,
+                        approve: true,
+                        permissions: req.permissions
+                    )
+                    client.incomingPairingRequest = nil
+                }
+            }
+            Button(client.t("lanDecline"), role: .destructive) {
+                Task {
+                    _ = try? await client.respondLanPairingRequest(
+                        requestId: req.requestId,
+                        approve: false
+                    )
+                    client.incomingPairingRequest = nil
+                }
+            }
+        } message: { req in
+            Text("\(req.deviceName) (\(req.host)) \(client.t("lanPairingRequestMessage"))")
+        }
+        #endif
+        .sheet(
+            isPresented: Binding(
+                get: { client.pendingDeepLinkURL != nil },
+                set: { if !$0 { client.pendingDeepLinkURL = nil } }
+            )
+        ) {
+            if let url = client.pendingDeepLinkURL {
+                GalleryImageDeepLinkView(
+                    client: client,
+                    url: url,
+                    onOpenGallery: { gallery in
+                        navModel.openGallery(gallery)
+                    },
+                    onOpenReader: { request in
+                        navModel.openReader(request)
+                    },
+                    onDismiss: {
+                        client.pendingDeepLinkURL = nil
+                    }
+                )
+            }
+        }
+    }
+
+    // MARK: - iPhone & iPhone Duo Tab Shell (3 Core Tabs + Search + DeepSeek Slide-Out Drawer)
+
+    @ViewBuilder
+    private var compactTabShell: some View {
+        if duo.isDuoVerticalBar {
+            // On iPhone Duo, keep TabView completely stationary at (0, 0) so UIKit's
+            // native right vertical Duo tab rail stays locked to the bezel and never
+            // flickers to the bottom during drawer drags. Wrap only the Main Site tab
+            // content in ContentShiftDrawerView.
+            coreTabView(wrapMainSiteInDrawer: true)
+        } else {
+            // On regular iPhone, wrap the entire TabView so the whole app shifts as one
+            // floating rounded-corner DeepSeek card.
+            ContentShiftDrawerView(
+                isOpen: $navModel.isCompactDrawerOpen,
+                isGestureEnabled: navModel.canSwipeCompactDrawer
+            ) {
+                compactDrawerPanel
+            } content: {
+                coreTabView(wrapMainSiteInDrawer: false)
+            }
+        }
+    }
+
+    private func coreTabView(wrapMainSiteInDrawer: Bool) -> some View {
+        let l10n = client.l10n
+        return TabView(selection: compactTabSelection) {
+            Tab(
+                navModel.activeBrowseChannel == .home
+                    ? l10n.t("mainSite")
+                    : l10n.destinationTitle(navModel.activeBrowseChannel),
+                systemImage: navModel.activeBrowseChannel.systemImage,
+                value: CompactRootTab.mainSite
+            ) {
+                // On iPhone Duo, BOTH TabView and NavigationStack stay 100% stationary at (0,0)
+                // so UINavigationController's right vertical Duo toolbar buttons never jump.
+                // ContentShiftDrawerView wraps only the root content inside NavigationStack.
+                destinationStack(
+                    for: navModel.activeBrowseChannel,
+                    wrapRootInDrawer: wrapMainSiteInDrawer
+                )
+            }
+
+            Tab(l10n.t("download"), systemImage: JHenTaiDestination.downloads.systemImage, value: CompactRootTab.downloads) {
+                destinationStack(for: .downloads)
+            }
+
+            Tab(l10n.t("setting"), systemImage: JHenTaiDestination.settings.systemImage, value: CompactRootTab.settings) {
+                destinationStack(for: .settings)
+            }
+
+            Tab(l10n.t("search"), systemImage: JHenTaiDestination.search.systemImage, value: CompactRootTab.search, role: .search) {
+                if navModel.compactRootTab == .search {
+                    destinationStack(for: .search)
+                } else {
+                    Color.clear
+                }
+            }
+        }
+    }
+
+    private var compactDrawerPanel: some View {
+        let l10n = client.l10n
+        let browsePrimary: [JHenTaiDestination] = [.home, .popular, .ranklist, .watched]
+        let browsePersonal: [JHenTaiDestination] = [.favorite, .history]
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // Top: clean capsule search bar (DeepSeek-style header)
+            Button {
+                navModel.selectCompactTab(.search)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(l10n.t("searchPlaceholder"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            // Middle: airy, borderless grouped list of browse channels
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 20) {
+                    drawerSection(title: l10n.t("browse"), destinations: browsePrimary)
+                    drawerSection(title: l10n.t("library"), destinations: browsePersonal)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.t("shortcuts"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 2)
+
+                        Button {
+                            navModel.isCompactDrawerOpen = false
+                            navModel.isQuickSearchPresented = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "sparkle.magnifyingglass")
+                                    .font(.body)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22)
+                                Text(l10n.t("quickSearch"))
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+
+            // Bottom pinned account footer (DeepSeek-style user row)
+            Divider()
+                .opacity(0.35)
+                .padding(.horizontal, 16)
+
+            HStack(spacing: 12) {
+                Button {
+                    navModel.openUserProfileSheet()
+                } label: {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.16))
+                            .frame(width: 34, height: 34)
+                            .overlay {
+                                if let user = client.bootstrapState.userName, let first = user.first {
+                                    Text(String(first).uppercased())
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                } else {
+                                    Image(systemName: "person.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(
+                                client.bootstrapState.hasLoggedIn
+                                    ? (client.bootstrapState.userName ?? l10n.t("signedIn"))
+                                    : l10n.t("signIn")
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                            Text(client.bootstrapState.site == "EX" ? "ExHentai" : "E-Hentai")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+
+                            drawerLanStatusBadge(l10n: l10n)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    navModel.openUserProfileSheet()
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(l10n.t("account"))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func drawerLanStatusBadge(l10n: JHL10n) -> some View {
+        let lan = client.cachedLanStatus
+        let peerCount = lan?.peers.count ?? 0
+        let isActive = (lan?.enabled ?? false) || (lan?.serverRunning ?? false)
+        let label: String = {
+            if peerCount > 0 {
+                return "\(l10n.t("lanConnectedPeers")) \(peerCount) \(l10n.t("devicesUnit"))"
+            } else if isActive {
+                return l10n.t("lanHostActive")
+            } else {
+                return l10n.t("lanOff")
+            }
+        }()
+
+        HStack(spacing: 4) {
+            Circle()
+                .fill(isActive ? Color.green : Color.secondary.opacity(0.45))
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(isActive ? .secondary : .tertiary)
+                .lineLimit(1)
+        }
+        .padding(.top, 1)
+    }
+
+    private func drawerSection(title: String, destinations: [JHenTaiDestination]) -> some View {
+        let l10n = client.l10n
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 2)
+
+            ForEach(destinations) { channel in
+                let isSelected = navModel.activeBrowseChannel == channel && navModel.compactRootTab == .mainSite
+                Button {
+                    navModel.selectBrowseChannel(channel)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: channel.systemImage)
+                            .font(.body)
+                            .frame(width: 22)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        Text(l10n.destinationTitle(channel))
+                            .font(.body.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        isSelected ? Color.primary.opacity(0.06) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var compactTabSelection: Binding<CompactRootTab> {
+        Binding(
+            get: { navModel.compactRootTab },
+            set: { navModel.selectCompactTab($0) }
+        )
+    }
+
+    // MARK: - iPhone Duo Unfolded / iPadOS / macOS 26+ Shell (Liquid Glass NavigationSplitView)
+
+    private var splitViewShell: some View {
+        let l10n = client.l10n
+        return NavigationSplitView(columnVisibility: $navModel.columnVisibility) {
+            VStack(spacing: 0) {
+                List(selection: sidebarSelection) {
+                    Section(l10n.t("browse")) {
+                        ForEach(JHenTaiDestination.browseDestinations) { destination in
+                            Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
+                                .tag(destination)
+                        }
+                    }
+
+                    Section(l10n.t("library")) {
+                        ForEach(JHenTaiDestination.libraryDestinations) { destination in
+                            Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
+                                .tag(destination)
+                        }
+                    }
+
+                    Section(l10n.t("shortcuts")) {
+                        Button {
+                            navModel.isQuickSearchPresented = true
+                        } label: {
+                            Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Divider()
+                    .opacity(0.35)
+
+                Button {
+                    navModel.openUserProfileSheet()
+                } label: {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.16))
+                            .frame(width: 32, height: 32)
+                            .overlay {
+                                if let user = client.bootstrapState.userName, let first = user.first {
+                                    Text(String(first).uppercased())
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                } else {
+                                    Image(systemName: "person.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(
+                                client.bootstrapState.hasLoggedIn
+                                    ? (client.bootstrapState.userName ?? l10n.t("signedIn"))
+                                    : l10n.t("signIn")
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                            drawerLanStatusBadge(l10n: l10n)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "ellipsis")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .navigationTitle("JHenTai")
+            .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
+        } detail: {
+            destinationStack(for: navModel.selectedDestination)
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    private var sidebarSelection: Binding<JHenTaiDestination?> {
+        Binding(
+            get: { navModel.selectedDestination },
+            set: { newValue in
+                if let newValue {
+                    if JHenTaiDestination.drawerBrowseChannels.contains(newValue) {
+                        navModel.activeBrowseChannel = newValue
+                    }
+                    navModel.selectedDestination = newValue
+                    navModel.detailPath.removeAll()
+                }
+            }
+        )
+    }
+
+    // MARK: - Shared Destination Navigation Stack
+
+    private func pathBinding(for destination: JHenTaiDestination) -> Binding<[GalleryDTO]> {
+        switch destination {
+        case .downloads:
+            return $navModel.downloadsPath
+        case .settings:
+            return $navModel.settingsPath
+        case .search:
+            return $navModel.searchPath
+        case .home, .popular, .ranklist, .watched, .favorite, .history:
+            return $navModel.mainSitePath
+        }
+    }
+
+    @ViewBuilder
+    private func destinationStack(
+        for destination: JHenTaiDestination,
+        wrapRootInDrawer: Bool = false
+    ) -> some View {
+        NavigationStack(path: pathBinding(for: destination)) {
+            Group {
+                if wrapRootInDrawer {
+                    ContentShiftDrawerView(
+                        isOpen: $navModel.isCompactDrawerOpen,
+                        isGestureEnabled: navModel.canSwipeCompactDrawer
+                    ) {
+                        compactDrawerPanel
+                    } content: {
+                        destinationRootContent(for: destination)
+                    }
+                } else {
+                    destinationRootContent(for: destination)
+                }
+            }
+            .navigationDestination(for: GalleryDTO.self) { gallery in
+                GalleryDetailView(
+                    client: client,
+                    gallery: gallery,
+                    onOpenReader: { request in
+                        navModel.openReader(request)
+                    },
+                    onTagSelected: { tagQuery in
+                        navModel.navigateToSearch(keyword: tagQuery)
+                    },
+                    onBack: {
+                        navModel.popGallery()
+                    }
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func destinationRootContent(for destination: JHenTaiDestination) -> some View {
+        switch destination {
+        case .home:
+            GalleryListView(client: client, source: .gallery, navModel: navModel)
+        case .popular:
+            GalleryListView(client: client, source: .popular, navModel: navModel)
+        case .ranklist:
+            GalleryListView(client: client, source: .ranklist, navModel: navModel)
+        case .watched:
+            GalleryListView(client: client, source: .watched, navModel: navModel)
+        case .favorite:
+            GalleryListView(client: client, source: .favorite, navModel: navModel)
+        case .history:
+            GalleryListView(client: client, source: .history, navModel: navModel)
+        case .search:
+            SearchView(client: client, navModel: navModel)
+        case .downloads:
+            DownloadsView(client: client, navModel: navModel)
+        case .settings:
+            SettingsRootView(
+                client: client,
+                navModel: navModel,
+                onRequestSwitchToFlutter: onRequestSwitchToFlutter
+            )
+        }
+    }
+
+    // MARK: - Static Launch Splash
+
+    private var engineBootPlaceholder: some View {
+        ZStack {
+            #if canImport(UIKit)
+            Color(uiColor: .systemBackground)
+                .ignoresSafeArea()
+            #elseif canImport(AppKit)
+            Color(nsColor: .windowBackgroundColor)
+                .ignoresSafeArea()
+            #else
+            Color.clear
+                .ignoresSafeArea()
+            #endif
+
+            Text("JHenTai-Next")
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(.primary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

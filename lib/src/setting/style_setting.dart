@@ -6,6 +6,7 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
@@ -32,14 +33,24 @@ class StyleSetting
   RxMap<String, ListMode> pageListMode = <String, ListMode>{}.obs;
   RxBool moveCover2RightSide = false.obs;
   RxBool appleVisualStyle = false.obs;
-  Rx<LayoutMode> layout =
-      PlatformDispatcher.instance.views.first.physicalSize.width /
-                  PlatformDispatcher.instance.views.first.devicePixelRatio <
-              600
-          ? LayoutMode.mobileV2.obs
-          : GetPlatform.isDesktop
-              ? LayoutMode.desktop.obs
-              : LayoutMode.tabletV2.obs;
+  static Size _safePhysicalSize() {
+    final FlutterView? view = PlatformDispatcher.instance.views.firstOrNull;
+    return view?.physicalSize ?? Size.zero;
+  }
+
+  static double _safeLogicalWidth() {
+    final FlutterView? view = PlatformDispatcher.instance.views.firstOrNull;
+    if (view == null || view.devicePixelRatio <= 0) {
+      return GetPlatform.isDesktop ? 1024 : 390;
+    }
+    return view.physicalSize.width / view.devicePixelRatio;
+  }
+
+  Rx<LayoutMode> layout = _safeLogicalWidth() < 600
+      ? LayoutMode.mobileV2.obs
+      : GetPlatform.isDesktop
+          ? LayoutMode.desktop.obs
+          : LayoutMode.tabletV2.obs;
 
   /// Whether to apply [portraitLayout] or [landscapeLayout] by the current window orientation instead of [layout].
   RxBool layoutFollowOrientation = false.obs;
@@ -58,14 +69,11 @@ class StyleSetting
           : Brightness.dark;
 
   /// If the current window width is too small, App will degrade to mobile mode. Use [actualLayout] to indicate actual layout.
-  LayoutMode actualLayout =
-      PlatformDispatcher.instance.views.first.physicalSize.width /
-                  PlatformDispatcher.instance.views.first.devicePixelRatio <
-              600
-          ? LayoutMode.mobileV2
-          : GetPlatform.isDesktop
-              ? LayoutMode.desktop
-              : LayoutMode.tabletV2;
+  LayoutMode actualLayout = _safeLogicalWidth() < 600
+      ? LayoutMode.mobileV2
+      : GetPlatform.isDesktop
+          ? LayoutMode.desktop
+          : LayoutMode.tabletV2;
 
   bool get isInMobileLayout =>
       actualLayout == LayoutMode.mobileV2 || actualLayout == LayoutMode.mobile;
@@ -84,7 +92,7 @@ class StyleSetting
 
   /// Whether the current window is wider than it is high.
   bool get isLandscape {
-    Size size = PlatformDispatcher.instance.views.first.physicalSize;
+    final Size size = _safePhysicalSize();
     return size.width > size.height;
   }
 
@@ -173,9 +181,7 @@ class StyleSetting
 
     /// old layout has been removed in v5.0.0
     if (isInV1Layout) {
-      layout.value = PlatformDispatcher.instance.views.first.physicalSize.width /
-                  PlatformDispatcher.instance.views.first.devicePixelRatio <
-              600
+      layout.value = _safeLogicalWidth() < 600
           ? LayoutMode.mobileV2
           : GetPlatform.isDesktop
               ? LayoutMode.desktop
@@ -238,6 +244,9 @@ class StyleSetting
     return int.tryParse(match.group(1)!);
   }
 
+  /// Whether the current device is running Apple OS 26+ (iOS/iPadOS/macOS 26+).
+  static bool get isAppleOS26Plus => shouldAutoEnableAppleVisualStyle();
+
   /// Auto-enables Apple Visual Style on first launch for Apple OS 26+ devices
   /// (iOS 26+, iPadOS 26+, macOS 26+).
   @visibleForTesting
@@ -273,25 +282,35 @@ class StyleSetting
     // write is allowed to finish after the first frame.
     unawaited(_migrateAppleNavigationPreference());
     ever(themeMode, (_) {
-      Get.changeThemeMode(themeMode.value);
-      AppleNativeShellService.instance.scheduleSync();
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
+        Get.changeThemeMode(themeMode.value);
+        AppleNativeShellService.instance.scheduleSync();
+      }
     });
     ever(appleVisualStyle, (enabled) async {
       ThemeConfig.appleVisualStyleEnabled = enabled;
-      Get.rootController.theme =
-          ThemeConfig.theme(lightThemeColor.value, Brightness.light);
-      Get.rootController.darkTheme =
-          ThemeConfig.theme(darkThemeColor.value, Brightness.dark);
-      await Get.forceAppUpdate();
-      AppleNativeShellService.instance.scheduleSync();
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
+        Get.rootController.theme =
+            ThemeConfig.theme(lightThemeColor.value, Brightness.light);
+        Get.rootController.darkTheme =
+            ThemeConfig.theme(darkThemeColor.value, Brightness.dark);
+        await Get.forceAppUpdate();
+        AppleNativeShellService.instance.scheduleSync();
+      }
     });
     ever(preferenceSetting.locale, (_) {
-      AppleNativeShellService.instance.scheduleSync();
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
+        AppleNativeShellService.instance.scheduleSync();
+      }
     });
     ever(preferenceSetting.hideBottomBar, (_) {
-      AppleNativeShellService.instance.scheduleSync();
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
+        AppleNativeShellService.instance.scheduleSync();
+      }
     });
-    AppleNativeShellService.instance.scheduleSync();
+    if (Get.context != null && !nativeBridgeService.isNativeMode) {
+      AppleNativeShellService.instance.scheduleSync();
+    }
   }
 
   Future<void> saveThemeMode(ThemeMode themeMode) async {

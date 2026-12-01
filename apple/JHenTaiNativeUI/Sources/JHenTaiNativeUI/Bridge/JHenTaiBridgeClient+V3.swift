@@ -1,0 +1,435 @@
+import Foundation
+
+public extension JHenTaiBridgeClient {
+    // MARK: - Account & Auth v3 RPCs
+
+    func getAccountStatus() async throws -> AccountStatusDTO {
+        let box = try await transport.invoke(method: "account.getStatus", arguments: [:])
+        return try box.decode(AccountStatusDTO.self)
+    }
+
+    func loginWithCookies(_ cookies: [BridgeCookieDTO]) async throws -> AccountLoginResponse {
+        let serialized: [[String: any Sendable]] = cookies.map { c in
+            var map: [String: any Sendable] = ["name": c.name, "value": c.value]
+            if let domain = c.domain { map["domain"] = domain }
+            if let path = c.path { map["path"] = path }
+            return map
+        }
+        let box = try await transport.invoke(
+            method: "account.loginWithCookies",
+            arguments: ["cookies": serialized]
+        )
+        return try box.decode(AccountLoginResponse.self)
+    }
+
+    func getAccountCookies() async throws -> [BridgeCookieDTO] {
+        let box = try await transport.invoke(method: "account.getCookies", arguments: [:])
+        return try box.decode(AccountCookiesResponse.self).cookies
+    }
+
+    @discardableResult
+    func logoutAccount() async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(method: "account.logout", arguments: [:])
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    // MARK: - EH & Tag Sets v3 RPCs
+
+    func getTagSets(tagSetNo: Int? = nil) async throws -> TagSetsResponse {
+        var args: [String: any Sendable] = [:]
+        if let tagSetNo { args["tagSetNo"] = tagSetNo }
+        let box = try await transport.invoke(method: "eh.getTagSets", arguments: args)
+        return try box.decode(TagSetsResponse.self)
+    }
+
+    @discardableResult
+    func updateTagSet(
+        tagSetNo: Int,
+        enable: Bool? = nil,
+        color: String? = nil,
+        tagId: Int? = nil,
+        weight: Int? = nil,
+        watched: Bool? = nil,
+        hidden: Bool? = nil,
+        tagColor: String? = nil
+    ) async throws -> SimpleOKResponse {
+        var args: [String: any Sendable] = ["tagSetNo": tagSetNo]
+        if let enable { args["enable"] = enable }
+        if let color { args["color"] = color }
+        if let tagId { args["tagId"] = tagId }
+        if let weight { args["weight"] = weight }
+        if let watched { args["watched"] = watched }
+        if let hidden { args["hidden"] = hidden }
+        if let tagColor { args["tagColor"] = tagColor }
+        let box = try await transport.invoke(method: "eh.updateTagSet", arguments: args)
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func deleteTagSetEntry(tagSetNo: Int, watchedTagId: Int) async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(
+            method: "eh.deleteTagSet",
+            arguments: ["tagSetNo": tagSetNo, "watchedTagId": watchedTagId]
+        )
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    // MARK: - Blocking Rules v3 RPCs
+
+    func getBlockingRules() async throws -> [BlockingRuleGroupDTO] {
+        let box = try await transport.invoke(method: "blocking.getRules", arguments: [:])
+        return try box.decode(BlockingRulesResponse.self).groups
+    }
+
+    func addBlockingRule(
+        groupId: String? = nil,
+        target: String,
+        attribute: String,
+        pattern: String,
+        expression: String
+    ) async throws -> BlockingRuleMutationResponse {
+        var args: [String: any Sendable] = [
+            "target": target,
+            "attribute": attribute,
+            "pattern": pattern,
+            "expression": expression,
+        ]
+        if let groupId { args["groupId"] = groupId }
+        let box = try await transport.invoke(method: "blocking.addRule", arguments: args)
+        return try box.decode(BlockingRuleMutationResponse.self)
+    }
+
+    @discardableResult
+    func deleteBlockingRule(groupId: String) async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(
+            method: "blocking.deleteRule",
+            arguments: ["groupId": groupId]
+        )
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func toggleBlockingRule(groupId: String, enabled: Bool) async throws -> BlockingRuleMutationResponse {
+        let box = try await transport.invoke(
+            method: "blocking.toggleRule",
+            arguments: ["groupId": groupId, "enabled": enabled]
+        )
+        return try box.decode(BlockingRuleMutationResponse.self)
+    }
+
+    // MARK: - Network & Proxy v3 RPCs
+
+    func getProxyConfig() async throws -> NetworkProxyConfigDTO {
+        let box = try await transport.invoke(method: "network.getProxyConfig", arguments: [:])
+        return try box.decode(NetworkProxyConfigDTO.self)
+    }
+
+    @discardableResult
+    func saveProxyConfig(
+        proxyType: String? = nil,
+        proxyAddress: String? = nil,
+        proxyUsername: String? = nil,
+        proxyPassword: String? = nil,
+        enableDomainFronting: Bool? = nil,
+        connectTimeout: Int? = nil,
+        receiveTimeout: Int? = nil,
+        enableSmartCache: Bool? = nil,
+        smartCacheMaxSizeMB: Int? = nil
+    ) async throws -> SimpleOKResponse {
+        var args: [String: any Sendable] = [:]
+        if let proxyType { args["proxyType"] = proxyType }
+        if let proxyAddress { args["proxyAddress"] = proxyAddress }
+        if let proxyUsername { args["proxyUsername"] = proxyUsername }
+        if let proxyPassword { args["proxyPassword"] = proxyPassword }
+        if let enableDomainFronting { args["enableDomainFronting"] = enableDomainFronting }
+        if let connectTimeout { args["connectTimeout"] = connectTimeout }
+        if let receiveTimeout { args["receiveTimeout"] = receiveTimeout }
+        if let enableSmartCache { args["enableSmartCache"] = enableSmartCache }
+        if let smartCacheMaxSizeMB { args["smartCacheMaxSizeMB"] = smartCacheMaxSizeMB }
+        let box = try await transport.invoke(method: "network.saveProxyConfig", arguments: args)
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    // MARK: - LAN Sharing v3 RPCs
+
+    func getLanStatus() async throws -> LanStatusDTO {
+        let box = try await transport.invoke(method: "lan.getStatus", arguments: [:])
+        return try box.decode(LanStatusDTO.self)
+    }
+
+    @discardableResult
+    func setLanEnabled(_ enabled: Bool) async throws -> LanSetEnabledResponse {
+        let box = try await transport.invoke(method: "lan.setEnabled", arguments: ["enabled": enabled])
+        return try box.decode(LanSetEnabledResponse.self)
+    }
+
+    func fetchLanPeerGalleries(peerId: String) async throws -> LanPeerGalleriesResponse {
+        let box = try await transport.invoke(method: "lan.fetchPeerGalleries", arguments: ["peerId": peerId])
+        return try box.decode(LanPeerGalleriesResponse.self)
+    }
+
+    @discardableResult
+    func updateLanConfig(
+        hostRoleEnabled: Bool? = nil,
+        computeWorkerEnabled: Bool? = nil,
+        shareDownloads: Bool? = nil,
+        shareImageCache: Bool? = nil,
+        shareTranslationResults: Bool? = nil,
+        shareTranslationCompute: Bool? = nil,
+        shareOcrCompute: Bool? = nil,
+        shareLoginState: Bool? = nil,
+        shareApplicationHistory: Bool? = nil,
+        shareApplicationSettings: Bool? = nil,
+        shareReadProgress: Bool? = nil,
+        deviceName: String? = nil
+    ) async throws -> LanUpdateConfigResponse {
+        var args: [String: any Sendable] = [:]
+        if let hostRoleEnabled { args["hostRoleEnabled"] = hostRoleEnabled }
+        if let computeWorkerEnabled { args["computeWorkerEnabled"] = computeWorkerEnabled }
+        if let shareDownloads { args["shareDownloads"] = shareDownloads }
+        if let shareImageCache { args["shareImageCache"] = shareImageCache }
+        if let shareTranslationResults { args["shareTranslationResults"] = shareTranslationResults }
+        if let shareTranslationCompute { args["shareTranslationCompute"] = shareTranslationCompute }
+        if let shareOcrCompute { args["shareOcrCompute"] = shareOcrCompute }
+        if let shareLoginState { args["shareLoginState"] = shareLoginState }
+        if let shareApplicationHistory { args["shareApplicationHistory"] = shareApplicationHistory }
+        if let shareApplicationSettings { args["shareApplicationSettings"] = shareApplicationSettings }
+        if let shareReadProgress { args["shareReadProgress"] = shareReadProgress }
+        if let deviceName { args["deviceName"] = deviceName }
+        let box = try await transport.invoke(method: "lan.updateConfig", arguments: args)
+        return try box.decode(LanUpdateConfigResponse.self)
+    }
+
+    @discardableResult
+    func trustLanPeer(
+        peerId: String,
+        deviceName: String? = nil,
+        fingerprint: String? = nil,
+        permissions: [String]? = nil,
+        reviewSyncOptions: Bool = false
+    ) async throws -> SimpleOKResponse {
+        var args: [String: any Sendable] = ["peerId": peerId]
+        if let deviceName { args["deviceName"] = deviceName }
+        if let fingerprint { args["fingerprint"] = fingerprint }
+        if let permissions { args["permissions"] = permissions }
+        if reviewSyncOptions { args["reviewSyncOptions"] = true }
+        let box = try await transport.invoke(method: "lan.trustPeer", arguments: args)
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func respondLanPairingRequest(
+        requestId: String,
+        approve: Bool,
+        permissions: [String]? = nil,
+        reviewSyncOptions: Bool = false
+    ) async throws -> LanRespondPairingResponse {
+        var args: [String: any Sendable] = [
+            "requestId": requestId,
+            "approve": approve,
+        ]
+        if let permissions { args["permissions"] = permissions }
+        if reviewSyncOptions { args["reviewSyncOptions"] = true }
+        let box = try await transport.invoke(method: "lan.respondPairingRequest", arguments: args)
+        return try box.decode(LanRespondPairingResponse.self)
+    }
+
+    func triggerLanHandoffSync() async throws -> LanHandoffSyncResponse {
+        let box = try await transport.invoke(method: "lan.triggerHandoffSync", arguments: [:])
+        return try box.decode(LanHandoffSyncResponse.self)
+    }
+
+    // MARK: - AI Model Management RPCs
+
+    func listAIModels() async throws -> [AIModelItemDTO] {
+        let box = try await transport.invoke(method: "ai.listModels", arguments: [:])
+        return try box.decode(AIModelListResponse.self).models
+    }
+
+    @discardableResult
+    func downloadAIModel(id: String, area: String) async throws -> AIModelDownloadResponse {
+        let box = try await transport.invoke(
+            method: "ai.downloadModel",
+            arguments: ["id": id, "area": area]
+        )
+        return try box.decode(AIModelDownloadResponse.self)
+    }
+
+    @discardableResult
+    func deleteAIModel(id: String, area: String) async throws -> AIModelDeleteResponse {
+        let box = try await transport.invoke(
+            method: "ai.deleteModel",
+            arguments: ["id": id, "area": area]
+        )
+        return try box.decode(AIModelDeleteResponse.self)
+    }
+
+    @discardableResult
+    func revokeLanPeer(deviceId: String) async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(method: "lan.revokePeer", arguments: ["deviceId": deviceId])
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    // MARK: - Download Extra Paths & Archive Bot v3 RPCs
+
+    func getExtraScanPaths() async throws -> [String] {
+        let box = try await transport.invoke(method: "download.getExtraScanPaths", arguments: [:])
+        return try box.decode(ExtraScanPathsResponse.self).paths
+    }
+
+    func addExtraScanPath(_ path: String) async throws -> [String] {
+        let box = try await transport.invoke(method: "download.addExtraScanPath", arguments: ["path": path])
+        return try box.decode(ExtraScanPathsResponse.self).paths
+    }
+
+    func removeExtraScanPath(_ path: String) async throws -> [String] {
+        let box = try await transport.invoke(method: "download.removeExtraScanPath", arguments: ["path": path])
+        return try box.decode(ExtraScanPathsResponse.self).paths
+    }
+
+    func getArchiveBotStatus() async throws -> ArchiveBotStatusDTO {
+        let box = try await transport.invoke(method: "archiveBot.getStatus", arguments: [:])
+        return try box.decode(ArchiveBotStatusDTO.self)
+    }
+
+    func saveArchiveBotConfig(
+        botType: String? = nil,
+        apiAddress: String? = nil,
+        apiKey: String? = nil,
+        useProxyServer: Bool? = nil
+    ) async throws -> ArchiveBotSaveResponse {
+        var args: [String: any Sendable] = [:]
+        if let botType { args["botType"] = botType }
+        if let apiAddress { args["apiAddress"] = apiAddress }
+        if let apiKey { args["apiKey"] = apiKey }
+        if let useProxyServer { args["useProxyServer"] = useProxyServer }
+        let box = try await transport.invoke(method: "archiveBot.saveConfig", arguments: args)
+        return try box.decode(ArchiveBotSaveResponse.self)
+    }
+
+    func checkInArchiveBot() async throws -> ArchiveBotCheckInResponse {
+        let box = try await transport.invoke(method: "archiveBot.checkIn", arguments: [:])
+        return try box.decode(ArchiveBotCheckInResponse.self)
+    }
+
+    // MARK: - AI / Inference / Translation / Super-Res v3 RPCs
+
+    func getAIStatus() async throws -> AIStatusDTO {
+        let box = try await transport.invoke(method: "ai.getStatus", arguments: [:])
+        return try box.decode(AIStatusDTO.self)
+    }
+
+    @discardableResult
+    func updateAIConfig(area: String, values: [String: JSONValue]) async throws -> AIUpdateResponse {
+        let sanitized = values.compactMapValues(\.sendableFoundationValue)
+        let box = try await transport.invoke(
+            method: "ai.updateConfig",
+            arguments: ["area": area, "values": sanitized]
+        )
+        return try box.decode(AIUpdateResponse.self)
+    }
+
+    // MARK: - Cloud Sync, Logs, Detailed Settings & Deep Links v3 RPCs
+
+    func getCloudStatus() async throws -> CloudStatusDTO {
+        let box = try await transport.invoke(method: "cloud.getStatus", arguments: [:])
+        return try box.decode(CloudStatusDTO.self)
+    }
+
+    func listCloudConfigs() async throws -> [CloudConfigItemDTO] {
+        let box = try await transport.invoke(method: "cloud.listConfigs", arguments: [:])
+        return try box.decode(CloudConfigListResponse.self).configs
+    }
+
+    func uploadCloudConfig(type: String) async throws -> CloudUploadResponse {
+        let box = try await transport.invoke(method: "cloud.uploadConfig", arguments: ["type": type])
+        return try box.decode(CloudUploadResponse.self)
+    }
+
+    @discardableResult
+    func downloadCloudConfig(shareCode: String) async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(method: "cloud.downloadConfig", arguments: ["shareCode": shareCode])
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    func listLogFiles() async throws -> [LogFileDTO] {
+        let box = try await transport.invoke(method: "logs.listFiles", arguments: [:])
+        return try box.decode(LogFileListResponse.self).files
+    }
+
+    func readLogFile(path: String, maxBytes: Int = 262_144) async throws -> LogFileContentResponse {
+        let box = try await transport.invoke(
+            method: "logs.readFile",
+            arguments: ["path": path, "maxBytes": maxBytes]
+        )
+        return try box.decode(LogFileContentResponse.self)
+    }
+
+    func clearAllLogs() async throws -> ClearLogsResponse {
+        let box = try await transport.invoke(method: "logs.clearAll", arguments: [:])
+        return try box.decode(ClearLogsResponse.self)
+    }
+
+    func getDetailedSettingsSection(_ section: String) async throws -> DetailedSettingsSectionResponse {
+        let box = try await transport.invoke(
+            method: "settings.getDetailedSection",
+            arguments: ["section": section]
+        )
+        return try box.decode(DetailedSettingsSectionResponse.self)
+    }
+
+    @discardableResult
+    func updateDetailedSettingsSection(
+        _ section: String,
+        values: [String: JSONValue]
+    ) async throws -> UpdateDetailedSettingsResponse {
+        let sanitized = values.compactMapValues(\.sendableFoundationValue)
+        let box = try await transport.invoke(
+            method: "settings.updateDetailedSection",
+            arguments: ["section": section, "values": sanitized]
+        )
+        let response = try box.decode(UpdateDetailedSettingsResponse.self)
+        if section == "style", let nextListMode = values["listMode"]?.stringValue, !nextListMode.isEmpty {
+            applyLocalListMode(nextListMode)
+        }
+        if section == "style", let updates = values["pageListMode"]?.objectValue {
+            applyLocalPageListModes(updates)
+        }
+        return response
+    }
+
+    func resolveImagePageUrl(_ url: String) async throws -> ResolvedImagePageURLDTO {
+        let box = try await transport.invoke(
+            method: "gallery.resolveImagePageUrl",
+            arguments: ["url": url]
+        )
+        return try box.decode(ResolvedImagePageURLDTO.self)
+    }
+
+    // MARK: - Search History & Quick Search Mutations
+
+    @discardableResult
+    func clearSearchHistory() async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(method: "gallery.clearSearchHistory", arguments: [:])
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func deleteSearchHistoryItem(rawKeyword: String) async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(
+            method: "gallery.deleteSearchHistoryItem",
+            arguments: ["rawKeyword": rawKeyword]
+        )
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func saveQuickSearch(name: String, searchConfig: [String: JSONValue]) async throws -> SimpleOKResponse {
+        let sanitized = searchConfig.compactMapValues(\.sendableFoundationValue)
+        let box = try await transport.invoke(
+            method: "gallery.saveQuickSearch",
+            arguments: ["name": name, "searchConfig": sanitized]
+        )
+        return try box.decode(SimpleOKResponse.self)
+    }
+}

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 
 FToast _fToast = FToast();
@@ -10,6 +11,10 @@ void initToast(BuildContext context) {
 }
 
 void toast(String msg, {bool isCenter = true, bool isShort = true}) {
+  if (nativeBridgeService.isNativeMode || Get.context == null) {
+    nativeBridgeService.emitToast(msg, isCenter: isCenter, isShort: isShort);
+    return;
+  }
   if (_fToast.context == null) {
     return;
   }

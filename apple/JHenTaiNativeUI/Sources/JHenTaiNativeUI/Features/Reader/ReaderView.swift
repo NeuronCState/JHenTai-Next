@@ -1,0 +1,1024 @@
+import SwiftUI
+
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+/// Full-featured native SwiftUI Reader for iOS/macOS 26+ & iPhone Duo.
+///
+/// - Full-bleed dark canvas across the unfolded iPhone Duo screen while Liquid Glass HUD
+///   spans symmetrically edge-to-edge with a dead-center page indicator pill.
+/// - Supports Horizontal LTR, Horizontal RTL (manga), Vertical Continuous (natural aspect ratio),
+///   and Double-Page Spread (spread-indexed paging with smart automatic spread on Duo/iPad/macOS).
+/// - Real swipe paging (`TabView(.page)` on iOS, drag gesture on macOS), pinch/double-tap zoom,
+///   TapZones, auto-turn timer, keyboard shortcuts, real Super-Resolution & AI Image Translation
+///   with progress pills & translated text bubble overlays, bookmarks, LiveText OCR, and
+///   long-press Share/Save.
+@available(iOS 26.0, macOS 26.0, *)
+public struct ReaderView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    public let request: ReaderLaunchRequest
+    public let onDismiss: () -> Void
+
+    @Environment(\.duoLayoutMetrics) private var duo
+    @Environment(\.nativeReaderHostHooks) private var hostHooks
+
+    @State private var session: ReaderSessionDTO?
+    @State private var totalPages: Int
+    @State private var currentPage: Int
+    @State private var bookmarks: Set<Int> = []
+    @State private var pageStates: [Int: ReaderPageLoadState] = [:]
+    @State private var inFlightPages: Set<Int> = []
+
+    @State private var baseMode: ReaderMode = .horizontalLTR
+    @State private var smartAutoSpread: Bool = true
+    @State private var displayFirstPageAlone: Bool = true
+    @State private var keepScreenAwake: Bool = true
+    @State private var volumeKeyPaging: Bool = false
+    @State private var doubleTapZoomEnabled: Bool = true
+    @State private var showStatusInfo: Bool = true
+    @State private var enableTappingToTurnPage: Bool = true
+    @State private var reverseTurnPageDirection: Bool = false
+    @State private var enableKeyboardNavigation: Bool = true
+    @State private var preferSuperResolution: Bool = false
+    @State private var preferTranslation: Bool = false
+    @State private var hasLoadedSessionSettings: Bool = false
+
+    @State private var isHUDVisible: Bool = true
+    @State private var showThumbnailStrip: Bool = false
+    @State private var isSettingsPopoverPresented: Bool = false
+    @State private var isAITranslationSettingsPresented: Bool = false
+    @State private var aiTranslationConfig: [String: JSONValue] = [:]
+    @State private var isAutoTurnActive: Bool = false
+    @State private var autoTurnInterval: Double = 3.0
+    @State private var autoTurnTask: Task<Void, Never>?
+    @State private var lastAppearedVerticalPage: Int = -1
+
+    @State private var isLoadingSession: Bool = true
+    @State private var sessionError: String?
+    @State private var ocrResultText: String?
+    @State private var isRunningOCR: Bool = false
+    #if os(macOS)
+    @FocusState private var keyboardFocused: Bool
+    #endif
+
+    public init(
+        client: JHenTaiBridgeClient,
+        request: ReaderLaunchRequest,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.client = client
+        self.request = request
+        self.onDismiss = onDismiss
+        _totalPages = State(initialValue: max(1, request.pageCount ?? 1))
+        _currentPage = State(initialValue: max(0, request.initialIndex ?? 0))
+    }
+
+    private var activeMode: ReaderMode {
+        baseMode.effectiveMode(for: duo, smartAutoSpread: smartAutoSpread)
+    }
+
+    private var activeAIProcessingLabel: String? {
+        if preferTranslation && preferSuperResolution {
+            return client.t("aiProcessingPage")
+        } else if preferTranslation {
+            return client.t("aiTranslatingPage")
+        } else if preferSuperResolution {
+            return client.t("aiSuperResProcessing")
+        }
+        return nil
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ZStack {
+                // Full-bleed reading canvas extending under iPhone Duo's vertical bar.
+                Color.black
+                    .ignoresSafeArea()
+
+                if isLoadingSession && session == nil {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("\(client.t("opening")) \(request.title)…")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                    .padding(24)
+                    .jhGlassCard(cornerRadius: 20)
+                } else if let sessionError, session == nil {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text(sessionError)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            Button(client.t("retry")) {
+                                Task { await openSession() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button(client.t("close"), action: closeAndDismiss)
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(24)
+                    .jhGlassCard(cornerRadius: 20)
+                } else {
+                    readerCanvas
+                        .ignoresSafeArea()
+                }
+
+                // Subtle corner status bar when HUD is hidden and showStatusInfo is enabled.
+                if showStatusInfo && !isHUDVisible && session != nil {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            TimelineView(.periodic(from: .now, by: 30)) { context in
+                                HStack(spacing: 8) {
+                                    Text("\(currentPage + 1) / \(totalPages)")
+                                        .monospacedDigit()
+                                    Text(context.date, format: .dateTime.hour().minute())
+                                        .monospacedDigit()
+                                }
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.45), in: Capsule())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .allowsHitTesting(false)
+                }
+
+                // Bottom scrubber HUD anchored cleanly at the bottom edge when visible.
+                if isHUDVisible {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        bottomHUDBar
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 12)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea(.container, edges: .horizontal)
+                    .transition(.opacity)
+                }
+            }
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+            .toolbar(isHUDVisible ? .visible : .hidden, for: .navigationBar)
+            .statusBarHidden(!isHUDVisible)
+            #else
+            .toolbar(isHUDVisible ? .visible : .hidden)
+            #endif
+            .toolbar {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: closeAndDismiss) {
+                        Image(systemName: "chevron.backward")
+                    }
+                }
+                #else
+                ToolbarItem(placement: .navigation) {
+                    Button(action: closeAndDismiss) {
+                        Image(systemName: "chevron.backward")
+                    }
+                }
+                #endif
+
+                ToolbarItem(placement: .principal) {
+                    if totalPages > 0 {
+                        Text("\(currentPage + 1) / \(totalPages)")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                }
+
+                #if os(iOS)
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    readerToolbarTrailingItems
+                }
+                #else
+                ToolbarItemGroup(placement: .automatic) {
+                    readerToolbarTrailingItems
+                }
+                #endif
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: isHUDVisible)
+        #if os(macOS)
+        .focusable()
+        .focused($keyboardFocused)
+        .onKeyPress(.leftArrow) {
+            guard enableKeyboardNavigation else { return .ignored }
+            handleStep(activeMode.isRTL ? 1 : -1)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard enableKeyboardNavigation else { return .ignored }
+            handleStep(activeMode.isRTL ? -1 : 1)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard enableKeyboardNavigation else { return .ignored }
+            handleStep(-1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            guard enableKeyboardNavigation else { return .ignored }
+            handleStep(1)
+            return .handled
+        }
+        .onKeyPress(.space) {
+            guard enableKeyboardNavigation else { return .ignored }
+            handleStep(1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            closeAndDismiss()
+            return .handled
+        }
+        #endif
+        .sheet(
+            isPresented: Binding(
+                get: { ocrResultText != nil },
+                set: { if !$0 { ocrResultText = nil } }
+            )
+        ) {
+            ocrSheet
+        }
+        .sheet(isPresented: $isAITranslationSettingsPresented) {
+            NavigationStack {
+                ImageTranslationSettingsView(client: client, values: $aiTranslationConfig)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(client.t("done")) {
+                                isAITranslationSettingsPresented = false
+                            }
+                        }
+                    }
+            }
+            .jhSettingsSheet()
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .task {
+                if let status = try? await client.getAIStatus() {
+                    aiTranslationConfig = status.imageTranslation
+                }
+            }
+        }
+        .task {
+            #if os(macOS)
+            keyboardFocused = true
+            #endif
+            await openSession()
+        }
+        .onDisappear {
+            stopAutoTurn()
+            applyKeepAwake(false)
+            hostHooks?.setVolumeKeyPagingEnabled?(false, nil)
+            if let sessionId = session?.sessionId {
+                Task {
+                    _ = try? await client.closeReaderSession(sessionId: sessionId)
+                }
+            }
+        }
+        .onChange(of: currentPage) { _, newPage in
+            onPageChanged(to: newPage)
+        }
+        .onChange(of: preferSuperResolution) { _, _ in
+            reloadVisiblePages()
+        }
+        .onChange(of: preferTranslation) { _, _ in
+            reloadVisiblePages()
+        }
+        .onChange(of: baseMode) { _, newMode in
+            persistReadSetting("readDirection", value: .string(newMode.dartReadDirection))
+        }
+        .onChange(of: displayFirstPageAlone) { _, enabled in
+            persistReadSetting("displayFirstPageAlone", value: .bool(enabled))
+        }
+        .onChange(of: keepScreenAwake) { _, enabled in
+            applyKeepAwake(enabled)
+            persistReadSetting("keepScreenAwakeWhenReading", value: .bool(enabled))
+        }
+        .onChange(of: doubleTapZoomEnabled) { _, enabled in
+            persistReadSetting("enableDoubleTapToScaleUp", value: .bool(enabled))
+        }
+        .onChange(of: volumeKeyPaging) { _, enabled in
+            configureVolumePaging(enabled)
+            persistReadSetting("enablePageTurnByVolumeKeys", value: .bool(enabled))
+        }
+        .onChange(of: showStatusInfo) { _, enabled in
+            persistReadSetting("showStatusInfo", value: .bool(enabled))
+        }
+        .onChange(of: autoTurnInterval) { _, interval in
+            persistReadSetting("autoModeInterval", value: .double(interval))
+        }
+        .onChange(of: isAutoTurnActive) { _, active in
+            if active {
+                startAutoTurn()
+            } else {
+                stopAutoTurn()
+            }
+        }
+    }
+
+    // MARK: - Reader Canvas
+
+    @ViewBuilder
+    private var readerCanvas: some View {
+        switch activeMode {
+        case .vertical:
+            verticalCanvas
+        case .doublePageLTR, .doublePageRTL:
+            doublePageCanvas
+        case .horizontalLTR, .horizontalRTL:
+            singlePageHorizontalCanvas
+        }
+    }
+
+    @ViewBuilder
+    private var singlePageHorizontalCanvas: some View {
+        #if os(iOS)
+        TabView(selection: $currentPage) {
+            ForEach(0..<totalPages, id: \.self) { index in
+                pageSurface(for: index, isVerticalFit: false)
+                    .tag(index)
+                    .onAppear {
+                        Task { await loadPage(index) }
+                    }
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
+        #else
+        let clamped = max(0, min(totalPages - 1, currentPage))
+        pageSurface(for: clamped, isVerticalFit: false)
+            .id("single-\(clamped)")
+            .highPriorityGesture(macOSHorizontalSwipeGesture)
+        #endif
+    }
+
+    @ViewBuilder
+    private var doublePageCanvas: some View {
+        let spreads = ReaderSpreadLayout.computeSpreads(
+            totalPages: totalPages,
+            displayFirstPageAlone: displayFirstPageAlone,
+            isRTL: activeMode.isRTL
+        )
+        let spreadBinding = Binding<Int>(
+            get: {
+                ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
+            },
+            set: { newSpreadIdx in
+                guard spreads.indices.contains(newSpreadIdx),
+                      let leadPage = spreads[newSpreadIdx].min() else { return }
+                if leadPage != currentPage {
+                    currentPage = leadPage
+                }
+            }
+        )
+
+        #if os(iOS)
+        TabView(selection: spreadBinding) {
+            ForEach(Array(spreads.enumerated()), id: \.offset) { spreadIdx, pages in
+                GeometryReader { spreadProxy in
+                    HStack(spacing: 4) {
+                        ForEach(pages, id: \.self) { index in
+                            pageSurface(for: index, isVerticalFit: false, handleTapLocally: false)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 1) { location in
+                        let width = max(1, spreadProxy.size.width)
+                        let zone = ReaderTapZone.resolve(
+                            normalizedX: location.x / width,
+                            mode: activeMode,
+                            enableTappingToTurnPage: enableTappingToTurnPage,
+                            reverseTurnPageDirection: reverseTurnPageDirection
+                        )
+                        handleTapZone(zone)
+                    }
+                }
+                .tag(spreadIdx)
+                .environment(\.layoutDirection, .leftToRight)
+                .onAppear {
+                    for index in pages {
+                        Task { await loadPage(index) }
+                    }
+                }
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
+        #else
+        let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
+        let pages = spreads.indices.contains(spreadIdx) ? spreads[spreadIdx] : [currentPage]
+        GeometryReader { spreadProxy in
+            HStack(spacing: 4) {
+                ForEach(pages, id: \.self) { index in
+                    pageSurface(for: index, isVerticalFit: false, handleTapLocally: false)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 1) { location in
+                let width = max(1, spreadProxy.size.width)
+                let zone = ReaderTapZone.resolve(
+                    normalizedX: location.x / width,
+                    mode: activeMode,
+                    enableTappingToTurnPage: enableTappingToTurnPage,
+                    reverseTurnPageDirection: reverseTurnPageDirection
+                )
+                handleTapZone(zone)
+            }
+        }
+        .id("spread-\(spreadIdx)")
+        .highPriorityGesture(macOSHorizontalSwipeGesture)
+        #endif
+    }
+
+    #if os(macOS)
+    private var macOSHorizontalSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 48)
+            .onEnded { value in
+                guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                if value.translation.width < -50 {
+                    handleStep(activeMode.isRTL ? -1 : 1)
+                } else if value.translation.width > 50 {
+                    handleStep(activeMode.isRTL ? 1 : -1)
+                }
+            }
+    }
+    #endif
+
+    private var verticalCanvas: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 4) {
+                    ForEach(0..<totalPages, id: \.self) { index in
+                        pageSurface(for: index, isVerticalFit: true)
+                            .id(index)
+                            .onAppear {
+                                lastAppearedVerticalPage = index
+                                if currentPage != index {
+                                    currentPage = index
+                                }
+                                Task { await loadPage(index) }
+                            }
+                    }
+                }
+            }
+            .scrollEdgeEffectHidden(true, for: [.top, .bottom])
+            .onAppear {
+                lastAppearedVerticalPage = currentPage
+                proxy.scrollTo(currentPage, anchor: .top)
+            }
+            .onChange(of: currentPage) { _, targetPage in
+                // Only programmatically scroll when triggered by slider / bookmark / HUD jump
+                // rather than organic vertical scrolling.
+                if targetPage != lastAppearedVerticalPage {
+                    lastAppearedVerticalPage = targetPage
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(targetPage, anchor: .top)
+                    }
+                }
+            }
+        }
+    }
+
+    private func pageSurface(for index: Int, isVerticalFit: Bool, handleTapLocally: Bool = true) -> some View {
+        let tapHandler: ((ReaderTapZone) -> Void)? = handleTapLocally ? { zone in handleTapZone(zone) } : nil
+        return ZoomableReaderPageView(
+            pageIndex: index,
+            pageState: pageStates[index] ?? .idle,
+            mode: activeMode,
+            doubleTapZoomEnabled: doubleTapZoomEnabled,
+            enableTappingToTurnPage: enableTappingToTurnPage,
+            reverseTurnPageDirection: reverseTurnPageDirection,
+            isVerticalFit: isVerticalFit,
+            retryLabel: client.t("retry"),
+            aiProcessingLabel: activeAIProcessingLabel,
+            shareLabel: client.t("shareCurrentPage"),
+            saveLabel: client.t("saveImageToPhotos"),
+            onRetry: {
+                Task { await loadPage(index, forceRefresh: true) }
+            },
+            onTapZone: tapHandler,
+            onSaveImage: { path in
+                saveImageToPhotos(filePath: path)
+            }
+        )
+    }
+
+    // MARK: - Native Liquid Glass Toolbar & Bottom HUD
+
+    @ViewBuilder
+    private var readerToolbarTrailingItems: some View {
+        Button {
+            Task { await toggleBookmark() }
+        } label: {
+            Image(systemName: bookmarks.contains(currentPage) ? "bookmark.fill" : "bookmark")
+                .foregroundStyle(bookmarks.contains(currentPage) ? .yellow : .primary)
+        }
+
+        Menu {
+            Button {
+                preferSuperResolution.toggle()
+            } label: {
+                Label(
+                    client.t("superResolution"),
+                    systemImage: preferSuperResolution ? "checkmark" : "wand.and.stars"
+                )
+            }
+
+            Button {
+                preferTranslation.toggle()
+            } label: {
+                Label(
+                    client.t("aiImageTranslation"),
+                    systemImage: preferTranslation ? "checkmark" : "translate"
+                )
+            }
+
+            if hostHooks?.invokeLiveTextOCR != nil {
+                Button {
+                    Task { await runLiveTextOCR() }
+                } label: {
+                    Label(client.t("liveTextOCR"), systemImage: "text.viewfinder")
+                }
+                .disabled(isRunningOCR)
+            }
+
+            Divider()
+
+            if let filePath = pageStates[currentPage]?.loadedFilePath {
+                ShareLink(item: URL(fileURLWithPath: filePath)) {
+                    Label(client.t("shareCurrentPage"), systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    saveImageToPhotos(filePath: filePath)
+                } label: {
+                    Label(client.t("saveImageToPhotos"), systemImage: "square.and.arrow.down")
+                }
+                Divider()
+            }
+
+            Button {
+                isAITranslationSettingsPresented = true
+            } label: {
+                Label(client.t("aiTranslationSettings"), systemImage: "slider.horizontal.3")
+            }
+
+            if let toggleFullScreen = hostHooks?.toggleFullScreen {
+                Divider()
+                Button(action: toggleFullScreen) {
+                    Label(client.t("toggleFullScreen"), systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            }
+        } label: {
+            if isRunningOCR {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "sparkles")
+                    .foregroundStyle((preferSuperResolution || preferTranslation) ? .cyan : .primary)
+            }
+        }
+    }
+
+    private var bottomHUDBar: some View {
+        VStack(spacing: 10) {
+            if showThumbnailStrip {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(0..<totalPages, id: \.self) { index in
+                            Button {
+                                currentPage = index
+                            } label: {
+                                ZStack(alignment: .bottom) {
+                                    if case .loaded(let dto) = pageStates[index] {
+                                        EHNativeImage(
+                                            url: dto.imageUrl,
+                                            localPath: dto.filePath,
+                                            maxPixelSize: 160,
+                                            contentMode: .fill
+                                        )
+                                        .frame(width: 44, height: 58)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    } else if let thumb = request.thumbnails[index] {
+                                        EHNativeImage(
+                                            url: thumb.thumbUrl,
+                                            galleryId: request.gid,
+                                            pageIndex: index,
+                                            maxPixelSize: 160,
+                                            spriteCropRect: spriteRect(for: thumb),
+                                            contentMode: .fill
+                                        )
+                                        .frame(width: 44, height: 58)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(index == currentPage ? Color.accentColor : Color.secondary.opacity(0.20))
+                                            .frame(width: 44, height: 58)
+                                    }
+
+                                    Text("\(index + 1)")
+                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.black.opacity(0.55), in: Capsule())
+                                        .padding(.bottom, 3)
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(index == currentPage ? Color.accentColor : Color.clear, lineWidth: 2)
+                                )
+                                .overlay(alignment: .topTrailing) {
+                                    if bookmarks.contains(index) {
+                                        Image(systemName: "bookmark.fill")
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(.yellow)
+                                            .padding(3)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .frame(height: 62)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    withAnimation(.snappy) {
+                        showThumbnailStrip.toggle()
+                    }
+                } label: {
+                    Image(systemName: showThumbnailStrip ? "rectangle.grid.1x2.fill" : "rectangle.grid.1x2")
+                        .foregroundStyle(showThumbnailStrip ? Color.accentColor : Color.primary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+
+                if totalPages > 1 {
+                    Slider(
+                        value: Binding(
+                            get: { Double(currentPage) },
+                            set: { currentPage = Int($0.rounded()) }
+                        ),
+                        in: 0...Double(totalPages - 1),
+                        step: 1
+                    )
+                    .tint(.accentColor)
+                } else {
+                    Spacer()
+                }
+
+                Button {
+                    isSettingsPopoverPresented.toggle()
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .foregroundStyle(.primary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $isSettingsPopoverPresented) {
+                    readerSettingsPopover
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .jhGlassCard(cornerRadius: 22)
+    }
+
+    private var readerSettingsPopover: some View {
+        let l10n = client.l10n
+        return JHSettingsForm {
+            Section(l10n.t("readingMode")) {
+                Picker(l10n.t("readingMode"), selection: $baseMode) {
+                    ForEach(ReaderMode.allCases) { mode in
+                        Label(l10n.readerModeTitle(mode), systemImage: mode.systemImage).tag(mode)
+                    }
+                }
+
+                Toggle(l10n.t("smartAutoSpread"), isOn: $smartAutoSpread)
+                Toggle(l10n.t("displayFirstPageAlone"), isOn: $displayFirstPageAlone)
+                Toggle(l10n.t("showStatusInfo"), isOn: $showStatusInfo)
+            }
+
+            Section(l10n.t("autoTurnPages")) {
+                Toggle(l10n.t("autoTurnPages"), isOn: $isAutoTurnActive)
+                Toggle(l10n.t("keepScreenAwake"), isOn: $keepScreenAwake)
+                Toggle(l10n.t("doubleTapZoom"), isOn: $doubleTapZoomEnabled)
+                if hostHooks?.setVolumeKeyPagingEnabled != nil {
+                    Toggle(l10n.t("volumeButtonPaging"), isOn: $volumeKeyPaging)
+                }
+                Stepper(
+                    "\(l10n.t("autoTurnPages")): \(String(format: "%.1fs", autoTurnInterval))",
+                    value: $autoTurnInterval,
+                    in: 1.0...15.0,
+                    step: 0.5
+                )
+            }
+        }
+        .frame(minWidth: 300, minHeight: 360)
+    }
+
+    private var ocrSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(ocrResultText ?? "")
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle(client.t("liveTextOCR"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(client.t("done")) { ocrResultText = nil }
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: - Session & Page Lifecycle
+
+    private func openSession() async {
+        isLoadingSession = true
+        sessionError = nil
+        defer { isLoadingSession = false }
+
+        do {
+            let opened = try await client.openReaderSession(request: request)
+            session = opened
+            totalPages = max(1, opened.totalPages)
+            let targetIndex = request.initialIndex ?? opened.lastReadIndex
+            currentPage = max(0, min(totalPages - 1, targetIndex))
+            bookmarks = Set(opened.bookmarks)
+
+            let settings = opened.readSettings
+            hasLoadedSessionSettings = false
+            baseMode = ReaderMode.from(readDirection: settings.readDirection)
+            keepScreenAwake = settings.keepScreenAwake
+            displayFirstPageAlone = settings.displayFirstPageAlone
+            showStatusInfo = settings.showStatusInfo
+            autoTurnInterval = max(1.0, settings.autoModeInterval)
+            volumeKeyPaging = settings.enablePageTurnByVolumeKeys
+            doubleTapZoomEnabled = settings.enableDoubleTapToScaleUp
+            enableTappingToTurnPage = settings.enableTappingToTurnPage
+            reverseTurnPageDirection = settings.reverseTurnPageDirection
+            enableKeyboardNavigation = settings.enableKeyboardNavigation
+            hasLoadedSessionSettings = true
+
+            applyKeepAwake(keepScreenAwake)
+            configureVolumePaging(volumeKeyPaging)
+
+            await loadVisibleAndPrefetch(for: currentPage)
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    private func persistReadSetting(_ key: String, value: JSONValue) {
+        guard hasLoadedSessionSettings else { return }
+        Task {
+            _ = try? await client.updateDetailedSettingsSection("read", values: [key: value])
+        }
+    }
+
+    private func onPageChanged(to page: Int) {
+        guard let sessionId = session?.sessionId else { return }
+        Task {
+            await loadVisibleAndPrefetch(for: page)
+            _ = try? await client.saveReaderProgress(sessionId: sessionId, pageIndex: page)
+        }
+    }
+
+    private func loadVisibleAndPrefetch(for page: Int) async {
+        guard let sessionId = session?.sessionId else { return }
+        var visible: [Int] = [page]
+        if activeMode.isDoublePage {
+            let spreads = ReaderSpreadLayout.computeSpreads(
+                totalPages: totalPages,
+                displayFirstPageAlone: displayFirstPageAlone,
+                isRTL: activeMode.isRTL
+            )
+            let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: page, in: spreads)
+            if spreads.indices.contains(spreadIdx) {
+                visible = spreads[spreadIdx]
+            }
+        }
+
+        for idx in visible {
+            await loadPage(idx)
+        }
+
+        let upcoming = ((page + 1)...min(totalPages - 1, page + 3)).filter { $0 >= 0 && $0 < totalPages }
+        if !upcoming.isEmpty {
+            _ = try? await client.prefetchReaderPages(
+                sessionId: sessionId,
+                pageIndices: upcoming,
+                preferSuperResolution: preferSuperResolution,
+                preferTranslation: preferTranslation
+            )
+        }
+    }
+
+    private func loadPage(_ index: Int, forceRefresh: Bool = false) async {
+        guard let sessionId = session?.sessionId, index >= 0, index < totalPages else { return }
+        if !forceRefresh {
+            if case .loaded = pageStates[index] { return }
+            if inFlightPages.contains(index) { return }
+        }
+        inFlightPages.insert(index)
+        pageStates[index] = .loading
+        defer { inFlightPages.remove(index) }
+
+        do {
+            let dto = try await client.getReaderPageImage(
+                sessionId: sessionId,
+                pageIndex: index,
+                preferSuperResolution: preferSuperResolution,
+                preferTranslation: preferTranslation,
+                forceRefresh: forceRefresh
+            )
+            pageStates[index] = .loaded(dto)
+        } catch {
+            pageStates[index] = .failed(error.localizedDescription)
+        }
+    }
+
+    private func reloadVisiblePages() {
+        pageStates.removeAll()
+        Task { await loadVisibleAndPrefetch(for: currentPage) }
+    }
+
+    private func toggleBookmark() async {
+        guard let sessionId = session?.sessionId else { return }
+        do {
+            let response = try await client.toggleReaderBookmark(
+                sessionId: sessionId,
+                pageIndex: currentPage
+            )
+            bookmarks = Set(response.bookmarks)
+            client.showLocalToast(
+                response.bookmarked
+                    ? "\(client.t("bookmarkAdded")) (#\(currentPage + 1))"
+                    : client.t("bookmarkRemoved")
+            )
+        } catch {
+            client.showLocalToast("\(client.t("bookmarkFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func runLiveTextOCR() async {
+        guard let invokeOCR = hostHooks?.invokeLiveTextOCR,
+              let path = pageStates[currentPage]?.loadedFilePath else {
+            client.showLocalToast(client.t("loading"))
+            return
+        }
+        isRunningOCR = true
+        defer { isRunningOCR = false }
+        do {
+            let text = try await invokeOCR(path)
+            ocrResultText = text.isEmpty ? client.t("noResults") : text
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func saveImageToPhotos(filePath: String) {
+        #if canImport(UIKit)
+        if let image = UIImage(contentsOfFile: filePath) {
+            UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+            client.showLocalToast(client.t("savedImageToPhotos"))
+        } else {
+            client.showLocalToast(client.t("saveImageFailed"))
+        }
+        #elseif canImport(AppKit)
+        let sourceURL = URL(fileURLWithPath: filePath)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = sourceURL.lastPathComponent
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let destURL = panel.url {
+            do {
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                client.showLocalToast(client.t("savedImageToPhotos"))
+            } catch {
+                client.showLocalToast("\(client.t("saveImageFailed")): \(error.localizedDescription)")
+            }
+        }
+        #endif
+    }
+
+    // MARK: - Navigation & Timers
+
+    private func handleTapZone(_ zone: ReaderTapZone) {
+        switch zone {
+        case .toggleHUD:
+            isHUDVisible.toggle()
+        case .previous:
+            handleStep(-1)
+        case .next:
+            handleStep(1)
+        }
+    }
+
+    private func handleStep(_ delta: Int) {
+        if activeMode.isDoublePage {
+            let spreads = ReaderSpreadLayout.computeSpreads(
+                totalPages: totalPages,
+                displayFirstPageAlone: displayFirstPageAlone,
+                isRTL: activeMode.isRTL
+            )
+            let currentSpread = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
+            let targetSpread = max(0, min(spreads.count - 1, currentSpread + delta))
+            if spreads.indices.contains(targetSpread),
+               let leadPage = spreads[targetSpread].min(),
+               leadPage != currentPage {
+                currentPage = leadPage
+            }
+            return
+        }
+
+        let target = max(0, min(totalPages - 1, currentPage + delta))
+        if target != currentPage {
+            currentPage = target
+        }
+    }
+
+    private func startAutoTurn() {
+        stopAutoTurn()
+        autoTurnTask = Task {
+            while !Task.isCancelled && isAutoTurnActive {
+                let ns = UInt64(max(1.0, autoTurnInterval) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ns)
+                guard !Task.isCancelled && isAutoTurnActive else { break }
+                if currentPage + 1 < totalPages {
+                    handleStep(1)
+                } else {
+                    isAutoTurnActive = false
+                }
+            }
+        }
+    }
+
+    private func stopAutoTurn() {
+        autoTurnTask?.cancel()
+        autoTurnTask = nil
+    }
+
+    private func applyKeepAwake(_ enabled: Bool) {
+        if let hook = hostHooks?.setKeepAwake {
+            hook(enabled)
+        } else {
+            #if canImport(UIKit)
+            UIApplication.shared.isIdleTimerDisabled = enabled
+            #endif
+        }
+    }
+
+    private func configureVolumePaging(_ enabled: Bool) {
+        hostHooks?.setVolumeKeyPagingEnabled?(enabled) { delta in
+            handleStep(delta)
+        }
+    }
+
+    private func closeAndDismiss() {
+        stopAutoTurn()
+        onDismiss()
+    }
+
+    private func spriteRect(for thumb: ThumbnailDTO) -> CGRect? {
+        guard !thumb.isLarge,
+              let offset = thumb.offset,
+              let width = thumb.thumbWidth,
+              let height = thumb.thumbHeight,
+              width > 0, height > 0 else {
+            return nil
+        }
+        return CGRect(x: offset, y: 0, width: width, height: height)
+    }
+}

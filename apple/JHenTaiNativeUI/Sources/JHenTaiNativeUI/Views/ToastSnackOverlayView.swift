@@ -1,0 +1,102 @@
+import SwiftUI
+
+/// Native Liquid Glass overlay presenting `ui.toast` and `ui.snack` events emitted by Dart.
+@available(iOS 26.0, macOS 26.0, *)
+public struct ToastSnackOverlayView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @Environment(\.duoLayoutMetrics) private var duo
+
+    public init(client: JHenTaiBridgeClient) {
+        self.client = client
+    }
+
+    public var body: some View {
+        ZStack {
+            if let snack = client.activeSnack {
+                VStack {
+                    snackBanner(snack)
+                        .padding(.top, 12)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    Spacer()
+                }
+            }
+
+            if let toast = client.activeToast {
+                VStack {
+                    if !toast.isCenter {
+                        Spacer()
+                    }
+                    toastPill(toast)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, toast.isCenter ? 0 : 28)
+                        .transition(.scale(scale: 0.94).combined(with: .opacity))
+                    if toast.isCenter {
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .animation(.spring(duration: 0.28), value: client.activeToast?.id)
+        .animation(.spring(duration: 0.30), value: client.activeSnack?.id)
+        .allowsHitTesting(client.activeSnack != nil)
+    }
+
+    private func toastPill(_ toast: ToastEvent) -> some View {
+        Text(toast.message)
+            .font(.subheadline.weight(.medium))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .jhGlassCapsule()
+            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+            .onTapGesture {
+                client.dismissToast()
+            }
+    }
+
+    private func snackBanner(_ snack: SnackEvent) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                if !snack.title.isEmpty {
+                    Text(snack.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                if !snack.message.isEmpty {
+                    Text(snack.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if snack.hasAction, let actionId = snack.actionId {
+                Button(client.t("open")) {
+                    Task {
+                        _ = try? await client.invokeSnackAction(actionId: actionId)
+                        client.dismissSnack()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
+            Button {
+                client.dismissSnack()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 460)
+        .jhGlassCard(cornerRadius: 18, interactive: true)
+        .shadow(color: .black.opacity(0.14), radius: 16, y: 6)
+    }
+}

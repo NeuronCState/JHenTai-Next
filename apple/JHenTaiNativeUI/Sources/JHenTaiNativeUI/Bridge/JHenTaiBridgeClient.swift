@@ -1,0 +1,450 @@
+import Foundation
+import SwiftUI
+
+/// Main-actor observable client for `jhentai/native_bridge` RPCs and
+/// `jhentai/native_events` push notifications.
+@MainActor
+public final class JHenTaiBridgeClient: ObservableObject {
+    public let transport: any NativeBridgeTransport
+
+    @Published public private(set) var bootstrapState: NativeBootstrapState
+    @Published public private(set) var isEngineReady: Bool
+    @Published public private(set) var isLocked: Bool
+    @Published public private(set) var activeToast: ToastEvent?
+    @Published public private(set) var activeSnack: SnackEvent?
+    @Published public private(set) var downloadProgress: [String: DownloadProgressEvent] = [:]
+    @Published public private(set) var lastSettingsChange: SettingsChangedEvent?
+    @Published public private(set) var localizedStrings: [String: String] = [:]
+    @Published public var pendingDeepLinkURL: String?
+    @Published public private(set) var aiModelProgress: [String: AIModelProgressEvent] = [:]
+    @Published public var incomingPairingRequest: LanPairingRequestDTO?
+    @Published public private(set) var cachedLanStatus: LanStatusDTO?
+
+    private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
+    private var eventTask: Task<Void, Never>?
+    private var toastDismissTask: Task<Void, Never>?
+    private var snackDismissTask: Task<Void, Never>?
+    private let decoder = JSONDecoder()
+
+    public init(
+        transport: any NativeBridgeTransport,
+        initialBootstrap: NativeBootstrapState? = nil,
+        onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        self.transport = transport
+        let initial = initialBootstrap ?? NativeBootstrapState()
+        self.bootstrapState = initial
+        self.isEngineReady = initial.ready
+        self.isLocked = initial.lockEnabled
+        self.onRequestSwitchToFlutter = onRequestSwitchToFlutter
+    }
+
+    deinit {
+        eventTask?.cancel()
+        toastDismissTask?.cancel()
+        snackDismissTask?.cancel()
+    }
+
+    /// Starts listening to `jhentai/native_events` and fetches the current bootstrap state.
+    public func start() {
+        guard eventTask == nil else { return }
+        let stream = transport.events
+        eventTask = Task { [weak self] in
+            for await box in stream {
+                guard let self, !Task.isCancelled else { break }
+                if let event = NativeBridgeEvent.parse(from: box) {
+                    self.handle(event: event)
+                }
+            }
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            if let state = try? await self.getBootstrapState() {
+                self.applyBootstrapState(state)
+            }
+        }
+    }
+
+    public func stop() {
+        eventTask?.cancel()
+        eventTask = nil
+    }
+
+    public func unlock() {
+        isLocked = false
+    }
+
+    public func lockIfEnabled() {
+        if bootstrapState.lockEnabled && (bootstrapState.enableAuthOnResume ?? true) {
+            isLocked = true
+        }
+    }
+
+    internal func applyLocalListMode(_ listMode: String) {
+        guard !listMode.isEmpty else { return }
+        bootstrapState.listMode = listMode
+    }
+
+    internal func applyLocalPageListModes(_ updates: [String: JSONValue]) {
+        var modes = bootstrapState.pageListMode ?? [:]
+        for (route, value) in updates {
+            if let raw = value.stringValue, NativeGalleryListMode(rawValue: raw) != nil {
+                modes[route] = raw
+            } else if value == .null || value.stringValue == "global" {
+                modes.removeValue(forKey: route)
+            }
+        }
+        bootstrapState.pageListMode = modes
+    }
+
+    public func dismissToast() {
+        toastDismissTask?.cancel()
+        activeToast = nil
+    }
+
+    public func dismissSnack() {
+        snackDismissTask?.cancel()
+        activeSnack = nil
+    }
+
+    /// Helper for displaying a local toast from SwiftUI actions.
+    public func showLocalToast(_ message: String, isShort: Bool = true) {
+        presentToast(ToastEvent(message: message, isCenter: false, isShort: isShort))
+    }
+
+    public func refreshLanStatus() async {
+        if let status = try? await getLanStatus() {
+            cachedLanStatus = status
+        }
+    }
+
+    /// Localized string helper driven by `bootstrapState.locale` + Dart `app.getLocalizedStrings`.
+    public var l10n: JHL10n {
+        JHL10n(locale: bootstrapState.locale, overrides: localizedStrings)
+    }
+
+    public func t(_ key: String) -> String {
+        l10n.t(key)
+    }
+
+    /// Preferred SwiftUI color scheme derived from `bootstrapState.themeMode`.
+    public var preferredColorScheme: ColorScheme? {
+        switch bootstrapState.themeMode.lowercased() {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
+    // MARK: - Event Handling
+
+    internal func handle(event: NativeBridgeEvent) {
+        switch event {
+        case .engineReady(let state):
+            applyBootstrapState(state)
+        case .uiToast(let toast):
+            presentToast(toast)
+        case .uiSnack(let snack):
+            presentSnack(snack)
+        case .settingsChanged(let changed):
+            lastSettingsChange = changed
+            if let state = changed.bootstrapState {
+                applyBootstrapState(state)
+            }
+            if changed.section == "preference", changed.key == "locale" {
+                if let nextLocale = changed.value?.stringValue, !nextLocale.isEmpty {
+                    bootstrapState.locale = nextLocale
+                }
+                Task { [weak self] in
+                    _ = try? await self?.getLocalizedStrings()
+                }
+            }
+            if changed.section == "style",
+               changed.key == "appleVisualStyle",
+               changed.value?.boolValue == false {
+                onRequestSwitchToFlutter?()
+            }
+        case .downloadProgress(let progress):
+            downloadProgress["\(progress.kind):\(progress.gid)"] = progress
+        case .appOpenUrl(let url):
+            pendingDeepLinkURL = url
+        case .aiModelProgress(let progress):
+            aiModelProgress["\(progress.area):\(progress.id)"] = progress
+        case .lanPairingRequest(let req):
+            incomingPairingRequest = req
+        case .unknown:
+            break
+        }
+    }
+
+    private func applyBootstrapState(_ state: NativeBootstrapState) {
+        let wasReady = isEngineReady
+        let previousLocale = bootstrapState.locale
+        bootstrapState = state
+        isEngineReady = state.ready
+        if !wasReady && state.ready && state.lockEnabled {
+            isLocked = true
+        }
+        if state.ready && (!wasReady || state.locale != previousLocale || localizedStrings.isEmpty) {
+            Task { [weak self] in
+                _ = try? await self?.getLocalizedStrings()
+                await self?.refreshLanStatus()
+            }
+        }
+    }
+
+    private func presentToast(_ toast: ToastEvent) {
+        toastDismissTask?.cancel()
+        activeToast = toast
+        let durationNs: UInt64 = toast.isShort ? 2_200_000_000 : 3_800_000_000
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled else { return }
+            self?.activeToast = nil
+        }
+    }
+
+    private func presentSnack(_ snack: SnackEvent) {
+        snackDismissTask?.cancel()
+        activeSnack = snack
+        let durationNs: UInt64 = snack.isShort ? 3_500_000_000 : 5_500_000_000
+        snackDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled else { return }
+            self?.activeSnack = nil
+        }
+    }
+
+    // MARK: - App & Bootstrap RPCs
+
+    public func getBootstrapState() async throws -> NativeBootstrapState {
+        let box = try await transport.invoke(method: "app.getBootstrapState", arguments: [:])
+        return try box.decode(NativeBootstrapState.self, decoder: decoder)
+    }
+
+    @discardableResult
+    public func setNativeMode(_ enabled: Bool) async throws -> SetNativeModeResponse {
+        let box = try await transport.invoke(
+            method: "app.setNativeMode",
+            arguments: ["enabled": enabled]
+        )
+        return try box.decode(SetNativeModeResponse.self, decoder: decoder)
+    }
+
+    @discardableResult
+    public func setAppleVisualStyle(_ enabled: Bool) async throws -> SetAppleVisualStyleResponse {
+        let box = try await transport.invoke(
+            method: "app.setAppleVisualStyle",
+            arguments: ["enabled": enabled]
+        )
+        let response = try box.decode(SetAppleVisualStyleResponse.self, decoder: decoder)
+        bootstrapState.appleVisualStyle = response.appleVisualStyle
+        if !response.appleVisualStyle {
+            onRequestSwitchToFlutter?()
+        }
+        return response
+    }
+
+    @discardableResult
+    public func setThemeMode(_ themeMode: String) async throws -> SetThemeModeResponse {
+        let box = try await transport.invoke(
+            method: "app.setThemeMode",
+            arguments: ["themeMode": themeMode]
+        )
+        let response = try box.decode(SetThemeModeResponse.self, decoder: decoder)
+        bootstrapState.themeMode = response.themeMode
+        return response
+    }
+
+    public func getLocalizedStrings(keys: [String]? = nil) async throws -> LocalizedStringsResponse {
+        var args: [String: any Sendable] = [:]
+        if let keys {
+            args["keys"] = keys
+        }
+        let box = try await transport.invoke(method: "app.getLocalizedStrings", arguments: args)
+        let response = try box.decode(LocalizedStringsResponse.self, decoder: decoder)
+        localizedStrings.merge(response.strings) { _, new in new }
+        return response
+    }
+
+    public func invokeSnackAction(actionId: String) async throws -> Bool {
+        let box = try await transport.invoke(
+            method: "ui.invokeSnackAction",
+            arguments: ["actionId": actionId]
+        )
+        return (box.dictionary?["invoked"] as? Bool) ?? false
+    }
+
+    // MARK: - Image Resolution RPC
+
+    public func resolveImagePath(
+        url: String,
+        headers: [String: String]? = nil,
+        galleryId: Int? = nil,
+        pageIndex: Int? = nil,
+        forceRefresh: Bool = false
+    ) async throws -> ResolvedImageResult {
+        var args: [String: any Sendable] = [
+            "url": url,
+            "forceRefresh": forceRefresh,
+        ]
+        if let headers { args["headers"] = headers }
+        if let galleryId { args["galleryId"] = galleryId }
+        if let pageIndex { args["pageIndex"] = pageIndex }
+
+        let box = try await transport.invoke(method: "image.resolveImagePath", arguments: args)
+        let result = try box.decode(ResolvedImageResult.self, decoder: decoder)
+        guard !result.filePath.isEmpty else {
+            throw NativeBridgeError.missingFilePath
+        }
+        return result
+    }
+
+    // MARK: - Gallery & Search RPCs
+
+    public func fetchGalleryList(
+        source: GallerySource,
+        prevGid: String? = nil,
+        nextGid: String? = nil,
+        pageIndex: Int? = nil,
+        ranklistType: RanklistType? = nil,
+        category: String? = nil,
+        favcat: Int? = nil,
+        searchConfig: [String: JSONValue]? = nil
+    ) async throws -> GalleryListResponse {
+        var args: [String: any Sendable] = ["source": source.rawValue]
+        if let prevGid { args["prevGid"] = prevGid }
+        if let nextGid { args["nextGid"] = nextGid }
+        if let pageIndex { args["pageIndex"] = pageIndex }
+        if let ranklistType { args["ranklistType"] = ranklistType.rawValue }
+        if let category { args["category"] = category }
+        if let favcat { args["favcat"] = favcat }
+        if let searchConfig {
+            args["searchConfig"] = searchConfig.compactMapValues(\.sendableFoundationValue)
+        }
+
+        let box = try await transport.invoke(method: "gallery.fetchList", arguments: args)
+        return try box.decode(GalleryListResponse.self, decoder: decoder)
+    }
+
+    public func getQuickSearches() async throws -> [QuickSearchItem] {
+        let box = try await transport.invoke(method: "gallery.getQuickSearches", arguments: [:])
+        return try box.decode(QuickSearchListResponse.self, decoder: decoder).items
+    }
+
+    @discardableResult
+    public func deleteQuickSearch(name: String) async throws -> Bool {
+        let box = try await transport.invoke(
+            method: "gallery.deleteQuickSearch",
+            arguments: ["name": name]
+        )
+        return (box.dictionary?["ok"] as? Bool) ?? true
+    }
+
+    public func getSearchHistory() async throws -> [SearchHistoryItem] {
+        let box = try await transport.invoke(method: "gallery.getSearchHistory", arguments: [:])
+        return try box.decode(SearchHistoryResponse.self, decoder: decoder).items
+    }
+
+    public func getTagSuggestions(query: String, limit: Int = 20) async throws -> [TagSuggestionItem] {
+        let box = try await transport.invoke(
+            method: "gallery.getTagSuggestions",
+            arguments: ["query": query, "limit": limit]
+        )
+        return try box.decode(TagSuggestionsResponse.self, decoder: decoder).items
+    }
+
+    // MARK: - Gallery Details RPCs
+
+    public func fetchGalleryDetail(
+        gid: Int,
+        token: String,
+        galleryUrl: String? = nil
+    ) async throws -> GalleryDetailDTO {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        let box = try await transport.invoke(method: "details.fetch", arguments: args)
+        return try box.decode(GalleryDetailDTO.self, decoder: decoder)
+    }
+
+    public func fetchThumbnails(
+        gid: Int,
+        token: String,
+        pageIndex: Int,
+        galleryUrl: String? = nil
+    ) async throws -> FetchThumbnailsResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+            "pageIndex": pageIndex,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        let box = try await transport.invoke(method: "details.fetchThumbnails", arguments: args)
+        return try box.decode(FetchThumbnailsResponse.self, decoder: decoder)
+    }
+
+    public func fetchComments(
+        gid: Int,
+        token: String,
+        galleryUrl: String? = nil
+    ) async throws -> [CommentDTO] {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        let box = try await transport.invoke(method: "details.fetchComments", arguments: args)
+        return try box.decode(FetchCommentsResponse.self, decoder: decoder).comments
+    }
+
+    public func toggleFavorite(
+        gid: Int,
+        token: String,
+        favIndex: Int? = nil,
+        note: String? = nil
+    ) async throws -> FavoriteToggleResponse {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+        ]
+        if let favIndex { args["favIndex"] = favIndex }
+        if let note { args["note"] = note }
+        let box = try await transport.invoke(method: "details.toggleFavorite", arguments: args)
+        return try box.decode(FavoriteToggleResponse.self, decoder: decoder)
+    }
+
+    // MARK: - Downloads RPCs
+
+    public func getDownloadSummary() async throws -> DownloadSummaryDTO {
+        let box = try await transport.invoke(method: "download.getSummary", arguments: [:])
+        return try box.decode(DownloadSummaryDTO.self, decoder: decoder)
+    }
+
+    // MARK: - Settings RPCs
+
+    public func getSettingsSnapshot() async throws -> SettingsSnapshot {
+        let box = try await transport.invoke(method: "settings.getSnapshot", arguments: [:])
+        return try box.decode(SettingsSnapshot.self, decoder: decoder)
+    }
+
+    @discardableResult
+    public func updateSetting(
+        section: String,
+        key: String,
+        value: any Sendable
+    ) async throws -> SettingsUpdateResponse {
+        let box = try await transport.invoke(
+            method: "settings.update",
+            arguments: [
+                "section": section,
+                "key": key,
+                "value": value,
+            ]
+        )
+        return try box.decode(SettingsUpdateResponse.self, decoder: decoder)
+    }
+}

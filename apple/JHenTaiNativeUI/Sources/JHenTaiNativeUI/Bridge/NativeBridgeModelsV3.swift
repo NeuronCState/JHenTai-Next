@@ -1,0 +1,371 @@
+import Foundation
+
+// MARK: - Account & Auth v3 DTOs
+
+public struct AccountStatusDTO: Sendable, Equatable, Codable {
+    public let hasLoggedIn: Bool
+    public let userName: String?
+    public let nickName: String?
+    public let ipbMemberId: Int?
+    public let avatarImgUrl: String?
+    public let site: String
+    public let cookieCount: Int
+}
+
+public struct BridgeCookieDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let name: String
+    public let value: String
+    public let domain: String?
+    public let path: String?
+
+    public var id: String { "\(domain ?? "")|\(name)" }
+
+    public init(name: String, value: String, domain: String? = nil, path: String? = nil) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+    }
+}
+
+public struct AccountLoginResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let hasLoggedIn: Bool
+    public let userName: String?
+    public let ipbMemberId: Int?
+}
+
+public struct AccountCookiesResponse: Sendable, Equatable, Codable {
+    public let cookies: [BridgeCookieDTO]
+}
+
+public struct SimpleOKResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+}
+
+// MARK: - EH & Tag Sets v3 DTOs
+
+public struct TagSetEntryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let tagId: Int
+    public let namespace: String
+    public let key: String
+    public let translatedNamespace: String?
+    public let tagName: String?
+    public let color: String?
+    public let weight: Int
+    public let watched: Bool
+    public let hidden: Bool
+
+    public var id: Int { tagId }
+}
+
+public struct TagSetsResponse: Sendable, Equatable, Codable {
+    public let tagSetNo: Int
+    public let tagSetNames: [String]
+    public let enabled: Bool
+    public let color: String?
+    public let tags: [TagSetEntryDTO]
+}
+
+// MARK: - Blocking Rules v3 DTOs
+
+public struct BlockingRuleDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: Int?
+    public let groupId: String
+    public let target: String
+    public let attribute: String
+    public let pattern: String
+    public let expression: String
+}
+
+public struct BlockingRuleGroupDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let groupId: String
+    public let rules: [BlockingRuleDTO]
+
+    public var id: String { groupId }
+}
+
+public struct BlockingRulesResponse: Sendable, Equatable, Codable {
+    public let groups: [BlockingRuleGroupDTO]
+}
+
+public struct BlockingRuleMutationResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let groupId: String?
+    public let enabled: Bool?
+}
+
+// MARK: - Network & Proxy v3 DTOs
+
+public struct NetworkProxyConfigDTO: Sendable, Equatable, Codable {
+    public var proxyType: String
+    public var proxyAddress: String
+    public var proxyUsername: String?
+    public var hasProxyPassword: Bool
+    public var enableDomainFronting: Bool
+    public var connectTimeout: Int
+    public var receiveTimeout: Int
+    public var enableSmartCache: Bool
+    public var smartCacheMaxSizeMB: Int
+
+    public init(
+        proxyType: String = "system",
+        proxyAddress: String = "",
+        proxyUsername: String? = nil,
+        hasProxyPassword: Bool = false,
+        enableDomainFronting: Bool = false,
+        connectTimeout: Int = 6000,
+        receiveTimeout: Int = 6000,
+        enableSmartCache: Bool = true,
+        smartCacheMaxSizeMB: Int = 512
+    ) {
+        self.proxyType = proxyType
+        self.proxyAddress = proxyAddress
+        self.proxyUsername = proxyUsername
+        self.hasProxyPassword = hasProxyPassword
+        self.enableDomainFronting = enableDomainFronting
+        self.connectTimeout = connectTimeout
+        self.receiveTimeout = receiveTimeout
+        self.enableSmartCache = enableSmartCache
+        self.smartCacheMaxSizeMB = smartCacheMaxSizeMB
+    }
+}
+
+// MARK: - LAN Sharing v3 DTOs
+
+public struct LanPeerDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let peerId: String
+    public let name: String
+    public let host: String
+    public let port: Int
+    public let trusted: Bool
+    public let galleryCount: Int?
+
+    public var id: String { peerId }
+}
+
+public struct LanTrustedDeviceDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let deviceId: String
+    public let name: String
+    public let trustedAt: String?
+    public let permissions: [String]?
+
+    public var id: String { deviceId }
+}
+
+public struct LanPairingRequestDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let requestId: String
+    public let deviceId: String
+    public let deviceName: String
+    public let host: String
+    public let permissions: [String]
+
+    public var id: String { requestId }
+}
+
+public struct LanHandoffItemDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let deviceId: String
+    public let deviceName: String
+    public let gid: Int
+    public let token: String
+    public let title: String
+    public let coverUrl: String?
+    public let pageIndex: Int
+    public let totalPages: Int?
+    public let updatedAt: String?
+
+    public var id: String { "\(deviceId):\(gid)" }
+}
+
+public struct LanStatusDTO: Sendable, Equatable, Codable {
+    public let enabled: Bool
+    public let serverRunning: Bool
+    public let serverPort: Int?
+    public let deviceName: String
+    public let deviceId: String
+    public let hostRoleEnabled: Bool?
+    public let computeWorkerEnabled: Bool?
+    public let shareDownloads: Bool?
+    public let shareImageCache: Bool?
+    public let shareTranslationResults: Bool?
+    public let shareTranslationCompute: Bool?
+    public let shareOcrCompute: Bool?
+    public let shareLoginState: Bool?
+    public let shareApplicationHistory: Bool?
+    public let shareApplicationSettings: Bool?
+    public let shareReadProgress: Bool?
+    public let peers: [LanPeerDTO]
+    public let trustedDevices: [LanTrustedDeviceDTO]
+    public let pendingPairingRequests: [LanPairingRequestDTO]?
+    public let handoffItems: [LanHandoffItemDTO]?
+}
+
+public struct LanUpdateConfigResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let status: LanStatusDTO?
+}
+
+public struct LanRespondPairingResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let approved: Bool
+}
+
+public struct LanHandoffSyncResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let syncedCount: Int
+}
+
+public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let area: String // "ocr" | "inpaint" | "translation" | "superResolution"
+    public let name: String
+    public let description: String?
+    public let sizeLabel: String?
+    public let isInstalled: Bool
+    public let isDownloading: Bool
+    public let progress: Double
+}
+
+public struct AIModelListResponse: Sendable, Equatable, Codable {
+    public let models: [AIModelItemDTO]
+}
+
+public struct AIModelDownloadResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let started: Bool
+    public let id: String
+    public let area: String
+}
+
+public struct AIModelDeleteResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let id: String
+    public let area: String
+}
+
+public struct AIModelProgressEvent: Sendable, Equatable, Codable {
+    public let id: String
+    public let area: String
+    public let progress: Double
+    public let status: String // "downloading" | "installed" | "failed"
+    public let error: String?
+}
+
+public struct LanSetEnabledResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let enabled: Bool
+}
+
+public struct LanPeerGalleriesResponse: Sendable, Equatable, Codable {
+    public let peerId: String
+    public let galleries: [GalleryDTO]
+}
+
+// MARK: - Download Extra Paths & Archive Bot v3 DTOs
+
+public struct ExtraScanPathsResponse: Sendable, Equatable, Codable {
+    public let ok: Bool?
+    public let paths: [String]
+}
+
+public struct ArchiveBotStatusDTO: Sendable, Equatable, Codable {
+    public var botType: String
+    public var apiAddress: String?
+    public var hasApiKey: Bool
+    public var isReady: Bool
+    public var useProxyServer: Bool
+    public var supportsCheckIn: Bool
+}
+
+public struct ArchiveBotSaveResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let isReady: Bool
+}
+
+public struct ArchiveBotCheckInResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let message: String?
+    public let getGP: Int?
+    public let currentGP: Int?
+}
+
+// MARK: - AI / Inference / Translation / Super-Res v3 DTOs
+
+public struct AIStatusDTO: Sendable, Equatable, Codable {
+    public var inference: [String: JSONValue]
+    public var imageTranslation: [String: JSONValue]
+    public var superResolution: [String: JSONValue]
+
+    public static let empty = AIStatusDTO(inference: [:], imageTranslation: [:], superResolution: [:])
+}
+
+public struct AIUpdateResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let area: String
+}
+
+// MARK: - Cloud Sync, Logs, Detailed Settings & Deep Links v3 DTOs
+
+public struct CloudStatusDTO: Sendable, Equatable, Codable {
+    public let hasLoggedIn: Bool
+    public let configCount: Int
+}
+
+public struct CloudConfigItemDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: Int
+    public let shareCode: String
+    public let type: String
+    public let version: String
+    public let ctime: String
+}
+
+public struct CloudConfigListResponse: Sendable, Equatable, Codable {
+    public let configs: [CloudConfigItemDTO]
+}
+
+public struct CloudUploadResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let shareCode: String?
+}
+
+public struct LogFileDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let name: String
+    public let path: String
+    public let sizeBytes: Int
+    public let modifiedAt: String
+
+    public var id: String { path }
+}
+
+public struct LogFileListResponse: Sendable, Equatable, Codable {
+    public let files: [LogFileDTO]
+}
+
+public struct LogFileContentResponse: Sendable, Equatable, Codable {
+    public let path: String
+    public let content: String
+    public let truncated: Bool
+}
+
+public struct ClearLogsResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let deletedCount: Int
+}
+
+public struct DetailedSettingsSectionResponse: Sendable, Equatable, Codable {
+    public let section: String
+    public let values: [String: JSONValue]
+}
+
+public struct UpdateDetailedSettingsResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let section: String
+    public let updatedKeys: [String]
+}
+
+public struct ResolvedImagePageURLDTO: Sendable, Equatable, Codable {
+    public let gid: Int
+    public let token: String
+    public let galleryUrl: String
+    public let pageIndex: Int?
+}

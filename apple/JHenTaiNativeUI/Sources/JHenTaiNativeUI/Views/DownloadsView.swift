@@ -1,0 +1,813 @@
+import SwiftUI
+
+/// Segmented Downloads manager (Galleries / Archives / Local) with live progress updates,
+/// group filters, pause/resume/retry/redownload/delete/move-group actions, local refresh,
+/// Reader launch, and dedicated `DownloadSearchView`.
+@available(iOS 26.0, macOS 26.0, *)
+public struct DownloadsView: View {
+    public enum Segment: String, CaseIterable, Identifiable {
+        case galleries = "Galleries"
+        case archives = "Archives"
+        case local = "Local"
+
+        public var id: String { rawValue }
+    }
+
+    public enum SortOrder: String, CaseIterable, Identifiable {
+        case newest
+        case title
+        case pages
+
+        public var id: String { rawValue }
+    }
+
+    @ObservedObject var client: JHenTaiBridgeClient
+    @ObservedObject var navModel: JHenTaiNavigationModel
+
+    @State private var segment: Segment = .galleries
+    @State private var sortOrder: SortOrder = .newest
+    @State private var summary: DownloadSummaryDTO = .empty
+    @State private var availableGroups: [String] = []
+    @State private var selectedGroup: String? = nil
+    @State private var isLoading: Bool = true
+    @State private var isRefreshingLocal: Bool = false
+    @State private var errorMessage: String?
+
+    @State private var moveGroupTarget: DownloadedGalleryDTO?
+    @State private var customGroupName: String = ""
+    @State private var pendingDeleteGallery: DownloadedGalleryDTO?
+    @State private var pendingDeleteArchive: DownloadedArchiveDTO?
+
+    public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
+        self.client = client
+        self.navModel = navModel
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        let groups = availableGroups.isEmpty ? summary.groups : availableGroups
+
+        VStack(spacing: 0) {
+            Picker(l10n.t("download"), selection: $segment) {
+                Text(l10n.t("galleries")).tag(Segment.galleries)
+                Text(l10n.t("archives")).tag(Segment.archives)
+                Text(l10n.t("local")).tag(Segment.local)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Group {
+                if isLoading && summary == .empty {
+                    ProgressView(l10n.t("loading"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorMessage, summary == .empty {
+                    ContentUnavailableView {
+                        Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button(l10n.t("retry")) {
+                            Task { await loadSummary() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    segmentContent
+                }
+            }
+        }
+        .navigationTitle(selectedGroup.map { "\(l10n.t("download")) · \($0)" } ?? l10n.t("download"))
+        .toolbar {
+            ToolbarItemGroup(placement: .automatic) {
+                NavigationLink {
+                    DownloadSearchView(client: client, navModel: navModel)
+                } label: {
+                    Label(l10n.t("searchDownloads"), systemImage: "magnifyingglass")
+                }
+
+                if segment != .local {
+                    Menu {
+                        Button {
+                            Task { await pauseAll() }
+                        } label: {
+                            Label(l10n.t("pauseAll"), systemImage: "pause.circle")
+                        }
+                        Button {
+                            Task { await resumeAll() }
+                        } label: {
+                            Label(l10n.t("resumeAll"), systemImage: "play.circle")
+                        }
+
+                        Divider()
+
+                        Picker(l10n.t("sortBy"), selection: $sortOrder) {
+                            Text(l10n.t("sortNewest")).tag(SortOrder.newest)
+                            Text(l10n.t("sortTitle")).tag(SortOrder.title)
+                            Text(l10n.t("sortPages")).tag(SortOrder.pages)
+                        }
+
+                        if !groups.isEmpty {
+                            Divider()
+                            Button {
+                                selectedGroup = nil
+                            } label: {
+                                Label(l10n.t("allGroups"), systemImage: selectedGroup == nil ? "checkmark" : "")
+                            }
+                            ForEach(groups, id: \.self) { group in
+                                Button {
+                                    selectedGroup = group
+                                } label: {
+                                    Label(group, systemImage: selectedGroup == group ? "checkmark" : "")
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            selectedGroup ?? l10n.t("filter"),
+                            systemImage: selectedGroup == nil
+                                ? "ellipsis.circle"
+                                : "line.3.horizontal.decrease.circle.fill"
+                        )
+                    }
+                } else {
+                    Button {
+                        Task { await refreshLocal() }
+                    } label: {
+                        if isRefreshingLocal {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(isRefreshingLocal)
+                }
+            }
+        }
+        .sheet(item: $moveGroupTarget) { gallery in
+            moveGroupSheet(for: gallery)
+        }
+        .confirmationDialog(
+            l10n.t("confirmDeleteTitle"),
+            isPresented: Binding(
+                get: { pendingDeleteGallery != nil || pendingDeleteArchive != nil },
+                set: { if !$0 { pendingDeleteGallery = nil; pendingDeleteArchive = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(l10n.t("delete"), role: .destructive) {
+                if let g = pendingDeleteGallery {
+                    pendingDeleteGallery = nil
+                    Task { await deleteGallery(g) }
+                } else if let a = pendingDeleteArchive {
+                    pendingDeleteArchive = nil
+                    Task { await deleteArchive(a) }
+                }
+            }
+            Button(l10n.t("cancel"), role: .cancel) {
+                pendingDeleteGallery = nil
+                pendingDeleteArchive = nil
+            }
+        } message: {
+            Text(l10n.t("confirmDeleteMessage"))
+        }
+        .task {
+            await loadSummary()
+        }
+    }
+
+    @ViewBuilder
+    private var segmentContent: some View {
+        let l10n = client.l10n
+        switch segment {
+        case .galleries:
+            let items = sortedGalleries(summary.galleries.filter { selectedGroup == nil || $0.group == selectedGroup })
+            if items.isEmpty {
+                ScrollView {
+                    ContentUnavailableView(
+                        l10n.t("noDownloadedGalleries"),
+                        systemImage: "arrow.down.circle",
+                        description: Text(l10n.t("noDownloadedGalleriesHint"))
+                    )
+                    .padding(.top, 48)
+                }
+                .refreshable { await loadSummary() }
+            } else {
+                List(items) { item in
+                    downloadedGalleryRow(item)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            navModel.openReader(
+                                ReaderLaunchRequest(
+                                    source: .downloaded,
+                                    gid: item.gid,
+                                    token: item.token,
+                                    title: item.title,
+                                    pageCount: item.pageCount
+                                )
+                            )
+                        }
+                        .contextMenu {
+                            galleryContextMenu(item)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                pendingDeleteGallery = item
+                            } label: {
+                                Label(l10n.t("delete"), systemImage: "trash")
+                            }
+                            Button {
+                                customGroupName = item.group
+                                moveGroupTarget = item
+                            } label: {
+                                Label(l10n.t("group"), systemImage: "folder")
+                            }
+                            .tint(.indigo)
+                        }
+                }
+                .refreshable { await loadSummary() }
+            }
+
+        case .archives:
+            let items = sortedArchives(summary.archives.filter { selectedGroup == nil || $0.group == selectedGroup })
+            if items.isEmpty {
+                ScrollView {
+                    ContentUnavailableView(
+                        l10n.t("noDownloadedArchives"),
+                        systemImage: "archivebox",
+                        description: Text(l10n.t("noDownloadedArchivesHint"))
+                    )
+                    .padding(.top, 48)
+                }
+                .refreshable { await loadSummary() }
+            } else {
+                List(items) { item in
+                    downloadedArchiveRow(item)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            navModel.openReader(
+                                ReaderLaunchRequest(
+                                    source: .archive,
+                                    gid: item.gid,
+                                    token: item.token,
+                                    title: item.title,
+                                    pageCount: item.pageCount
+                                )
+                            )
+                        }
+                        .contextMenu {
+                            archiveContextMenu(item)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                pendingDeleteArchive = item
+                            } label: {
+                                Label(l10n.t("delete"), systemImage: "trash")
+                            }
+                        }
+                }
+                .refreshable { await loadSummary() }
+            }
+
+        case .local:
+            if isRefreshingLocal && summary.localGalleries.isEmpty {
+                ProgressView(l10n.t("scanningLocalGalleries"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if summary.localGalleries.isEmpty {
+                ScrollView {
+                    ContentUnavailableView {
+                        Label(l10n.t("noLocalGalleries"), systemImage: "folder")
+                    } description: {
+                        Text(l10n.t("noLocalGalleriesHint"))
+                    } actions: {
+                        Button {
+                            Task { await refreshLocal() }
+                        } label: {
+                            Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isRefreshingLocal)
+                    }
+                    .padding(.top, 48)
+                }
+                .refreshable { await refreshLocal() }
+            } else {
+                List(summary.localGalleries) { item in
+                    HStack(spacing: 12) {
+                        EHNativeImage(
+                            url: nil,
+                            localPath: item.coverPath,
+                            maxPixelSize: 320
+                        )
+                        .frame(width: 64, height: 90)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(2)
+                            Text("\(item.pageCount) \(l10n.t("pagesUnit"))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(item.path)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        navModel.openReader(
+                            ReaderLaunchRequest(
+                                source: .local,
+                                localPath: item.path,
+                                title: item.title,
+                                pageCount: item.pageCount
+                            )
+                        )
+                    }
+                }
+                .refreshable { await refreshLocal() }
+            }
+        }
+    }
+
+    // MARK: - Context Menus
+
+    @ViewBuilder
+    private func galleryContextMenu(_ item: DownloadedGalleryDTO) -> some View {
+        let l10n = client.l10n
+        Button {
+            navModel.openReader(
+                ReaderLaunchRequest(
+                    source: .downloaded,
+                    gid: item.gid,
+                    token: item.token,
+                    title: item.title,
+                    pageCount: item.pageCount
+                )
+            )
+        } label: {
+            Label(l10n.t("readNow"), systemImage: "book.fill")
+        }
+
+        Button {
+            let host = client.bootstrapState.site == "EX" ? "https://exhentai.org" : "https://e-hentai.org"
+            navModel.openGallery(
+                GalleryDTO(
+                    gid: item.gid,
+                    token: item.token,
+                    galleryUrl: "\(host)/g/\(item.gid)/\(item.token)/",
+                    title: item.title,
+                    category: item.category,
+                    coverUrl: item.coverUrl,
+                    coverPath: item.coverPath,
+                    pageCount: item.pageCount
+                )
+            )
+        } label: {
+            Label(l10n.t("galleryDetails"), systemImage: "info.circle")
+        }
+
+        Divider()
+
+        Button {
+            Task { await pauseOrResumeGallery(item) }
+        } label: {
+            let isPaused = item.status.lowercased().contains("pause")
+            Label(isPaused ? l10n.t("resume") : l10n.t("pause"), systemImage: isPaused ? "play.fill" : "pause.fill")
+        }
+
+        Button {
+            Task { await retryGallery(item) }
+        } label: {
+            Label(l10n.t("retry"), systemImage: "arrow.clockwise")
+        }
+
+        Button {
+            Task { await reDownloadGallery(item) }
+        } label: {
+            Label(l10n.t("reDownload"), systemImage: "arrow.triangle.2.circlepath")
+        }
+
+        Button {
+            customGroupName = item.group
+            moveGroupTarget = item
+        } label: {
+            Label(l10n.t("moveToGroup"), systemImage: "folder")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            pendingDeleteGallery = item
+        } label: {
+            Label(l10n.t("delete"), systemImage: "trash")
+        }
+    }
+
+    @ViewBuilder
+    private func archiveContextMenu(_ item: DownloadedArchiveDTO) -> some View {
+        let l10n = client.l10n
+        Button {
+            navModel.openReader(
+                ReaderLaunchRequest(
+                    source: .archive,
+                    gid: item.gid,
+                    token: item.token,
+                    title: item.title,
+                    pageCount: item.pageCount
+                )
+            )
+        } label: {
+            Label(l10n.t("readArchive"), systemImage: "book.fill")
+        }
+
+        Button {
+            Task { await pauseOrResumeArchive(item) }
+        } label: {
+            let isPaused = item.status.lowercased().contains("pause")
+            Label(isPaused ? l10n.t("resume") : l10n.t("pause"), systemImage: isPaused ? "play.fill" : "pause.fill")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            pendingDeleteArchive = item
+        } label: {
+            Label(l10n.t("deleteArchive"), systemImage: "trash")
+        }
+    }
+
+    // MARK: - Rows
+
+    private func downloadedGalleryRow(_ item: DownloadedGalleryDTO) -> some View {
+        let live = client.downloadProgress["gallery:\(item.gid)"]
+        let progress = live?.progress ?? item.progress
+        let downloaded = live?.downloadedCount ?? item.downloadedCount
+        let total = live?.totalCount ?? item.pageCount
+        let status = live?.status ?? item.status
+        let speed = live?.speed ?? item.speed
+        let isPaused = status.lowercased().contains("pause")
+        let isDone = progress >= 1.0 || status.lowercased().contains("downloaded")
+        let showGroupTag = !item.group.isEmpty && item.group.lowercased() != "default"
+
+        return HStack(alignment: .top, spacing: 12) {
+            EHNativeImage(
+                url: item.coverUrl,
+                localPath: item.coverPath,
+                galleryId: item.gid,
+                maxPixelSize: 360
+            )
+            .frame(width: 68, height: 96)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+
+                if isDone {
+                    HStack(spacing: 6) {
+                        Text("\(item.category) · \(total) \(client.t("pagesUnit"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if showGroupTag {
+                            Text(item.group)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        CategoryBadge(category: item.category)
+                        Text(client.l10n.downloadStatus(status))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let speed, !speed.isEmpty {
+                            Text(speed)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            Task { await pauseOrResumeGallery(item) }
+                        } label: {
+                            Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.tint)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ProgressView(value: progress)
+                        .tint(.accentColor)
+
+                    HStack {
+                        Text("\(downloaded) / \(total) \(client.t("pagesUnit"))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if showGroupTag {
+                            Text(item.group)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func downloadedArchiveRow(_ item: DownloadedArchiveDTO) -> some View {
+        let live = client.downloadProgress["archive:\(item.gid)"]
+        let progress = live?.progress ?? item.progress
+        let status = live?.status ?? item.status
+        let speed = live?.speed ?? item.speed
+        let isPaused = status.lowercased().contains("pause")
+        let isDone = progress >= 1.0 || status.lowercased().contains("completed")
+        let showGroupTag = !item.group.isEmpty && item.group.lowercased() != "default"
+
+        return HStack(alignment: .top, spacing: 12) {
+            EHNativeImage(
+                url: item.coverUrl,
+                localPath: item.coverPath,
+                galleryId: item.gid,
+                maxPixelSize: 360
+            )
+            .frame(width: 68, height: 96)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+
+                if isDone {
+                    HStack(spacing: 6) {
+                        Text("\(item.category) · \(item.pageCount) \(client.t("pagesUnit"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if showGroupTag {
+                            Text(item.group)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        CategoryBadge(category: item.category)
+                        Text(client.l10n.downloadStatus(status))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let speed, !speed.isEmpty {
+                            Text(speed)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            Task { await pauseOrResumeArchive(item) }
+                        } label: {
+                            Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(.tint)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ProgressView(value: progress)
+                        .tint(.accentColor)
+
+                    HStack {
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(item.downloadedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if showGroupTag {
+                            Text(item.group)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    // MARK: - Move Group Sheet
+
+    private func moveGroupSheet(for gallery: DownloadedGalleryDTO) -> some View {
+        let l10n = client.l10n
+        let groups = availableGroups.isEmpty ? summary.groups : availableGroups
+        return NavigationStack {
+            JHSettingsForm {
+                if !groups.isEmpty {
+                    Section(l10n.t("existingGroups")) {
+                        ForEach(groups, id: \.self) { group in
+                            Button {
+                                Task { await performChangeGroup(gallery: gallery, group: group) }
+                            } label: {
+                                HStack {
+                                    Text(group)
+                                    Spacer()
+                                    if group == gallery.group {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(.tint)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Section(l10n.t("newGroup")) {
+                    TextField(l10n.t("groupName"), text: $customGroupName)
+                    Button("\(l10n.t("moveToGroup")): \(customGroupName)") {
+                        let trimmed = customGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        Task { await performChangeGroup(gallery: gallery, group: trimmed) }
+                    }
+                    .disabled(customGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .navigationTitle(l10n.t("moveToGroup"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(l10n.t("cancel")) { moveGroupTarget = nil }
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium])
+    }
+
+    // MARK: - Sorting & Bridge Mutations
+
+    private func sortedGalleries(_ list: [DownloadedGalleryDTO]) -> [DownloadedGalleryDTO] {
+        switch sortOrder {
+        case .newest:
+            return list.sorted { $0.insertTime > $1.insertTime }
+        case .title:
+            return list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .pages:
+            return list.sorted { $0.pageCount > $1.pageCount }
+        }
+    }
+
+    private func sortedArchives(_ list: [DownloadedArchiveDTO]) -> [DownloadedArchiveDTO] {
+        switch sortOrder {
+        case .newest:
+            return list.sorted { $0.insertTime > $1.insertTime }
+        case .title:
+            return list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .pages:
+            return list.sorted { $0.pageCount > $1.pageCount }
+        }
+    }
+
+    private func pauseAll() async {
+        do {
+            _ = try await client.pauseAllDownloads()
+            await loadSummary()
+            client.showLocalToast(client.t("pausedAllDownloads"))
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func resumeAll() async {
+        do {
+            _ = try await client.resumeAllDownloads()
+            await loadSummary()
+            client.showLocalToast(client.t("resumedAllDownloads"))
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func loadSummary() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            async let fetchedSummary = client.getDownloadSummary()
+            async let fetchedGroups = try? client.getDownloadGroups()
+            summary = try await fetchedSummary
+            if let groups = await fetchedGroups {
+                availableGroups = groups.allGroups
+            } else {
+                availableGroups = summary.groups
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func pauseOrResumeGallery(_ item: DownloadedGalleryDTO) async {
+        let isPaused = (client.downloadProgress["gallery:\(item.gid)"]?.status ?? item.status)
+            .lowercased()
+            .contains("pause")
+        do {
+            if isPaused {
+                try await client.resumeGalleryDownload(gid: item.gid)
+            } else {
+                try await client.pauseGalleryDownload(gid: item.gid)
+            }
+            await loadSummary()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func retryGallery(_ item: DownloadedGalleryDTO) async {
+        do {
+            try await client.retryGalleryDownload(gid: item.gid)
+            await loadSummary()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func reDownloadGallery(_ item: DownloadedGalleryDTO) async {
+        do {
+            try await client.reDownloadGallery(gid: item.gid)
+            await loadSummary()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func deleteGallery(_ item: DownloadedGalleryDTO) async {
+        do {
+            try await client.deleteGalleryDownload(gid: item.gid, deleteImages: true)
+            await loadSummary()
+            client.showLocalToast(client.t("deletedDownload"))
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func performChangeGroup(gallery: DownloadedGalleryDTO, group: String) async {
+        do {
+            try await client.changeGalleryGroup(gid: gallery.gid, group: group)
+            moveGroupTarget = nil
+            await loadSummary()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func pauseOrResumeArchive(_ item: DownloadedArchiveDTO) async {
+        let isPaused = (client.downloadProgress["archive:\(item.gid)"]?.status ?? item.status)
+            .lowercased()
+            .contains("pause")
+        do {
+            if isPaused {
+                try await client.resumeArchiveDownload(gid: item.gid)
+            } else {
+                try await client.pauseArchiveDownload(gid: item.gid)
+            }
+            await loadSummary()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func deleteArchive(_ item: DownloadedArchiveDTO) async {
+        do {
+            try await client.deleteArchiveDownload(gid: item.gid)
+            await loadSummary()
+            client.showLocalToast(client.t("deletedDownload"))
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func refreshLocal() async {
+        isRefreshingLocal = true
+        defer { isRefreshingLocal = false }
+        do {
+            let res = try await client.refreshLocalGalleries()
+            await loadSummary()
+            client.showLocalToast("\(client.t("scannedLocalCount")): \(res.count)")
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+}

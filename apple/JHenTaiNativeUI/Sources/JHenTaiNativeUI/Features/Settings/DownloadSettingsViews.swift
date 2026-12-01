@@ -1,0 +1,273 @@
+import SwiftUI
+
+/// Download Settings hub + Extra Scan Paths & Archive Bot subpages.
+@available(iOS 26.0, macOS 26.0, *)
+public struct DownloadSettingsView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @State private var values: [String: JSONValue] = [:]
+    @State private var isLoading = true
+
+    public init(client: JHenTaiBridgeClient) {
+        self.client = client
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        JHSettingsForm {
+            Section(l10n.t("download")) {
+                Toggle(
+                    l10n.t("downloadOriginalImageByDefault"),
+                    isOn: boolBinding("downloadOriginalImageByDefault", defaultValue: false)
+                )
+
+                Stepper(
+                    "\(l10n.t("downloadTaskConcurrency")): \(values["downloadTaskConcurrency"]?.intValue ?? 6)",
+                    value: intBinding("downloadTaskConcurrency", defaultValue: 6),
+                    in: 1...20
+                )
+
+                Toggle(
+                    l10n.t("downloadAllSamePriority"),
+                    isOn: boolBinding("downloadAllGalleriesOfSamePriority", defaultValue: false)
+                )
+
+                Toggle(
+                    l10n.t("restoreTasksAutomatically"),
+                    isOn: boolBinding("restoreTasksAutomatically", defaultValue: false)
+                )
+
+                Toggle(
+                    l10n.t("deleteArchiveAfterDownload"),
+                    isOn: boolBinding("deleteArchiveFileAfterDownload", defaultValue: true)
+                )
+            }
+
+            Section {
+                NavigationLink {
+                    ExtraScanPathsView(client: client)
+                } label: {
+                    Label(l10n.t("extraScanPaths"), systemImage: "folder.badge.plus")
+                }
+
+                NavigationLink {
+                    ArchiveBotSettingsView(client: client)
+                } label: {
+                    Label(l10n.t("archiveBot"), systemImage: "shippingbox.fill")
+                }
+            }
+        }
+        .navigationTitle(l10n.t("downloadAndArchiveBot"))
+        .overlay {
+            if isLoading && values.isEmpty {
+                ProgressView()
+            }
+        }
+        .task {
+            defer { isLoading = false }
+            if let res = try? await client.getDetailedSettingsSection("download") {
+                values = res.values
+            }
+        }
+    }
+
+    private func boolBinding(_ key: String, defaultValue: Bool) -> Binding<Bool> {
+        Binding(
+            get: { values[key]?.boolValue ?? defaultValue },
+            set: { next in
+                values[key] = .bool(next)
+                Task {
+                    _ = try? await client.updateDetailedSettingsSection("download", values: [key: .bool(next)])
+                }
+            }
+        )
+    }
+
+    private func intBinding(_ key: String, defaultValue: Int) -> Binding<Int> {
+        Binding(
+            get: { values[key]?.intValue ?? defaultValue },
+            set: { next in
+                values[key] = .int(next)
+                Task {
+                    _ = try? await client.updateDetailedSettingsSection("download", values: [key: .int(next)])
+                }
+            }
+        )
+    }
+}
+
+/// Manages extra local gallery scan directories via `download.getExtraScanPaths`,
+/// `download.addExtraScanPath`, and `download.removeExtraScanPath`.
+@available(iOS 26.0, macOS 26.0, *)
+public struct ExtraScanPathsView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @State private var paths: [String] = []
+    @State private var newPath: String = ""
+    @State private var isLoading = true
+
+    public init(client: JHenTaiBridgeClient) {
+        self.client = client
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        JHSettingsForm {
+            Section(l10n.t("addDirectoryPath")) {
+                HStack {
+                    TextField("/path/to/galleries", text: $newPath)
+                    Button(l10n.t("add")) {
+                        Task { await addPath() }
+                    }
+                    .disabled(newPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+
+            Section("\(l10n.t("configuredPaths")) (\(paths.count))") {
+                if isLoading && paths.isEmpty {
+                    ProgressView()
+                } else if paths.isEmpty {
+                    Text(l10n.t("noExtraScanPaths"))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(paths, id: \.self) { path in
+                        Text(path)
+                            .font(.caption.monospaced())
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    Task { await removePath(path) }
+                                } label: {
+                                    Label(l10n.t("remove"), systemImage: "trash")
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        .navigationTitle(l10n.t("extraScanPaths"))
+        .task {
+            defer { isLoading = false }
+            paths = (try? await client.getExtraScanPaths()) ?? []
+        }
+    }
+
+    private func addPath() async {
+        let trimmed = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let updated = try? await client.addExtraScanPath(trimmed) {
+            paths = updated
+            newPath = ""
+        }
+    }
+
+    private func removePath(_ path: String) async {
+        if let updated = try? await client.removeExtraScanPath(path) {
+            paths = updated
+        }
+    }
+}
+
+/// Archive Bot configuration & GP check-in subpage (`archiveBot.*`).
+@available(iOS 26.0, macOS 26.0, *)
+public struct ArchiveBotSettingsView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+
+    @State private var botType: String = "ehArBot"
+    @State private var apiAddress: String = ""
+    @State private var apiKey: String = ""
+    @State private var hasApiKey: Bool = false
+    @State private var isReady: Bool = false
+    @State private var useProxyServer: Bool = false
+    @State private var supportsCheckIn: Bool = false
+    @State private var isSaving: Bool = false
+    @State private var isCheckingIn: Bool = false
+
+    public init(client: JHenTaiBridgeClient) {
+        self.client = client
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        JHSettingsForm {
+            Section(l10n.t("configuration")) {
+                Picker(l10n.t("botType"), selection: $botType) {
+                    Text("EhArBot").tag("ehArBot")
+                    Text("Archive@Home").tag("archiveAtHome")
+                }
+                TextField(l10n.t("apiAddress"), text: $apiAddress)
+                SecureField(hasApiKey ? l10n.t("apiKeySavedHint") : "API Key", text: $apiKey)
+                Toggle(l10n.t("preferBotSource"), isOn: $useProxyServer)
+                LabeledContent(l10n.t("status"), value: isReady ? l10n.t("ready") : l10n.t("notConfigured"))
+            }
+
+            Section {
+                Button {
+                    Task { await save() }
+                } label: {
+                    if isSaving { ProgressView() } else { Text(l10n.t("saveConfiguration")) }
+                }
+                .disabled(isSaving)
+
+                if supportsCheckIn {
+                    Button {
+                        Task { await checkIn() }
+                    } label: {
+                        if isCheckingIn {
+                            ProgressView()
+                        } else {
+                            Label(l10n.t("dailyGPCheckIn"), systemImage: "gift.fill")
+                        }
+                    }
+                    .disabled(isCheckingIn)
+                }
+            }
+        }
+        .navigationTitle(l10n.t("archiveBot"))
+        .task {
+            await load()
+        }
+    }
+
+    private func load() async {
+        if let status = try? await client.getArchiveBotStatus() {
+            botType = status.botType
+            apiAddress = status.apiAddress ?? ""
+            hasApiKey = status.hasApiKey
+            isReady = status.isReady
+            useProxyServer = status.useProxyServer
+            supportsCheckIn = status.supportsCheckIn
+        }
+    }
+
+    private func save() async {
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            let res = try await client.saveArchiveBotConfig(
+                botType: botType,
+                apiAddress: apiAddress.isEmpty ? nil : apiAddress,
+                apiKey: apiKey.isEmpty ? nil : apiKey,
+                useProxyServer: useProxyServer
+            )
+            isReady = res.isReady
+            apiKey = ""
+            await load()
+            client.showLocalToast(client.t("save"))
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func checkIn() async {
+        isCheckingIn = true
+        defer { isCheckingIn = false }
+        do {
+            let res = try await client.checkInArchiveBot()
+            if let getGP = res.getGP {
+                client.showLocalToast("+\(getGP) GP")
+            } else if let msg = res.message {
+                client.showLocalToast(msg)
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+}

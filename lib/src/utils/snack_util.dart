@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/utils/screen_size_util.dart';
 
@@ -13,6 +14,15 @@ void snack(
   bool isShort = true,
   VoidCallback? onPressed,
 }) async {
+  if (nativeBridgeService.isNativeMode || Get.context == null) {
+    nativeBridgeService.emitSnack(
+      title,
+      message,
+      isShort: isShort,
+      onPressed: onPressed,
+    );
+    return;
+  }
   ScaffoldMessenger.of(Get.context!).hideCurrentSnackBar();
   ScaffoldMessenger.of(Get.context!).showSnackBar(
     SnackBar(

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:ui';
 
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/tab_bar_icon.dart';
@@ -152,7 +153,9 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
     log.debug('saveLanguage:$locale');
     this.locale.value = locale;
     await saveBeanConfig();
-    Get.updateLocale(locale);
+    if (Get.context != null && !nativeBridgeService.isNativeMode) {
+      Get.updateLocale(locale);
+    }
   }
 
   Future<void> saveDefaultTab(TabBarIconNameEnum defaultTab) async {

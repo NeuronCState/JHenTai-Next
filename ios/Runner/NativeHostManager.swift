@@ -1,0 +1,496 @@
+import AVFoundation
+import CFNetwork
+import Flutter
+import JHenTaiNativeUI
+import MediaPlayer
+import SwiftUI
+import UIKit
+
+/// Owns the single shared `FlutterEngine` (headless Dart backend) on iOS and
+/// dynamically hosts either:
+/// - Pure native SwiftUI (`JHenTaiNativeEntryView`) on iOS 26+ when
+///   `appleVisualStyle == true`
+/// - `FlutterViewController(engine:)` on `< iOS 26` or when `appleVisualStyle == false`
+@MainActor
+final class NativeHostManager {
+  static let shared = NativeHostManager()
+
+  let engine: FlutterEngine
+  private(set) var transport: FlutterBridgeTransport!
+
+  private var isEngineStarted = false
+  private(set) var isNativeUIMode = false
+
+  private weak var window: UIWindow?
+  private var flutterViewController: FlutterViewController?
+  private var proxyChannel: FlutterMethodChannel?
+  private var liveTextChannel: FlutterMethodChannel?
+  private var volumeObservation: NSKeyValueObservation?
+  private var hiddenVolumeView: MPVolumeView?
+  private var volumePagingHandler: (@MainActor @Sendable (Int) -> Void)?
+  private var lastObservedVolume: Float = 0.5
+  private var ignoreNextVolumeEvent = false
+
+  private var privacyBlurEnabled = false
+  private var authOnResumeEnabled = false
+  private var privacyBlurView: UIVisualEffectView?
+
+  private var deepLinkContinuation: AsyncStream<String>.Continuation?
+  private var pendingDeepLinkURLs: [String] = []
+
+  var shouldShowPrivacyBlur: Bool {
+    isNativeUIMode && (privacyBlurEnabled || authOnResumeEnabled)
+  }
+
+  static var supportsNativeUI: Bool {
+    if #available(iOS 26.0, *) {
+      return true
+    }
+    return false
+  }
+
+  private init() {
+    self.engine = FlutterEngine(
+      name: "jhentai_backend",
+      project: nil,
+      allowHeadlessExecution: true
+    )
+  }
+
+  func startIfNeeded() {
+    guard !isEngineStarted else { return }
+    isEngineStarted = true
+
+    let launchNative = Self.supportsNativeUI
+    isNativeUIMode = launchNative
+
+    // FlutterEngine on iOS requires `run(...)` before any channel message
+    // handler is attached to `engine.binaryMessenger`.
+    if launchNative {
+      engine.run(
+        withEntrypoint: nil,
+        libraryURI: nil,
+        initialRoute: nil,
+        entrypointArgs: [NativeBridgeChannels.nativeUILaunchArg]
+      )
+    } else {
+      engine.run()
+    }
+
+    let bridgeTransport = FlutterBridgeTransport(binaryMessenger: engine.binaryMessenger)
+    bridgeTransport.setHostEventHandler { [weak self] type, payload in
+      self?.handleBridgeEvent(type: type, payload: payload)
+    }
+    self.transport = bridgeTransport
+
+    registerPluginsOnce()
+  }
+
+  func attach(window: UIWindow) {
+    self.window = window
+    startIfNeeded()
+
+    if isNativeUIMode, #available(iOS 26.0, *) {
+      showNativeSwiftUI(in: window, animated: false)
+    } else {
+      showFlutterUI(in: window, animated: false)
+    }
+  }
+
+  func switchToFlutterUI() {
+    guard isNativeUIMode else { return }
+    isNativeUIMode = false
+    configureVolumeKeyPaging(enabled: false, handler: nil)
+    UIApplication.shared.isIdleTimerDisabled = false
+    hidePrivacyBlur()
+
+    Task { [transport] in
+      _ = try? await transport?.invoke(
+        method: "app.setNativeMode",
+        arguments: ["enabled": false]
+      )
+    }
+
+    if let window {
+      showFlutterUI(in: window, animated: true)
+    }
+  }
+
+  func switchToNativeUI() {
+    guard Self.supportsNativeUI, !isNativeUIMode else { return }
+    isNativeUIMode = true
+
+    Task { [transport] in
+      _ = try? await transport?.invoke(
+        method: "app.setNativeMode",
+        arguments: ["enabled": true]
+      )
+    }
+
+    if let window, #available(iOS 26.0, *) {
+      showNativeSwiftUI(in: window, animated: true)
+    }
+  }
+
+  // MARK: - Root ViewController Swapping
+
+  @available(iOS 26.0, *)
+  private func showNativeSwiftUI(in window: UIWindow, animated: Bool) {
+    // Detach FlutterViewController while keeping the headless engine alive.
+    if engine.viewController != nil {
+      engine.viewController = nil
+    }
+    flutterViewController = nil
+
+    let rootView = JHenTaiNativeEntryView(
+      transport: transport,
+      readerHooks: makeReaderHooks(),
+      onRequestSwitchToFlutter: { [weak self] in
+        self?.switchToFlutterUI()
+      }
+    )
+    let hostingVC = UIHostingController(rootView: rootView)
+    setRootViewController(hostingVC, in: window, animated: animated)
+  }
+
+  // MARK: - Reader Platform Hooks
+
+  private func makeReaderHooks() -> NativeReaderHostHooks {
+    NativeReaderHostHooks(
+      setKeepAwake: { enabled in
+        UIApplication.shared.isIdleTimerDisabled = enabled
+      },
+      setVolumeKeyPagingEnabled: { [weak self] enabled, handler in
+        self?.configureVolumeKeyPaging(enabled: enabled, handler: handler)
+      },
+      toggleFullScreen: nil,
+      invokeLiveTextOCR: { filePath in
+        try await Self.runLiveTextOCR(filePath: filePath)
+      }
+    )
+  }
+
+  private func configureVolumeKeyPaging(
+    enabled: Bool,
+    handler: (@MainActor @Sendable (Int) -> Void)?
+  ) {
+    volumeObservation?.invalidate()
+    volumeObservation = nil
+    hiddenVolumeView?.removeFromSuperview()
+    hiddenVolumeView = nil
+    volumePagingHandler = nil
+    ignoreNextVolumeEvent = false
+
+    guard enabled, let handler else { return }
+    volumePagingHandler = handler
+
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.ambient, options: .mixWithOthers)
+    try? session.setActive(true)
+    lastObservedVolume = session.outputVolume
+
+    if let window {
+      let volumeView = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+      volumeView.alpha = 0.01
+      volumeView.isUserInteractionEnabled = false
+      window.addSubview(volumeView)
+      hiddenVolumeView = volumeView
+    }
+
+    volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+      guard let newVolume = change.newValue else { return }
+      Task { @MainActor [weak self] in
+        self?.handleVolumeChange(newVolume)
+      }
+    }
+  }
+
+  private func handleVolumeChange(_ newVolume: Float) {
+    if ignoreNextVolumeEvent {
+      ignoreNextVolumeEvent = false
+      lastObservedVolume = newVolume
+      return
+    }
+    let delta: Int
+    if newVolume < lastObservedVolume {
+      delta = 1
+    } else if newVolume > lastObservedVolume {
+      delta = -1
+    } else {
+      return
+    }
+
+    let clampedTarget = min(max(lastObservedVolume, 0.1), 0.9)
+    volumePagingHandler?(delta)
+
+    if let slider = hiddenVolumeView?.subviews.compactMap({ $0 as? UISlider }).first {
+      ignoreNextVolumeEvent = true
+      slider.value = clampedTarget
+    } else {
+      lastObservedVolume = newVolume
+    }
+  }
+
+  private static func runLiveTextOCR(filePath: String) async throws -> String {
+    let response = try await Task.detached(priority: .userInitiated) {
+      try await LiveTextOCR.recognize(arguments: [
+        "path": filePath,
+        "automaticallyDetectsLanguage": true,
+      ])
+    }.value
+    let lines = response["lines"] as? [[String: Any]] ?? []
+    return lines.compactMap { $0["text"] as? String }.joined(separator: "\n")
+  }
+
+  private func showFlutterUI(in window: UIWindow, animated: Bool) {
+    let fvc = flutterViewController ?? FlutterViewController(
+      engine: engine,
+      nibName: nil,
+      bundle: nil
+    )
+    flutterViewController = fvc
+    setRootViewController(fvc, in: window, animated: animated)
+  }
+
+  private func setRootViewController(
+    _ viewController: UIViewController,
+    in window: UIWindow,
+    animated: Bool
+  ) {
+    guard window.rootViewController !== viewController else { return }
+    if animated {
+      UIView.transition(
+        with: window,
+        duration: 0.25,
+        options: [.transitionCrossDissolve, .allowAnimatedContent],
+        animations: {
+          window.rootViewController = viewController
+        }
+      )
+    } else {
+      window.rootViewController = viewController
+    }
+  }
+
+  // MARK: - Privacy Blur & Deep Links
+
+  func showPrivacyBlur(in targetWindow: UIWindow? = nil) {
+    guard shouldShowPrivacyBlur, let hostWindow = targetWindow ?? window else { return }
+    guard privacyBlurView == nil else { return }
+
+    let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+    blurView.frame = hostWindow.bounds
+    blurView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    blurView.tag = 0x4A48_424C
+    hostWindow.addSubview(blurView)
+    privacyBlurView = blurView
+  }
+
+  func hidePrivacyBlur() {
+    guard let blurView = privacyBlurView else { return }
+    privacyBlurView = nil
+    UIView.animate(
+      withDuration: 0.18,
+      animations: { blurView.alpha = 0 },
+      completion: { _ in blurView.removeFromSuperview() }
+    )
+  }
+
+  func handleIncomingURL(_ url: URL) {
+    let urlString = url.absoluteString
+    if let continuation = deepLinkContinuation {
+      continuation.yield(urlString)
+    } else {
+      if pendingDeepLinkURLs.count >= 8 {
+        pendingDeepLinkURLs.removeFirst()
+      }
+      pendingDeepLinkURLs.append(urlString)
+    }
+    transport?.emitLocalEvent(type: "app.openUrl", payload: ["url": urlString])
+  }
+
+  func makeDeepLinkStream() -> AsyncStream<String> {
+    AsyncStream<String> { continuation in
+      self.deepLinkContinuation = continuation
+      let buffered = self.pendingDeepLinkURLs
+      self.pendingDeepLinkURLs.removeAll()
+      for url in buffered {
+        continuation.yield(url)
+      }
+      continuation.onTermination = { [weak self] _ in
+        Task { @MainActor [weak self] in
+          self?.deepLinkContinuation = nil
+        }
+      }
+    }
+  }
+
+  private func refreshSecurityFlags() {
+    Task { [weak self, transport] in
+      guard let box = try? await transport?.invoke(
+        method: "settings.getSnapshot",
+        arguments: [:]
+      ),
+      let snapshot = box.value as? [String: Any],
+      let security = snapshot["security"] as? [String: Any] else {
+        return
+      }
+      let enableBlur = security["enableBlur"] as? Bool
+      let enableAuthOnResume = security["enableAuthOnResume"] as? Bool
+      await MainActor.run {
+        if let enableBlur { self?.privacyBlurEnabled = enableBlur }
+        if let enableAuthOnResume { self?.authOnResumeEnabled = enableAuthOnResume }
+      }
+    }
+  }
+
+  // MARK: - Bridge Events
+
+  private func handleBridgeEvent(type: String, payload: [String: Any]) {
+    switch type {
+    case "engine.ready":
+      if let lockEnabled = payload["lockEnabled"] as? Bool, lockEnabled {
+        authOnResumeEnabled = true
+      }
+      refreshSecurityFlags()
+      if let appleVisualStyle = payload["appleVisualStyle"] as? Bool {
+        if !appleVisualStyle && isNativeUIMode {
+          switchToFlutterUI()
+        } else if appleVisualStyle && !isNativeUIMode && Self.supportsNativeUI {
+          switchToNativeUI()
+        }
+      }
+    case "settings.changed":
+      let section = payload["section"] as? String
+      let key = payload["key"] as? String
+      if section == "style", key == "appleVisualStyle",
+         let enabled = payload["value"] as? Bool {
+        if !enabled && isNativeUIMode {
+          switchToFlutterUI()
+        } else if enabled && !isNativeUIMode && Self.supportsNativeUI {
+          switchToNativeUI()
+        }
+      } else if section == "security" {
+        if key == "enableBlur", let enabled = payload["value"] as? Bool {
+          privacyBlurEnabled = enabled
+        } else if key == "enableAuthOnResume", let enabled = payload["value"] as? Bool {
+          authOnResumeEnabled = enabled
+        }
+      }
+    default:
+      break
+    }
+  }
+
+  // MARK: - Plugin Registration
+
+  private func registerPluginsOnce() {
+    GeneratedPluginRegistrant.register(with: engine)
+
+    // Keep AppleNativeShell strictly for < iOS 26 fallback; completely bypass on iOS 26+.
+    if !Self.supportsNativeUI {
+      AppleNativeShell.register(with: engine)
+    }
+
+    registerSystemProxyChannel()
+    registerLiveTextChannel()
+  }
+
+  private func registerSystemProxyChannel() {
+    guard let registrar = engine.registrar(forPlugin: "SystemProxyReader") else {
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: "jhentai/system_proxy",
+      binaryMessenger: registrar.messenger()
+    )
+    channel.setMethodCallHandler { call, result in
+      guard call.method == "read" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard var settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue()
+        as? [String: Any] else {
+        result(FlutterError(code: "PROXY_SETTINGS_UNAVAILABLE", message: nil, details: nil))
+        return
+      }
+      // The iOS Wi-Fi HTTP proxy applies to HTTPS destinations via CONNECT.
+      if settings["HTTPSEnable"] == nil, let enabled = settings["HTTPEnable"] {
+        settings["HTTPSEnable"] = enabled
+        settings["HTTPSProxy"] = settings["HTTPProxy"]
+        settings["HTTPSPort"] = settings["HTTPPort"]
+      }
+      let keys = [
+        "HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy",
+        "HTTPSPort", "SOCKSEnable", "SOCKSProxy", "SOCKSPort", "ExceptionsList",
+        "ExcludeSimpleHostnames", "ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable",
+      ]
+      result(settings.filter { keys.contains($0.key) })
+    }
+    proxyChannel = channel
+  }
+
+  private func registerLiveTextChannel() {
+    guard let registrar = engine.registrar(forPlugin: "LiveTextOcr") else {
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: LiveTextOCR.channelName,
+      binaryMessenger: registrar.messenger()
+    )
+    channel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "recognizeText":
+        guard let args = call.arguments as? [String: Any] else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        Task.detached(priority: .userInitiated) {
+          do {
+            let response = try await LiveTextOCR.recognize(arguments: args)
+            DispatchQueue.main.async { result(response) }
+          } catch {
+            DispatchQueue.main.async {
+              result(FlutterError(
+                code: "OCR_FAILED",
+                message: error.localizedDescription,
+                details: nil
+              ))
+            }
+          }
+        }
+      case "translateText":
+        guard let args = call.arguments as? [String: Any] else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        Task {
+          do {
+            let response = try await LiveTextOCR.translate(arguments: args)
+            await MainActor.run { result(response) }
+          } catch {
+            let nsError = error as NSError
+            let code: String
+            if nsError.domain == "LiveTextOCR" && nsError.code == 11 {
+              code = "TRANSLATION_UNAVAILABLE"
+            } else if nsError.domain == "LiveTextOCR" && nsError.code == 13 {
+              code = "TRANSLATION_NOT_INSTALLED"
+            } else {
+              code = "TRANSLATION_FAILED"
+            }
+            await MainActor.run {
+              result(FlutterError(
+                code: code,
+                message: nsError.localizedDescription,
+                details: nil
+              ))
+            }
+          }
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    liveTextChannel = channel
+  }
+}
