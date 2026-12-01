@@ -696,6 +696,11 @@ public struct JHL10n: Sendable, Equatable {
         "lanPermApplicationSettings": Entry(zhHans: "应用设置", zhHant: "應用設定", en: "App Settings"),
         "noResults": Entry(zhHans: "未识别到文字", zhHant: "未辨識到文字", en: "No Text Recognized"),
         "preferBotSource": Entry(zhHans: "归档下载优先使用 Bot 源", zhHant: "歸檔下載優先使用 Bot 源", en: "Prefer ArchiveBot Source"),
+        "translateBatchCount": Entry(zhHans: "单次翻译页数", zhHant: "單次翻譯頁數", en: "Pages per Translate"),
+        "translatingProgress": Entry(zhHans: "正在翻译", zhHant: "正在翻譯", en: "Translating"),
+        "translationHidden": Entry(zhHans: "已隐藏译文", zhHant: "已隱藏譯文", en: "Translation hidden"),
+        "translationShown": Entry(zhHans: "已显示译文", zhHant: "已顯示譯文", en: "Translation shown"),
+        "translationBatchDone": Entry(zhHans: "翻译完成", zhHant: "翻譯完成", en: "Translation complete"),
     ]
 
     public func downloadStatus(_ raw: String) -> String {
