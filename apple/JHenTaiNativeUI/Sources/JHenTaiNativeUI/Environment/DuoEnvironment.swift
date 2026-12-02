@@ -123,6 +123,9 @@ public struct DuoLayoutMetrics: Sendable, Equatable {
         } else if isDuoVerticalBar {
             layoutMode = .duoSplit
         } else if isPhoneIdiom {
+            // Horizontal size class may become regular while unfolding a phone.
+            // This changes content density only; it must never select regularSplit
+            // (which would replace the TabView / NavigationStack state owners).
             layoutMode = (!isCompactHorizontalSizeClass || effectiveWidth >= 680) ? .duoSplit : .compactTabs
         } else if !isCompactHorizontalSizeClass || effectiveWidth >= 680 {
             layoutMode = .regularSplit

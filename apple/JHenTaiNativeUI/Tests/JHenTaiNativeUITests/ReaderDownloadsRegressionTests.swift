@@ -1,0 +1,283 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+@testable import JHenTaiNativeUI
+
+@Suite("Reader and Downloads regressions")
+struct ReaderDownloadsRegressionTests {
+    @Test("Final-page bookmark jumps have no forward prefetch")
+    func finalPageBookmarkJump() throws {
+        let target = try #require(ReaderBookmarkNavigation.targetPage(31, totalPages: 32))
+        #expect(ReaderBookmarkNavigation.forwardPrefetchPages(after: target, totalPages: 32).isEmpty)
+        #expect(ReaderBookmarkNavigation.forwardPrefetchPages(after: 29, totalPages: 32) == [30, 31])
+    }
+
+    @Test("One-page galleries open a bookmark without a forward range")
+    func singlePageBookmarkJump() throws {
+        let target = try #require(ReaderBookmarkNavigation.targetPage(0, totalPages: 1))
+        #expect(ReaderBookmarkNavigation.forwardPrefetchPages(after: target, totalPages: 1).isEmpty)
+    }
+
+    @Test("A newer Downloads request and authorization changes invalidate the old generation")
+    func downloadsGenerations() {
+        var lan = DownloadsRequestGeneration()
+        var bookmarks = DownloadsRequestGeneration()
+        let old = lan.begin()
+        let bookmarkRequest = bookmarks.begin()
+        let latest = lan.begin()
+        #expect(!lan.accepts(old) && lan.accepts(latest))
+        _ = lan.begin()
+        #expect(!lan.accepts(latest) && bookmarks.accepts(bookmarkRequest))
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    @MainActor
+    @Test("Translation blocks occupy the fitted image rectangle and stay inside its edges")
+    func fittedTranslationBounds() {
+        let rect = ZoomableReaderPageView.aspectFitRect(imageSize: CGSize(width: 100, height: 200),
+                                                       in: CGSize(width: 400, height: 400))
+        #expect(rect == CGRect(x: 100, y: 0, width: 200, height: 400))
+        let block = TranslatedTextBlockDTO(x: 0.75, y: 0.25, width: 0.5, height: 0.5, text: "Text")
+        #expect(ZoomableReaderPageView.blockRect(block, in: rect) == CGRect(x: 250, y: 100, width: 50, height: 200))
+        #expect(JHL10n.translationStatusKey("ENGINE_NOT_READY") == "translationNeedsModel")
+        for code in ["TRANSLATION_NOT_INSTALLED", "TRANSLATOR_NOT_CONFIGURED", "OCR_TIMEOUT", "INPAINT_FALLBACK"] {
+            let key = JHL10n.translationStatusKey(code)
+            for locale in ["zh_CN", "zh_TW", "en_US"] {
+                #expect(JHL10n(locale: locale).t(key) != key)
+            }
+        }
+        #expect(ImageTranslationSettingsView.contextBatchSizes.map(\.name) == ["one", "two", "four", "eight"])
+    }
+
+    @MainActor
+    @Test("Opening a LAN gallery carries its authenticated source ID")
+    func lanLaunchIdentity() async throws {
+        let transport = MockBridgeTransport()
+        transport.register(method: "reader.openSession") { args in
+            #expect(args?["source"] as? String == "lan")
+            #expect(args?["sourceDeviceId"] as? String == "peer-id")
+            throw NativeBridgeError.remoteError(code: "LAN_GALLERY_UNAVAILABLE", message: "")
+        }
+        let client = JHenTaiBridgeClient(transport: transport)
+        let request = ReaderLaunchRequest(source: .lan, sourceDeviceId: "peer-id", title: "Gallery")
+        do {
+            _ = try await client.openReaderSession(request: request)
+            Issue.record("Expected mock to end the open request")
+        } catch {
+            #expect(transport.invocationCount(for: "reader.openSession") == 1)
+        }
+    }
+
+    @MainActor
+    @Test("Deleting in the Reader invokes only the remove RPC")
+    func removeBookmarkRPC() async throws {
+        let transport = MockBridgeTransport()
+        transport.register(method: "reader.removeBookmark") { args in
+            #expect(args?["sessionId"] as? String == "reader")
+            #expect(args?["pageIndex"] as? Int == 3)
+            return ["pageIndex": 3, "bookmarked": false, "bookmarks": [1]]
+        }
+        let client = JHenTaiBridgeClient(transport: transport)
+        for _ in 0..<2 {
+            let removed = try await client.removeReaderBookmark(sessionId: "reader", pageIndex: 3)
+            #expect(!removed.bookmarked && removed.bookmarks == [1])
+        }
+        #expect(transport.invocationCount(for: "reader.toggleBookmark") == 0)
+    }
+
+    @Test("Repaired rasters toggle to the original and embedded text is drawn once")
+    func repairedImagePresentation() {
+        let repaired = ReaderPageImageDTO(pageIndex: 3, filePath: "/original.jpg", isTranslated: true,
+                                         translatedImagePath: "/repair.png", translationImageEmbedded: false)
+        #expect(repaired.displayPath(showTranslation: true) == "/repair.png")
+        #expect(repaired.displayPath(showTranslation: false) == "/original.jpg")
+        #expect(repaired.showsTranslationBlocks(showTranslation: true, decodedPath: "/repair.png"))
+        let embedded = ReaderPageImageDTO(pageIndex: 3, filePath: "/original.jpg", isTranslated: true,
+                                          translatedImagePath: "/rendered.png", translationImageEmbedded: true)
+        #expect(!embedded.showsTranslationBlocks(showTranslation: true, decodedPath: "/rendered.png"))
+        #expect(embedded.showsTranslationBlocks(showTranslation: true, decodedPath: "/original.jpg"))
+        #expect(!embedded.originalImage.isTranslated && embedded.originalImage.translatedImagePath == nil)
+    }
+
+    @Test("Clearing the cache invalidates a resolution already in flight")
+    func thumbnailClearInvalidatesPendingRequest() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = directory.appendingPathComponent("source.png")
+        let derivatives = directory.appendingPathComponent("thumbnails")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let context = try #require(CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try #require(context.makeImage())
+        let destination = try #require(CGImageDestinationCreateWithURL(source as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        #expect(CGImageDestinationFinalize(destination))
+
+        let transport = PendingImageTransport()
+        let loader = NativeImageLoader(transport: transport, thumbnailDirectory: derivatives)
+        async let pending = loader.loadImage(url: "sheet", maxPixelSize: 220)
+        await transport.waitForResolution()
+        await loader.clearCache()
+        await transport.finish(path: source.path)
+        let stale = await pending
+        #expect(stale == nil)
+        #expect(!FileManager.default.fileExists(atPath: derivatives.path))
+        #expect(loader.cachedImage(url: "sheet", localPath: nil, maxPixelSize: 220, spriteCropRect: nil) == nil)
+    }
+
+    @Test("Image cache clear removes derivatives and pruning enforces age and byte limits")
+    func thumbnailDiskMaintenance() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date()
+        for (name, age) in [("new", 0.0), ("earlier", 30.0), ("expired", 32 * 86400.0)] {
+            let url = directory.appendingPathComponent(name + ".png")
+            try Data(repeating: 1, count: 10).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+        }
+        NativeImageLoader.pruneThumbnails(in: directory, now: now, byteLimit: 10)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["new.png"])
+        let loader = NativeImageLoader(transport: MockBridgeTransport(), thumbnailDirectory: directory)
+        await loader.clearCache()
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    @Test("Sprite keys distinguish source, fractional crop coordinates, and decode size")
+    func thumbnailCacheKeys() {
+        let rect = CGRect(x: 10.1, y: 0, width: 100, height: 150)
+        let key = NativeImageLoader.cacheKey(source: "sprite", spriteRect: rect, maxPixelSize: 220)
+        #expect(key == NativeImageLoader.cacheKey(source: "sprite", spriteRect: rect, maxPixelSize: 220))
+        #expect(key != NativeImageLoader.cacheKey(source: "sprite", spriteRect: rect, maxPixelSize: 100))
+        #expect(key != NativeImageLoader.cacheKey(source: "sprite", spriteRect: rect.offsetBy(dx: 0.1, dy: 0), maxPixelSize: 220))
+        #expect(key != NativeImageLoader.cacheKey(source: "another", spriteRect: rect, maxPixelSize: 220))
+    }
+
+    @Test("Cropped sprites are cached directly; resolution is shared across crops")
+    func croppedSpriteCache() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let context = try #require(CGContext(data: nil, width: 600, height: 300, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 300, height: 300))
+        context.setFillColor(red: 0, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 300, y: 0, width: 300, height: 300))
+        let image = try #require(context.makeImage())
+        let destination = try #require(CGImageDestinationCreateWithURL(path as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        #expect(CGImageDestinationFinalize(destination))
+        let transport = MockBridgeTransport()
+        transport.register(method: "image.resolveImagePath") { _ in ["filePath": path.path, "cached": true] }
+        let loader = NativeImageLoader(transport: transport)
+        let crop = CGRect(x: 0, y: 0, width: 300, height: 300)
+        async let a = loader.loadImage(url: "sprite", maxPixelSize: 220, spriteCropRect: crop)
+        async let b = loader.loadImage(url: "sprite", maxPixelSize: 220, spriteCropRect: crop.offsetBy(dx: 300, dy: 0))
+        let (first, other) = await (a, b)
+        let repeated = await loader.loadImage(url: "sprite", maxPixelSize: 220, spriteCropRect: crop)
+        #expect(first === repeated)
+        #expect(first?.width == 220 && other?.height == 220)
+        #expect(loader.cachedImage(url: "sprite", localPath: nil, maxPixelSize: 220, spriteCropRect: crop) === first)
+        #expect(transport.invocationCount(for: "image.resolveImagePath") == 1)
+        let smaller = await loader.loadImage(url: "sprite", galleryId: 99, pageIndex: 0, maxPixelSize: 110, spriteCropRect: crop)
+        #expect(transport.invocationCount(for: "image.resolveImagePath") == 1)
+        _ = await loader.loadImage(url: "sprite", galleryId: 99, pageIndex: 0)
+        #expect(transport.invocationCount(for: "image.resolveImagePath") == 2)
+        #expect(smaller?.width == 110)
+        #expect(NativeImageLoader.decodeImage(atPath: path.path, maxPixelSize: 220, cropRect: CGRect(x: 999, y: 0, width: 5, height: 5)) == nil)
+    }
+
+    @Test("Bookmarked gallery DTO decodes every source and launches at the chosen exact page")
+    func bookmarkGalleryDecodingAndJump() throws {
+        for source in ReaderSourceKind.allTestSources {
+            let response = try BridgeBox(["galleries": [[
+                "galleryKey": "gid:12", "title": "Book", "gid": 12, "token": "abcdef1234",
+                "localPath": "/book", "coverPath": "/cover.png", "source": source.rawValue,
+                "pageCount": 90, "pageIndices": [11, 44], "latestPageIndex": 44, "updatedAt": "2026-12-02T00:00:00Z"
+            ]]]).decode(BookmarkGalleriesResponse.self)
+            let gallery = try #require(response.galleries.first)
+            #expect(gallery.coverPath == "/cover.png")
+            #expect(gallery.launchRequest()?.initialIndex == 44)
+            #expect(gallery.launchRequest(pageIndex: 0)?.initialIndex == 0)
+            #expect(gallery.launchRequest(pageIndex: 11)?.source == source)
+        }
+        #expect(ReaderBookmarkNavigation.sortedPages([44, 11, -1, 100], totalPages: 90) == [11, 44])
+        #expect(ReaderBookmarkNavigation.targetPage(44, totalPages: 90) == 44)
+        #expect(ReaderBookmarkNavigation.targetPage(90, totalPages: 90) == nil)
+        for rtl in [true, false] {
+            let spreads = ReaderSpreadLayout.computeSpreads(totalPages: 90, displayFirstPageAlone: true, isRTL: rtl)
+            let index = ReaderSpreadLayout.spreadIndex(forPage: 44, in: spreads)
+            #expect(spreads[index].contains(44))
+        }
+    }
+
+    @Test("Phone fold/unfold always keeps tab shell; source tree has no geometry-dependent root replacement")
+    func duoFoldIdentityAndLayout() throws {
+        for width in [393.0, 900.0, 393.0, 900.0] {
+            for leading in [0.0, 44.0] {
+                let metrics = DuoLayoutMetrics.evaluate(viewportSize: CGSize(width: width, height: 852),
+                    safeAreaTop: leading > 0 ? 0 : 59, safeAreaBottom: 34,
+                    safeAreaLeading: leading, safeAreaTrailing: 0,
+                    isCompactHorizontalSizeClass: width < 680, isPhoneIdiom: true)
+                #expect(!metrics.layoutMode.usesSplitView)
+                #expect(ContentShiftDrawerMetrics.clampedOffset(baseOpen: false, translationX: 0, drawerWidth: 300) == 0)
+            }
+        }
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sources = package.appendingPathComponent("Sources/JHenTaiNativeUI")
+        let root = try String(contentsOf: sources.appendingPathComponent("Views/JHenTaiNativeEntryView.swift"), encoding: .utf8)
+        let shell = try #require(root.components(separatedBy: "private var compactTabShell: some View {").last?.components(separatedBy: "private func coreTabView").first)
+        #expect(shell.contains("coreTabView(wrapMainSiteInDrawer: true)"))
+        #expect(!shell.contains("if "))
+        let reader = try String(contentsOf: sources.appendingPathComponent("Features/Reader/ReaderView.swift"), encoding: .utf8)
+        let canvas = try #require(reader.components(separatedBy: "private var readerCanvas: some View {").last?.components(separatedBy: "private var horizontalCanvas").first)
+        #expect(canvas.contains("case .doublePageLTR, .doublePageRTL, .horizontalLTR, .horizontalRTL:"))
+        #expect(reader.contains("@State private var pageTransforms: [Int: ReaderPageTransform]"))
+        #expect(reader.contains("set: { pageTransforms[index] = $0 }"))
+        let pageView = try String(contentsOf: sources.appendingPathComponent("Features/Reader/ZoomableReaderPageView.swift"), encoding: .utf8)
+        #expect(pageView.contains("@Binding private var transform: ReaderPageTransform"))
+    }
+
+    @Test("New labels are translated in all supported languages")
+    func localizedLabels() {
+        for locale in ["zh_CN", "zh_TW", "en_US"] {
+            let l10n = JHL10n(locale: locale)
+            for key in ["bookmarks", "bookBookmarks", "bookmarkPage", "bookmarkCount", "noBookmarks", "bookmarkUnavailable", "localDeviceGalleries", "lanSharedGalleries", "lanNoConnectedPeers", "lanNoSharedGalleries"] {
+                #expect(l10n.t(key) != key)
+            }
+            #expect(l10n.pageLabel(11).contains("12"))
+            #expect(l10n.bookBookmarks(3).contains("3"))
+        }
+    }
+}
+
+private extension ReaderSourceKind {
+    static let allTestSources: [Self] = [.online, .downloaded, .archive, .local]
+}
+
+
+private actor PendingImageTransport: NativeBridgeTransport {
+    nonisolated let events = AsyncStream<BridgeBox> { $0.finish() }
+    private var resolution: CheckedContinuation<String, Never>?
+    private var started: CheckedContinuation<Void, Never>?
+
+    func invoke(method: String, arguments: [String: any Sendable]?) async throws -> BridgeBox {
+        let path = await withCheckedContinuation { continuation in
+            resolution = continuation
+            started?.resume()
+            started = nil
+        }
+        return BridgeBox(["filePath": path, "cached": true])
+    }
+
+    func waitForResolution() async {
+        if resolution != nil { return }
+        await withCheckedContinuation { started = $0 }
+    }
+
+    func finish(path: String) {
+        resolution?.resume(returning: path)
+        resolution = nil
+    }
+}

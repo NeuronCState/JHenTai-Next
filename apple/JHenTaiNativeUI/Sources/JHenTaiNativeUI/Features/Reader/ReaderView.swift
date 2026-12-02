@@ -22,6 +22,7 @@ public struct ReaderView: View {
     public let request: ReaderLaunchRequest
     public let onDismiss: () -> Void
 
+    @Environment(\.nativeImageLoader) private var imageLoader
     @Environment(\.duoLayoutMetrics) private var duo
     @Environment(\.nativeReaderHostHooks) private var hostHooks
 
@@ -29,8 +30,19 @@ public struct ReaderView: View {
     @State private var totalPages: Int
     @State private var currentPage: Int
     @State private var bookmarks: Set<Int> = []
+    @State private var bookmarkNotes: [Int: String] = [:]
+    @State private var isBookmarkListPresented = false
+    @State private var thumbnails: [Int: ReaderThumbnailDTO] = [:]
+    @State private var loadedThumbnailRanges: Set<Int> = []
+    @State private var loadingThumbnailRanges: Set<Int> = []
+    @State private var jumpSerial = 0
+    @State private var pendingVerticalJump: Int?
+    @State private var verticalJumpTask: Task<Void, Never>?
+
     @State private var pageStates: [Int: ReaderPageLoadState] = [:]
-    @State private var inFlightPages: Set<Int> = []
+    @State private var inFlightPages: [Int: Task<ReaderPageImageDTO, Error>] = [:]
+    @State private var translationRevision = 0
+    @State private var pageTransforms: [Int: ReaderPageTransform] = [:]
 
     @State private var baseMode: ReaderMode = .horizontalLTR
     @State private var smartAutoSpread: Bool = true
@@ -282,6 +294,12 @@ public struct ReaderView: View {
         ) {
             ocrSheet
         }
+        .sheet(isPresented: $isBookmarkListPresented) {
+            bookmarkListSheet
+        }
+        .task(id: showThumbnailStrip) {
+            if showThumbnailStrip { await prefetchThumbnails(around: currentPage) }
+        }
         .sheet(isPresented: $isAITranslationSettingsPresented) {
             NavigationStack {
                 ImageTranslationSettingsView(client: client, values: $aiTranslationConfig)
@@ -310,13 +328,26 @@ public struct ReaderView: View {
         }
         .onDisappear {
             stopAutoTurn()
+            verticalJumpTask?.cancel()
             batchTranslateTask?.cancel()
             batchTranslateTask = nil
+            translatingPages = []
+            translateBatchProgress = nil
             applyKeepAwake(false)
             hostHooks?.setVolumeKeyPagingEnabled?(false, nil)
             if let sessionId = session?.sessionId {
+                session = nil
                 Task {
                     _ = try? await client.closeReaderSession(sessionId: sessionId)
+                }
+            }
+        }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "ai", change?.key == "imageTranslation" else { return }
+            translationRevision += 1
+            for (index, state) in pageStates {
+                if case .loaded(let dto) = state, dto.isTranslated {
+                    pageStates[index] = .loaded(dto.originalImage)
                 }
             }
         }
@@ -367,42 +398,17 @@ public struct ReaderView: View {
         switch activeMode {
         case .vertical:
             verticalCanvas
-        case .doublePageLTR, .doublePageRTL:
-            doublePageCanvas
-        case .horizontalLTR, .horizontalRTL:
-            singlePageHorizontalCanvas
+        case .doublePageLTR, .doublePageRTL, .horizontalLTR, .horizontalRTL:
+            horizontalCanvas
         }
     }
 
+    // Folding changes only the spread data, never the canvas's structural branch.
     @ViewBuilder
-    private var singlePageHorizontalCanvas: some View {
-        #if os(iOS)
-        TabView(selection: $currentPage) {
-            ForEach(0..<totalPages, id: \.self) { index in
-                pageSurface(for: index, isVerticalFit: false)
-                    .tag(index)
-                    .onAppear {
-                        Task { await loadPage(index) }
-                    }
-            }
-        }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
-        #else
-        let clamped = max(0, min(totalPages - 1, currentPage))
-        pageSurface(for: clamped, isVerticalFit: false)
-            .id("single-\(clamped)")
-            .highPriorityGesture(macOSHorizontalSwipeGesture)
-        #endif
-    }
-
-    @ViewBuilder
-    private var doublePageCanvas: some View {
-        let spreads = ReaderSpreadLayout.computeSpreads(
-            totalPages: totalPages,
-            displayFirstPageAlone: displayFirstPageAlone,
-            isRTL: activeMode.isRTL
-        )
+    private var horizontalCanvas: some View {
+        let spreads = activeMode.isDoublePage
+            ? ReaderSpreadLayout.computeSpreads(totalPages: totalPages, displayFirstPageAlone: displayFirstPageAlone, isRTL: activeMode.isRTL)
+            : (0..<totalPages).map { [$0] }
         let spreadBinding = Binding<Int>(
             get: {
                 ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
@@ -410,7 +416,7 @@ public struct ReaderView: View {
             set: { newSpreadIdx in
                 guard spreads.indices.contains(newSpreadIdx),
                       let leadPage = spreads[newSpreadIdx].min() else { return }
-                if leadPage != currentPage {
+                if !spreads[newSpreadIdx].contains(currentPage) {
                     currentPage = leadPage
                 }
             }
@@ -496,6 +502,7 @@ public struct ReaderView: View {
                         pageSurface(for: index, isVerticalFit: true)
                             .id(index)
                             .onAppear {
+                                guard pendingVerticalJump == nil else { return }
                                 lastAppearedVerticalPage = index
                                 if currentPage != index {
                                     currentPage = index
@@ -507,6 +514,10 @@ public struct ReaderView: View {
             }
             .scrollEdgeEffectHidden(true, for: [.top, .bottom])
             .onAppear {
+                lastAppearedVerticalPage = currentPage
+                proxy.scrollTo(currentPage, anchor: .top)
+            }
+            .onChange(of: jumpSerial) { _, _ in
                 lastAppearedVerticalPage = currentPage
                 proxy.scrollTo(currentPage, anchor: .top)
             }
@@ -528,6 +539,10 @@ public struct ReaderView: View {
         return ZoomableReaderPageView(
             pageIndex: index,
             pageState: pageStates[index] ?? .idle,
+            transform: Binding(
+                get: { pageTransforms[index] ?? ReaderPageTransform() },
+                set: { pageTransforms[index] = $0 }
+            ),
             mode: activeMode,
             doubleTapZoomEnabled: doubleTapZoomEnabled,
             enableTappingToTurnPage: enableTappingToTurnPage,
@@ -567,6 +582,7 @@ public struct ReaderView: View {
                 .foregroundStyle((isCurrentTranslated || isTranslatingNow) ? Color.accentColor : Color.primary)
         }
         .accessibilityLabel(client.t("aiImageTranslation"))
+        .disabled(isTranslatingNow)
 
         Button {
             Task { await toggleBookmark() }
@@ -574,8 +590,18 @@ public struct ReaderView: View {
             Image(systemName: bookmarks.contains(currentPage) ? "bookmark.fill" : "bookmark")
                 .foregroundStyle(bookmarks.contains(currentPage) ? .yellow : .primary)
         }
+        .accessibilityLabel(client.t("bookmarks"))
+        .contextMenu {
+            Button(client.l10n.bookBookmarks(bookmarks.count)) { isBookmarkListPresented = true }
+        }
 
         Menu {
+            Button {
+                isBookmarkListPresented = true
+            } label: {
+                Label(client.l10n.bookBookmarks(bookmarks.count), systemImage: "bookmark.circle")
+            }
+            Divider()
             Button {
                 preferSuperResolution.toggle()
             } label: {
@@ -631,6 +657,7 @@ public struct ReaderView: View {
             } label: {
                 Label(client.t("aiTranslationSettings"), systemImage: "slider.horizontal.3")
             }
+            .disabled(isTranslatingNow)
 
             if let toggleFullScreen = hostHooks?.toggleFullScreen {
                 Divider()
@@ -656,34 +683,12 @@ public struct ReaderView: View {
                     LazyHStack(spacing: 8) {
                         ForEach(0..<totalPages, id: \.self) { index in
                             Button {
-                                currentPage = index
+                                jumpToBookmark(index)
                             } label: {
                                 ZStack(alignment: .bottom) {
-                                    if case .loaded(let dto) = pageStates[index] {
-                                        EHNativeImage(
-                                            url: dto.imageUrl,
-                                            localPath: dto.filePath,
-                                            maxPixelSize: 160,
-                                            contentMode: .fill
-                                        )
+                                    readerThumbnail(index)
                                         .frame(width: 44, height: 58)
                                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    } else if let thumb = request.thumbnails[index] {
-                                        EHNativeImage(
-                                            url: thumb.thumbUrl,
-                                            galleryId: request.gid,
-                                            pageIndex: index,
-                                            maxPixelSize: 160,
-                                            spriteCropRect: spriteRect(for: thumb),
-                                            contentMode: .fill
-                                        )
-                                        .frame(width: 44, height: 58)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(index == currentPage ? Color.accentColor : Color.secondary.opacity(0.20))
-                                            .frame(width: 44, height: 58)
-                                    }
 
                                     Text("\(index + 1)")
                                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -707,6 +712,7 @@ public struct ReaderView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .task { await prefetchThumbnails(around: index) }
                         }
                     }
                     .padding(.horizontal, 4)
@@ -818,15 +824,137 @@ public struct ReaderView: View {
         .presentationDetents([.medium, .large])
     }
 
+    @ViewBuilder
+    private func readerThumbnail(_ index: Int) -> some View {
+        let entry = thumbnails[index]
+        let thumb = entry?.thumbnail ?? request.thumbnails[index]
+        if let thumb {
+            EHNativeImage(url: thumb.thumbUrl,
+                          maxPixelSize: 220, spriteCropRect: spriteRect(for: thumb))
+        } else {
+            EHNativeImage(url: nil, localPath: entry?.localPath ?? pageStates[index]?.loadedFilePath,
+                          maxPixelSize: 220)
+        }
+    }
+
+    private var bookmarkListSheet: some View {
+        NavigationStack {
+            List {
+                if bookmarks.isEmpty {
+                    Text(client.t("noBookmarks")).foregroundStyle(.secondary)
+                }
+                ForEach(ReaderBookmarkNavigation.sortedPages(bookmarks, totalPages: totalPages), id: \.self) { index in
+                    Button {
+                        jumpToBookmark(index)
+                        isBookmarkListPresented = false
+                    } label: {
+                        HStack(spacing: 12) {
+                            readerThumbnail(index)
+                                .frame(width: 44, height: 60)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(client.l10n.pageLabel(index)).foregroundStyle(.primary)
+                                if let note = bookmarkNotes[index], !note.isEmpty {
+                                    Text(note).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if index == currentPage { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .task { await prefetchThumbnails(around: index) }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            Task { await removeBookmark(index) }
+                        } label: { Label(client.t("delete"), systemImage: "trash") }
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            Task { await removeBookmark(index) }
+                        } label: { Label(client.t("delete"), systemImage: "trash") }
+                    }
+                }
+            }
+            .navigationTitle(client.l10n.bookBookmarks(bookmarks.count))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(client.t("done")) { isBookmarkListPresented = false }
+                }
+            }
+            .task {
+                guard let session else { return }
+                do {
+                    let response = try await client.listReaderBookmarks(sessionId: session.sessionId)
+                    bookmarks = Set(response.bookmarks.map(\.pageIndex))
+                    bookmarkNotes = response.bookmarks.reduce(into: [:]) { $0[$1.pageIndex] = $1.note }
+                } catch { client.showLocalToast(client.t("bookmarkFailed")) }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func jumpToBookmark(_ index: Int) {
+        guard let target = ReaderBookmarkNavigation.targetPage(index, totalPages: totalPages) else { return }
+        if activeMode == .vertical {
+            verticalJumpTask?.cancel()
+            pendingVerticalJump = target
+            verticalJumpTask = Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                if !Task.isCancelled { pendingVerticalJump = nil }
+            }
+        }
+        currentPage = target
+        jumpSerial += 1
+    }
+
+    private func removeBookmark(_ index: Int) async {
+        guard let session, bookmarks.contains(index) else { return }
+        do {
+            let response = try await client.removeReaderBookmark(sessionId: session.sessionId, pageIndex: index)
+            bookmarks = Set(response.bookmarks)
+            bookmarkNotes[index] = nil
+        } catch { client.showLocalToast(client.t("bookmarkFailed")) }
+    }
+
+    private func prefetchThumbnails(around index: Int) async {
+        guard let session else { return }
+        let bucket = max(0, index / 40 * 40)
+        guard !loadedThumbnailRanges.contains(bucket), !loadingThumbnailRanges.contains(bucket) else { return }
+        loadingThumbnailRanges.insert(bucket)
+        defer { loadingThumbnailRanges.remove(bucket) }
+        do {
+            let response = try await client.getReaderThumbnails(sessionId: session.sessionId, startIndex: bucket, count: 80)
+            for entry in response.thumbnails { thumbnails[entry.pageIndex] = entry }
+            loadedThumbnailRanges.insert(bucket)
+            guard let imageLoader else { return }
+            // Sequential low-priority warming bounds decode and bridge pressure.
+            for entry in response.thumbnails {
+                if Task.isCancelled { break }
+                let thumb = entry.thumbnail
+                _ = await imageLoader.loadImage(url: thumb?.thumbUrl, localPath: entry.localPath,
+                    maxPixelSize: 220,
+                    spriteCropRect: thumb.flatMap { spriteRect(for: $0) })
+            }
+        } catch {
+            // Keep already-loaded page previews; a later appearance retries metadata.
+        }
+    }
+
     // MARK: - Session & Page Lifecycle
 
     private func openSession() async {
+        guard session == nil else { return }
         isLoadingSession = true
         sessionError = nil
         defer { isLoadingSession = false }
 
         do {
             let opened = try await client.openReaderSession(request: request)
+            guard !Task.isCancelled else {
+                _ = try? await client.closeReaderSession(sessionId: opened.sessionId)
+                return
+            }
             session = opened
             totalPages = max(1, opened.totalPages)
             let targetIndex = request.initialIndex ?? opened.lastReadIndex
@@ -850,9 +978,16 @@ public struct ReaderView: View {
             applyKeepAwake(keepScreenAwake)
             configureVolumePaging(volumeKeyPaging)
 
+            if showThumbnailStrip { await prefetchThumbnails(around: currentPage) }
             await loadVisibleAndPrefetch(for: currentPage)
         } catch {
-            sessionError = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            if case NativeBridgeError.remoteError(let code, _) = error,
+               code == "LAN_GALLERY_UNAVAILABLE" {
+                sessionError = client.t("lanReaderUnavailable")
+            } else {
+                sessionError = error.localizedDescription
+            }
         }
     }
 
@@ -890,61 +1025,78 @@ public struct ReaderView: View {
             await loadPage(idx)
         }
 
-        let upcoming = ((page + 1)...min(totalPages - 1, page + 3)).filter { $0 >= 0 && $0 < totalPages }
+        let upcoming = ReaderBookmarkNavigation.forwardPrefetchPages(after: page, totalPages: totalPages)
         if !upcoming.isEmpty {
             _ = try? await client.prefetchReaderPages(
                 sessionId: sessionId,
                 pageIndices: upcoming,
-                preferSuperResolution: preferSuperResolution,
-                preferTranslation: preferTranslation
+                preferSuperResolution: preferSuperResolution
             )
         }
     }
 
+    @discardableResult
     private func loadPage(
         _ index: Int,
         forceRefresh: Bool = false,
         requestTranslation: Bool? = nil,
         requestSuperResolution: Bool? = nil
-    ) async {
-        guard let sessionId = session?.sessionId, index >= 0, index < totalPages else { return }
+    ) async -> Bool {
+        guard let sessionId = session?.sessionId, index >= 0, index < totalPages else { return false }
         let useTranslation = requestTranslation ?? preferTranslation
         let useSuperRes = requestSuperResolution ?? preferSuperResolution
-        let alreadyLoaded: Bool = {
-            if case .loaded = pageStates[index] { return true }
-            return false
-        }()
-
-        if !forceRefresh {
-            if case .loaded(let existing) = pageStates[index] {
-                let needsTranslation = useTranslation && !existing.isTranslated
-                let needsSuperRes = useSuperRes && !existing.isSuperResolved
-                if !needsTranslation && !needsSuperRes { return }
-            }
-            if inFlightPages.contains(index) { return }
+        while let existing = inFlightPages[index] {
+            guard forceRefresh || useTranslation || useSuperRes else { return false }
+            _ = try? await existing.value
+            await Task.yield()
+            guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
         }
-        inFlightPages.insert(index)
-        // NEVER blank out or overwrite an already-loaded image with `.loading`!
-        if !alreadyLoaded {
-            pageStates[index] = .loading
+        let previous = pageStates[index]
+        if !forceRefresh, case .loaded(let existing) = previous,
+           (!useTranslation || existing.isTranslated), (!useSuperRes || existing.isSuperResolved) {
+            return true
         }
-        defer { inFlightPages.remove(index) }
-
-        do {
-            let dto = try await client.getReaderPageImage(
+        if previous?.loadedFilePath == nil { pageStates[index] = .loading }
+        let revision = translationRevision
+        let task = Task {
+            try await client.getReaderPageImage(
                 sessionId: sessionId,
                 pageIndex: index,
                 preferSuperResolution: useSuperRes,
                 preferTranslation: useTranslation,
                 forceRefresh: forceRefresh
             )
-            pageStates[index] = .loaded(dto)
-        } catch {
-            if !alreadyLoaded {
-                pageStates[index] = .failed(error.localizedDescription)
-            } else {
-                client.showLocalToast(error.localizedDescription)
+        }
+        inFlightPages[index] = task
+        defer { inFlightPages.removeValue(forKey: index) }
+        do {
+            let dto = try await task.value
+            guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
+            if revision != translationRevision, useTranslation {
+                pageStates[index] = .loaded(dto.originalImage)
+                return false
             }
+            if !useTranslation, case .loaded(let existing) = previous,
+               existing.isTranslated, dto.filePath == existing.filePath {
+                return true
+            }
+            pageStates[index] = .loaded(dto)
+            if let code = dto.translationError {
+                client.showLocalToast(client.t(JHL10n.translationStatusKey(code)))
+            }
+            return !useTranslation || (dto.isTranslated && dto.translationError == nil)
+        } catch {
+            guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
+            let message: String
+            if case NativeBridgeError.remoteError(let code, _) = error,
+               code == "LAN_PAGE_UNAVAILABLE" {
+                message = client.t("lanReaderUnavailable")
+            } else {
+                message = useTranslation ? client.t("translationFailed") : error.localizedDescription
+            }
+            if previous?.loadedFilePath == nil { pageStates[index] = .failed(message) }
+            else { client.showLocalToast(message) }
+            return false
         }
     }
 
@@ -964,31 +1116,30 @@ public struct ReaderView: View {
     }
 
     private func startBatchTranslation(startingAt startPage: Int, count: Int) {
-        batchTranslateTask?.cancel()
+        guard batchTranslateTask == nil, let sessionId = session?.sessionId else { return }
         let endPage = min(totalPages, startPage + max(1, count))
         guard startPage < endPage else { return }
         let targets = Array(startPage..<endPage)
 
         batchTranslateTask = Task {
             let total = targets.count
+            var allSucceeded = true
             for (offset, pageIdx) in targets.enumerated() {
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
                 translatingPages.insert(pageIdx)
-                translateBatchProgress = (completed: offset + 1, total: total)
-                await loadPage(
+                translateBatchProgress = (completed: offset, total: total)
+                let succeeded = await loadPage(
                     pageIdx,
-                    forceRefresh: false,
                     requestTranslation: true,
                     requestSuperResolution: preferSuperResolution
                 )
+                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                allSucceeded = allSucceeded && succeeded
                 translatingPages.remove(pageIdx)
             }
-            if !Task.isCancelled {
-                translateBatchProgress = nil
-                client.showLocalToast(client.t("translationBatchDone"))
-            } else {
-                translateBatchProgress = nil
-            }
+            translateBatchProgress = nil
+            batchTranslateTask = nil
+            if allSucceeded { client.showLocalToast(client.t("translationBatchDone")) }
         }
     }
 

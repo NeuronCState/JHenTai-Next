@@ -96,6 +96,7 @@ class ImageTranslationService extends GetxController
   int _batchGeneration = 0;
   final Set<String> _batchRecordedKeys = <String>{};
   EngineTask<dynamic>? _activeEngineTask;
+  EngineTask<DetectionResult>? _activeDetectionTask;
   EngineCancellationToken? _activeRemoteCancelToken;
   String? _activeCacheKey;
   Future<void> _hashIndexTail = Future<void>.value();
@@ -172,6 +173,15 @@ class ImageTranslationService extends GetxController
     update([batchProgressId]);
   }
 
+  String get configurationKey =>
+      sha256.convert(utf8.encode(_translationConfigFingerprint())).toString();
+
+  void cancelActiveRequest(String key) {
+    if (_activeCacheKey == key) {
+      cancelBatch();
+    }
+  }
+
   void cancelBatch() {
     _cancelRequested = true;
     final String? activeCacheKey = _activeCacheKey;
@@ -184,6 +194,8 @@ class ImageTranslationService extends GetxController
         ),
       );
     }
+    _activeDetectionTask?.cancel('image translation cancelled');
+    _activeDetectionTask = null;
     _activeEngineTask?.cancel('image translation cancelled');
     _activeEngineTask = null;
     _activeRemoteCancelToken?.cancel('image translation cancelled');
@@ -529,6 +541,10 @@ class ImageTranslationService extends GetxController
         request,
         imageHash,
       );
+      if (_cancelRequested) {
+        markCanceled(request.cacheKey);
+        return null;
+      }
       if (!force && cached != null) {
         _set(request.cacheKey, cached.copyWith(fromCache: true));
         return null;
@@ -540,6 +556,10 @@ class ImageTranslationService extends GetxController
               persistentKey: persistentKey,
               targetLanguage: imageTranslationSetting.targetLanguage.value,
             );
+        if (_cancelRequested) {
+          markCanceled(request.cacheKey);
+          return null;
+        }
         if (remote != null) {
           try {
             await _writePersistentResult(
@@ -566,6 +586,10 @@ class ImageTranslationService extends GetxController
           imageTranslationSetting.enableBubbleDetection.value;
       final DetectionResult? bubbleDetection =
           useBubbleDetection ? await _detectBubbleRegions(imagePath) : null;
+      if (_cancelRequested) {
+        markCanceled(request.cacheKey);
+        return null;
+      }
       final _RecognizeResult recognized = await _recognize(
         imagePath,
         sourceBytes: sourceBytes,
@@ -928,6 +952,10 @@ class ImageTranslationService extends GetxController
       force: force,
     );
     if (recognized == null) {
+      return;
+    }
+    if (_cancelRequested) {
+      markCanceled(request.cacheKey);
       return;
     }
     await translateRecognizedText(request, recognized);
@@ -1479,12 +1507,22 @@ class ImageTranslationService extends GetxController
     final EngineTask<DetectionResult> task = detector.detect(
       EngineImageRequest(imagePath: imagePath),
     );
+    _activeDetectionTask = task;
     try {
       return await task.future.timeout(const Duration(minutes: 2));
+    } on TimeoutException {
+      task.cancel('bubble detection timeout');
+      return null;
+    } on EngineTaskCancelledException {
+      return null;
     } catch (error, stack) {
       log.warning('Manga109 bubble detection skipped: $error');
       log.trace(stack);
       return null;
+    } finally {
+      if (identical(_activeDetectionTask, task)) {
+        _activeDetectionTask = null;
+      }
     }
   }
 

@@ -133,6 +133,9 @@ public struct InferenceSettingsView: View {
 /// Progressive-disclosure AI Image Translation settings mirroring Flutter's `setting_image_translation_page.dart`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ImageTranslationSettingsView: View {
+    private static let defaultOcrEngine = "appleLiveText"
+    private static let defaultTranslatorEngine = "appleOnDevice"
+
     @ObservedObject var client: JHenTaiBridgeClient
     @Binding var values: [String: JSONValue]
 
@@ -141,6 +144,7 @@ public struct ImageTranslationSettingsView: View {
     @State private var apiModel: String = ""
     @State private var apiKey: String = ""
     @State private var isSavingAPI: Bool = false
+    @State private var configSaveTask: Task<Void, Never>?
 
     public init(client: JHenTaiBridgeClient, values: Binding<[String: JSONValue]>) {
         self.client = client
@@ -149,8 +153,8 @@ public struct ImageTranslationSettingsView: View {
 
     public var body: some View {
         let l10n = client.l10n
-        let ocrEngine = values["ocrEngine"]?.stringValue ?? "appleLiveText"
-        let translatorEngine = values["translatorEngine"]?.stringValue ?? "api"
+        let ocrEngine = values["ocrEngine"]?.stringValue ?? Self.defaultOcrEngine
+        let translatorEngine = values["translatorEngine"]?.stringValue ?? Self.defaultTranslatorEngine
         let displayMode = values["imageProcessingDisplayMode"]?.stringValue ?? "overlay"
         let bubbleEnabled = values["enableBubbleDetection"]?.boolValue ?? true
 
@@ -175,7 +179,7 @@ public struct ImageTranslationSettingsView: View {
 
                 Picker(
                     l10n.t("ocrEngine"),
-                    selection: stringBinding("ocrEngine", defaultValue: "appleLiveText")
+                    selection: stringBinding("ocrEngine", defaultValue: Self.defaultOcrEngine)
                 ) {
                     Text(l10n.t("ocrAppleLiveText")).tag("appleLiveText")
                     Text(l10n.t("ocrOnnx")).tag("onnx")
@@ -188,14 +192,25 @@ public struct ImageTranslationSettingsView: View {
                         selection: stringBinding("appleLiveTextLanguage", defaultValue: "auto")
                     ) {
                         Text(l10n.t("sourceLangAuto")).tag("auto")
-                        Text("日本語").tag("ja")
-                        Text("English").tag("en")
+                        Text("日本語").tag("ja-JP")
+                        Text("English").tag("en-US")
+                        Text("日本語 + English").tag("ja-JP,en-US")
                         Text("简体中文").tag("zh-Hans")
                         Text("繁體中文").tag("zh-Hant")
-                        Text("한국어").tag("ko")
+                        Text("한국어").tag("ko-KR")
+                        if let language = values["appleLiveTextLanguage"]?.stringValue,
+                           !["auto", "ja-JP", "en-US", "ja-JP,en-US", "zh-Hans", "zh-Hant", "ko-KR"].contains(language) {
+                            Text(language).tag(language)
+                        }
                     }
-                } else if ocrEngine == "onnx" {
+                } else if ocrEngine == "onnx" || ocrEngine == "mangaOcr" {
                     let ocrModels = models.filter { $0.area == "ocr" }
+                    if ocrEngine == "onnx", let selected = values["onnxModelId"]?.stringValue, !ocrModels.isEmpty {
+                        Picker(l10n.t("modelName"), selection: stringBinding("onnxModelId", defaultValue: selected)) {
+                            if !ocrModels.contains(where: { $0.id == selected }) { Text(selected).tag(selected) }
+                            ForEach(ocrModels) { Text($0.name).tag($0.id) }
+                        }
+                    }
                     ForEach(ocrModels) { model in
                         AIModelInlineRow(client: client, model: model) {
                             await reloadModels()
@@ -208,7 +223,7 @@ public struct ImageTranslationSettingsView: View {
             Section(l10n.t("textTranslationSection")) {
                 Picker(
                     l10n.t("translatorEngine"),
-                    selection: stringBinding("translatorEngine", defaultValue: "api")
+                    selection: stringBinding("translatorEngine", defaultValue: Self.defaultTranslatorEngine)
                 ) {
                     Text(l10n.t("translatorAppleOnDevice")).tag("appleOnDevice")
                     Text(l10n.t("translatorAPI")).tag("api")
@@ -224,18 +239,27 @@ public struct ImageTranslationSettingsView: View {
                     Text("English").tag("English")
                     Text("日本語").tag("日本語")
                     Text("한국어").tag("한국어")
+                    Text("Português").tag("Português")
+                    Text("Русский").tag("Русский")
+                    if let target = values["targetLanguage"]?.stringValue,
+                       !["简体中文", "繁體中文", "English", "日本語", "한국어", "Português", "Русский"].contains(target) {
+                        Text(target).tag(target)
+                    }
                 }
 
                 Toggle(
                     l10n.t("autoMergeText"),
                     isOn: boolBinding("autoMergeText", defaultValue: true)
                 )
+                .disabled(bubbleEnabled)
 
-                Stepper(
-                    "\(l10n.t("contextBatchSize")): \(values["contextBatchSize"]?.intValue ?? 1)",
-                    value: intBinding("contextBatchSize", defaultValue: 1),
-                    in: 1...8
-                )
+                if translatorEngine != "appleOnDevice" {
+                    Picker(l10n.t("contextBatchSize"), selection: stringBinding("contextBatchSize", defaultValue: "one")) {
+                        ForEach(Self.contextBatchSizes, id: \.name) { option in
+                            Text(option.count.formatted()).tag(option.name)
+                        }
+                    }
+                }
 
                 if translatorEngine == "api" {
                     Picker(
@@ -248,7 +272,14 @@ public struct ImageTranslationSettingsView: View {
 
                     TextField(l10n.t("apiAddress"), text: $apiEndpoint)
                     TextField(l10n.t("modelName"), text: $apiModel)
-                    SecureField("API Key", text: $apiKey)
+                    let hasKey = values["translatorApiKeyConfigured"]?.boolValue == true
+                    SecureField(l10n.t(hasKey ? "apiKeySavedHint" : "translationAPIKey"), text: $apiKey)
+                    if hasKey {
+                        Button(l10n.t("translationClearAPIKey")) {
+                            Task { await saveAPIConfig(clearKey: true) }
+                        }
+                        .disabled(isSavingAPI)
+                    }
 
                     Toggle(
                         l10n.t("enableThinking"),
@@ -281,6 +312,12 @@ public struct ImageTranslationSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
+                        if let selected = values["localModelId"]?.stringValue {
+                            Picker(l10n.t("modelName"), selection: stringBinding("localModelId", defaultValue: selected)) {
+                                if !localModels.contains(where: { $0.id == selected }) { Text(selected).tag(selected) }
+                                ForEach(localModels) { Text($0.name).tag($0.id) }
+                            }
+                        }
                         ForEach(localModels) { model in
                             AIModelInlineRow(client: client, model: model) {
                                 await reloadModels()
@@ -315,6 +352,12 @@ public struct ImageTranslationSettingsView: View {
             apiEndpoint = values["translatorEndpoint"]?.stringValue ?? ""
             apiModel = values["translatorModel"]?.stringValue ?? "gpt-4.1-mini"
         }
+        .onChange(of: values["translatorEndpoint"]) { old, new in
+            if apiEndpoint == (old?.stringValue ?? "") { apiEndpoint = new?.stringValue ?? "" }
+        }
+        .onChange(of: values["translatorModel"]) { old, new in
+            if apiModel == (old?.stringValue ?? "gpt-4.1-mini") { apiModel = new?.stringValue ?? "gpt-4.1-mini" }
+        }
         .task {
             await reloadModels()
         }
@@ -328,8 +371,7 @@ public struct ImageTranslationSettingsView: View {
         Binding(
             get: { values[key]?.stringValue ?? defaultValue },
             set: { next in
-                values[key] = .string(next)
-                Task { _ = try? await client.updateAIConfig(area: "imageTranslation", values: [key: .string(next)]) }
+                saveSetting(key, value: .string(next))
             }
         )
     }
@@ -338,23 +380,34 @@ public struct ImageTranslationSettingsView: View {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
-                values[key] = .bool(next)
-                Task { _ = try? await client.updateAIConfig(area: "imageTranslation", values: [key: .bool(next)]) }
+                saveSetting(key, value: .bool(next))
             }
         )
     }
 
-    private func intBinding(_ key: String, defaultValue: Int) -> Binding<Int> {
-        Binding(
-            get: { values[key]?.intValue ?? defaultValue },
-            set: { next in
-                values[key] = .int(next)
-                Task { _ = try? await client.updateAIConfig(area: "imageTranslation", values: [key: .int(next)]) }
+    static let contextBatchSizes: [(name: String, count: Int)] = [("one", 1), ("two", 2), ("four", 4), ("eight", 8)]
+
+    private func saveSetting(_ key: String, value: JSONValue) {
+        values[key] = value
+        if key == "enableBubbleDetection", value.boolValue == true { values["autoMergeText"] = .bool(true) }
+        if key == "translatorEngine", value.stringValue == "appleOnDevice" { values["contextBatchSize"] = .string("one") }
+        let previous = configSaveTask
+        configSaveTask = Task {
+            await previous?.value
+            do {
+                _ = try await client.updateAIConfig(area: "imageTranslation", values: [key: value])
+            } catch {
+                if values[key] == value,
+                   let status = try? await client.getAIStatus(), values[key] == value {
+                    values[key] = status.imageTranslation[key]
+                }
+                client.showLocalToast(client.t("translationSettingsSaveFailed"))
             }
-        )
+        }
     }
 
-    private func saveAPIConfig() async {
+    private func saveAPIConfig(clearKey: Bool = false) async {
+        guard !isSavingAPI else { return }
         isSavingAPI = true
         defer { isSavingAPI = false }
         var patch: [String: JSONValue] = [
@@ -362,17 +415,21 @@ public struct ImageTranslationSettingsView: View {
             "translatorModel": .string(apiModel.trimmingCharacters(in: .whitespacesAndNewlines)),
         ]
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedKey.isEmpty {
+        if clearKey {
+            patch["translatorApiKey"] = .string("")
+        } else if !trimmedKey.isEmpty {
             patch["translatorApiKey"] = .string(trimmedKey)
         }
-        values["translatorEndpoint"] = patch["translatorEndpoint"]
-        values["translatorModel"] = patch["translatorModel"]
+        await configSaveTask?.value
         do {
             _ = try await client.updateAIConfig(area: "imageTranslation", values: patch)
+            values["translatorEndpoint"] = patch["translatorEndpoint"]
+            values["translatorModel"] = patch["translatorModel"]
+            if clearKey || !trimmedKey.isEmpty { values["translatorApiKeyConfigured"] = .bool(!clearKey) }
             apiKey = ""
             client.showLocalToast(client.t("save"))
         } catch {
-            client.showLocalToast(error.localizedDescription)
+            client.showLocalToast(client.t("translationSettingsSaveFailed"))
         }
     }
 }

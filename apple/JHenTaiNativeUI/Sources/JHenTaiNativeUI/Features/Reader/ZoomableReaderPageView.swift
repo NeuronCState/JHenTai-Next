@@ -5,6 +5,11 @@ import SwiftUI
 import UIKit
 #endif
 
+public struct ReaderPageTransform: Equatable {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+}
+
 /// Zoomable single page surface supporting pinch zoom, double-tap zoom, pan when zoomed,
 /// translated text bubble overlays, AI processing progress pill, natural-aspect vertical mode,
 /// long-press share/save, and tap-zone navigation without ever using raw `AsyncImage(url:)`.
@@ -28,14 +33,25 @@ public struct ZoomableReaderPageView: View {
 
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var cgImage: CGImage?
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
+    @State private var decodedPath: String?
+    @Binding private var transform: ReaderPageTransform
+    @GestureState private var magnification: CGFloat = 1
+    @GestureState private var dragTranslation: CGSize = .zero
+    private var scale: CGFloat { min(5, max(1, transform.scale * magnification)) }
+
+    private func offset(in size: CGSize, translation: CGSize) -> CGSize {
+        let maxX = size.width * (scale - 1) / 2
+        let maxY = size.height * (scale - 1) / 2
+        return CGSize(
+            width: min(maxX, max(-maxX, transform.offset.width + translation.width)),
+            height: min(maxY, max(-maxY, transform.offset.height + translation.height))
+        )
+    }
 
     public init(
         pageIndex: Int,
         pageState: ReaderPageLoadState,
+        transform: Binding<ReaderPageTransform>,
         mode: ReaderMode,
         doubleTapZoomEnabled: Bool = true,
         enableTappingToTurnPage: Bool = true,
@@ -53,6 +69,7 @@ public struct ZoomableReaderPageView: View {
         let fallback = JHL10n()
         self.pageIndex = pageIndex
         self.pageState = pageState
+        self._transform = transform
         self.mode = mode
         self.doubleTapZoomEnabled = doubleTapZoomEnabled
         self.enableTappingToTurnPage = enableTappingToTurnPage
@@ -79,15 +96,18 @@ public struct ZoomableReaderPageView: View {
         .task(id: decodeKey) {
             guard case .loaded(let dto) = pageState, let imageLoader else {
                 cgImage = nil
+                decodedPath = nil
                 return
             }
-            let decoded = await imageLoader.loadImage(
-                url: dto.imageUrl,
-                localPath: dto.filePath,
-                maxPixelSize: 2800
-            )
+            var path = dto.displayPath(showTranslation: showTranslationOverlay)
+            var decoded = await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: 2800)
+            if decoded == nil, !Task.isCancelled {
+                path = dto.filePath
+                decoded = await imageLoader.loadImage(url: dto.imageUrl, localPath: path, maxPixelSize: 2800)
+            }
             if !Task.isCancelled {
                 cgImage = decoded
+                decodedPath = decoded == nil ? nil : path
             }
         }
     }
@@ -107,8 +127,8 @@ public struct ZoomableReaderPageView: View {
                     errorPlaceholder(message: message)
 
                 case .loaded(let dto):
-                    if let cgImage {
-                        let fittedRect = aspectFitRect(
+                    if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
+                        let fittedRect = Self.aspectFitRect(
                             imageSize: CGSize(width: cgImage.width, height: cgImage.height),
                             in: proxy.size
                         )
@@ -118,20 +138,20 @@ public struct ZoomableReaderPageView: View {
                                 .aspectRatio(contentMode: .fit)
                                 .frame(width: proxy.size.width, height: proxy.size.height)
 
-                            if showTranslationOverlay, let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
                                 translatedBlocksOverlay(blocks: blocks, imageRect: fittedRect)
                             }
                         }
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .scaleEffect(scale)
-                        .offset(offset)
+                        .offset(offset(in: proxy.size, translation: dragTranslation))
                         .gesture(magnifyGesture)
                         .simultaneousGesture(scale > 1.01 ? dragGesture(in: proxy.size) : nil)
                         .overlay(alignment: .bottomTrailing) {
                             aiStatusBadges(for: dto)
                         }
                         .contextMenu {
-                            imageContextMenu(filePath: dto.filePath)
+                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
                         }
                     } else {
                         loadingPlaceholder
@@ -143,15 +163,7 @@ public struct ZoomableReaderPageView: View {
             .onTapGesture(count: 2) {
                 guard doubleTapZoomEnabled else { return }
                 withAnimation(.spring(duration: 0.25)) {
-                    if scale > 1.05 {
-                        scale = 1.0
-                        lastScale = 1.0
-                        offset = .zero
-                        lastOffset = .zero
-                    } else {
-                        scale = 2.4
-                        lastScale = 2.4
-                    }
+                    transform = scale > 1.05 ? ReaderPageTransform() : ReaderPageTransform(scale: 2.4)
                 }
             }
             .gesture(
@@ -190,16 +202,19 @@ public struct ZoomableReaderPageView: View {
                     .frame(minHeight: 280)
 
             case .loaded(let dto):
-                if let cgImage {
+                if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
                     let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
                     Image(decorative: cgImage, scale: 1.0)
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity)
                         .overlay {
-                            if showTranslationOverlay, let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
                                 GeometryReader { imgProxy in
-                                    let rect = CGRect(origin: .zero, size: imgProxy.size)
+                                    let rect = Self.aspectFitRect(
+                                        imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                                        in: imgProxy.size
+                                    )
                                     translatedBlocksOverlay(blocks: blocks, imageRect: rect)
                                 }
                             }
@@ -209,7 +224,7 @@ public struct ZoomableReaderPageView: View {
                         }
                         .aspectRatio(ratio, contentMode: .fit)
                         .contextMenu {
-                            imageContextMenu(filePath: dto.filePath)
+                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
                         }
                 } else {
                     loadingPlaceholder
@@ -296,26 +311,21 @@ public struct ZoomableReaderPageView: View {
     private func translatedBlocksOverlay(blocks: [TranslatedTextBlockDTO], imageRect: CGRect) -> some View {
         ZStack(alignment: .topLeading) {
             ForEach(blocks) { block in
-                let bx = imageRect.minX + CGFloat(block.x) * imageRect.width
-                let by = imageRect.minY + CGFloat(block.y) * imageRect.height
-                let bw = max(28, CGFloat(block.width) * imageRect.width)
-                let bh = max(20, CGFloat(block.height) * imageRect.height)
-
-                Text(block.text)
-                    .font(.system(size: max(10, min(16, bh * 0.28)), weight: .medium))
-                    .foregroundStyle(.black)
-                    .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.45)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
-                    .frame(width: bw, height: bh)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.white.opacity(0.92))
-                    )
-                    .position(x: bx + bw / 2, y: by + bh / 2)
+                let rect = Self.blockRect(block, in: imageRect)
+                if !rect.isEmpty {
+                    Text(block.text)
+                        .font(.system(size: min(18, rect.height * 0.55), weight: .medium))
+                        .foregroundStyle(.black)
+                        .multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.18)
+                        .padding(.horizontal, min(3, rect.width * 0.08))
+                        .frame(width: rect.width, height: rect.height)
+                        .background(.white, in: RoundedRectangle(cornerRadius: min(4, rect.height * 0.12)))
+                        .position(x: rect.midX, y: rect.midY)
+                }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(false)
     }
 
@@ -334,7 +344,7 @@ public struct ZoomableReaderPageView: View {
         }
     }
 
-    private func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+    static func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0,
               containerSize.width > 0, containerSize.height > 0 else {
             return CGRect(origin: .zero, size: containerSize)
@@ -347,48 +357,37 @@ public struct ZoomableReaderPageView: View {
         return CGRect(x: x, y: y, width: width, height: height)
     }
 
+    static func blockRect(_ block: TranslatedTextBlockDTO, in imageRect: CGRect) -> CGRect {
+        CGRect(
+            x: imageRect.minX + block.x * imageRect.width,
+            y: imageRect.minY + block.y * imageRect.height,
+            width: block.width * imageRect.width,
+            height: block.height * imageRect.height
+        ).intersection(imageRect)
+    }
+
     private var decodeKey: String {
-        if case .loaded(let dto) = pageState {
-            // Only re-decode when the underlying file path actually changes so adding
-            // translatedBlocks in-place never flickers or reloads the displayed image.
-            return dto.filePath
-        }
+        if case .loaded(let dto) = pageState { return dto.displayPath(showTranslation: showTranslationOverlay) }
         return "none-\(pageIndex)"
     }
 
     private var magnifyGesture: some Gesture {
         MagnifyGesture()
-            .onChanged { value in
-                let next = lastScale * value.magnification
-                scale = min(5.0, max(1.0, next))
-            }
-            .onEnded { _ in
-                if scale < 1.05 {
-                    withAnimation(.spring(duration: 0.2)) {
-                        scale = 1.0
-                        offset = .zero
-                        lastOffset = .zero
-                    }
+            .updating($magnification) { value, state, _ in state = value.magnification }
+            .onEnded { value in
+                let next = min(5, max(1, transform.scale * value.magnification))
+                if next < 1.05 {
+                    withAnimation(.spring(duration: 0.2)) { transform = ReaderPageTransform() }
+                } else {
+                    transform.scale = next
                 }
-                lastScale = scale
             }
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
         DragGesture()
-            .onChanged { value in
-                let maxX = max(0, (size.width * (scale - 1)) / 2)
-                let maxY = max(0, (size.height * (scale - 1)) / 2)
-                let proposedX = lastOffset.width + value.translation.width
-                let proposedY = lastOffset.height + value.translation.height
-                offset = CGSize(
-                    width: min(maxX, max(-maxX, proposedX)),
-                    height: min(maxY, max(-maxY, proposedY))
-                )
-            }
-            .onEnded { _ in
-                lastOffset = offset
-            }
+            .updating($dragTranslation) { value, state, _ in state = value.translation }
+            .onEnded { value in transform.offset = offset(in: size, translation: value.translation) }
     }
 }
 

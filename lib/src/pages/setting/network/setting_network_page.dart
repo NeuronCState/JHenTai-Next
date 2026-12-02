@@ -2,6 +2,8 @@ import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'dart:async';
 import 'dart:io';
 
+import 'package:jhentai/src/bridge/native_bridge_models.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:extended_image/extended_image.dart' show clearDiskCachedImages;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -23,6 +25,7 @@ import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_expandable_switch_list_tile.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 import 'package:path/path.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
 import '../../../routes/routes.dart';
@@ -342,6 +345,24 @@ class _CacheSizeTileState extends State<_CacheSizeTile> {
 
     await ehRequest.removeAllCache();
     await clearDiskCachedImages();
+    // Darwin's temporary directory is the user-domain Caches directory.
+    if (Platform.isIOS || Platform.isMacOS) {
+      final cache = await getTemporaryDirectory();
+      final thumbnails = Directory(join(cache.path, 'JHenTaiNativeThumbnails'));
+      try {
+        if (await thumbnails.exists()) {
+          await thumbnails.delete(recursive: true);
+        }
+      } on FileSystemException catch (error) {
+        if (await thumbnails.exists()) {
+          log.warning('Could not clear native thumbnail cache: $error');
+        }
+      }
+    }
+    nativeBridgeService.emitEvent(NativeBridgeEvent.settingsChanged, {
+      'section': 'cache',
+      'key': 'imagesCleared',
+    });
     toast('clearSuccess'.tr, isCenter: false);
     _load();
   }

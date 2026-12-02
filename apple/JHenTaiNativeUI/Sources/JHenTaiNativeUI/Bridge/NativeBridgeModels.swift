@@ -295,6 +295,7 @@ public struct TagDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
 }
 
 public struct GalleryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let sourceDeviceId: String?
     public let gid: Int
     public let token: String
     public let galleryUrl: String
@@ -338,8 +339,10 @@ public struct GalleryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
         uploader: String? = nil,
         publishTime: String = "",
         isExpunged: Bool = false,
-        tags: [TagDTO] = []
+        tags: [TagDTO] = [],
+        sourceDeviceId: String? = nil
     ) {
+        self.sourceDeviceId = sourceDeviceId
         self.gid = gid
         self.token = token
         self.galleryUrl = galleryUrl

@@ -52,9 +52,8 @@ public enum ContentShiftDrawerMetrics {
 
 /// DeepSeek iOS-style native SwiftUI content-shift drawer for iPhone & iPhone Duo.
 ///
-/// Sits on a clean, borderless system canvas behind the live `TabView` shell.
-/// Pulling right from the browse root shifts the entire app (navigation bar + content +
-/// bottom tab bar) right as a floating rounded-corner card (`cornerRadius: 36 * progress`,
+/// Lives inside the browse NavigationStack root; TabView and navigation chrome stay stationary.
+/// Pulling right shifts only browse content as a floating rounded-corner card (`cornerRadius: 36 * progress`,
 /// subtle vertical scale `1.0 - 0.04 * progress`, soft ambient shadow, and light
 /// tap-to-dismiss veil). When `isGestureEnabled` is `false` (e.g. `detailPath` non-empty),
 /// no horizontal drag gesture is attached so `NavigationStack` swipe-back works unimpeded.

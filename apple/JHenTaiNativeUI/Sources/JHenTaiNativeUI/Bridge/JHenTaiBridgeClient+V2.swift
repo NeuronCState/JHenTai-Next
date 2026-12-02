@@ -1,6 +1,18 @@
 import Foundation
 
 public extension JHenTaiBridgeClient {
+    func getBookmarkGalleries() async throws -> BookmarkGalleriesResponse {
+        try await transport.invoke(method: "bookmarks.listGalleries", arguments: [:]).decode(BookmarkGalleriesResponse.self)
+    }
+
+    func getReaderThumbnails(sessionId: String, startIndex: Int, count: Int = 40) async throws -> ReaderThumbnailsResponse {
+        try await transport.invoke(method: "reader.getThumbnails", arguments: ["sessionId": sessionId, "startIndex": startIndex, "count": count]).decode(ReaderThumbnailsResponse.self)
+    }
+
+    func listReaderBookmarks(sessionId: String) async throws -> ReaderBookmarksResponse {
+        try await transport.invoke(method: "reader.listBookmarks", arguments: ["sessionId": sessionId]).decode(ReaderBookmarksResponse.self)
+    }
+
     // MARK: - Reader v2 RPCs
 
     func openReaderSession(request: ReaderLaunchRequest) async throws -> ReaderSessionDTO {
@@ -8,6 +20,7 @@ public extension JHenTaiBridgeClient {
             "source": request.source.rawValue,
             "title": request.title,
         ]
+        if let sourceDeviceId = request.sourceDeviceId { args["sourceDeviceId"] = sourceDeviceId }
         if let initialIndex = request.initialIndex { args["initialIndex"] = initialIndex }
         if let gid = request.gid { args["gid"] = gid }
         if let token = request.token { args["token"] = token }
@@ -69,6 +82,13 @@ public extension JHenTaiBridgeClient {
             arguments: ["sessionId": sessionId, "pageIndex": pageIndex]
         )
         return try box.decode(ReaderToggleBookmarkResponse.self)
+    }
+
+    func removeReaderBookmark(sessionId: String, pageIndex: Int) async throws -> ReaderToggleBookmarkResponse {
+        try await transport.invoke(
+            method: "reader.removeBookmark",
+            arguments: ["sessionId": sessionId, "pageIndex": pageIndex]
+        ).decode(ReaderToggleBookmarkResponse.self)
     }
 
     @discardableResult

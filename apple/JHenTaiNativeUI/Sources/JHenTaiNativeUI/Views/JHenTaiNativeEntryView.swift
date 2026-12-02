@@ -45,6 +45,13 @@ public struct JHenTaiNativeEntryView: View {
                 .environment(\.nativeReaderHostHooks, readerHooks)
                 .tint(JHAccentColorPreset.resolve(accentColorKey))
                 .preferredColorScheme(bridgeClient.preferredColorScheme)
+                .onReceive(bridgeClient.$lastSettingsChange) { change in
+                    guard change?.section == "cache", change?.key == "imagesCleared" else { return }
+                    Task { await imageLoader.clearCache() }
+                }
+                .onDisappear {
+                    Task { await imageLoader.invalidatePendingLoads() }
+                }
                 .onAppear {
                     bridgeClient.start()
                 }
@@ -73,7 +80,8 @@ public struct JHenTaiNativeEntryView: View {
 /// Adaptive root shell for iOS 26+, iPhone Duo, iPadOS 26+, and macOS 26+.
 ///
 /// - Compact iPhone portrait / folded Duo: native Liquid Glass `TabView`.
-/// - iPhone Duo unfolded / iPadOS / macOS 26+: native Liquid Glass `NavigationSplitView`.
+/// - Unfolded iPhone Duo: the same TabView and NavigationStacks, with adaptive content.
+/// - iPadOS / macOS regular width: native Liquid Glass `NavigationSplitView`.
 /// - Preserves `JHenTaiNavigationModel` across fold/unfold/rotation transitions.
 @available(iOS 26.0, macOS 26.0, *)
 public struct JHenTaiRootView: View {
@@ -113,6 +121,7 @@ public struct JHenTaiRootView: View {
                         navModel.closeReader()
                     }
                 )
+                .id(readerRequest.id)
                 .zIndex(50)
                 .transition(.opacity)
             }
@@ -222,26 +231,9 @@ public struct JHenTaiRootView: View {
 
     // MARK: - iPhone & iPhone Duo Tab Shell (3 Core Tabs + Search + DeepSeek Slide-Out Drawer)
 
-    @ViewBuilder
+    // Geometry changes must never replace the TabView / NavigationStack owners.
     private var compactTabShell: some View {
-        if duo.isDuoVerticalBar {
-            // On iPhone Duo, keep TabView completely stationary at (0, 0) so UIKit's
-            // native right vertical Duo tab rail stays locked to the bezel and never
-            // flickers to the bottom during drawer drags. Wrap only the Main Site tab
-            // content in ContentShiftDrawerView.
-            coreTabView(wrapMainSiteInDrawer: true)
-        } else {
-            // On regular iPhone, wrap the entire TabView so the whole app shifts as one
-            // floating rounded-corner DeepSeek card.
-            ContentShiftDrawerView(
-                isOpen: $navModel.isCompactDrawerOpen,
-                isGestureEnabled: navModel.canSwipeCompactDrawer
-            ) {
-                compactDrawerPanel
-            } content: {
-                coreTabView(wrapMainSiteInDrawer: false)
-            }
-        }
+        coreTabView(wrapMainSiteInDrawer: true)
     }
 
     private func coreTabView(wrapMainSiteInDrawer: Bool) -> some View {

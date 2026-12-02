@@ -47,6 +47,14 @@ public struct JHL10n: Sendable, Equatable {
         return key
     }
 
+    public func pageLabel(_ zeroBasedIndex: Int) -> String {
+        t("bookmarkPage").replacingOccurrences(of: "{page}", with: String(zeroBasedIndex + 1))
+    }
+
+    public func bookBookmarks(_ count: Int) -> String {
+        t("bookBookmarks").replacingOccurrences(of: "{count}", with: String(count))
+    }
+
     /// Formats a dynamic setting key (from `settings.getDetailedSection` / `ai.getStatus`),
     /// preferring localized translations before falling back to humanized text.
     public func settingKey(_ key: String) -> String {
@@ -120,6 +128,17 @@ public struct JHL10n: Sendable, Equatable {
     }
 
     private static let table: [String: Entry] = [
+        "bookmarks": Entry(zhHans: "书签", zhHant: "書籤", en: "Bookmarks"),
+        "bookBookmarks": Entry(zhHans: "本书书签 ({count})", zhHant: "本書書籤 ({count})", en: "Book bookmarks ({count})"),
+        "bookmarkPage": Entry(zhHans: "第 {page} 页", zhHant: "第 {page} 頁", en: "Page {page}"),
+        "bookmarkCount": Entry(zhHans: "{count} 个书签", zhHant: "{count} 個書籤", en: "{count} bookmarks"),
+        "noBookmarks": Entry(zhHans: "暂无书签", zhHant: "尚無書籤", en: "No bookmarks yet"),
+        "bookmarkUnavailable": Entry(zhHans: "找不到画廊来源", zhHant: "找不到畫廊來源", en: "Gallery source unavailable"),
+        "localDeviceGalleries": Entry(zhHans: "本机画廊", zhHant: "本機畫廊", en: "On this device"),
+        "lanNoSharedGalleries": Entry(zhHans: "可信设备暂无共享画廊", zhHant: "可信裝置尚無共享畫廊", en: "No galleries are shared by trusted devices."),
+        "lanSharedGalleries": Entry(zhHans: "局域网共享", zhHant: "區域網路共享", en: "LAN shared galleries"),
+        "lanNoConnectedPeers": Entry(zhHans: "局域网共享已开启，暂无已连接的可信设备", zhHant: "區域網路共享已開啟，尚無已連線的可信裝置", en: "LAN sharing is on. No trusted devices are connected."),
+        "thumbnailLoadFailed": Entry(zhHans: "缩略图加载失败", zhHant: "縮圖載入失敗", en: "Unable to load thumbnails"),
         // Navigation & Tabs
         "mainSite": Entry(zhHans: "主站", zhHant: "主站", en: "Main Site"),
         "home": Entry(zhHans: "主页", zhHant: "主頁", en: "Home"),
@@ -700,6 +719,19 @@ public struct JHL10n: Sendable, Equatable {
         "translatingProgress": Entry(zhHans: "正在翻译", zhHant: "正在翻譯", en: "Translating"),
         "translationHidden": Entry(zhHans: "已隐藏译文", zhHant: "已隱藏譯文", en: "Translation hidden"),
         "translationShown": Entry(zhHans: "已显示译文", zhHant: "已顯示譯文", en: "Translation shown"),
+        "translationFailed": Entry(zhHans: "图像翻译失败，请检查配置后重试。", zhHant: "影像翻譯失敗，請檢查設定後重試。", en: "Image translation failed. Check the settings and retry."),
+        "translationNeedsAPI": Entry(zhHans: "请填写翻译 API 地址、模型和密钥。", zhHant: "請填寫翻譯 API 位址、模型和金鑰。", en: "Set the translation API endpoint, model, and key."),
+        "translationNeedsOCR": Entry(zhHans: "OCR 未就绪，请下载所选 OCR 模型或切换识别引擎。", zhHant: "OCR 尚未就緒，請下載所選 OCR 模型或切換辨識引擎。", en: "Download the selected OCR model or choose another OCR engine."),
+        "translationNeedsModel": Entry(zhHans: "翻译引擎未就绪，请检查所选模型和推理后端。", zhHant: "翻譯引擎尚未就緒，請檢查所選模型和推論後端。", en: "Check the selected translation model and inference backend."),
+        "translationAppleUnavailable": Entry(zhHans: "此设备或语言组合无法使用 Apple 翻译。", zhHant: "此裝置或語言組合無法使用 Apple 翻譯。", en: "Apple Translation is unavailable for this device or language pair."),
+        "translationAppleNotInstalled": Entry(zhHans: "请先下载 Apple 翻译所需的语言。", zhHant: "請先下載 Apple 翻譯所需的語言。", en: "Download the required languages for Apple Translation."),
+        "translationTimedOut": Entry(zhHans: "图像翻译超时，请重试。", zhHant: "影像翻譯逾時，請重試。", en: "Image translation timed out. Try again."),
+        "translationNoText": Entry(zhHans: "此页未找到可翻译的文字。", zhHant: "此頁未找到可翻譯的文字。", en: "No translatable text was found on this page."),
+        "translationRepairFallback": Entry(zhHans: "背景修复不可用，已显示翻译文字覆盖层。请检查修复模型。", zhHant: "背景修復無法使用，已顯示翻譯文字覆蓋層。請檢查修復模型。", en: "Background repair was unavailable. Showing translated overlays. Check the repair models."),
+        "lanReaderUnavailable": Entry(zhHans: "无法从局域网设备读取内容，请检查连接和下载共享权限。", zhHant: "無法從區域網路裝置讀取內容，請檢查連線和下載分享權限。", en: "Could not read from the LAN device. Check its connection and download sharing permissions."),
+        "translationSettingsSaveFailed": Entry(zhHans: "无法保存图像翻译设置。", zhHant: "無法儲存影像翻譯設定。", en: "Could not save image translation settings."),
+        "translationAPIKey": Entry(zhHans: "API 密钥", zhHant: "API 金鑰", en: "API key"),
+        "translationClearAPIKey": Entry(zhHans: "移除已保存的 API 密钥", zhHant: "移除已儲存的 API 金鑰", en: "Remove saved API key"),
         "translationBatchDone": Entry(zhHans: "翻译完成", zhHant: "翻譯完成", en: "Translation complete"),
     ]
 
@@ -719,6 +751,22 @@ public struct JHL10n: Sendable, Equatable {
             return t("statusPending")
         default:
             return raw
+        }
+    }
+}
+
+extension JHL10n {
+    static func translationStatusKey(_ code: String) -> String {
+        switch code {
+        case "TRANSLATOR_NOT_CONFIGURED", "API_CONFIGURATION_REQUIRED": "translationNeedsAPI"
+        case "OCR_NOT_CONFIGURED", "OCR_UNSUPPORTED_PLATFORM": "translationNeedsOCR"
+        case "ENGINE_NOT_READY": "translationNeedsModel"
+        case "TRANSLATION_UNAVAILABLE", "UNSUPPORTED_COMBINATION": "translationAppleUnavailable"
+        case "TRANSLATION_NOT_INSTALLED": "translationAppleNotInstalled"
+        case "TRANSLATION_TIMEOUT", "OCR_TIMEOUT", "IMAGE_DOWNLOAD_TIMEOUT": "translationTimedOut"
+        case "NO_TEXT": "translationNoText"
+        case "INPAINT_FALLBACK": "translationRepairFallback"
+        default: "translationFailed"
         }
     }
 }
