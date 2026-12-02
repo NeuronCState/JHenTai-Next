@@ -208,6 +208,7 @@ public struct GalleryDetailView: View {
             }
             Button(client.t("cancel"), role: .cancel) {}
         }
+        .task { await client.refreshLanStatus() }
         .task(id: gallery.gid) {
             await loadDetail()
         }
@@ -403,6 +404,20 @@ public struct GalleryDetailView: View {
                     Task { await triggerGalleryDownload(original: true) }
                 } label: {
                     Label(client.t("downloadOriginalImages"), systemImage: "arrow.down.circle.fill")
+                }
+                if let lan = client.cachedLanStatus,
+                   lan.enabled, lan.hostRoleEnabled == false, lan.hasActiveHost == true,
+                   let hostId = lan.downloadHostDeviceId {
+                    Button {
+                        Task { await triggerRemoteDownload(original: false, hostId: hostId) }
+                    } label: {
+                        Label(client.t("lanDownloadToHost"), systemImage: "externaldrive.badge.plus")
+                    }
+                    Button {
+                        Task { await triggerRemoteDownload(original: true, hostId: hostId) }
+                    } label: {
+                        Label(client.t("lanDownloadOriginalToHost"), systemImage: "externaldrive.badge.plus")
+                    }
                 }
                 Divider()
                 Button {
@@ -718,6 +733,34 @@ public struct GalleryDetailView: View {
             client.showLocalToast("\(client.t("ratedGallery")) \(String(format: "%.1f", pendingRating)) ★")
         } catch {
             client.showLocalToast("\(client.t("ratingFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    private func triggerRemoteDownload(original: Bool, hostId: String) async {
+        do {
+            let response = try await client.remoteDownloadGallery(
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl,
+                title: detail?.rawTitle ?? gallery.title,
+                category: detail?.category ?? gallery.category,
+                pageCount: detail?.pageCount ?? gallery.pageCount,
+                uploader: detail?.uploader ?? gallery.uploader,
+                publishTime: detail?.publishTime ?? gallery.publishTime,
+                tags: detail.map { $0.tags.values.flatMap { $0 }.map { $0.id }.sorted() }
+                    ?? gallery.tags.map { $0.id },
+                downloadOriginalImage: original,
+                targetDeviceId: hostId
+            )
+            if response.ok, let name = response.deviceName {
+                client.showLocalToast(client.l10n.lanDownloadSent(to: name))
+            } else {
+                client.showLocalToast(client.t(response.error ?? "lanDownloadRejected"))
+                await client.refreshLanStatus()
+            }
+        } catch {
+            client.showLocalToast(client.t("lanDownloadRejected"))
+            await client.refreshLanStatus()
         }
     }
 

@@ -204,6 +204,8 @@ public struct LanSharingSettingsView: View {
 
     @State private var status: LanStatusDTO?
     @State private var isLoading = true
+    @Environment(\.nativeImageLoader) private var imageLoader
+    @State private var isMovingCache = false
     @State private var isSyncingHandoff = false
     @State private var peerToTrust: LanPeerDTO?
     #if os(iOS)
@@ -304,6 +306,21 @@ public struct LanSharingSettingsView: View {
                             set: { next in Task { await updateConfig(shareApplicationSettings: next) } }
                         )
                     )
+
+                    if status.enabled, status.hostRoleEnabled == false {
+                        Button {
+                            Task { await moveCache() }
+                        } label: {
+                            HStack {
+                                Text(l10n.t("lanMoveCacheToHost"))
+                                if isMovingCache {
+                                    Spacer()
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(isMovingCache)
+                    }
 
                     LabeledContent(l10n.t("deviceName"), value: status.deviceName)
                     LabeledContent(
@@ -543,6 +560,23 @@ public struct LanSharingSettingsView: View {
         isLoading = true
         defer { isLoading = false }
         status = try? await client.getLanStatus()
+    }
+
+    private func moveCache() async {
+        guard !isMovingCache else { return }
+        isMovingCache = true
+        defer { isMovingCache = false }
+        do {
+            let result = try await client.moveCacheToHost()
+            if result.ok {
+                await imageLoader?.clearCache()
+                client.showLocalToast(client.l10n.lanCacheMoved(result.movedCount ?? 0))
+            } else {
+                client.showLocalToast(client.t(result.message ?? "lanCacheMoveFailed"))
+            }
+        } catch {
+            client.showLocalToast(client.t("lanCacheMoveFailed"))
+        }
     }
 
     private func updateConfig(

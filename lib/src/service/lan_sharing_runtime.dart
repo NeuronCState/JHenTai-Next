@@ -21,6 +21,7 @@ import 'package:jhentai/src/model/lan_unified_state.dart';
 import 'package:path/path.dart' as path;
 
 import '../model/gallery_image.dart';
+import '../model/gallery_image_page_url.dart';
 import '../model/gallery_thumbnail.dart';
 import '../network/eh_request.dart';
 import '../setting/advanced_setting.dart';
@@ -298,6 +299,14 @@ class LanSharingRuntime
     trustService.attachBroadcaster(this);
     if (_imageCacheResolverOverride == null && _persistImagePageManifest) {
       await _loadImagePageManifest();
+      try {
+        final directory = _transientReaderDirectory;
+        if (await directory.exists()) {
+          await directory.delete(recursive: true);
+        }
+      } on FileSystemException catch (error) {
+        log.warning('LAN reader stale file cleanup failed: $error');
+      }
     }
     if (trustService.isEnabled) {
       await start();
@@ -601,12 +610,18 @@ class LanSharingRuntime
     );
   }
 
+  int _transientImageSequence = 0;
+
+  Directory get _transientReaderDirectory =>
+      Directory(path.join(pathService.tempDir.path, 'lan-reader'));
+
   Future<GalleryImage?> fetchCachedImage(
     String imagePageHref, {
     String? galleryUrl,
     int? pageIndex,
     String? sourceDeviceId,
     bool returnLocalPath = false,
+    bool transient = false,
   }) async {
     if (!_started || !trustService.isEnabled) {
       return null;
@@ -621,6 +636,37 @@ class LanSharingRuntime
       return null;
     }
     final GalleryImage image = GalleryImage.fromJson(shared.image);
+    if (transient) {
+      final directory = _transientReaderDirectory;
+      await directory.create(recursive: true);
+      final extension = path.extension(Uri.tryParse(image.url)?.path ?? '');
+      final suffix =
+          const {
+                '.jpg',
+                '.jpeg',
+                '.png',
+                '.gif',
+                '.webp',
+                '.avif',
+              }.contains(extension.toLowerCase())
+              ? extension.toLowerCase()
+              : '';
+      final File file = File(
+        path.join(
+          directory.path,
+          'lan-reader-${_transientImageSequence++}$suffix',
+        ),
+      );
+      try {
+        await file.writeAsBytes(shared.bytes, flush: true);
+        return image.copyWith(path: file.path);
+      } on Object {
+        if (await file.exists()) {
+          await file.delete();
+        }
+        rethrow;
+      }
+    }
     if (advancedSetting.lanServerMode.value) {
       // Server mode: the host holds the image, so keep THIS device's persistent
       // cache minimal — materialize the LAN bytes to a transient temp file and
@@ -662,7 +708,11 @@ class LanSharingRuntime
     return returnLocalPath ? image.copyWith(path: target.path) : image;
   }
 
-  Future<void> recordImagePage(String imagePageHref, GalleryImage image) async {
+  Future<void> recordImagePage(
+    String imagePageHref,
+    GalleryImage image, {
+    bool requirePersistence = false,
+  }) async {
     if (_imageCacheResolverOverride != null) {
       return;
     }
@@ -670,53 +720,82 @@ class LanSharingRuntime
     if (!_persistImagePageManifest) {
       return;
     }
-    _manifestWrite = _manifestWrite
-        .then((_) => _saveImagePageManifest())
-        .catchError((Object error) {
-          log.warning('Save LAN image cache manifest failed: $error');
-        });
-    await _manifestWrite;
+    final write = _manifestWrite.then((_) => _saveImagePageManifest());
+    _manifestWrite = write.catchError((Object error) {
+      log.warning('Save LAN image cache manifest failed: $error');
+    });
+    await (requirePersistence ? write : _manifestWrite);
   }
 
   /// Uploads only cache files that have enough metadata to be served by page
   /// URL on the receiving peer. Orphaned bytes are deliberately not counted as
   /// migrated because the host could never look them up.
-  Future<int> pushIndexedImageCacheToServer() async {
+  Future<int> pushIndexedImageCacheToServer({
+    String? sourceDeviceId,
+    bool removeUploadedFiles = false,
+  }) async {
     final String? cacheDirectory =
         _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory;
     if (cacheDirectory == null || cacheDirectory.isEmpty) {
       return 0;
     }
+    final files = <String, List<MapEntry<String, GalleryImage>>>{};
+    for (final entry in _imagePageManifest.entries.toList()) {
+      final file = await findCompatibleImageCacheFile(
+        directory: cacheDirectory,
+        url: effectiveEHImageUrl(entry.value.url),
+      );
+      if (file != null) {
+        files.putIfAbsent(file.path, () => []).add(entry);
+      }
+    }
     int uploaded = 0;
-    for (final MapEntry<String, GalleryImage> entry
-        in _imagePageManifest.entries.toList(growable: false)) {
+    bool failed = false;
+    for (final group in files.entries) {
       try {
-        final GalleryImage image = entry.value;
-        final String effectiveUrl = effectiveEHImageUrl(image.url);
-        final File? file = await findCompatibleImageCacheFile(
-          directory: cacheDirectory,
-          url: effectiveUrl,
-        );
-        if (file == null) {
+        final file = File(group.key);
+        if (!await file.exists()) {
           continue;
         }
-        final List<int> bytes = await file.readAsBytes();
+        final before = await file.stat();
+        final bytes = await file.readAsBytes();
         if (bytes.isEmpty) {
           continue;
         }
-        final Map<String, dynamic> safeImage = image.toJson()..['path'] = null;
-        final bool ok = await trustService.pushIndexedCacheFileToServer(
-          key: normalizedImageCacheKey(effectiveUrl),
-          bytes: bytes,
-          imagePageHref: entry.key,
-          image: safeImage,
-        );
-        if (ok) {
-          uploaded++;
+        bool stored = true;
+        for (final entry in group.value) {
+          final image = entry.value;
+          final bool ok = await trustService.pushIndexedCacheFileToServer(
+            key: normalizedImageCacheKey(effectiveEHImageUrl(image.url)),
+            bytes: bytes,
+            imagePageHref: entry.key,
+            image: image.toJson()..['path'] = null,
+            sourceDeviceId: sourceDeviceId,
+          );
+          stored = stored && ok;
+          if (ok && !removeUploadedFiles) {
+            uploaded++;
+          }
+        }
+        if (!stored) {
+          failed = true;
+        } else if (removeUploadedFiles) {
+          final after = await file.stat();
+          if (after.type == FileSystemEntityType.file &&
+              after.size == before.size &&
+              after.modified == before.modified &&
+              after.changed == before.changed) {
+            await file.delete();
+            uploaded++;
+          }
         }
       } on Object catch (error) {
+        failed = true;
         log.warning('Move indexed cache to LAN server failed: $error');
       }
+    }
+    if (removeUploadedFiles && failed && uploaded == 0) {
+      throw StateError('Host did not acknowledge cache migration');
     }
     return uploaded;
   }
@@ -2379,12 +2458,22 @@ class LanSharingRuntime
       return;
     }
     try {
+      final detail =
+          ((params['pageCount'] as num?)?.toInt() ?? 0) <= 0
+              ? await ehRequest.requestDetailPage(
+                galleryUrl: galleryUrl,
+                thumbnailsPageIndex: 0,
+                parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
+              )
+              : null;
       final GalleryDownloadRequest gallery = GalleryDownloadRequest(
         gid: gid,
         token: params['token'] as String? ?? '',
         title: params['title'] as String? ?? 'Gallery $gid',
         category: params['category'] as String? ?? '',
-        pageCount: (params['pageCount'] as num?)?.toInt() ?? 0,
+        pageCount:
+            detail?.galleryDetails.pageCount ??
+            (params['pageCount'] as num).toInt(),
         galleryUrl: galleryUrl,
         uploader: params['uploader'] as String?,
         publishTime: params['publishTime'] as String? ?? '',
@@ -2512,7 +2601,11 @@ class LanSharingRuntime
         }
       }
       if (indexedImage != null) {
-        await recordImagePage(imagePageHref, indexedImage);
+        await recordImagePage(
+          imagePageHref,
+          indexedImage,
+          requirePersistence: true,
+        );
       }
       log.info('LAN cache uploaded from $deviceId: $key ${bytes.length} bytes');
       await channel.send(<String, dynamic>{
@@ -2568,9 +2661,13 @@ class LanSharingRuntime
     final int? pageIndex = (params['pageIndex'] as num?)?.toInt();
     LanSharedImage? shared;
     if (allowCache) {
-      shared =
-          await (_imageCacheResolverOverride?.call(href) ??
-              _resolveLocalImageCache(href));
+      try {
+        shared =
+            await (_imageCacheResolverOverride?.call(href) ??
+                _resolveLocalImageCache(href));
+      } on Object catch (error) {
+        _logV2HandlerFailure(error);
+      }
     }
     if ((shared == null || shared.bytes.isEmpty) &&
         allowDownloads &&
@@ -2681,11 +2778,14 @@ class LanSharingRuntime
   Future<LanSharedImage?> _resolveLocalImageCache(String href) async {
     GalleryImage? image = _imagePageManifest[_canonicalImagePageKey(href)];
     if (image == null) {
-      if (!await ehRequest.hasCachedImagePage(href)) {
+      final pageUrl = GalleryImagePageUrl.tryParse(href);
+      if (pageUrl == null ||
+          (!advancedSetting.lanServerMode.value &&
+              !await ehRequest.hasCachedImagePage(pageUrl.url))) {
         return null;
       }
       image = await ehRequest.requestImagePage<GalleryImage>(
-        href,
+        pageUrl.url,
         parser: EHSpiderParser.imagePage2GalleryImage,
       );
       await recordImagePage(href, image);

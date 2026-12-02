@@ -177,6 +177,18 @@ public struct LanHandoffItemDTO: Sendable, Equatable, Hashable, Codable, Identif
     public var id: String { "\(deviceId):\(gid)" }
 }
 
+public struct LanRemoteDownloadResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let deviceName: String?
+    public let error: String?
+}
+
+public struct LanMoveCacheResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let movedCount: Int?
+    public let message: String?
+}
+
 public struct LanStatusDTO: Sendable, Equatable, Codable {
     public let enabled: Bool
     public let serverRunning: Bool
@@ -184,6 +196,10 @@ public struct LanStatusDTO: Sendable, Equatable, Codable {
     public let deviceName: String
     public let deviceId: String
     public let hostRoleEnabled: Bool?
+    public let hasActiveHost: Bool?
+    public let activeHostName: String?
+    public let activeHostDeviceId: String?
+    public let downloadHostDeviceId: String?
     public let computeWorkerEnabled: Bool?
     public let shareDownloads: Bool?
     public let shareImageCache: Bool?

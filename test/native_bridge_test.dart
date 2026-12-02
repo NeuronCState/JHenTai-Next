@@ -34,6 +34,10 @@ import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/lan_sharing_runtime.dart';
+import 'package:jhentai/src/setting/advanced_setting.dart';
+import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/utils/snack_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
@@ -41,6 +45,252 @@ import 'package:path/path.dart' as p;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('LAN host offload', () {
+    late Directory cache;
+    late _OffloadTrust trust;
+    const galleryUrl = 'https://e-hentai.org/g/123/abcdefghij/';
+
+    setUp(() async {
+      final wasEnabled = advancedSetting.enableLanSharing.value;
+      final wasHost = advancedSetting.lanServerMode.value;
+      final previousLog = log;
+      log = _OffloadTestLog();
+      advancedSetting.enableLanSharing.value = true;
+      advancedSetting.lanServerMode.value = false;
+      addTearDown(() {
+        advancedSetting.enableLanSharing.value = wasEnabled;
+        advancedSetting.lanServerMode.value = wasHost;
+        log = previousLog;
+      });
+      cache = await Directory.systemTemp.createTemp('native_offload_test_');
+      addTearDown(() => cache.delete(recursive: true));
+      trust = _OffloadTrust();
+    });
+
+    test('remote download forwards metadata to the selected host', () async {
+      final service = NativeBridgeService(
+        v3Handlers: NativeBridgeV3Handlers(
+          lanRuntime: LanSharingRuntime(trustService: trust),
+        ),
+      );
+      final args = <String, dynamic>{
+        'gid': 123,
+        'token': 'abcdefghij',
+        'galleryUrl': galleryUrl,
+        'title': 'Gallery',
+        'category': 'Manga',
+        'pageCount': 40,
+        'uploader': 'reader',
+        'publishTime': '2026-01-01',
+        'tags': ['language:english'],
+        'downloadOriginalImage': true,
+        'targetDeviceId': trust.host.deviceId,
+      };
+      final status = await service.dispatch(
+        NativeBridgeMethod.lanGetStatus,
+        {},
+      );
+      expect(status['hasActiveHost'], isTrue);
+      expect(status['activeHostName'], 'Mac');
+      expect(status['activeHostDeviceId'], trust.host.deviceId);
+      expect(status['downloadHostDeviceId'], trust.host.deviceId);
+      final reply = await service.dispatch(
+        NativeBridgeMethod.lanRemoteDownloadGallery,
+        args,
+      );
+      expect(reply, {'ok': true, 'deviceName': 'Mac'});
+      expect(trust.download!.toJson(), Map.of(args)..remove('targetDeviceId'));
+      trust.accept = false;
+      expect(
+        (await service.dispatch(
+          NativeBridgeMethod.lanRemoteDownloadGallery,
+          args,
+        ))['error'],
+        'lanDownloadRejected',
+      );
+      expect(
+        (await service.dispatch(NativeBridgeMethod.lanRemoteDownloadGallery, {
+          ...args,
+          'targetDeviceId': 'offline',
+        }))['error'],
+        'lanNoDownloadHost',
+      );
+      expect(
+        (await service.dispatch(NativeBridgeMethod.lanRemoteDownloadGallery, {
+          ...args,
+          'gid': 999,
+        }))['error'],
+        'lanInvalidGallery',
+      );
+    });
+
+    test(
+      'cache migration deletes only indexed and acknowledged files',
+      () async {
+        final runtime = LanSharingRuntime(
+          trustService: trust,
+          imageCacheDirectory: cache.path,
+        );
+        final service = NativeBridgeService(
+          v3Handlers: NativeBridgeV3Handlers(lanRuntime: runtime),
+        );
+        final image = GalleryImage(url: 'https://example.test/move.jpg');
+        final key = normalizedImageCacheKey(image.url);
+        final file = File(p.join(cache.path, key))..writeAsBytesSync([1, 2]);
+        final orphan = File(p.join(cache.path, 'orphan'))
+          ..writeAsBytesSync([3]);
+        await runtime.recordImagePage(
+          'https://e-hentai.org/s/abcdefghij/123-1',
+          image,
+        );
+        await runtime.recordImagePage(
+          'https://e-hentai.org/s/abcdefghij/123-2',
+          image,
+        );
+        trust.accept = false;
+        expect(
+          await service.dispatch(NativeBridgeMethod.lanMoveCacheToHost, {}),
+          {'ok': false, 'message': 'lanCacheMoveFailed'},
+        );
+        expect(file.readAsBytesSync(), [1, 2]);
+        expect(orphan.readAsBytesSync(), [3]);
+        trust.accept = true;
+        trust.indexedPages.clear();
+        expect(
+          await service.dispatch(NativeBridgeMethod.lanMoveCacheToHost, {}),
+          {'ok': true, 'movedCount': 1},
+        );
+        expect(trust.indexedPages, [
+          '/s/abcdefghij/123-1',
+          '/s/abcdefghij/123-2',
+        ]);
+        expect(file.existsSync(), isFalse);
+        expect(orphan.existsSync(), isTrue);
+        trust.connected = false;
+        expect(
+          await service.dispatch(NativeBridgeMethod.lanMoveCacheToHost, {}),
+          {'ok': false, 'message': 'lanNoCacheHost'},
+        );
+      },
+    );
+
+    test(
+      'online reader uses host first, bounds transient files and falls back',
+      () async {
+        final runtime = _OffloadReaderRuntime(trust, cache);
+        final directCache = Directory(p.join(cache.path, 'direct'));
+        final directPages = <String>[];
+        final manager = NativeReaderSessionManager(
+          lanRuntime: runtime,
+          lanImageTimeout: const Duration(milliseconds: 100),
+          bookmarkLoader: (_) async => [],
+          onlineImagePageLoader: (href, _) async {
+            directPages.add(href);
+            return GalleryImage(
+              url: 'https://example.test/${href.split('/').last}.jpg',
+            );
+          },
+          thumbnailPageLoader:
+              (_, page) async => DetailPageInfo(
+                imageNoFrom: 0,
+                imageNoTo: 39,
+                imageCount: 40,
+                currentPageNo: page,
+                pageCount: 1,
+                thumbnails: List.generate(
+                  40,
+                  (i) => GalleryThumbnail(
+                    href: 'https://e-hentai.org/s/abcdefghij/123-${i + 1}',
+                    thumbUrl: '',
+                    isLarge: false,
+                  ),
+                ),
+              ),
+          imageResolver: NativeImageResolver(
+            cacheDirectoryProvider: () async => directCache,
+            downloadFn: (_, target, _) async {
+              await File(target).writeAsBytes([1]);
+            },
+          ),
+        );
+        final service = NativeBridgeService(readerSessionManager: manager);
+        final opened = await service
+            .dispatch(NativeBridgeMethod.readerOpenSession, {
+              'source': 'online',
+              'galleryUrl': galleryUrl,
+              'title': 'Gallery',
+              'pageCount': 40,
+              'initialIndex': 0,
+            });
+        final session = {'sessionId': opened['sessionId']};
+        Future<Map<String, dynamic>> getPage(int index) => service.dispatch(
+          NativeBridgeMethod.readerGetPageImage,
+          {...session, 'pageIndex': index},
+        );
+
+        final first = File((await getPage(0))['filePath'] as String);
+        expect((await getPage(0))['filePath'], first.path);
+        expect(runtime.requests, [0]);
+        expect(first.existsSync(), isTrue);
+        expect(directCache.existsSync(), isFalse);
+        for (var index = 1; index <= 32; index++) {
+          await getPage(index);
+        }
+        expect(first.existsSync(), isFalse);
+        expect(runtime.existingFiles.length, 32);
+        final reloaded = File((await getPage(0))['filePath'] as String);
+        expect(reloaded.path, isNot(first.path));
+        expect(reloaded.readAsBytesSync(), [1, 2, 3]);
+        expect(runtime.requests.last, 0);
+        expect(runtime.existingFiles.length, 32);
+        expect(directPages, isEmpty);
+
+        runtime.miss = 33;
+        expect((await getPage(33))['filePath'], startsWith(directCache.path));
+        runtime.delay = Completer<void>();
+        final timeout = await getPage(34);
+        expect(timeout['filePath'], startsWith(directCache.path));
+        final retainedPaths =
+            runtime.existingFiles.map((file) => file.path).toSet();
+        final timedOutFileIndex = runtime.files.length;
+        runtime.delay!.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(runtime.files[timedOutFileIndex].existsSync(), isFalse);
+        expect(
+          runtime.existingFiles.map((file) => file.path).toSet(),
+          retainedPaths,
+        );
+        expect(directPages, hasLength(2));
+
+        runtime.delay = Completer<void>();
+        final latePage = getPage(35);
+        final closed = expectLater(
+          latePage,
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'SESSION_NOT_FOUND',
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(runtime.requests.last, 35);
+        expect(
+          await service.dispatch(
+            NativeBridgeMethod.readerCloseSession,
+            session,
+          ),
+          {'closed': true},
+        );
+        expect(runtime.existingFiles, isEmpty);
+        runtime.delay!.complete();
+        await closed;
+        expect(runtime.existingFiles, isEmpty);
+      },
+    );
+  });
 
   test(
     'bookmarks.listGalleries groups active pages, enriches launch data and sorts recency',
@@ -1658,4 +1908,108 @@ class _FixtureInpainting extends ImageInpaintingService {
     status: path == null ? InpaintingStatus.failed : InpaintingStatus.success,
     outputPath: path,
   );
+}
+
+class _OffloadTestLog extends LogService {
+  @override
+  Future<void> warning(
+    Object msg, [
+    Object? error,
+    bool withStack = false,
+  ]) async {}
+}
+
+class _OffloadTrust extends LanDeviceTrustService {
+  final host = TrustedLanDevice(
+    deviceId: 'mac-123456789012',
+    displayName: 'Mac',
+    identityPublicKey: '',
+    identityFingerprint: '',
+    permissions: {LanSharePermission.downloads, LanSharePermission.imageCache},
+    autoConnect: true,
+    pairedAt: DateTime.utc(2026),
+    lastSeenAt: DateTime.utc(2026),
+    protocolVersion: 2,
+  );
+  bool accept = true;
+  bool connected = true;
+  LanRemoteDownloadRequest? download;
+  final indexedPages = <String>[];
+
+  @override
+  TrustedLanDevice? connectedOffloadPeer({
+    Set<LanSharePermission> permissions = const {
+      LanSharePermission.downloads,
+      LanSharePermission.imageCache,
+    },
+    String? targetDeviceId,
+    bool requiresIndexedCache = false,
+  }) =>
+      connected && (targetDeviceId == null || targetDeviceId == host.deviceId)
+          ? host
+          : null;
+
+  @override
+  Future<bool> requestDownloadGallery(
+    String deviceId,
+    LanRemoteDownloadRequest request,
+  ) async {
+    expect(deviceId, host.deviceId);
+    download = request;
+    return accept;
+  }
+
+  @override
+  Future<bool> pushIndexedCacheFileToServer({
+    required String key,
+    required List<int> bytes,
+    required String imagePageHref,
+    required Map<String, dynamic> image,
+    String? sourceDeviceId,
+  }) async {
+    expect(sourceDeviceId, host.deviceId);
+    expect(bytes, [1, 2]);
+    expect(image['path'], isNull);
+    indexedPages.add(imagePageHref);
+    return accept;
+  }
+}
+
+class _OffloadReaderRuntime extends LanSharingRuntime {
+  _OffloadReaderRuntime(LanDeviceTrustService trust, this.directory)
+    : super(trustService: trust);
+  final Directory directory;
+  final requests = <int>[];
+  final files = <File>[];
+  int? miss;
+  Completer<void>? delay;
+
+  Iterable<File> get existingFiles => files.where((file) => file.existsSync());
+
+  @override
+  Future<GalleryImage?> fetchCachedImage(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+    String? sourceDeviceId,
+    bool returnLocalPath = false,
+    bool transient = false,
+  }) async {
+    expect(
+      imagePageHref,
+      'https://e-hentai.org/s/abcdefghij/123-${pageIndex! + 1}',
+    );
+    expect(galleryUrl, 'https://e-hentai.org/g/123/abcdefghij/');
+    expect(sourceDeviceId, 'mac-123456789012');
+    expect(returnLocalPath && transient, isTrue);
+    requests.add(pageIndex);
+    if (pageIndex == miss) {
+      return null;
+    }
+    await delay?.future;
+    final file = File(p.join(directory.path, 'lan-reader-${files.length}.jpg'));
+    file.writeAsBytesSync([1, 2, 3]);
+    files.add(file);
+    return GalleryImage(url: 'https://example.test/host.jpg', path: file.path);
+  }
 }

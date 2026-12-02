@@ -132,6 +132,8 @@ class NativeBridgeMethod {
   static const String networkSaveProxyConfig = 'network.saveProxyConfig';
 
   // LAN Sharing (v3 + Handoff)
+  static const String lanRemoteDownloadGallery = 'lan.remoteDownloadGallery';
+  static const String lanMoveCacheToHost = 'lan.moveCacheToHost';
   static const String lanGetStatus = 'lan.getStatus';
   static const String lanSetEnabled = 'lan.setEnabled';
   static const String lanUpdateConfig = 'lan.updateConfig';

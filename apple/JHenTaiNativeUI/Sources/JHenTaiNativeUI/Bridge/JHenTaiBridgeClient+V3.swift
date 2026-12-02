@@ -152,6 +152,38 @@ public extension JHenTaiBridgeClient {
 
     // MARK: - LAN Sharing v3 RPCs
 
+    func remoteDownloadGallery(
+        gid: Int,
+        token: String,
+        galleryUrl: String? = nil,
+        title: String? = nil,
+        category: String? = nil,
+        pageCount: Int? = nil,
+        uploader: String? = nil,
+        publishTime: String? = nil,
+        tags: [String]? = nil,
+        downloadOriginalImage: Bool? = nil,
+        targetDeviceId: String? = nil
+    ) async throws -> LanRemoteDownloadResponse {
+        var arguments: [String: any Sendable] = ["gid": gid, "token": token]
+        arguments["galleryUrl"] = galleryUrl
+        arguments["title"] = title
+        arguments["category"] = category
+        arguments["pageCount"] = pageCount
+        arguments["uploader"] = uploader
+        arguments["publishTime"] = publishTime
+        arguments["tags"] = tags
+        arguments["downloadOriginalImage"] = downloadOriginalImage
+        arguments["targetDeviceId"] = targetDeviceId
+        let box = try await transport.invoke(method: "lan.remoteDownloadGallery", arguments: arguments)
+        return try box.decode(LanRemoteDownloadResponse.self)
+    }
+
+    func moveCacheToHost() async throws -> LanMoveCacheResponse {
+        let box = try await transport.invoke(method: "lan.moveCacheToHost", arguments: [:])
+        return try box.decode(LanMoveCacheResponse.self)
+    }
+
     func getLanStatus() async throws -> LanStatusDTO {
         let box = try await transport.invoke(method: "lan.getStatus", arguments: [:])
         return try box.decode(LanStatusDTO.self)

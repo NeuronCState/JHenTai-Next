@@ -114,9 +114,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
     }
 
     public func refreshLanStatus() async {
-        if let status = try? await getLanStatus() {
-            cachedLanStatus = status
-        }
+        cachedLanStatus = try? await getLanStatus()
     }
 
     /// Localized string helper driven by `bootstrapState.locale` + Dart `app.getLocalizedStrings`.
@@ -159,6 +157,9 @@ public final class JHenTaiBridgeClient: ObservableObject {
                 Task { [weak self] in
                     _ = try? await self?.getLocalizedStrings()
                 }
+            }
+            if changed.section == "lan" {
+                Task { [weak self] in await self?.refreshLanStatus() }
             }
             if changed.section == "style",
                changed.key == "appleVisualStyle",

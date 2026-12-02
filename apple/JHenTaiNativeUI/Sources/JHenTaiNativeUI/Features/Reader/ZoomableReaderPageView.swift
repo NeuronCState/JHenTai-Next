@@ -10,9 +10,15 @@ public struct ReaderPageTransform: Equatable {
     var offset: CGSize = .zero
 }
 
+public enum ReaderPageFitMode: Equatable {
+    case paged(horizontalAlignment: HorizontalAlignment = .center)
+    case verticalContinuous
+    case horizontalContinuous(viewportHeight: CGFloat)
+}
+
 /// Zoomable single page surface supporting pinch zoom, double-tap zoom, pan when zoomed,
-/// translated text bubble overlays, AI processing progress pill, natural-aspect vertical mode,
-/// long-press share/save, and tap-zone navigation without ever using raw `AsyncImage(url:)`.
+/// translated text bubble overlays, AI processing progress pill, natural-aspect vertical/horizontal
+/// continuous modes, long-press share/save, and tap-zone navigation without ever using raw `AsyncImage(url:)`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ZoomableReaderPageView: View {
     public let pageIndex: Int
@@ -21,7 +27,7 @@ public struct ZoomableReaderPageView: View {
     public let doubleTapZoomEnabled: Bool
     public let enableTappingToTurnPage: Bool
     public let reverseTurnPageDirection: Bool
-    public let isVerticalFit: Bool
+    public let fitMode: ReaderPageFitMode
     public let showTranslationOverlay: Bool
     public let retryLabel: String
     public let aiProcessingLabel: String?
@@ -56,6 +62,7 @@ public struct ZoomableReaderPageView: View {
         doubleTapZoomEnabled: Bool = true,
         enableTappingToTurnPage: Bool = true,
         reverseTurnPageDirection: Bool = false,
+        fitMode: ReaderPageFitMode? = nil,
         isVerticalFit: Bool = false,
         showTranslationOverlay: Bool = true,
         retryLabel: String? = nil,
@@ -74,7 +81,7 @@ public struct ZoomableReaderPageView: View {
         self.doubleTapZoomEnabled = doubleTapZoomEnabled
         self.enableTappingToTurnPage = enableTappingToTurnPage
         self.reverseTurnPageDirection = reverseTurnPageDirection
-        self.isVerticalFit = isVerticalFit
+        self.fitMode = fitMode ?? (isVerticalFit ? .verticalContinuous : .paged())
         self.showTranslationOverlay = showTranslationOverlay
         self.retryLabel = retryLabel ?? fallback.t("retry")
         self.aiProcessingLabel = aiProcessingLabel
@@ -87,10 +94,13 @@ public struct ZoomableReaderPageView: View {
 
     public var body: some View {
         Group {
-            if isVerticalFit {
+            switch fitMode {
+            case .verticalContinuous:
                 verticalFitBody
-            } else {
-                pagedFitBody
+            case .horizontalContinuous(let viewportHeight):
+                horizontalContinuousFitBody(viewportHeight: viewportHeight)
+            case .paged(let horizontalAlignment):
+                pagedFitBody(horizontalAlignment: horizontalAlignment)
             }
         }
         .task(id: decodeKey) {
@@ -114,7 +124,7 @@ public struct ZoomableReaderPageView: View {
 
     // MARK: - Paged (Single / Double) Surface
 
-    private var pagedFitBody: some View {
+    private func pagedFitBody(horizontalAlignment: HorizontalAlignment) -> some View {
         GeometryReader { proxy in
             ZStack {
                 Color.black
@@ -130,13 +140,14 @@ public struct ZoomableReaderPageView: View {
                     if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
                         let fittedRect = Self.aspectFitRect(
                             imageSize: CGSize(width: cgImage.width, height: cgImage.height),
-                            in: proxy.size
+                            in: proxy.size,
+                            horizontalAlignment: horizontalAlignment
                         )
                         ZStack(alignment: .topLeading) {
                             Image(decorative: cgImage, scale: 1.0)
                                 .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: proxy.size.width, height: proxy.size.height)
+                                .frame(width: fittedRect.width, height: fittedRect.height)
+                                .position(x: fittedRect.midX, y: fittedRect.midY)
 
                             if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
                                 translatedBlocksOverlay(blocks: blocks, imageRect: fittedRect)
@@ -233,6 +244,60 @@ public struct ZoomableReaderPageView: View {
                 }
             }
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onTapZone?(.toggleHUD)
+        }
+    }
+
+    // MARK: - Horizontal Continuous Surface (Viewport Height + Natural Aspect Width)
+
+    private func horizontalContinuousFitBody(viewportHeight: CGFloat) -> some View {
+        let safeHeight = max(1, viewportHeight)
+        return ZStack {
+            Color.black
+
+            switch pageState {
+            case .idle, .loading:
+                loadingPlaceholder
+                    .frame(width: max(120, safeHeight * 0.71), height: safeHeight)
+
+            case .failed(let message):
+                errorPlaceholder(message: message)
+                    .frame(width: max(220, safeHeight * 0.71), height: safeHeight)
+
+            case .loaded(let dto):
+                if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
+                    let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
+                    let targetWidth = max(1, safeHeight * ratio)
+                    Image(decorative: cgImage, scale: 1.0)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: targetWidth, height: safeHeight)
+                        .overlay {
+                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                                GeometryReader { imgProxy in
+                                    let rect = Self.aspectFitRect(
+                                        imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                                        in: imgProxy.size
+                                    )
+                                    translatedBlocksOverlay(blocks: blocks, imageRect: rect)
+                                }
+                            }
+                        }
+                        .overlay(alignment: .bottomTrailing) {
+                            aiStatusBadges(for: dto)
+                        }
+                        .contextMenu {
+                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
+                        }
+                } else {
+                    loadingPlaceholder
+                        .frame(width: max(120, safeHeight * (dto.resolvedAspectRatio ?? 0.71)), height: safeHeight)
+                }
+            }
+        }
+        .frame(height: safeHeight)
         .contentShape(Rectangle())
         .onTapGesture {
             onTapZone?(.toggleHUD)
@@ -344,7 +409,11 @@ public struct ZoomableReaderPageView: View {
         }
     }
 
-    static func aspectFitRect(imageSize: CGSize, in containerSize: CGSize) -> CGRect {
+    static func aspectFitRect(
+        imageSize: CGSize,
+        in containerSize: CGSize,
+        horizontalAlignment: HorizontalAlignment = .center
+    ) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0,
               containerSize.width > 0, containerSize.height > 0 else {
             return CGRect(origin: .zero, size: containerSize)
@@ -352,7 +421,15 @@ public struct ZoomableReaderPageView: View {
         let scaleFactor = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
         let width = imageSize.width * scaleFactor
         let height = imageSize.height * scaleFactor
-        let x = (containerSize.width - width) / 2
+        let x: CGFloat
+        switch horizontalAlignment {
+        case .leading:
+            x = 0
+        case .trailing:
+            x = max(0, containerSize.width - width)
+        default:
+            x = (containerSize.width - width) / 2
+        }
         let y = (containerSize.height - height) / 2
         return CGRect(x: x, y: y, width: width, height: height)
     }

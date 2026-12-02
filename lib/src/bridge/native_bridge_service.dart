@@ -223,6 +223,16 @@ class NativeBridgeService {
         (_) => _emitLanAuthorizationChanged(),
       ),
     );
+    _workers.addAll([
+      ever(
+        advancedSetting.lanServerMode,
+        (_) => _emitLanAuthorizationChanged(),
+      ),
+      ever(
+        advancedSetting.lanPreferredServerDeviceId,
+        (_) => _emitLanAuthorizationChanged(),
+      ),
+    ]);
     _lanPairingListenerDisposer = lanDeviceTrustService.addListenerId(
       LanDeviceTrustService.incomingPairingsChangedId,
       _emitPendingLanPairingRequests,
@@ -558,6 +568,10 @@ class NativeBridgeService {
         return v3Handlers.handleNetworkSaveProxyConfig(args);
 
       // LAN Sharing (v3 + Handoff)
+      case NativeBridgeMethod.lanRemoteDownloadGallery:
+        return v3Handlers.handleLanRemoteDownloadGallery(args);
+      case NativeBridgeMethod.lanMoveCacheToHost:
+        return v3Handlers.handleLanMoveCacheToHost();
       case NativeBridgeMethod.lanGetStatus:
         return v3Handlers.handleLanGetStatus();
       case NativeBridgeMethod.lanSetEnabled:

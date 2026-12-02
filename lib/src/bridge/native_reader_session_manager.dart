@@ -28,6 +28,8 @@ import 'package:jhentai/src/service/reader_bookmark_service.dart';
 import 'package:jhentai/src/service/reader_page_super_resolution_service.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
+import 'package:jhentai/src/setting/advanced_setting.dart';
+import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
 import 'package:jhentai/src/utils/file_util.dart';
@@ -55,6 +57,8 @@ class NativeReaderSession {
   final Map<int, String> onlinePageHrefs = <int, String>{};
   final Map<int, GalleryThumbnail> thumbnails = {};
   final Map<int, String> loadedPagePaths = {};
+  final Map<int, GalleryImage> transientLanImages = {};
+  final Map<int, Future<GalleryImage?>> transientLanRequests = {};
   final Map<int, Future<void>> thumbnailRequests = {};
   int thumbnailsPerPage = 40;
   final Set<int> loadedThumbnailPages = <int>{};
@@ -78,7 +82,13 @@ class NativeReaderSession {
 
 /// Manages headless Dart reader sessions backing the native SwiftUI Reader.
 class NativeReaderSessionManager {
+  static const int _maxTransientLanPages = 32;
   final NativeImageResolver _imageResolver;
+  final LanSharingRuntime? _lanRuntime;
+  LanSharingRuntime get _runtime => _lanRuntime ?? lanSharingRuntime;
+  final Duration _lanImageTimeout;
+  final Future<GalleryImage> Function(String href, bool forceRefresh)?
+  _onlineImagePageLoader;
   final ImageTranslationService _translationService;
   final ImageInpaintingService _inpaintingService;
   final Future<LanGalleryManifest?> Function({
@@ -116,6 +126,10 @@ class NativeReaderSessionManager {
     this.thumbnailPageLoader,
     this.lanManifestLoader,
     this.lanPageLoader,
+    LanSharingRuntime? lanRuntime,
+    Duration lanImageTimeout = const Duration(seconds: 12),
+    Future<GalleryImage> Function(String href, bool forceRefresh)?
+    onlineImagePageLoader,
     Future<int> Function(int gid)? readProgressLoader,
     Future<void> Function(String key, int index)? readProgressSaver,
     Future<List<int>> Function(String galleryKey)? bookmarkLoader,
@@ -125,6 +139,9 @@ class NativeReaderSessionManager {
     )? bookmarkToggler,
     Future<Map<String, bool>> Function()? nativeReadPrefsLoader,
   }) : _imageResolver = imageResolver,
+       _lanRuntime = lanRuntime,
+       _lanImageTimeout = lanImageTimeout,
+       _onlineImagePageLoader = onlineImagePageLoader,
        _translationService = translationService ?? imageTranslationService,
        _inpaintingService = inpaintingService ?? imageInpaintingService,
        _readProgressLoader = readProgressLoader,
@@ -490,23 +507,40 @@ class NativeReaderSessionManager {
     // Online fallback (or primary path for `source == 'online'`)
     if (resolvedPath == null) {
       final String href = await _resolveOnlinePageHref(session, pageIndex);
-      final GalleryImage parsedImage = await ehRequest.requestImagePage(
-        href,
-        useCacheIfAvailable: !forceRefresh,
-        parser: EHSpiderParser.imagePage2GalleryImage,
-      );
-      imageUrl = parsedImage.url;
-      width = parsedImage.width;
-      height = parsedImage.height;
+      final GalleryImage? hostImage =
+          session.source == 'online'
+              ? await _fetchOnlineLanImage(session, pageIndex, href)
+              : null;
+      if (!_isOpen(session)) {
+        throw PlatformException(code: 'SESSION_NOT_FOUND');
+      }
+      final hostPath = hostImage?.path;
+      if (hostPath != null) {
+        resolvedPath = hostPath;
+        width = hostImage?.width;
+        height = hostImage?.height;
+      } else {
+        final GalleryImage parsedImage =
+            await (_onlineImagePageLoader?.call(href, forceRefresh) ??
+                ehRequest.requestImagePage(
+                  href,
+                  useCacheIfAvailable: !forceRefresh,
+                  parser: EHSpiderParser.imagePage2GalleryImage,
+                ));
+        imageUrl = parsedImage.url;
+        width = parsedImage.width;
+        height = parsedImage.height;
 
-      final NativeImageResolveResult result =
-          await _imageResolver.resolveImagePath(
-        url: parsedImage.url,
-        galleryId: session.gid,
-        pageIndex: pageIndex,
-        forceRefresh: forceRefresh,
-      );
-      resolvedPath = result.filePath;
+        final NativeImageResolveResult result = await _imageResolver
+            .resolveImagePath(
+              url: parsedImage.url,
+              galleryId: session.gid,
+              pageIndex: pageIndex,
+              forceRefresh: forceRefresh,
+            );
+        resolvedPath = result.filePath;
+        await _runtime.recordImagePage(href, parsedImage);
+      }
     }
 
     String finalPath = resolvedPath;
@@ -672,6 +706,84 @@ class NativeReaderSessionManager {
     };
   }
 
+  Future<GalleryImage?> _fetchOnlineLanImage(
+    NativeReaderSession session,
+    int pageIndex,
+    String href,
+  ) async {
+    if (!_isOpen(session) ||
+        !advancedSetting.enableLanSharing.value ||
+        advancedSetting.lanServerMode.value) {
+      return null;
+    }
+    final cached = session.transientLanImages.remove(pageIndex);
+    if (cached?.path != null && File(cached!.path!).existsSync()) {
+      session.transientLanImages[pageIndex] = cached;
+      return cached;
+    }
+    final host = _runtime.trustService.connectedOffloadPeer(
+      permissions: {LanSharePermission.imageCache},
+    );
+    if (host == null) {
+      return null;
+    }
+    return session.transientLanRequests.putIfAbsent(pageIndex, () async {
+      bool timedOut = false;
+      try {
+        final request = _runtime
+            .fetchCachedImage(
+              href,
+              galleryUrl: session.galleryUrl,
+              pageIndex: pageIndex,
+              sourceDeviceId: host.deviceId,
+              returnLocalPath: true,
+              transient: true,
+            )
+            .then((image) {
+              final filePath = image?.path;
+              if (filePath == null) {
+                return null;
+              }
+              if (timedOut || !_isOpen(session)) {
+                _deleteTransientImage(filePath);
+                return null;
+              }
+              if (session.transientLanImages.length >= _maxTransientLanPages) {
+                final oldest = session.transientLanImages.keys.first;
+                final evicted = session.transientLanImages.remove(oldest)!;
+                session.loadedPagePaths.remove(oldest);
+                _deleteTransientImage(evicted.path!);
+              }
+              session.transientLanImages[pageIndex] = image!;
+              return image;
+            });
+        return await request.timeout(
+          _lanImageTimeout,
+          onTimeout: () {
+            timedOut = true;
+            return null;
+          },
+        );
+      } on Object catch (error) {
+        log.warning('LAN reader image fetch failed: $error');
+        return null;
+      } finally {
+        session.transientLanRequests.remove(pageIndex);
+      }
+    });
+  }
+
+  void _deleteTransientImage(String filePath) {
+    final file = File(filePath);
+    try {
+      if (file.existsSync()) {
+        file.deleteSync();
+      }
+    } on FileSystemException catch (error) {
+      log.warning('LAN reader temporary file cleanup failed: $error');
+    }
+  }
+
   Future<Map<String, dynamic>> prefetchPages(Map<String, dynamic> args) async {
     final NativeReaderSession session = _requireSession(args);
     final Object? rawIndices = args['pageIndices'];
@@ -808,6 +920,10 @@ class NativeReaderSessionManager {
     if (removed == null) {
       return <String, dynamic>{'closed': false};
     }
+    for (final image in removed.transientLanImages.values) {
+      _deleteTransientImage(image.path!);
+    }
+    removed.transientLanImages.clear();
     if (_translationOwner == sessionId) {
       final key = _activeTranslationKey!;
       _translationService.cancelActiveRequest(key);
