@@ -230,6 +230,7 @@ public struct DownloadsView: View {
             } else {
                 List(items) { item in
                     downloadedGalleryRow(item)
+                        .galleryZoomSource(id: item.id)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             navModel.openReader(

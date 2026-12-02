@@ -23,8 +23,9 @@ final class NativeHostManager {
   private(set) var isNativeUIMode = false
 
   private weak var window: NSWindow?
-  private var flutterViewController: FlutterViewController?
   private var windowUtilsViewController: MacOSWindowUtilsViewController?
+  private var requestedNativeMode: Bool?
+  private var isSwitchingMode = false
   private var proxyChannel: FlutterMethodChannel?
   private var liveTextChannel: FlutterMethodChannel?
   private var keepAwakeActivity: NSObjectProtocol?
@@ -90,43 +91,63 @@ final class NativeHostManager {
     }
   }
 
-  func switchToFlutterUI() {
-    guard isNativeUIMode else { return }
-    isNativeUIMode = false
-    setKeepAwake(false)
-    hidePrivacyBlur()
+  private func requestMode(native: Bool) {
+    guard !isShutDown, !native || Self.supportsNativeUI else { return }
+    requestedNativeMode = native
+    scheduleModeSwitch()
+  }
 
-    Task { [transport] in
-      _ = try? await transport?.invoke(
-        method: "app.setNativeMode",
-        arguments: ["enabled": false]
-      )
-    }
+  private func scheduleModeSwitch() {
+    guard !isSwitchingMode, requestedNativeMode != nil else { return }
+    isSwitchingMode = true
 
-    if let window {
-      showFlutterUI(in: window)
+    // A SwiftUI action can still be dispatching through the hosting controller.
+    DispatchQueue.main.async { [weak self] in
+      self?.applyRequestedMode()
     }
   }
 
-  func switchToNativeUI() {
-    guard Self.supportsNativeUI, !isNativeUIMode else { return }
-    isNativeUIMode = true
-
-    Task { [transport] in
-      _ = try? await transport?.invoke(
-        method: "app.setNativeMode",
-        arguments: ["enabled": true]
-      )
+  private func applyRequestedMode() {
+    let targetMode = requestedNativeMode
+    requestedNativeMode = nil
+    guard !isShutDown, let window, let native = targetMode,
+          native != isNativeUIMode else {
+      isSwitchingMode = false
+      return
     }
 
-    if let window, #available(macOS 26.0, *) {
+    isNativeUIMode = native
+    if native, #available(macOS 26.0, *) {
       showNativeSwiftUI(in: window)
+    } else {
+      setKeepAwake(false)
+      hidePrivacyBlur()
+      showFlutterUI(in: window)
+    }
+
+    // Flutter window initialization needs registrar.view.window. Acknowledge
+    // only after mounting, and keep that controller installed until Dart replies.
+    Task { [weak self, transport] in
+      defer {
+        self?.isSwitchingMode = false
+        self?.scheduleModeSwitch()
+      }
+      guard self?.isShutDown == false else { return }
+      do {
+        _ = try await transport?.invoke(
+          method: "app.setNativeMode",
+          arguments: ["enabled": native]
+        )
+      } catch {
+        NSLog("Failed to synchronize the macOS UI mode: %@", String(describing: error))
+      }
     }
   }
 
   func shutDown() {
     guard isEngineStarted, !isShutDown else { return }
     isShutDown = true
+    requestedNativeMode = nil
     setKeepAwake(false)
     hidePrivacyBlur()
     for observer in lifecycleObservers {
@@ -134,7 +155,6 @@ final class NativeHostManager {
     }
     lifecycleObservers.removeAll()
     engine.viewController = nil
-    flutterViewController = nil
     windowUtilsViewController = nil
     engine.shutDownEngine()
   }
@@ -145,32 +165,36 @@ final class NativeHostManager {
   private func showNativeSwiftUI(in window: NSWindow) {
     let windowFrame = window.frame
 
-    // Detach FlutterViewController while keeping the headless engine alive.
-    if engine.viewController != nil {
-      engine.viewController = nil
+    if let utilsVC = windowUtilsViewController, window.contentViewController === utilsVC {
+      // Remove Flutter titlebar accessories and the toolbar that can retain its view.
+      MainFlutterWindowManipulator.reset()
+      window.toolbar = nil
     }
-    flutterViewController = nil
-    windowUtilsViewController = nil
-
-    window.styleMask.insert(.fullSizeContentView)
-    window.titlebarAppearsTransparent = true
-    window.titleVisibility = .hidden
-    window.toolbarStyle = .unified
-    // The SwiftUI detail column can be transparent; give it a system-colored
-    // backing so it never reveals the desktop through the content area.
-    window.isOpaque = true
-    window.backgroundColor = .windowBackgroundColor
 
     let rootView = JHenTaiNativeEntryView(
       transport: transport,
       readerHooks: makeReaderHooks(),
       onRequestSwitchToFlutter: { [weak self] in
-        self?.switchToFlutterUI()
+        self?.requestMode(native: false)
       }
     )
-    let hostingVC = NSHostingController(rootView: rootView)
+    // Give the split view an appearance-aware backing inside the hosting view.
+    let hostingVC = NSHostingController(
+      rootView: rootView.background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+    )
     window.contentViewController = hostingVC
+    window.styleMask.insert(.fullSizeContentView)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
+    window.toolbarStyle = .unified
+    window.appearance = nil
+    window.contentView?.superview?.appearance = nil
+    window.backgroundColor = .windowBackgroundColor
+    window.isOpaque = true
+    window.hasShadow = true
+    window.ignoresMouseEvents = false
     window.setFrame(windowFrame, display: true)
+    window.invalidateShadow()
   }
 
   // MARK: - Reader Platform Hooks
@@ -217,26 +241,29 @@ final class NativeHostManager {
   private func showFlutterUI(in window: NSWindow) {
     let windowFrame = window.frame
 
-    window.titleVisibility = .visible
-    window.titlebarAppearsTransparent = false
+    window.toolbar = nil
+    window.toolbarStyle = .automatic
+    window.appearance = nil
+
+    if let utilsVC = windowUtilsViewController {
+      window.contentViewController = utilsVC
+    } else {
+      // Keep the engine's implicit Flutter view alive across host swaps.
+      let fvc = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
+      let utilsVC = MacOSWindowUtilsViewController(flutterViewController: fvc)
+      windowUtilsViewController = utilsVC
+      window.contentViewController = utilsVC
+      MainFlutterWindowManipulator.start(mainFlutterWindow: window)
+    }
+
+    window.contentView?.superview?.appearance = nil
+    window.styleMask.insert(.fullSizeContentView)
+    window.titlebarAppearsTransparent = true
+    window.titleVisibility = .hidden
     window.isOpaque = false
     window.backgroundColor = .clear
-
-    let fvc = flutterViewController ?? FlutterViewController(
-      engine: engine,
-      nibName: nil,
-      bundle: nil
-    )
-    let utilsVC = windowUtilsViewController ?? MacOSWindowUtilsViewController(
-      flutterViewController: fvc
-    )
-    flutterViewController = fvc
-    windowUtilsViewController = utilsVC
-
-    window.contentViewController = utilsVC
     window.setFrame(windowFrame, display: true)
-
-    MainFlutterWindowManipulator.start(mainFlutterWindow: window)
+    window.invalidateShadow()
   }
 
   // MARK: - Privacy Blur & Deep Links
@@ -332,22 +359,14 @@ final class NativeHostManager {
       }
       refreshSecurityFlags()
       if let appleVisualStyle = payload["appleVisualStyle"] as? Bool {
-        if !appleVisualStyle && isNativeUIMode {
-          switchToFlutterUI()
-        } else if appleVisualStyle && !isNativeUIMode && Self.supportsNativeUI {
-          switchToNativeUI()
-        }
+        requestMode(native: appleVisualStyle)
       }
     case "settings.changed":
       let section = payload["section"] as? String
       let key = payload["key"] as? String
       if section == "style", key == "appleVisualStyle",
          let enabled = payload["value"] as? Bool {
-        if !enabled && isNativeUIMode {
-          switchToFlutterUI()
-        } else if enabled && !isNativeUIMode && Self.supportsNativeUI {
-          switchToNativeUI()
-        }
+        requestMode(native: enabled)
       } else if section == "security" {
         if key == "enableBlur", let enabled = payload["value"] as? Bool {
           privacyBlurEnabled = enabled

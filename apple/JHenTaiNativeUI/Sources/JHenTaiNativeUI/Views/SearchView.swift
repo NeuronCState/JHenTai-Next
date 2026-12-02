@@ -790,7 +790,7 @@ public struct SearchView: View {
                 source: .search,
                 searchConfig: filter.toSearchConfig(keyword: trimmed)
             )
-            results = response.galleries
+            results = response.galleries.uniqueGalleries()
             totalCount = response.totalCount
             nextGid = response.nextGid
             hasMore = response.hasMore
@@ -813,8 +813,7 @@ public struct SearchView: View {
                 nextGid: nextGid,
                 searchConfig: filter.toSearchConfig(keyword: trimmed)
             )
-            let existing = Set(results.map(\.gid))
-            let newItems = response.galleries.filter { !existing.contains($0.gid) }
+            let newItems = response.galleries.uniqueGalleries(excluding: Set(results.map(\.id)))
             results.append(contentsOf: newItems)
             nextGid = response.nextGid
             hasMore = response.hasMore && !newItems.isEmpty

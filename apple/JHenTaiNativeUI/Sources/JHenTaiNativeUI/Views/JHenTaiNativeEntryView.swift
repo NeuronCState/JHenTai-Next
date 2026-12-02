@@ -593,7 +593,7 @@ public struct JHenTaiRootView: View {
         for destination: JHenTaiDestination,
         wrapRootInDrawer: Bool = false
     ) -> some View {
-        NavigationStack(path: pathBinding(for: destination)) {
+        GalleryZoomNavigationStack(path: pathBinding(for: destination)) { galleryZoomNamespace in
             Group {
                 if wrapRootInDrawer {
                     ContentShiftDrawerView(
@@ -609,7 +609,7 @@ public struct JHenTaiRootView: View {
                 }
             }
             .navigationDestination(for: GalleryDTO.self) { gallery in
-                GalleryDetailView(
+                let detail = GalleryDetailView(
                     client: client,
                     gallery: gallery,
                     onOpenReader: { request in
@@ -622,6 +622,11 @@ public struct JHenTaiRootView: View {
                         navModel.popGallery()
                     }
                 )
+                #if os(iOS)
+                detail.navigationTransition(.zoom(sourceID: gallery.id, in: galleryZoomNamespace))
+                #else
+                detail
+                #endif
             }
         }
     }
@@ -674,5 +679,19 @@ public struct JHenTaiRootView: View {
                 .foregroundStyle(.primary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct GalleryZoomNavigationStack<Content: View>: View {
+    @Namespace private var galleryZoomNamespace
+    @Binding var path: [GalleryDTO]
+    @ViewBuilder let content: (Namespace.ID) -> Content
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            content(galleryZoomNamespace)
+        }
+        .environment(\.galleryZoomNamespace, galleryZoomNamespace)
     }
 }

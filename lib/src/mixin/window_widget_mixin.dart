@@ -5,6 +5,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../config/ui_config.dart';
 import '../service/windows_service.dart';
+import '../setting/style_setting.dart';
 
 mixin WindowWidgetMixin<T extends StatefulWidget> on State<T>, WindowListener {
   final FocusNode focusNode = FocusNode();
@@ -137,9 +138,26 @@ mixin WindowWidgetMixin<T extends StatefulWidget> on State<T>, WindowListener {
   }
 
   Widget buildMaxOSTitle(Widget child) {
-    /// The macOS full-size content view is intentionally allowed to reach the
-    /// top edge. The desktop sidebar reserves the traffic-light area itself.
-    return child;
+    return Obx(() {
+      // The Apple-style sidebar reserves its own traffic-light area.
+      if (styleSetting.appleVisualStyle.value || windowService.isFullScreen) {
+        return child;
+      }
+      return Column(
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (_) => windowManager.startDragging(),
+            child: Container(
+              width: double.infinity,
+              height: UIConfig.desktopTitleBarHeight,
+              color: titleBarColor ?? UIConfig.backGroundColor(context),
+            ),
+          ),
+          Expanded(child: child),
+        ],
+      );
+    });
   }
 
   Future<void> toggleFullScreen() async {

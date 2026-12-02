@@ -8,8 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
-import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/utils/screen_size_util.dart';
 import 'package:macos_window_utils/macos_window_utils.dart';
@@ -34,6 +34,7 @@ class WindowService
     with JHLifeCircleBeanErrorCatch, WidgetsBindingObserver
     implements JHLifeCircleBean, WindowListener, TrayListener {
   bool windowManagerInited = false;
+  Future<void>? _flutterWindowInitialization;
 
   /// True while the "stay resident" mode is active: closing the window hides it
   /// and keeps the app (and its LAN sharing server) running in the background.
@@ -83,55 +84,76 @@ class WindowService
             value != null ? double.parse(value) : leftColumnWidthRatio);
     leftColumnWidthRatio = max(0.01, leftColumnWidthRatio);
 
-    if (GetPlatform.isDesktop && !nativeBridgeService.isNativeMode) {
-      await initializeFlutterWindow();
-    }
+    await initializeFlutterWindow();
   }
 
   Future<void> initializeFlutterWindow() async {
-    if (GetPlatform.isDesktop && !windowManagerInited) {
+    if (!GetPlatform.isDesktop || nativeBridgeService.isNativeMode) {
+      return;
+    }
+    final pendingInitialization = _flutterWindowInitialization;
+    if (pendingInitialization != null) {
+      await pendingInitialization;
+      return;
+    }
+    if (windowManagerInited) {
+      await _syncMacOSAppearance();
+      return;
+    }
+    await (_flutterWindowInitialization = _initializeFlutterWindow());
+  }
+
+  Future<void> _initializeFlutterWindow() async {
+    try {
+      // On macOS the host mounts Flutter before requesting this initialization.
+      // window_manager resolves its main window through the registrar's view.
       await windowManager.ensureInitialized();
 
-      WindowOptions windowOptions = WindowOptions(
+      await windowManager.waitUntilReadyToShow(WindowOptions(
         center: true,
         size: Size(windowWidth, windowHeight),
-        backgroundColor: Colors.transparent,
+        // The macOS host restores these properties when attaching Flutter.
+        backgroundColor: GetPlatform.isMacOS ? null : Colors.transparent,
         skipTaskbar: false,
         title: 'JHenTai-Next',
-        titleBarStyle: GetPlatform.isWindows || ThemeConfig.isApple
-            ? TitleBarStyle.hidden
-            : TitleBarStyle.normal,
-      );
+        titleBarStyle: GetPlatform.isMacOS
+            ? null
+            : GetPlatform.isWindows || ThemeConfig.isApple
+                ? TitleBarStyle.hidden
+                : TitleBarStyle.normal,
+      ));
 
-      windowManager.waitUntilReadyToShow(windowOptions, () async {
-        await windowManager.show();
-        await windowManager.focus();
-        windowManagerInited = true;
-        if (GetPlatform.isMacOS && ThemeConfig.isApple) {
-          /// Let the sidebar's native material extend beneath the traffic
-          /// lights while the Flutter content reaches the top edge.
-          await WindowManipulator.makeTitlebarTransparent();
-          await WindowManipulator.enableFullSizeContentView();
-          await WindowManipulator.setWindowBackgroundColorToClear();
-          await _syncMacOSAppearance();
-        }
-        if (preferenceSetting.launchInFullScreen.isTrue) {
-          await windowManager.setFullScreen(true);
-        }
-        if (isMaximized) {
-          await windowManager.maximize();
-        }
-        if (advancedSetting.lanStayResident.value) {
-          unawaited(_applyResidentMode(true));
-        }
-      });
+      if (GetPlatform.isMacOS) {
+        await WindowManipulator.initialize();
+      }
+      windowManagerInited = true;
+      if (nativeBridgeService.isNativeMode) {
+        return;
+      }
+
+      await _syncMacOSAppearance();
+      if (nativeBridgeService.isNativeMode) {
+        return;
+      }
+      await windowManager.show();
+      await windowManager.focus();
+      if (preferenceSetting.launchInFullScreen.isTrue) {
+        await windowManager.setFullScreen(true);
+      }
+      if (isMaximized) {
+        await windowManager.maximize();
+      }
+      if (advancedSetting.lanStayResident.value) {
+        unawaited(_applyResidentMode(true));
+      }
+    } finally {
+      _flutterWindowInitialization = null;
     }
   }
 
   @override
   Future<void> doAfterBeanReady() async {
     WidgetsBinding.instance.addObserver(this);
-    ever(styleSetting.appleVisualStyle, applyAppleVisualStyle);
     ever(styleSetting.themeMode, (_) => unawaited(_syncMacOSAppearance()));
     ever(advancedSetting.lanStayResident, (enabled) async {
       await _applyResidentMode(enabled);
@@ -149,7 +171,9 @@ class WindowService
   }
 
   Future<void> _syncMacOSAppearance() async {
-    if (!GetPlatform.isMacOS || !windowManagerInited) {
+    if (!GetPlatform.isMacOS ||
+        !windowManagerInited ||
+        nativeBridgeService.isNativeMode) {
       return;
     }
     final Brightness brightness = styleSetting.themeMode.value == ThemeMode.system
@@ -322,24 +346,6 @@ class WindowService
       await trayManager.destroy();
     } catch (_) {}
     exit(0);
-  }
-
-  Future<void> applyAppleVisualStyle(bool enabled) async {
-    if (!GetPlatform.isMacOS || !windowManagerInited) {
-      return;
-    }
-    await windowManager.setTitleBarStyle(
-        enabled ? TitleBarStyle.hidden : TitleBarStyle.normal);
-    if (enabled) {
-      await WindowManipulator.makeTitlebarTransparent();
-      await WindowManipulator.enableFullSizeContentView();
-      await WindowManipulator.setWindowBackgroundColorToClear();
-    } else {
-      await WindowManipulator.makeTitlebarOpaque();
-      await WindowManipulator.disableFullSizeContentView();
-      await WindowManipulator.setWindowBackgroundColorToDefaultColor();
-    }
-    await _syncMacOSAppearance();
   }
 
   void handleDoubleColumnResized(UnmodifiableListView<double> ratios) {

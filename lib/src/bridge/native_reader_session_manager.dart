@@ -55,6 +55,7 @@ class NativeReaderSession {
 
   /// Online thumbnail href cache (pageIndex -> href).
   final Map<int, String> onlinePageHrefs = <int, String>{};
+  final Map<int, String> lastReloadKeys = <int, String>{};
   final Map<int, GalleryThumbnail> thumbnails = {};
   final Map<int, String> loadedPagePaths = {};
   final Map<int, GalleryImage> transientLanImages = {};
@@ -87,8 +88,15 @@ class NativeReaderSessionManager {
   final LanSharingRuntime? _lanRuntime;
   LanSharingRuntime get _runtime => _lanRuntime ?? lanSharingRuntime;
   final Duration _lanImageTimeout;
+  final Duration _retryDelay;
   final Future<GalleryImage> Function(String href, bool forceRefresh)?
   _onlineImagePageLoader;
+  final Future<GalleryImage> Function(
+    String href,
+    bool forceRefresh,
+    String? reloadKey,
+  )?
+  _onlineImagePageWithReloadLoader;
   final ImageTranslationService _translationService;
   final ImageInpaintingService _inpaintingService;
   final Future<LanGalleryManifest?> Function({
@@ -128,8 +136,15 @@ class NativeReaderSessionManager {
     this.lanPageLoader,
     LanSharingRuntime? lanRuntime,
     Duration lanImageTimeout = const Duration(seconds: 12),
+    Duration retryDelay = const Duration(milliseconds: 350),
     Future<GalleryImage> Function(String href, bool forceRefresh)?
     onlineImagePageLoader,
+    Future<GalleryImage> Function(
+      String href,
+      bool forceRefresh,
+      String? reloadKey,
+    )?
+    onlineImagePageWithReloadLoader,
     Future<int> Function(int gid)? readProgressLoader,
     Future<void> Function(String key, int index)? readProgressSaver,
     Future<List<int>> Function(String galleryKey)? bookmarkLoader,
@@ -141,7 +156,9 @@ class NativeReaderSessionManager {
   }) : _imageResolver = imageResolver,
        _lanRuntime = lanRuntime,
        _lanImageTimeout = lanImageTimeout,
+       _retryDelay = retryDelay,
        _onlineImagePageLoader = onlineImagePageLoader,
+       _onlineImagePageWithReloadLoader = onlineImagePageWithReloadLoader,
        _translationService = translationService ?? imageTranslationService,
        _inpaintingService = inpaintingService ?? imageInpaintingService,
        _readProgressLoader = readProgressLoader,
@@ -520,26 +537,61 @@ class NativeReaderSessionManager {
         width = hostImage?.width;
         height = hostImage?.height;
       } else {
-        final GalleryImage parsedImage =
-            await (_onlineImagePageLoader?.call(href, forceRefresh) ??
-                ehRequest.requestImagePage(
-                  href,
-                  useCacheIfAvailable: !forceRefresh,
-                  parser: EHSpiderParser.imagePage2GalleryImage,
-                ));
-        imageUrl = parsedImage.url;
-        width = parsedImage.width;
-        height = parsedImage.height;
+        const int maxAttempts = 3;
+        for (int attempt = 0; ; attempt++) {
+          if (!_isOpen(session)) {
+            throw PlatformException(code: 'SESSION_NOT_FOUND');
+          }
+          final bool attemptForceRefresh = forceRefresh || attempt > 0;
+          final bool isLastAttempt = attempt + 1 == maxAttempts;
+          final GalleryImage parsedImage;
+          final NativeImageResolveResult result;
+          try {
+            parsedImage = await _fetchOnlinePage(
+              href,
+              forceRefresh: attemptForceRefresh,
+              reloadKey:
+                  attemptForceRefresh ? session.lastReloadKeys[pageIndex] : null,
+            );
+            if (!_isOpen(session)) {
+              throw PlatformException(code: 'SESSION_NOT_FOUND');
+            }
+            final String? latestReloadKey = parsedImage.reloadKey?.trim();
+            if (latestReloadKey != null && latestReloadKey.isNotEmpty) {
+              session.lastReloadKeys[pageIndex] = latestReloadKey;
+            }
 
-        final NativeImageResolveResult result = await _imageResolver
-            .resolveImagePath(
+            result = await _imageResolver.resolveImagePath(
               url: parsedImage.url,
               galleryId: session.gid,
               pageIndex: pageIndex,
-              forceRefresh: forceRefresh,
+              forceRefresh: attemptForceRefresh,
             );
-        resolvedPath = result.filePath;
-        await _runtime.recordImagePage(href, parsedImage);
+          } catch (error) {
+            if (!_isOpen(session)) {
+              throw PlatformException(code: 'SESSION_NOT_FOUND');
+            }
+            if (isLastAttempt ||
+                (error is PlatformException &&
+                    (error.code == 'SESSION_NOT_FOUND' ||
+                        error.code == 'LAN_GALLERY_UNAVAILABLE'))) {
+              rethrow;
+            }
+            if (_retryDelay > Duration.zero) {
+              await Future<void>.delayed(_retryDelay * (attempt + 1));
+            }
+            continue;
+          }
+          if (!_isOpen(session)) {
+            throw PlatformException(code: 'SESSION_NOT_FOUND');
+          }
+          resolvedPath = result.filePath;
+          imageUrl = parsedImage.url;
+          width = parsedImage.width;
+          height = parsedImage.height;
+          await _runtime.recordImagePage(href, parsedImage);
+          break;
+        }
       }
     }
 
@@ -1116,6 +1168,28 @@ class NativeReaderSessionManager {
       );
     }
     return href;
+  }
+
+  Future<GalleryImage> _fetchOnlinePage(
+    String href, {
+    required bool forceRefresh,
+    String? reloadKey,
+  }) {
+    final reloadAware = _onlineImagePageWithReloadLoader;
+    if (reloadAware != null) {
+      return reloadAware(href, forceRefresh, reloadKey);
+    }
+    final legacyLoader = _onlineImagePageLoader;
+    if (legacyLoader != null) {
+      return legacyLoader(href, forceRefresh);
+    }
+    return ehRequest.requestImagePage(
+      href,
+      reloadKey: reloadKey,
+      useCacheIfAvailable:
+          !forceRefresh && (reloadKey == null || reloadKey.isEmpty),
+      parser: EHSpiderParser.imagePage2GalleryImage,
+    );
   }
 
   Future<int> _loadReadProgress(int gid) async {

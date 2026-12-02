@@ -28,6 +28,10 @@ private final class CachedCGImage: NSObject {
 private final class ImageMemoryCache: @unchecked Sendable {
     let images = NSCache<NSString, CachedCGImage>()
     let thumbnails = NSCache<NSString, CachedCGImage>()
+
+    func cache(maxPixelSize: Int) -> NSCache<NSString, CachedCGImage> {
+        maxPixelSize <= 220 ? thumbnails : images
+    }
 }
 
 /// Asynchronous image resolver and off-main-thread `ImageIO` decoder backed by `NSCache`.
@@ -37,25 +41,27 @@ private final class ImageMemoryCache: @unchecked Sendable {
 /// domain fronting, and disk cache) and decoded off the main thread via `ImageIO`.
 public actor NativeImageLoader {
     private let transport: any NativeBridgeTransport
+    private let retryDelayNanoseconds: UInt64
     private nonisolated let memoryCache = ImageMemoryCache()
-    private var cache: NSCache<NSString, CachedCGImage> { memoryCache.images }
     private var thumbnailWrites = 0
     private var cacheEpoch = 0
     private let thumbnailDirectory: URL?
     private var sheetTasks: [String: Task<CGImage?, Never>] = [:]
     private let spriteSheets = NSCache<NSString, CachedCGImage>()
     private var resolvedPaths: [String: String] = [:]
-    private var resolving: [String: Task<String?, Never>] = [:]
-    private var inFlight: [String: Task<CGImage?, Never>] = [:]
+    private var resolving: [String: (task: Task<String?, Never>, forceRefresh: Bool)] = [:]
+    private var inFlight: [String: (task: Task<CGImage?, Never>, forceRefresh: Bool)] = [:]
 
     public init(
         transport: any NativeBridgeTransport,
         countLimit: Int = 250,
         totalCostLimit: Int = 128 * 1024 * 1024,
         thumbnailDirectory: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("JHenTaiNativeThumbnails", isDirectory: true)
+            .first?.appendingPathComponent("JHenTaiNativeThumbnails", isDirectory: true),
+        retryDelayNanoseconds: UInt64 = 250_000_000
     ) {
         self.transport = transport
+        self.retryDelayNanoseconds = retryDelayNanoseconds
         self.thumbnailDirectory = thumbnailDirectory
         self.spriteSheets.totalCostLimit = 32 * 1024 * 1024
         self.spriteSheets.countLimit = 8
@@ -76,11 +82,11 @@ public actor NativeImageLoader {
     public func clearCache() {
         invalidatePendingLoads()
         thumbnailWrites = 0
-        if let thumbnailDirectory { try? FileManager.default.removeItem(at: thumbnailDirectory) }
-        cache.removeAllObjects()
+        memoryCache.images.removeAllObjects()
         memoryCache.thumbnails.removeAllObjects()
         spriteSheets.removeAllObjects()
         resolvedPaths.removeAll()
+        if let thumbnailDirectory { try? FileManager.default.removeItem(at: thumbnailDirectory) }
     }
 
     /// Loads and decodes a `CGImage` from either a known local file path or via
@@ -91,43 +97,89 @@ public actor NativeImageLoader {
         galleryId: Int? = nil,
         pageIndex: Int? = nil,
         maxPixelSize: Int = 1200,
-        spriteCropRect: CGRect? = nil
+        spriteCropRect: CGRect? = nil,
+        forceRefresh: Bool = false
     ) async -> CGImage? {
-        guard localPath?.isEmpty == false || url?.isEmpty == false else { return nil }
-        let lookup = Self.lookupKey(url: url, localPath: localPath, galleryId: galleryId,
-                                    pageIndex: pageIndex, urlOnly: spriteCropRect != nil)
+        guard !Task.isCancelled, localPath?.isEmpty == false || url?.isEmpty == false else { return nil }
+        let cacheKey = Self.imageKey(url: url, localPath: localPath, galleryId: galleryId,
+                                     pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect)
         let epoch = cacheEpoch
+        let decoded = await loadAttempt(url: url, localPath: localPath, galleryId: galleryId, pageIndex: pageIndex,
+                                        maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect,
+                                        cacheKey: cacheKey, epoch: epoch, forceRefresh: forceRefresh)
+        guard !Task.isCancelled, epoch == cacheEpoch else { return nil }
+        guard decoded == nil, url?.isEmpty == false else { return decoded }
+        if retryDelayNanoseconds > 0 {
+            do {
+                try await Task.sleep(nanoseconds: retryDelayNanoseconds)
+            } catch {
+                return nil
+            }
+        }
+        guard !Task.isCancelled, epoch == cacheEpoch else { return nil }
+        let retried = await loadAttempt(url: url, localPath: localPath, galleryId: galleryId, pageIndex: pageIndex,
+                                         maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect,
+                                         cacheKey: cacheKey, epoch: epoch, forceRefresh: true)
+        return Task.isCancelled ? nil : retried
+    }
 
-        let cache = maxPixelSize <= 220 ? memoryCache.thumbnails : self.cache
-        let cacheKey = Self.cacheKey(source: lookup, spriteRect: spriteCropRect, maxPixelSize: maxPixelSize)
+    private func loadAttempt(
+        url: String?, localPath: String?, galleryId: Int?, pageIndex: Int?, maxPixelSize: Int,
+        spriteCropRect: CGRect?, cacheKey: String, epoch: Int, forceRefresh: Bool
+    ) async -> CGImage? {
+        let cache = memoryCache.cache(maxPixelSize: maxPixelSize)
 
-        if let cached = cache.object(forKey: cacheKey as NSString) {
+        if !forceRefresh, let cached = cache.object(forKey: cacheKey as NSString) {
             return cached.cgImage
         }
 
-        if let existingTask = inFlight[cacheKey] {
-            let value = await existingTask.value
+        let pending = inFlight[cacheKey]
+        if let pending, !forceRefresh || pending.forceRefresh {
+            let value = await pending.task.value
             return epoch == cacheEpoch ? value : nil
         }
 
         let task = Task<CGImage?, Never> {
-            guard let filePath = await self.resolvePath(
+            // Let an older load finish before refreshing the same source.
+            if let pending { _ = await pending.task.value }
+            var decoded: CGImage?
+            defer {
+                if epoch == self.cacheEpoch {
+                    if let decoded {
+                        let entry = CachedCGImage(cgImage: decoded)
+                        cache.setObject(entry, forKey: cacheKey as NSString, cost: entry.cost)
+                    }
+                    if self.inFlight[cacheKey]?.forceRefresh == forceRefresh {
+                        self.inFlight[cacheKey] = nil
+                    }
+                }
+            }
+            guard epoch == self.cacheEpoch, let filePath = await self.resolvePath(
                 url: url, localPath: localPath, galleryId: spriteCropRect == nil ? galleryId : nil,
-                pageIndex: spriteCropRect == nil ? pageIndex : nil
+                pageIndex: spriteCropRect == nil ? pageIndex : nil, forceRefresh: forceRefresh
             ), epoch == self.cacheEpoch else { return nil }
             // Dart already maintains the original-file disk cache. Persist only small
             // decoded/cropped derivatives here, keyed by source + crop + resolution.
             let isTransientLanPage = URL(fileURLWithPath: filePath).lastPathComponent.hasPrefix("lan-reader-")
             let diskURL = maxPixelSize <= 220 && !isTransientLanPage
                 ? self.thumbnailDiskURL(key: cacheKey, sourcePath: filePath) : nil
-            if let diskURL, FileManager.default.fileExists(atPath: diskURL.path), let cached = await Task.detached(operation: {
+            if !forceRefresh, let diskURL, FileManager.default.fileExists(atPath: diskURL.path), let cached = await Task.detached(operation: {
                 Self.decodeImage(atPath: diskURL.path, maxPixelSize: maxPixelSize)
-            }).value { return cached }
+            }).value {
+                decoded = cached
+                return decoded
+            }
 
-            let decoded: CGImage?
             if let spriteCropRect {
                 let full: CGImage?
-                if let cached = self.spriteSheets.object(forKey: filePath as NSString) {
+                if forceRefresh {
+                    if let pending = self.sheetTasks[filePath] { _ = await pending.value }
+                    full = await Task.detached { Self.decodeFullImage(atPath: filePath) }.value
+                    if let full, epoch == self.cacheEpoch {
+                        let entry = CachedCGImage(cgImage: full)
+                        self.spriteSheets.setObject(entry, forKey: filePath as NSString, cost: entry.cost)
+                    }
+                } else if let cached = self.spriteSheets.object(forKey: filePath as NSString) {
                     full = cached.cgImage
                 } else {
                     if let pending = self.sheetTasks[filePath] {
@@ -156,24 +208,29 @@ public actor NativeImageLoader {
             return decoded
         }
 
-        inFlight[cacheKey] = task
+        inFlight[cacheKey] = (task, forceRefresh)
         let decoded = await task.value
-        guard epoch == cacheEpoch else { return nil }
-        inFlight[cacheKey] = nil
-
-        if let decoded {
-            let entry = CachedCGImage(cgImage: decoded)
-            cache.setObject(entry, forKey: cacheKey as NSString, cost: entry.cost)
-        }
-        return decoded
+        return epoch == cacheEpoch ? decoded : nil
     }
 
-    public nonisolated func cachedImage(url: String?, localPath: String?, galleryId: Int? = nil, pageIndex: Int? = nil, maxPixelSize: Int, spriteCropRect: CGRect?) -> CGImage? {
-        let lookup = Self.lookupKey(url: url, localPath: localPath, galleryId: galleryId,
-                                    pageIndex: pageIndex, urlOnly: spriteCropRect != nil)
-        let key = Self.cacheKey(source: lookup, spriteRect: spriteCropRect, maxPixelSize: maxPixelSize)
-        let images = maxPixelSize <= 220 ? memoryCache.thumbnails : memoryCache.images
-        return images.object(forKey: key as NSString)?.cgImage
+    /// Returns only decoded memory entries. Clearing evicts them synchronously
+    /// on the actor, and older loads cannot publish after the epoch changes.
+    public nonisolated func cachedImage(
+        url: String?, localPath: String? = nil, galleryId: Int? = nil, pageIndex: Int? = nil,
+        maxPixelSize: Int = 1200, spriteCropRect: CGRect? = nil
+    ) -> CGImage? {
+        let key = Self.imageKey(url: url, localPath: localPath, galleryId: galleryId,
+                                pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect)
+        return memoryCache.cache(maxPixelSize: maxPixelSize).object(forKey: key as NSString)?.cgImage
+    }
+
+    fileprivate nonisolated static func imageKey(
+        url: String?, localPath: String?, galleryId: Int?, pageIndex: Int?,
+        maxPixelSize: Int, spriteCropRect: CGRect?
+    ) -> String {
+        let source = lookupKey(url: url, localPath: localPath, galleryId: galleryId,
+                               pageIndex: pageIndex, urlOnly: spriteCropRect != nil)
+        return cacheKey(source: source, spriteRect: spriteCropRect, maxPixelSize: maxPixelSize)
     }
 
     internal nonisolated static func cacheKey(source: String, spriteRect: CGRect?, maxPixelSize: Int) -> String {
@@ -191,28 +248,38 @@ public actor NativeImageLoader {
         return "\(local.utf8.count):\(local)\(remote.utf8.count):\(remote)|gid:\(gallery.map(String.init) ?? "-")|page:\(page.map(String.init) ?? "-")"
     }
 
-    private func resolvePath(url: String?, localPath: String?, galleryId: Int?, pageIndex: Int?) async -> String? {
-        if let localPath, !localPath.isEmpty, FileManager.default.fileExists(atPath: localPath) { return localPath }
+    private func resolvePath(
+        url: String?, localPath: String?, galleryId: Int?, pageIndex: Int?, forceRefresh: Bool = false
+    ) async -> String? {
+        if !forceRefresh || url?.isEmpty != false {
+            if let localPath, !localPath.isEmpty, FileManager.default.fileExists(atPath: localPath) { return localPath }
+        }
         guard let url, !url.isEmpty else { return nil }
         let key = Self.lookupKey(url: url, localPath: nil, galleryId: galleryId,
                                  pageIndex: pageIndex, urlOnly: false)
         let epoch = cacheEpoch
-        if let path = resolvedPaths[key], FileManager.default.fileExists(atPath: path) { return path }
-        if let pending = resolving[key] { return await pending.value }
+        if !forceRefresh, let path = resolvedPaths[key], FileManager.default.fileExists(atPath: path) { return path }
+        let pending = resolving[key]
+        if let pending, !forceRefresh || pending.forceRefresh { return await pending.task.value }
         let transport = transport
         let task = Task<String?, Never> {
+            if let pending { _ = await pending.task.value }
+            guard epoch == self.cacheEpoch else { return nil }
             var args: [String: any Sendable] = ["url": url]
             if let galleryId { args["galleryId"] = galleryId }
             if let pageIndex { args["pageIndex"] = pageIndex }
+            if forceRefresh { args["forceRefresh"] = true }
             guard let box = try? await transport.invoke(method: "image.resolveImagePath", arguments: args),
                   let result = try? box.decode(ResolvedImageResult.self), !result.filePath.isEmpty else { return nil }
             return result.filePath
         }
-        resolving[key] = task
+        resolving[key] = (task, forceRefresh)
         let path = await task.value
         guard epoch == cacheEpoch else { return nil }
-        resolving[key] = nil
-        if let path { resolvedPaths[key] = path }
+        if resolving[key]?.forceRefresh == forceRefresh {
+            resolving[key] = nil
+            if let path { resolvedPaths[key] = path }
+        }
         return path
     }
 
@@ -318,8 +385,16 @@ public struct EHNativeImage: View {
     public let contentMode: ContentMode
 
     @Environment(\.nativeImageLoader) private var imageLoader
-    @State private var cgImage: CGImage?
-    @State private var isLoading = false
+    @Environment(\.locale) private var locale
+    @State private var result: (request: RequestID, image: CGImage?)?
+    @State private var loadingRequest: RequestID?
+    @State private var retryNonce: Int = 0
+
+    private struct RequestID: Equatable {
+        let loader: ObjectIdentifier?
+        let key: String
+        let retryNonce: Int
+    }
 
     public init(
         url: String?,
@@ -340,9 +415,18 @@ public struct EHNativeImage: View {
     }
 
     public var body: some View {
+        let request = RequestID(
+            loader: imageLoader.map(ObjectIdentifier.init),
+            key: NativeImageLoader.imageKey(url: url, localPath: localPath, galleryId: galleryId,
+                                            pageIndex: pageIndex, maxPixelSize: maxPixelSize,
+                                            spriteCropRect: spriteCropRect),
+            retryNonce: retryNonce
+        )
+        let cached = cachedImage
+        let displayed = cached ?? (result?.request == request ? result?.image : nil)
         Color.clear
             .overlay {
-                if let cgImage = imageLoader?.cachedImage(url: url, localPath: localPath, galleryId: galleryId, pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect) ?? cgImage {
+                if let cgImage = displayed {
                     Image(decorative: cgImage, scale: 1.0)
                         .resizable()
                         .aspectRatio(contentMode: contentMode)
@@ -350,9 +434,20 @@ public struct EHNativeImage: View {
                     Rectangle()
                         .fill(Color.secondary.opacity(0.12))
                         .overlay {
-                            if isLoading {
+                            if loadingRequest == request {
                                 ProgressView()
                                     .controlSize(.small)
+                            } else if result?.request == request, url?.isEmpty == false {
+                                Button {
+                                    retryNonce += 1
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .foregroundStyle(.secondary)
+                                        .padding(8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(JHL10n(locale: locale.identifier).t("retry"))
                             } else {
                                 Image(systemName: "photo")
                                     .foregroundStyle(.tertiary)
@@ -361,28 +456,32 @@ public struct EHNativeImage: View {
                 }
             }
             .clipped()
-            .task(id: taskKey) {
-            guard let imageLoader else { return }
-            cgImage = imageLoader.cachedImage(url: url, localPath: localPath, galleryId: galleryId, pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect)
-            isLoading = cgImage == nil
-            let loaded = await imageLoader.loadImage(
-                url: url,
-                localPath: localPath,
-                galleryId: galleryId,
-                pageIndex: pageIndex,
-                maxPixelSize: maxPixelSize,
-                spriteCropRect: spriteCropRect
-            )
-            if !Task.isCancelled {
-                cgImage = loaded
-                isLoading = false
+            .task(id: request) {
+                guard let imageLoader, !Task.isCancelled else { return }
+                if request.retryNonce == 0, let cached = cachedImage {
+                    result = (request, cached)
+                    loadingRequest = nil
+                    return
+                }
+                loadingRequest = request
+                let loaded = await imageLoader.loadImage(
+                    url: url,
+                    localPath: localPath,
+                    galleryId: galleryId,
+                    pageIndex: pageIndex,
+                    maxPixelSize: maxPixelSize,
+                    spriteCropRect: spriteCropRect,
+                    forceRefresh: request.retryNonce > 0
+                )
+                guard !Task.isCancelled else { return }
+                result = (request, loaded)
+                loadingRequest = nil
             }
-        }
     }
 
-    private var taskKey: String {
-        let crop = spriteCropRect.map { "\($0.origin.x),\($0.origin.y),\($0.width),\($0.height)" } ?? ""
-        return NativeImageLoader.lookupKey(url: url, localPath: localPath, galleryId: galleryId, pageIndex: pageIndex, urlOnly: spriteCropRect != nil) + "|\(crop)|\(maxPixelSize)"
+    private var cachedImage: CGImage? {
+        imageLoader?.cachedImage(url: url, localPath: localPath, galleryId: galleryId,
+                                 pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect)
     }
 }
 

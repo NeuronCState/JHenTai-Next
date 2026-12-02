@@ -197,7 +197,7 @@ public struct GalleryListView: View {
                 ranklistType: source == .ranklist ? selectedRanklist : nil,
                 favcat: source == .favorite ? selectedFavCat : nil
             )
-            galleries = response.galleries
+            galleries = response.galleries.uniqueGalleries()
             nextGid = response.nextGid
             hasMore = response.hasMore
         } catch {
@@ -231,8 +231,7 @@ public struct GalleryListView: View {
                 ranklistType: source == .ranklist ? selectedRanklist : nil,
                 favcat: source == .favorite ? selectedFavCat : nil
             )
-            let existingIDs = Set(galleries.map(\.gid))
-            let newItems = response.galleries.filter { !existingIDs.contains($0.gid) }
+            let newItems = response.galleries.uniqueGalleries(excluding: Set(galleries.map(\.id)))
             galleries.append(contentsOf: newItems)
             nextGid = response.nextGid
             pageIndex = nextPage

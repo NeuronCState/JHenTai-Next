@@ -1,5 +1,12 @@
 import SwiftUI
 
+extension Array where Element == GalleryDTO {
+    func uniqueGalleries(excluding existingIDs: Set<GalleryDTO.ID> = []) -> [GalleryDTO] {
+        var seen = existingIDs
+        return filter { seen.insert($0.id).inserted }
+    }
+}
+
 /// Keeps each waterfall column independent so covers retain their aspect ratio.
 /// Assigning to the shortest estimated column also preserves placement on append.
 enum NativeGalleryWaterfall {
@@ -35,6 +42,7 @@ struct NativeGalleryCollection: View {
                 LazyVStack(spacing: mode.isFlat ? 0 : 12) {
                     ForEach(galleries) { gallery in
                         GalleryRowCard(gallery: gallery, mode: mode)
+                            .galleryZoomSource(id: gallery.id, cornerRadius: mode.isFlat ? 0 : 16)
                             .onTapGesture { onOpen(gallery) }
                             .onAppear { onAppear(gallery) }
                     }
@@ -48,6 +56,7 @@ struct NativeGalleryCollection: View {
                         LazyVStack(spacing: 14) {
                             ForEach(columns[index]) { gallery in
                                 GalleryGridCard(gallery: gallery)
+                                    .galleryZoomSource(id: gallery.id, cornerRadius: 18)
                                     .onTapGesture { onOpen(gallery) }
                                     .onAppear { onAppear(gallery) }
                             }

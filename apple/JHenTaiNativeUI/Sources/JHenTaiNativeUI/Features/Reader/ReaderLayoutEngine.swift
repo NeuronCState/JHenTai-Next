@@ -180,6 +180,12 @@ public enum ReaderBookmarkNavigation {
         return index
     }
 
+    public static func normalizedProgress(for page: Int, totalPages: Int) -> CGFloat {
+        guard totalPages > 1 else { return 0 }
+        let last = totalPages - 1
+        return CGFloat(min(max(0, page), last)) / CGFloat(last)
+    }
+
     public static func sortedPages(_ pages: Set<Int>, totalPages: Int) -> [Int] {
         pages.filter { targetPage($0, totalPages: totalPages) != nil }.sorted()
     }
@@ -190,5 +196,25 @@ extension ReaderBookmarkNavigation {
         guard page >= 0, page < totalPages - 1 else { return [] }
         let count = min(3, totalPages - page - 1)
         return Array((page + 1)..<(page + 1 + count))
+    }
+}
+
+/// Uses the same inputs for background decoding and the visible thumbnail.
+struct ReaderThumbnailSource: Equatable {
+    let url: String?
+    let localPath: String?
+    let spriteCropRect: CGRect?
+    static let maxPixelSize = 220
+
+    init(loadedFilePath: String?, entry: ReaderThumbnailDTO?, fallback: ThumbnailDTO?) {
+        localPath = loadedFilePath ?? entry?.localPath
+        let thumb = localPath == nil ? entry?.thumbnail ?? fallback : nil
+        url = thumb?.thumbUrl
+        if let thumb, !thumb.isLarge, let offset = thumb.offset,
+           let width = thumb.thumbWidth, let height = thumb.thumbHeight, width > 0, height > 0 {
+            spriteCropRect = CGRect(x: offset, y: 0, width: width, height: height)
+        } else {
+            spriteCropRect = nil
+        }
     }
 }

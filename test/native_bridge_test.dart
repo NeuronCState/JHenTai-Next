@@ -292,6 +292,165 @@ void main() {
     );
   });
 
+  group('Online reader retries', () {
+    const galleryUrl = 'https://e-hentai.org/g/123/abcdefghij/';
+    const href = 'https://e-hentai.org/s/abcdefghij/123-1';
+    const primary = 'https://example.test/primary.jpg';
+    const backup = 'https://example.test/backup.jpg';
+    late Directory cache;
+
+    setUp(() async {
+      cache = await Directory.systemTemp.createTemp('native_reader_retry_');
+      addTearDown(() => cache.delete(recursive: true));
+    });
+
+    Future<(NativeReaderSessionManager, Map<String, dynamic>)> openReader(
+      Future<GalleryImage> Function(String, bool, String?) loadPage, {
+      NativeImageDownloadFn? download,
+      Duration retryDelay = Duration.zero,
+    }) async {
+      final manager = NativeReaderSessionManager(
+        lanRuntime: LanSharingRuntime(
+          trustService: _OffloadTrust()..connected = false,
+        ),
+        bookmarkLoader: (_) async => [],
+        readProgressLoader: (_) async => 0,
+        retryDelay: retryDelay,
+        onlineImagePageWithReloadLoader: loadPage,
+        thumbnailPageLoader:
+            (_, page) async => DetailPageInfo(
+              imageNoFrom: 0,
+              imageNoTo: 0,
+              imageCount: 1,
+              currentPageNo: page,
+              pageCount: 1,
+              thumbnails: [
+                GalleryThumbnail(href: href, thumbUrl: '', isLarge: false),
+              ],
+            ),
+        imageResolver: NativeImageResolver(
+          cacheDirectoryProvider: () async => cache,
+          downloadedImagePathLookup: (_, _) async => null,
+          downloadFn:
+              download ??
+              (_, path, _) async {
+                await File(path).writeAsBytes([1]);
+              },
+        ),
+      );
+      final opened = await manager.openSession({
+        'source': 'online',
+        'galleryUrl': galleryUrl,
+        'title': 'Gallery',
+        'pageCount': 1,
+        'initialIndex': 0,
+      });
+      final args = <String, dynamic>{
+        'sessionId': opened['sessionId'],
+        'pageIndex': 0,
+      };
+      return (manager, args);
+    }
+
+    test(
+      'download failure switches nodes and saves the new reload key',
+      () async {
+        final attempts = <(bool, String?)>[];
+        final downloads = <String>[];
+        final (manager, args) = await openReader(
+          (pageHref, refresh, key) async {
+            expect(pageHref, href);
+            attempts.add((refresh, key));
+            return switch (key) {
+              null => GalleryImage(url: primary, reloadKey: 'primary-key'),
+              'primary-key' => GalleryImage(
+                url: backup,
+                reloadKey: 'backup-key',
+              ),
+              _ => GalleryImage(url: backup),
+            };
+          },
+          download: (url, path, _) async {
+            downloads.add(url);
+            if (url == primary) {
+              throw const FileSystemException('Primary failed');
+            }
+            await File(path).writeAsBytes([2]);
+          },
+        );
+
+        final page = await manager.getPageImage(args);
+        expect(page['imageUrl'], backup);
+        expect(File(page['filePath'] as String).readAsBytesSync(), [2]);
+        expect(downloads, [primary, backup]);
+        expect(attempts, [(false, null), (true, 'primary-key')]);
+
+        attempts.clear();
+        await manager.getPageImage({...args, 'forceRefresh': true});
+        expect(attempts, [(true, 'backup-key')]);
+      },
+    );
+
+    test('manual refresh uses the stored key on its first attempt', () async {
+      final attempts = <(bool, String?)>[];
+      final (manager, args) = await openReader((_, refresh, key) async {
+        attempts.add((refresh, key));
+        return GalleryImage(
+          url: key == 'primary-key' ? backup : primary,
+          reloadKey: 'primary-key',
+        );
+      });
+
+      expect((await manager.getPageImage(args))['imageUrl'], primary);
+      attempts.clear();
+      final page = await manager.getPageImage({...args, 'forceRefresh': true});
+      expect(page['imageUrl'], backup);
+      expect(attempts, [(true, 'primary-key')]);
+    });
+
+    test('rethrows the last failure after three attempts', () async {
+      final attempts = <(bool, String?)>[];
+      final failure = StateError('Last node failed');
+      final (manager, args) = await openReader((_, refresh, key) async {
+        attempts.add((refresh, key));
+        if (attempts.length == 1) {
+          throw const FormatException('Invalid page');
+        }
+        return GalleryImage(url: primary, reloadKey: 'another-node');
+      }, download: (_, _, _) async => throw failure);
+
+      await expectLater(manager.getPageImage(args), throwsA(same(failure)));
+      expect(attempts, [(false, null), (true, null), (true, 'another-node')]);
+    });
+
+    test('closing during backoff stops the next attempt', () async {
+      final firstAttempt = Completer<void>();
+      var attempts = 0;
+      final (manager, args) = await openReader((_, _, _) async {
+        attempts++;
+        if (attempts == 1) {
+          firstAttempt.complete();
+        }
+        throw const FormatException('Invalid page');
+      }, retryDelay: const Duration(milliseconds: 25));
+      final result = expectLater(
+        manager.getPageImage(args),
+        throwsA(
+          isA<PlatformException>().having(
+            (error) => error.code,
+            'code',
+            'SESSION_NOT_FOUND',
+          ),
+        ),
+      );
+      await firstAttempt.future;
+      await Future<void>.delayed(Duration.zero);
+      manager.closeSession(args);
+      await result;
+      expect(attempts, 1);
+    });
+  });
+
   test(
     'bookmarks.listGalleries groups active pages, enriches launch data and sorts recency',
     () async {
@@ -732,11 +891,110 @@ void main() {
   });
 
   group('NativeBridgeService & Headless Guards', () {
+    test('concurrent Flutter activations share window preparation and mount',
+        () async {
+      final prepare = Completer<void>();
+      final prepareStarted = Completer<void>();
+      final mount = Completer<void>();
+      final mountStarted = Completer<void>();
+      int preparations = 0;
+      int mounts = 0;
+      final service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_ui_activation'),
+      );
+      Future<Map<String, dynamic>> activateFlutter() => service.dispatch(
+            NativeBridgeMethod.appSetNativeMode,
+            <String, dynamic>{'enabled': false},
+          );
+      late Future<Map<String, dynamic>> reentrantActivation;
+      service.initialize(
+        nativeMode: true,
+        prepareFlutterWindowCallback: () {
+          preparations++;
+          if (preparations == 1) {
+            reentrantActivation = activateFlutter();
+            prepareStarted.complete();
+          }
+          return prepare.future;
+        },
+        mountFlutterUiCallback: () {
+          mounts++;
+          mountStarted.complete();
+          return mount.future;
+        },
+      );
+
+      final first = activateFlutter();
+      final duplicate = activateFlutter();
+      await prepareStarted.future;
+      expect(preparations, 1);
+      expect(mounts, 0);
+      prepare.complete();
+      await mountStarted.future;
+      final whileMounting = activateFlutter();
+      expect(preparations, 1);
+      expect(mounts, 1);
+      mount.complete();
+
+      for (final result in await Future.wait([
+        first,
+        duplicate,
+        reentrantActivation,
+        whileMounting,
+      ])) {
+        expect(result['nativeMode'], isFalse);
+        expect(result['flutterUiMounted'], isTrue);
+      }
+      await activateFlutter();
+      expect(preparations, 1);
+      expect(mounts, 1);
+    });
+
+    test('native mode skips a pending Flutter mount and permits a later retry',
+        () async {
+      final prepare = Completer<void>();
+      final prepareStarted = Completer<void>();
+      int preparations = 0;
+      int mounts = 0;
+      final service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_ui_activation_retry'),
+      );
+      service.initialize(
+        nativeMode: true,
+        prepareFlutterWindowCallback: () {
+          preparations++;
+          if (!prepareStarted.isCompleted) {
+            prepareStarted.complete();
+          }
+          return prepare.future;
+        },
+        mountFlutterUiCallback: () async {
+          mounts++;
+        },
+      );
+
+      Future<Map<String, dynamic>> setMode(bool enabled) => service.dispatch(
+            NativeBridgeMethod.appSetNativeMode,
+            <String, dynamic>{'enabled': enabled},
+          );
+
+      final pending = setMode(false);
+      await prepareStarted.future;
+      await setMode(true);
+      prepare.complete();
+      expect((await pending)['nativeMode'], isTrue);
+      expect(mounts, 0);
+
+      expect((await setMode(false))['flutterUiMounted'], isTrue);
+      expect(preparations, 2);
+      expect(mounts, 1);
+    });
+
     test(
       'bootstrap state, engine.ready emission, lazy Flutter mount, and unknown RPC',
       () async {
         final List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
-        bool mountedFlutter = false;
+        final List<String> flutterActivations = <String>[];
 
         final NativeBridgeService service = NativeBridgeService(
           methodChannel: const MethodChannel('jhentai/test_native_bridge'),
@@ -748,8 +1006,11 @@ void main() {
         service.initialize(
           nativeMode: true,
           flutterUiMounted: false,
+          prepareFlutterWindowCallback: () async {
+            flutterActivations.add('prepare');
+          },
           mountFlutterUiCallback: () async {
-            mountedFlutter = true;
+            flutterActivations.add('mount');
           },
         );
 
@@ -759,6 +1020,7 @@ void main() {
         expect(preReady['protocolVersion'], kNativeBridgeProtocolVersion);
         expect(preReady['ready'], isFalse);
         expect(preReady['nativeMode'], isTrue);
+        expect(flutterActivations, isEmpty);
         expect(preReady['pageListMode'], isA<Map>());
         expect(preReady['favoriteTagNames'], isA<List>());
         expect((preReady['favoriteTagNames'] as List).length, 10);
@@ -796,9 +1058,24 @@ void main() {
           NativeBridgeMethod.appSetNativeMode,
           <String, dynamic>{'enabled': false},
         );
-        expect(mountedFlutter, isTrue);
         expect(modeResp['nativeMode'], isFalse);
         expect(modeResp['flutterUiMounted'], isTrue);
+        expect(flutterActivations, <String>['prepare', 'mount']);
+
+        await service.dispatch(
+          NativeBridgeMethod.appSetNativeMode,
+          <String, dynamic>{'enabled': true},
+        );
+        expect(service.isNativeMode, isTrue);
+        expect(flutterActivations, <String>['prepare', 'mount']);
+
+        final Map<String, dynamic> restoredMode = await service.dispatch(
+          NativeBridgeMethod.appSetNativeMode,
+          <String, dynamic>{'enabled': false},
+        );
+        expect(restoredMode['nativeMode'], isFalse);
+        expect(restoredMode['flutterUiMounted'], isTrue);
+        expect(flutterActivations, <String>['prepare', 'mount', 'prepare']);
 
         final Map<String, dynamic> i18n = await service.dispatch(
           NativeBridgeMethod.appGetLocalizedStrings,
