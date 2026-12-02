@@ -73,7 +73,10 @@ class NativeBridgeService {
   bool _nativeMode = false;
   bool _engineReady = false;
   bool _flutterUiMounted = false;
+  Future<void> Function()? _prepareFlutterWindowCallback;
   Future<void> Function()? _mountFlutterUiCallback;
+  Future<void>? _pendingFlutterActivation;
+  bool _flutterActivationComplete = false;
 
   final List<Worker> _workers = <Worker>[];
   Timer? _downloadProgressTimer;
@@ -119,10 +122,14 @@ class NativeBridgeService {
   void initialize({
     bool nativeMode = false,
     bool flutterUiMounted = false,
+    Future<void> Function()? prepareFlutterWindowCallback,
     Future<void> Function()? mountFlutterUiCallback,
   }) {
     _nativeMode = nativeMode;
     _flutterUiMounted = flutterUiMounted;
+    if (prepareFlutterWindowCallback != null) {
+      _prepareFlutterWindowCallback = prepareFlutterWindowCallback;
+    }
     if (mountFlutterUiCallback != null) {
       _mountFlutterUiCallback = mountFlutterUiCallback;
     }
@@ -676,14 +683,40 @@ class NativeBridgeService {
   ) async {
     final bool enabled = args['enabled'] == true;
     _nativeMode = enabled;
-    if (!enabled && !_flutterUiMounted && _mountFlutterUiCallback != null) {
-      await _mountFlutterUiCallback!();
-      _flutterUiMounted = true;
+    if (enabled) {
+      _flutterActivationComplete = false;
+    } else if (!_flutterActivationComplete) {
+      // Publish the shared future before invoking either activation callback.
+      final Future<void> activation =
+          _pendingFlutterActivation ??= Future<void>.microtask(_activateFlutterUi);
+      try {
+        await activation;
+      } finally {
+        if (identical(_pendingFlutterActivation, activation)) {
+          _pendingFlutterActivation = null;
+        }
+      }
     }
     return <String, dynamic>{
       'nativeMode': _nativeMode,
       'flutterUiMounted': _flutterUiMounted,
     };
+  }
+
+  Future<void> _activateFlutterUi() async {
+    if (_nativeMode) {
+      return;
+    }
+    await _prepareFlutterWindowCallback?.call();
+    if (_nativeMode) {
+      return;
+    }
+    final mount = _mountFlutterUiCallback;
+    if (!_flutterUiMounted && mount != null) {
+      await mount();
+      _flutterUiMounted = true;
+    }
+    _flutterActivationComplete = !_nativeMode;
   }
 
   Future<Map<String, dynamic>> _handleSetAppleVisualStyle(

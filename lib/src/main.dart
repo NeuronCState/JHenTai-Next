@@ -11,7 +11,6 @@ import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/network/jh_request.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
-import 'package:macos_window_utils/macos_window_utils.dart';
 import 'package:jhentai/src/routes/getx_router_observer.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/utils/route_util.dart';
@@ -146,14 +145,10 @@ Future<void> _initializeFlutterUiResourcesOnce() async {
   if (_flutterUiResourcesInitialized) {
     return;
   }
-  _flutterUiResourcesInitialized = true;
-
   // Pre-warm the liquid-glass shaders once before the first frame.
-  await LiquidGlassWidgets.initialize(warmUpImpellerPipeline: !GetPlatform.isMacOS);
-
-  if (GetPlatform.isMacOS) {
-    await WindowManipulator.initialize();
-  }
+  await LiquidGlassWidgets.initialize(
+    warmUpImpellerPipeline: !GetPlatform.isMacOS,
+  );
 
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
@@ -163,10 +158,10 @@ Future<void> _initializeFlutterUiResourcesOnce() async {
       statusBarColor: Colors.transparent,
     ),
   );
+  _flutterUiResourcesInitialized = true;
 }
 
 void _mountFlutterApp(Future<void> initialization) {
-  nativeBridgeService.markFlutterUiMounted();
   runApp(
     AppLaunchSplash(
       initialization: initialization,
@@ -181,6 +176,7 @@ void _mountFlutterApp(Future<void> initialization) {
       ),
     ),
   );
+  nativeBridgeService.markFlutterUiMounted();
 }
 
 void main(List<String> args) async {
@@ -199,9 +195,9 @@ void main(List<String> args) async {
   nativeBridgeService.initialize(
     nativeMode: startInNativeMode,
     flutterUiMounted: !startInNativeMode,
+    prepareFlutterWindowCallback: windowService.initializeFlutterWindow,
     mountFlutterUiCallback: () async {
       await _initializeFlutterUiResourcesOnce();
-      await windowService.initializeFlutterWindow();
       _mountFlutterApp(initialization);
     },
   );

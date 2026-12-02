@@ -22,6 +22,7 @@ public struct ReaderView: View {
     public let request: ReaderLaunchRequest
     public let onDismiss: () -> Void
 
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.nativeImageLoader) private var imageLoader
     @Environment(\.duoLayoutMetrics) private var duo
     @Environment(\.nativeReaderHostHooks) private var hostHooks
@@ -35,6 +36,7 @@ public struct ReaderView: View {
     @State private var thumbnails: [Int: ReaderThumbnailDTO] = [:]
     @State private var loadedThumbnailRanges: Set<Int> = []
     @State private var loadingThumbnailRanges: Set<Int> = []
+    @State private var thumbnailWarmingTask: Task<Void, Never>?
     @State private var jumpSerial = 0
     @State private var pendingVerticalJump: Int?
     @State private var verticalJumpTask: Task<Void, Never>?
@@ -329,6 +331,11 @@ public struct ReaderView: View {
         .onDisappear {
             stopAutoTurn()
             verticalJumpTask?.cancel()
+            thumbnailWarmingTask?.cancel()
+            thumbnailWarmingTask = nil
+            loadedThumbnailRanges.removeAll()
+            loadingThumbnailRanges.removeAll()
+            thumbnails.removeAll()
             batchTranslateTask?.cancel()
             batchTranslateTask = nil
             translatingPages = []
@@ -734,52 +741,30 @@ public struct ReaderView: View {
         }
     }
 
-    private var bottomHUDBar: some View {
-        VStack(spacing: 10) {
-            if showThumbnailStrip {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 8) {
-                        ForEach(0..<totalPages, id: \.self) { index in
-                            Button {
-                                jumpToBookmark(index)
-                            } label: {
-                                ZStack(alignment: .bottom) {
-                                    readerThumbnail(index)
-                                        .frame(width: 44, height: 58)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    private var sortedBookmarkPages: [Int] {
+        ReaderBookmarkNavigation.sortedPages(bookmarks, totalPages: totalPages)
+    }
 
-                                    Text("\(index + 1)")
-                                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Color.black.opacity(0.55), in: Capsule())
-                                        .padding(.bottom, 3)
-                                }
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(index == currentPage ? Color.accentColor : Color.clear, lineWidth: 2)
-                                )
-                                .overlay(alignment: .topTrailing) {
-                                    if bookmarks.contains(index) {
-                                        Image(systemName: "bookmark.fill")
-                                            .font(.system(size: 9))
-                                            .foregroundStyle(.yellow)
-                                            .padding(3)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .task { await prefetchThumbnails(around: index) }
-                        }
-                    }
-                    .padding(.horizontal, 4)
+    private var bottomHUDBar: some View {
+        let pages = sortedBookmarkPages
+        let controlWidth: CGFloat = 28
+        let controlSpacing: CGFloat = 12
+
+        return VStack(spacing: 8) {
+            if showThumbnailStrip {
+                if !pages.isEmpty {
+                    bookmarkChips(pages)
                 }
-                .frame(height: 62)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                thumbnailStrip
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            HStack(spacing: 12) {
+            if totalPages > 1, !pages.isEmpty {
+                bookmarkRail(pages)
+                    .padding(.horizontal, controlWidth + controlSpacing)
+            }
+
+            HStack(spacing: controlSpacing) {
                 Button {
                     withAnimation(.snappy) {
                         showThumbnailStrip.toggle()
@@ -787,7 +772,7 @@ public struct ReaderView: View {
                 } label: {
                     Image(systemName: showThumbnailStrip ? "rectangle.grid.1x2.fill" : "rectangle.grid.1x2")
                         .foregroundStyle(showThumbnailStrip ? Color.accentColor : Color.primary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: controlWidth, height: controlWidth)
                 }
                 .buttonStyle(.plain)
 
@@ -810,7 +795,7 @@ public struct ReaderView: View {
                 } label: {
                     Image(systemName: "slider.horizontal.3")
                         .foregroundStyle(.primary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: controlWidth, height: controlWidth)
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $isSettingsPopoverPresented) {
@@ -821,6 +806,133 @@ public struct ReaderView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .jhGlassCard(cornerRadius: 22)
+    }
+
+    private var thumbnailStrip: some View {
+        ScrollViewReader { stripProxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(0..<totalPages, id: \.self) { index in
+                        Button {
+                            jumpToBookmark(index)
+                        } label: {
+                            ZStack(alignment: .bottom) {
+                                readerThumbnail(index)
+                                    .frame(width: 44, height: 58)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                                Text("\(index + 1)")
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.black.opacity(0.55), in: Capsule())
+                                    .padding(.bottom, 3)
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(thumbnailBorder(for: index), lineWidth: 2)
+                            )
+                            .overlay(alignment: .topTrailing) {
+                                if bookmarks.contains(index) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(.yellow)
+                                        .padding(3)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .id(index)
+                        .task(id: session?.sessionId) { await prefetchThumbnails(around: index) }
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
+            .frame(height: 62)
+            .onAppear { stripProxy.scrollTo(currentPage, anchor: .center) }
+            .onChange(of: session?.sessionId) { _, _ in
+                stripProxy.scrollTo(currentPage, anchor: .center)
+            }
+            .onChange(of: currentPage) { _, page in
+                withAnimation(.snappy) { stripProxy.scrollTo(page, anchor: .center) }
+            }
+        }
+    }
+
+    private func thumbnailBorder(for index: Int) -> Color {
+        if index == currentPage { return .accentColor }
+        return bookmarks.contains(index) ? .yellow : .clear
+    }
+
+    private func bookmarkChips(_ pages: [Int]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 8) {
+                ForEach(pages, id: \.self) { page in
+                    Button {
+                        jumpToBookmark(page)
+                    } label: {
+                        Label("P.\(page + 1)", systemImage: "bookmark.fill")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(page == currentPage ? Color.black : Color.yellow)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 28)
+                            .background(page == currentPage ? Color.yellow : Color.yellow.opacity(0.14), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(client.l10n.pageLabel(page))
+                    .accessibilityAddTraits(page == currentPage ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func bookmarkRail(_ pages: [Int]) -> some View {
+        GeometryReader { geometry in
+            // Match the native thumb-center travel as closely as possible.
+            let inset = min(14, geometry.size.width / 2)
+            let trackWidth = geometry.size.width - 2 * inset
+            let rtl = layoutDirection == .rightToLeft
+            let ordered = rtl ? Array(pages.reversed()) : pages
+            let centers = ordered.map { page in
+                let progress = ReaderBookmarkNavigation.normalizedProgress(for: page, totalPages: totalPages)
+                return inset + (rtl ? 1 - progress : progress) * trackWidth
+            }
+
+            ForEach(ordered.indices, id: \.self) { index in
+                let page = ordered[index]
+                let x = centers[index]
+                // Adjacent targets meet at the midpoint so neither steals the other's tap.
+                let left = index > 0 ? (centers[index - 1] + x) / 2 : 0
+                let right = index + 1 < centers.count ? (x + centers[index + 1]) / 2 : geometry.size.width
+                let start = max(left, x - 14)
+                let end = min(right, x + 14)
+                let width = max(0, end - start)
+                Button {
+                    jumpToBookmark(page)
+                } label: {
+                    Image(systemName: width >= 11 ? "bookmark.fill" : "circle.fill")
+                        .font(.system(size: width >= 11 ? 10 : min(5, width)))
+                        .foregroundStyle(Color.yellow.opacity(page == currentPage ? 1 : 0.75))
+                        .background {
+                            if page == currentPage {
+                                Circle().fill(Color.yellow.opacity(0.24)).padding(-4)
+                            }
+                        }
+                        .offset(x: x - (start + end) / 2)
+                        .frame(width: width, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(client.l10n.pageLabel(page))
+                .accessibilityAddTraits(page == currentPage ? .isSelected : [])
+                .position(x: (start + end) / 2, y: 14)
+            }
+        }
+        .frame(height: 28)
     }
 
     private var readerSettingsPopover: some View {
@@ -884,17 +996,15 @@ public struct ReaderView: View {
         .presentationDetents([.medium, .large])
     }
 
-    @ViewBuilder
+    private func thumbnailSource(for index: Int) -> ReaderThumbnailSource {
+        ReaderThumbnailSource(loadedFilePath: pageStates[index]?.loadedFilePath,
+                              entry: thumbnails[index], fallback: request.thumbnails[index])
+    }
+
     private func readerThumbnail(_ index: Int) -> some View {
-        let entry = thumbnails[index]
-        let thumb = entry?.thumbnail ?? request.thumbnails[index]
-        if let thumb {
-            EHNativeImage(url: thumb.thumbUrl,
-                          maxPixelSize: 220, spriteCropRect: spriteRect(for: thumb))
-        } else {
-            EHNativeImage(url: nil, localPath: entry?.localPath ?? pageStates[index]?.loadedFilePath,
-                          maxPixelSize: 220)
-        }
+        let source = thumbnailSource(for: index)
+        return EHNativeImage(url: source.url, localPath: source.localPath,
+                             maxPixelSize: ReaderThumbnailSource.maxPixelSize, spriteCropRect: source.spriteCropRect)
     }
 
     private var bookmarkListSheet: some View {
@@ -978,26 +1088,40 @@ public struct ReaderView: View {
     }
 
     private func prefetchThumbnails(around index: Int) async {
-        guard let session else { return }
+        guard !Task.isCancelled, let sessionID = session?.sessionId else { return }
         let bucket = max(0, index / 40 * 40)
         guard !loadedThumbnailRanges.contains(bucket), !loadingThumbnailRanges.contains(bucket) else { return }
         loadingThumbnailRanges.insert(bucket)
-        defer { loadingThumbnailRanges.remove(bucket) }
+        defer {
+            if session?.sessionId == sessionID { loadingThumbnailRanges.remove(bucket) }
+        }
         do {
-            let response = try await client.getReaderThumbnails(sessionId: session.sessionId, startIndex: bucket, count: 80)
+            let response = try await client.getReaderThumbnails(sessionId: sessionID, startIndex: bucket, count: 40)
+            guard session?.sessionId == sessionID else { return }
             for entry in response.thumbnails { thumbnails[entry.pageIndex] = entry }
             loadedThumbnailRanges.insert(bucket)
-            guard let imageLoader else { return }
-            // Sequential low-priority warming bounds decode and bridge pressure.
-            for entry in response.thumbnails {
-                if Task.isCancelled { break }
-                let thumb = entry.thumbnail
-                _ = await imageLoader.loadImage(url: thumb?.thumbUrl, localPath: entry.localPath,
-                    maxPixelSize: 220,
-                    spriteCropRect: thumb.flatMap { spriteRect(for: $0) })
-            }
         } catch {
-            // Keep already-loaded page previews; a later appearance retries metadata.
+            // A later appearance can retry metadata.
+        }
+    }
+
+    private func warmThumbnails(around pages: [Int], sessionID: String) async {
+        guard let imageLoader else { return }
+        var warmed: Set<Int> = []
+        // Warm each jump target before filling its neighbors.
+        for offset in [0, -1, 1, -2, 2, -3, 3] {
+            for page in pages {
+                let index = page + offset
+                guard !Task.isCancelled, session?.sessionId == sessionID else { return }
+                guard index >= 0, index < totalPages, warmed.insert(index).inserted else { continue }
+                if thumbnailSource(for: index).localPath == nil {
+                    await prefetchThumbnails(around: index)
+                }
+                guard !Task.isCancelled, session?.sessionId == sessionID else { return }
+                let source = thumbnailSource(for: index)
+                _ = await imageLoader.loadImage(url: source.url, localPath: source.localPath,
+                    maxPixelSize: ReaderThumbnailSource.maxPixelSize, spriteCropRect: source.spriteCropRect)
+            }
         }
     }
 
@@ -1038,8 +1162,12 @@ public struct ReaderView: View {
             applyKeepAwake(keepScreenAwake)
             configureVolumePaging(volumeKeyPaging)
 
-            if showThumbnailStrip { await prefetchThumbnails(around: currentPage) }
             await loadVisibleAndPrefetch(for: currentPage)
+            guard !Task.isCancelled, session?.sessionId == opened.sessionId else { return }
+            let warmPages = [currentPage] + sortedBookmarkPages
+            thumbnailWarmingTask = Task(priority: .utility) {
+                await warmThumbnails(around: warmPages, sessionID: opened.sessionId)
+            }
         } catch {
             guard !Task.isCancelled else { return }
             if case NativeBridgeError.remoteError(let code, _) = error,
@@ -1368,16 +1496,5 @@ public struct ReaderView: View {
         batchTranslateTask?.cancel()
         batchTranslateTask = nil
         onDismiss()
-    }
-
-    private func spriteRect(for thumb: ThumbnailDTO) -> CGRect? {
-        guard !thumb.isLarge,
-              let offset = thumb.offset,
-              let width = thumb.thumbWidth,
-              let height = thumb.thumbHeight,
-              width > 0, height > 0 else {
-            return nil
-        }
-        return CGRect(x: offset, y: 0, width: width, height: height)
     }
 }

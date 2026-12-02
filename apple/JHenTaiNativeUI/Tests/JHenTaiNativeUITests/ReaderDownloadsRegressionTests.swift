@@ -114,6 +114,55 @@ struct ReaderDownloadsRegressionTests {
         #expect(!embedded.originalImage.isTranslated && embedded.originalImage.translatedImagePath == nil)
     }
 
+    @Test("A decoded image is available synchronously until the cache is cleared", arguments: [220, 900])
+    func synchronousImageCache(maxPixelSize: Int) async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let context = try #require(CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try #require(context.makeImage())
+        let destination = try #require(CGImageDestinationCreateWithURL(path as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        #expect(CGImageDestinationFinalize(destination))
+
+        let loader = NativeImageLoader(transport: MockBridgeTransport(), thumbnailDirectory: nil)
+        #expect(loader.cachedImage(url: nil, localPath: path.path, maxPixelSize: maxPixelSize) == nil)
+        let loaded = await loader.loadImage(url: nil, localPath: path.path, maxPixelSize: maxPixelSize)
+        let decoded = try #require(loaded)
+        #expect(loader.cachedImage(url: nil, localPath: path.path, maxPixelSize: maxPixelSize) === decoded)
+        await loader.clearCache()
+        #expect(loader.cachedImage(url: nil, localPath: path.path, maxPixelSize: maxPixelSize) == nil)
+    }
+
+    @Test("Bookmark progress maps valid pages to the full slider track and clamps invalid pages")
+    func bookmarkProgress() {
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: 0, totalPages: 101) == 0)
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: 25, totalPages: 101) == 0.25)
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: 100, totalPages: 101) == 1)
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: -1, totalPages: 101) == 0)
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: 101, totalPages: 101) == 1)
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: 0, totalPages: 1) == 0)
+        #expect(ReaderBookmarkNavigation.normalizedProgress(for: 0, totalPages: 0) == 0)
+    }
+
+    @Test("Thumbnail source uses a loaded page, then an entry path, then a remote sprite")
+    func thumbnailSourcePriority() {
+        let sprite = ThumbnailDTO(href: "page", thumbUrl: "sprite", isLarge: false,
+                                  thumbWidth: 100, thumbHeight: 150, offset: 75)
+        let local = ReaderThumbnailDTO(pageIndex: 4, localPath: "/downloaded.png", thumbnail: sprite)
+        let remote = ReaderThumbnailDTO(pageIndex: 4, localPath: nil, thumbnail: sprite)
+
+        let loaded = ReaderThumbnailSource(loadedFilePath: "/loaded.png", entry: local, fallback: sprite)
+        #expect(loaded.localPath == "/loaded.png" && loaded.url == nil && loaded.spriteCropRect == nil)
+        let downloaded = ReaderThumbnailSource(loadedFilePath: nil, entry: local, fallback: sprite)
+        #expect(downloaded.localPath == "/downloaded.png" && downloaded.url == nil && downloaded.spriteCropRect == nil)
+
+        let source = ReaderThumbnailSource(loadedFilePath: nil, entry: remote, fallback: nil)
+        #expect(source.localPath == nil && source.url == "sprite")
+        #expect(source.spriteCropRect == CGRect(x: 75, y: 0, width: 100, height: 150))
+        #expect(ReaderThumbnailSource(loadedFilePath: nil, entry: nil, fallback: sprite) == source)
+    }
+
     @Test("Clearing the cache invalidates a resolution already in flight")
     func thumbnailClearInvalidatesPendingRequest() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

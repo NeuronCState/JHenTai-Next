@@ -749,6 +749,7 @@ public struct LanGalleryListView: View {
                     LazyVGrid(columns: columns, spacing: 14) {
                         ForEach(galleries) { gallery in
                             GalleryGridCard(gallery: gallery)
+                                .galleryZoomSource(id: gallery.id, cornerRadius: 18)
                                 .onTapGesture {
                                     navModel.openGallery(gallery)
                                 }
@@ -768,7 +769,8 @@ public struct LanGalleryListView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            galleries = try await client.fetchLanPeerGalleries(peerId: peer.peerId).galleries
+            let response = try await client.fetchLanPeerGalleries(peerId: peer.peerId)
+            galleries = response.galleries.uniqueGalleries()
         } catch {
             errorMessage = error.localizedDescription
         }

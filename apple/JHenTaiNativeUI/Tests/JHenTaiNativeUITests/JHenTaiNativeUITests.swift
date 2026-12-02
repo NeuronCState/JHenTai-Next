@@ -397,6 +397,35 @@ struct NativeImageLoaderTests {
         #expect(cropped?.width == 100)
         #expect(cropped?.height == 100)
     }
+
+    @Test("Retries a failed remote resolution once with forceRefresh and caches the image")
+    func retriesRemoteResolution() async throws {
+        let pngPath = try Self.createTempPNG(width: 120, height: 60)
+        defer { try? FileManager.default.removeItem(atPath: pngPath) }
+
+        let method = "image.resolveImagePath"
+        let url = "https://ehgt.org/retry.png"
+        let transport = MockBridgeTransport()
+        transport.register(method: method) { [weak transport] args in
+            let attempt = transport?.invocationCount(for: method)
+            #expect(args?["url"] as? String == url)
+            if attempt == 1 {
+                #expect(args?["forceRefresh"] as? Bool != true)
+                throw NativeBridgeError.remoteError(code: "TRANSIENT", message: "Initial resolution failed")
+            }
+            #expect(attempt == 2)
+            #expect(args?["forceRefresh"] as? Bool == true)
+            return ["filePath": pngPath, "cached": false]
+        }
+
+        let loader = NativeImageLoader(transport: transport, thumbnailDirectory: nil, retryDelayNanoseconds: 0)
+        let image = await loader.loadImage(url: url, maxPixelSize: 200)
+        #expect(image?.width == 120)
+        #expect(image?.height == 60)
+        #expect(loader.cachedImage(url: url, maxPixelSize: 200) != nil)
+        _ = await loader.loadImage(url: url, maxPixelSize: 200)
+        #expect(transport.invocationCount(for: method) == 2)
+    }
 }
 
 // MARK: - Phase 2+3 Reader Layout & v2 Bridge RPC Tests
