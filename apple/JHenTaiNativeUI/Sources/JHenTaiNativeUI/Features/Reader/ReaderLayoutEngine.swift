@@ -152,3 +152,23 @@ public enum ReaderTapZone: Sendable, Equatable {
         return base
     }
 }
+
+/// Shared validation used by bookmark buttons, thumbnail jumps, and tests.
+public enum ReaderBookmarkNavigation {
+    public static func targetPage(_ index: Int, totalPages: Int) -> Int? {
+        guard index >= 0, index < totalPages else { return nil }
+        return index
+    }
+
+    public static func sortedPages(_ pages: Set<Int>, totalPages: Int) -> [Int] {
+        pages.filter { targetPage($0, totalPages: totalPages) != nil }.sorted()
+    }
+}
+
+extension ReaderBookmarkNavigation {
+    static func forwardPrefetchPages(after page: Int, totalPages: Int) -> [Int] {
+        guard page >= 0, page < totalPages - 1 else { return [] }
+        let count = min(3, totalPages - page - 1)
+        return Array((page + 1)..<(page + 1 + count))
+    }
+}

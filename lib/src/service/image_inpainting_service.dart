@@ -147,11 +147,15 @@ class ImageInpaintingService extends GetxController
     required String requestKey,
     required String sourcePath,
     bool force = false,
+    bool Function()? isCancelled,
   }) async {
     _set(requestKey, const InpaintingResult(status: InpaintingStatus.queued));
     final File source = File(sourcePath);
     if (!await source.exists()) {
       return _fail(requestKey, 'source_unavailable');
+    }
+    if (isCancelled?.call() == true) {
+      return const InpaintingResult(status: InpaintingStatus.canceled);
     }
     final DetectionEngine? detector = engineRegistry.findDetection(
       'ctd-detection',
@@ -166,14 +170,18 @@ class ImageInpaintingService extends GetxController
     _set(requestKey, const InpaintingResult(status: InpaintingStatus.running));
     try {
       final DetectionResult detection = await task.future;
+      if (isCancelled?.call() == true) {
+        return const InpaintingResult(status: InpaintingStatus.canceled);
+      }
       if (detection.polygonMasks.isEmpty) {
         return _fail(requestKey, 'ctd_no_text');
       }
-      return repair(
+      return await repair(
         requestKey: requestKey,
         sourcePath: sourcePath,
         polygonMasks: detection.polygonMasks,
         force: force,
+        isCancelled: isCancelled,
       );
     } on EngineTaskCancelledException {
       const InpaintingResult result = InpaintingResult(
@@ -199,6 +207,7 @@ class ImageInpaintingService extends GetxController
     required String sourcePath,
     required List<PolygonMask> polygonMasks,
     bool force = false,
+    bool Function()? isCancelled,
   }) async {
     _set(requestKey, const InpaintingResult(status: InpaintingStatus.queued));
     final File source = File(sourcePath);
@@ -239,6 +248,9 @@ class ImageInpaintingService extends GetxController
       }
     }
 
+    if (isCancelled?.call() == true) {
+      return const InpaintingResult(status: InpaintingStatus.canceled);
+    }
     final InpaintEngine? engine = engineRegistry.findInpaint(
       'onnx-migan-inpaint',
     );
@@ -303,6 +315,13 @@ class ImageInpaintingService extends GetxController
         _activeTasks.remove(requestKey);
       }
     }
+  }
+
+  /// Releases per-reader state. The content-addressed repair remains on disk.
+  void forgetResult(String requestKey) {
+    _results.remove(requestKey);
+    _artifactKeys.remove(requestKey);
+    _translatedImagePaths.remove(requestKey);
   }
 
   void cancel(String requestKey) {

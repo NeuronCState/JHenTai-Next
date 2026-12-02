@@ -18,6 +18,12 @@ import 'package:jhentai/src/model/tap_zone_config.dart';
 import 'package:jhentai/src/network/archive_bot_request.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/network/jh_request.dart';
+import 'package:jhentai/src/model/reader_bookmark.dart';
+import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/service/reader_bookmark_service.dart';
+import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
+import 'package:jhentai/src/service/archive_download_service.dart';
+import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/cloud_service.dart';
 import 'package:jhentai/src/service/engine/gguf_model_store.dart';
 import 'package:jhentai/src/service/engine/model_catalog.dart';
@@ -61,6 +67,9 @@ typedef NativeBridgeEventEmitter =
 /// Archive Bot, AI Model Download & Config, Cloud Sync, Logs, Detailed
 /// Settings sections, and Image-Page Deep Links.
 class NativeBridgeV3Handlers {
+  final Future<List<ReaderBookmark>> Function()? bookmarkRowsLoader;
+  final Future<Map<String, dynamic>?> Function(String)? bookmarkMetadataLoader;
+
   final Future<Directory?> Function()? _logsDirectoryProvider;
   NativeBridgeEventEmitter? _eventEmitter;
 
@@ -214,6 +223,8 @@ class NativeBridgeV3Handlers {
   }
 
   NativeBridgeV3Handlers({
+    this.bookmarkRowsLoader,
+    this.bookmarkMetadataLoader,
     Future<Directory?> Function()? logsDirectoryProvider,
     NativeBridgeEventEmitter? eventEmitter,
   }) : _logsDirectoryProvider = logsDirectoryProvider,
@@ -899,6 +910,131 @@ class NativeBridgeV3Handlers {
     return <String, dynamic>{'ok': true, 'status': await handleLanGetStatus()};
   }
 
+  /// No schema migration: active page bookmarks are grouped and enriched from
+  /// existing download, archive, local gallery, and history stores.
+  Future<Map<String, dynamic>> handleBookmarksListGalleries() async {
+    final rows =
+        await (bookmarkRowsLoader?.call() ??
+            readerBookmarkService.listAllActive());
+    final grouped = <String, List<ReaderBookmark>>{};
+    for (final row in ReaderBookmarkService.mergeAliases(rows)) {
+      if (!row.isDeleted && row.pageIndex >= 0) {
+        grouped
+            .putIfAbsent(
+              ReaderBookmarkService.canonicalKey(row.galleryKey),
+              () => [],
+            )
+            .add(row);
+      }
+    }
+    final galleries = <Map<String, dynamic>>[];
+    for (final entry in grouped.entries) {
+      final pages =
+          entry.value..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      final metadata =
+          await (bookmarkMetadataLoader != null
+              ? bookmarkMetadataLoader!(entry.key)
+              : _bookmarkGalleryMetadata(entry.key));
+      galleries.add(<String, dynamic>{
+        'galleryKey': entry.key,
+        'title': entry.key,
+        'source': 'online',
+        'pageCount': 0,
+        ...?metadata,
+        'pageIndices': (pages.map((b) => b.pageIndex).toSet().toList()..sort()),
+        'latestPageIndex': pages.first.pageIndex,
+        'updatedAt': pages.first.updatedAt.toUtc().toIso8601String(),
+      });
+    }
+    galleries.sort(
+      (a, b) => DateTime.parse(
+        b['updatedAt'] as String,
+      ).compareTo(DateTime.parse(a['updatedAt'] as String)),
+    );
+    return <String, dynamic>{'galleries': galleries};
+  }
+
+  Future<Map<String, dynamic>?> _bookmarkGalleryMetadata(String key) async {
+    final remembered = await readerBookmarkService.galleryMetadata(key);
+    if (key.startsWith('local:')) {
+      final path = key.substring(6);
+      for (final gallery in localGalleryService.allGalleries) {
+        if (p.normalize(gallery.path) == path) {
+          return <String, dynamic>{
+            ...?remembered,
+            ...localGalleryToBridgeMap(gallery),
+            'source': 'local',
+            'localPath': path,
+          };
+        }
+      }
+      return <String, dynamic>{
+        ...?remembered,
+        'title': remembered?['title'] ?? p.basename(path),
+        'source': 'local',
+        'localPath': path,
+      };
+    }
+    final gid = key.startsWith('gid:') ? int.tryParse(key.substring(4)) : null;
+    if (gid != null) {
+      final downloaded = galleryDownloadService.galleryDownloadInfos[gid];
+      if (downloaded != null) {
+        return <String, dynamic>{
+          ...?remembered,
+          ...downloadedGalleryToBridgeMap(downloaded),
+          'source': 'downloaded',
+        };
+      }
+      for (final archive in archiveDownloadService.archives) {
+        if (archive.gid == gid) {
+          return <String, dynamic>{
+            ...?remembered,
+            ...downloadedArchiveToBridgeMap(
+              archive,
+              archiveDownloadService.archiveDownloadInfos[gid],
+            ),
+            'source': 'archive',
+          };
+        }
+      }
+      if (remembered?['source'] == 'lan') {
+        return remembered;
+      }
+      final row =
+          await (appDb.select(appDb.galleryHistoryV2)
+            ..where((t) => t.gid.equals(gid))).getSingleOrNull();
+      if (row != null) {
+        final history = GalleryHistoryModel.fromJson(
+          jsonDecode(row.jsonBody) as Map<String, dynamic>,
+        );
+        return <String, dynamic>{
+          ...?remembered,
+          ...history.toJson(),
+          'gid': gid,
+          'token': history.galleryUrl.token,
+          'source': 'online',
+        };
+      }
+      return <String, dynamic>{
+        ...?remembered,
+        'gid': gid,
+        'galleryUrl':
+            remembered?['galleryUrl'] ??
+            await readerBookmarkService.legacyGalleryUrl(key),
+        'source': remembered?['source'] ?? 'online',
+      };
+    }
+    if (key.startsWith('url:')) {
+      final url = key.substring(4);
+      return <String, dynamic>{
+        ...?remembered,
+        'galleryUrl': url,
+        'source': 'online',
+      };
+    }
+    return remembered;
+  }
+
   Future<Map<String, dynamic>> handleLanFetchPeerGalleries(
     Map<String, dynamic> args,
   ) async {
@@ -910,18 +1046,15 @@ class NativeBridgeV3Handlers {
       );
     }
 
-    final List<LanSharedGallerySummary> allShared =
-        await lanDeviceTrustService.listDownloadedGalleries();
-    final List<LanSharedGallerySummary> shared =
-        allShared
-            .where((LanSharedGallerySummary g) => g.deviceId == peerId)
-            .toList();
+    final List<LanSharedGallerySummary> shared = await lanDeviceTrustService
+        .listDownloadedGalleries(sourceDeviceId: peerId);
 
     final List<Map<String, dynamic>> galleries =
         shared
             .map(
               (LanSharedGallerySummary g) => <String, dynamic>{
                 'gid': g.gid,
+                'sourceDeviceId': g.deviceId,
                 'token': g.token,
                 'galleryUrl': g.galleryUrl,
                 'title': g.title,
@@ -1205,9 +1338,14 @@ class NativeBridgeV3Handlers {
   // ---------------------------------------------------------------------------
 
   Map<String, dynamic> handleAIGetStatus() {
-    final Map<String, dynamic> translationMap = _safeDecodeConfig(
-      imageTranslationSetting.toConfigString,
-    )..remove('translatorApiKey');
+    final Map<String, dynamic> translationMap =
+        _safeDecodeConfig(imageTranslationSetting.toConfigString)
+          ..remove('translatorApiKey')
+          ..['translatorApiKeyConfigured'] =
+              imageTranslationSetting.translatorApiKey.value
+                  ?.trim()
+                  .isNotEmpty ==
+              true;
     return <String, dynamic>{
       'inference': _safeDecodeConfig(inferenceSetting.toConfigString),
       'imageTranslation': translationMap,
@@ -1216,6 +1354,8 @@ class NativeBridgeV3Handlers {
       ),
     };
   }
+
+  Future<void> _imageTranslationConfigTail = Future<void>.value();
 
   Future<Map<String, dynamic>> handleAIUpdateConfig(
     Map<String, dynamic> args,
@@ -1238,11 +1378,27 @@ class NativeBridgeV3Handlers {
         await inferenceSetting.saveBeanConfig();
         return <String, dynamic>{'ok': true, 'area': area};
       case 'imageTranslation':
-        final Map<String, dynamic> merged = _safeDecodeConfig(
-          imageTranslationSetting.toConfigString,
-        )..addAll(values);
-        imageTranslationSetting.applyBeanConfig(jsonEncode(merged));
-        await imageTranslationSetting.saveBeanConfig();
+        final next = _imageTranslationConfigTail.then((_) async {
+          final prior = imageTranslationSetting.toConfigString();
+          final merged = coerceBridgeMap(jsonDecode(prior))..addAll(values);
+          if (values.containsKey('translatorApiKey')) {
+            final key = (values['translatorApiKey'] as String?)?.trim();
+            merged['translatorApiKey'] =
+                key == null || key.isEmpty ? null : key;
+          }
+          try {
+            imageTranslationSetting.applyBeanConfig(jsonEncode(merged));
+            await imageTranslationSetting.saveBeanConfig();
+          } catch (_) {
+            imageTranslationSetting.applyBeanConfig(prior);
+            rethrow;
+          }
+        });
+        _imageTranslationConfigTail = next.then<void>(
+          (_) {},
+          onError: (Object _, StackTrace __) {},
+        );
+        await next;
         return <String, dynamic>{'ok': true, 'area': area};
       case 'superResolution':
         final Map<String, dynamic> merged = _safeDecodeConfig(

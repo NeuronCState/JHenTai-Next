@@ -500,8 +500,6 @@ public struct GalleryDetailView: View {
                         VStack(spacing: 4) {
                             EHNativeImage(
                                 url: thumb.thumbUrl,
-                                galleryId: gallery.gid,
-                                pageIndex: index,
                                 maxPixelSize: 360,
                                 spriteCropRect: spriteRect(for: thumb),
                                 contentMode: .fill

@@ -7,6 +7,8 @@ import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 
 class _MemoryImageTranslationSetting extends ImageTranslationSetting {
+  _MemoryImageTranslationSetting({super.isApplePlatform});
+
   int saveCount = 0;
 
   @override
@@ -14,6 +16,100 @@ class _MemoryImageTranslationSetting extends ImageTranslationSetting {
 }
 
 void main() {
+  test('Apple defaults use on-device OCR and translation', () async {
+    final setting = _MemoryImageTranslationSetting(isApplePlatform: true);
+
+    expect(setting.ocrEngine.value, ImageOcrEngine.appleLiveText);
+    expect(
+      setting.translatorEngine.value,
+      ImageTranslationEngine.appleOnDevice,
+    );
+
+    await setting.doAfterBeanReady();
+    expect(setting.appleLiveTextAutoSelected.value, isTrue);
+    expect(setting.saveCount, 1);
+  });
+
+  test('non-Apple defaults keep ONNX and API', () async {
+    final setting = _MemoryImageTranslationSetting(isApplePlatform: false);
+
+    await setting.doAfterBeanReady();
+
+    expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
+    expect(setting.translatorEngine.value, ImageTranslationEngine.api);
+    expect(setting.saveCount, 0);
+  });
+
+  for (final ocrAlreadyMigrated in [false, true]) {
+    test(
+      'Apple migrates a keyless API once (OCR migrated: $ocrAlreadyMigrated)',
+      () async {
+        final setting = _MemoryImageTranslationSetting(isApplePlatform: true)
+          ..applyBeanConfig(
+            jsonEncode({
+              'ocrEngine': 'onnx',
+              'appleLiveTextAutoSelected': ocrAlreadyMigrated,
+              'translatorEngine': 'api',
+              'translatorApiKey': ' ',
+              'contextBatchSize': 'four',
+            }),
+          );
+
+        await setting.doAfterBeanReady();
+
+        expect(setting.ocrEngine.value, ImageOcrEngine.appleLiveText);
+        expect(
+          setting.translatorEngine.value,
+          ImageTranslationEngine.appleOnDevice,
+        );
+        expect(setting.appleLiveTextUseThirdPartyApi.value, isFalse);
+        expect(setting.contextBatchSize.value, ContextBatchSize.one);
+        expect(setting.saveCount, 1);
+
+        await setting.saveOcrEngine(ImageOcrEngine.mangaOcr);
+        await setting.saveTranslatorEngine(ImageTranslationEngine.api);
+        final restored = _MemoryImageTranslationSetting(isApplePlatform: true)
+          ..applyBeanConfig(setting.toConfigString());
+        await restored.doAfterBeanReady();
+
+        expect(restored.ocrEngine.value, ImageOcrEngine.mangaOcr);
+        expect(restored.translatorEngine.value, ImageTranslationEngine.api);
+        expect(restored.saveCount, 0);
+      },
+    );
+  }
+
+  for (final config in [
+    {
+      'translatorEngine': 'api',
+      'translatorEndpoint': 'https://example.com',
+      'translatorApiKey': 'test-key',
+    },
+    {'translatorApiKey': 'test-key'},
+    {'translatorEngine': 'localGguf', 'localModelId': 'test-model'},
+  ]) {
+    final engine = config['translatorEngine'] ?? 'api';
+    test(
+      'Apple preserves $engine with saved fields ${config.keys.join(', ')}',
+      () async {
+        final setting = _MemoryImageTranslationSetting(isApplePlatform: true)
+          ..applyBeanConfig(jsonEncode({'ocrEngine': 'onnx', ...config}));
+
+        await setting.doAfterBeanReady();
+
+        expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
+        expect(setting.translatorEngine.value.name, engine);
+        expect(setting.translatorApiKey.value, config['translatorApiKey']);
+        if (config.containsKey('translatorEndpoint')) {
+          expect(setting.isTranslatorConfigured, isTrue);
+        }
+        if (config.containsKey('localModelId')) {
+          expect(setting.localModelId.value, config['localModelId']);
+        }
+      },
+    );
+  }
+
   test('image translation settings round-trip through config JSON', () {
     final ImageTranslationSetting setting = ImageTranslationSetting();
     setting.applyBeanConfig('''
@@ -47,7 +143,8 @@ void main() {
   });
 
   test('unknown OCR engine degrades safely to the current value', () {
-    final ImageTranslationSetting setting = ImageTranslationSetting();
+    final setting = ImageTranslationSetting()
+      ..ocrEngine.value = ImageOcrEngine.onnx;
     setting.applyBeanConfig('{"ocrEngine": "unknownEngine"}');
     expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
   });
@@ -90,6 +187,7 @@ void main() {
 
   test('context batch size round-trips only through fixed values', () {
     final ImageTranslationSetting setting = ImageTranslationSetting();
+    setting.translatorEngine.value = ImageTranslationEngine.api;
     setting.contextBatchSize.value = ContextBatchSize.eight;
 
     final ImageTranslationSetting restored = ImageTranslationSetting();

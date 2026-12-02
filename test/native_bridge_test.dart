@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 
+// Retain compatibility with stable Flutter SDKs before the Material package split.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +15,10 @@ import 'package:jhentai/src/bridge/native_image_resolver.dart';
 import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/model/gallery.dart';
+import 'package:jhentai/src/model/detail_page_info.dart';
+import 'package:jhentai/src/model/image_translation.dart';
+import 'package:jhentai/src/model/lan_device_trust.dart';
+import 'package:jhentai/src/model/reader_bookmark.dart';
 import 'package:jhentai/src/model/gallery_comment.dart';
 import 'package:jhentai/src/model/gallery_detail.dart';
 import 'package:jhentai/src/model/gallery_image.dart';
@@ -21,6 +27,10 @@ import 'package:jhentai/src/model/gallery_thumbnail.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
+import 'package:jhentai/src/service/engine/engine_contract.dart';
+import 'package:jhentai/src/service/image_inpainting_service.dart';
+import 'package:jhentai/src/service/image_translation_service.dart';
+import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -31,6 +41,170 @@ import 'package:path/path.dart' as p;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'bookmarks.listGalleries groups active pages, enriches launch data and sorts recency',
+    () async {
+      final old = DateTime.utc(2026, 1, 1);
+      final recent = DateTime.utc(2026, 2, 1);
+      ReaderBookmark bookmark(
+        String key,
+        int index,
+        DateTime date, {
+        bool deleted = false,
+      }) => ReaderBookmark(
+        galleryKey: key,
+        pageIndex: index,
+        createdAt: old,
+        updatedAt: date,
+        deletedAt: deleted ? date : null,
+      );
+      final service = NativeBridgeService(
+        v3Handlers: NativeBridgeV3Handlers(
+          bookmarkRowsLoader:
+              () async => [
+                bookmark('gid:12', 44, recent),
+                bookmark('https://e-hentai.org/g/12/abcdef1234/', 11, old),
+                bookmark('https://exhentai.org/g/12/abcdef1234/', 11, old),
+                bookmark('https://e-hentai.org/g/12/abcdef1234/', 99, old),
+                bookmark('gid:12', 99, recent, deleted: true),
+                bookmark('/book/00 cover.jpg', 0, old),
+                bookmark('gid:13', 0, old, deleted: true),
+              ],
+          bookmarkMetadataLoader:
+              (key) async =>
+                  key.startsWith('gid:')
+                      ? <String, dynamic>{
+                        'gid': 12,
+                        'token': 'abcdef1234',
+                        'title': 'Saved gallery',
+                        'source': 'downloaded',
+                        'coverPath': '/cover.jpg',
+                      }
+                      : <String, dynamic>{
+                        'source': 'local',
+                        'localPath': '/book',
+                        'title': 'Local book',
+                      },
+        ),
+      );
+      final result = await service.dispatch(
+        NativeBridgeMethod.bookmarksListGalleries,
+        {},
+      );
+      final galleries = result['galleries'] as List;
+      expect(galleries, hasLength(2));
+      expect(galleries.first['galleryKey'], 'gid:12');
+      expect(galleries.first['pageIndices'], [11, 44]);
+      expect(galleries.first['latestPageIndex'], 44);
+      expect(galleries.first['coverPath'], '/cover.jpg');
+      expect(galleries.first['token'], 'abcdef1234');
+      expect(galleries.last['source'], 'local');
+    },
+  );
+
+  test(
+    'native translation bounds preserve line order and clamp pixel edges',
+    () {
+      final blocks = NativeReaderSessionManager.normalizedTranslationBlocks(
+        const ImageTranslationResult(
+          status: ImageTranslationStatus.success,
+          imageWidth: 100,
+          imageHeight: 200,
+          mergeTextBlocks: false,
+          translatedText: 'First\nSecond',
+          blocks: [
+            RecognizedTextBlock(
+              text: '原文',
+              confidence: 1,
+              left: 10,
+              top: 20,
+              width: 20,
+              height: 15,
+            ),
+            RecognizedTextBlock(
+              text: '原文',
+              confidence: 1,
+              left: 90,
+              top: 180,
+              width: 15,
+              height: 25,
+            ),
+          ],
+        ),
+      );
+      expect(blocks.map((block) => block['text']), ['First', 'Second']);
+      expect(blocks.first['x'], closeTo(.06, .001));
+      expect(blocks.first['y'], closeTo(.085, .001));
+      expect(
+        (blocks.last['x'] as double) + (blocks.last['width'] as double),
+        1,
+      );
+      expect(
+        (blocks.last['y'] as double) + (blocks.last['height'] as double),
+        1,
+      );
+    },
+  );
+
+  test(
+    'reader thumbnails calibrate account page size and coalesce concurrent sprite metadata requests',
+    () async {
+      final requests = <int>[];
+      final manager = NativeReaderSessionManager(
+        imageResolver: NativeImageResolver(),
+        bookmarkLoader: (_) async => [],
+        thumbnailPageLoader: (url, page) async {
+          requests.add(page);
+          await Future<void>.delayed(Duration.zero);
+          return DetailPageInfo(
+            imageNoFrom: page * 20,
+            imageNoTo: page * 20 + 19,
+            imageCount: 65,
+            currentPageNo: page,
+            pageCount: 4,
+            thumbnails: List.generate(
+              20,
+              (index) => GalleryThumbnail(
+                href:
+                    'https://e-hentai.org/s/abcdef1234/12-${page * 20 + index + 1}',
+                thumbUrl: 'https://example.test/sprite-$page.jpg',
+                isLarge: false,
+                thumbWidth: 100,
+                thumbHeight: 150,
+                offSet: index * 100.0,
+              ),
+            ),
+          );
+        },
+      );
+      final opened = await manager.openSession(<String, dynamic>{
+        'source': 'online',
+        'galleryUrl': 'https://e-hentai.org/g/12/abcdef1234/',
+        'title': 'Book',
+        'pageCount': 65,
+      });
+      final args = <String, dynamic>{
+        'sessionId': opened['sessionId'],
+        'startIndex': 39,
+        'count': 20,
+      };
+      final results = await Future.wait([
+        manager.getThumbnails(args),
+        manager.getThumbnails(args),
+      ]);
+      expect(requests, [0, 1, 2]);
+      final thumbnails = results.first['thumbnails'] as List;
+      expect(thumbnails.first['pageIndex'], 39);
+      expect(thumbnails.last['pageIndex'], 58);
+      expect(thumbnails.first['thumbnail']['offset'], 1900.0);
+      expect(thumbnails.first['thumbnail']['thumbWidth'], 100.0);
+      expect(thumbnails.first['localPath'], isNull);
+      await manager.getThumbnails(args);
+      expect(requests, [0, 1, 2]);
+      manager.closeSession(<String, dynamic>{'sessionId': opened['sessionId']});
+    },
+  );
 
   group('NativeBridgeModels', () {
     test('theme mode and ranklist parsing round-trips cleanly', () {
@@ -478,6 +652,195 @@ void main() {
     });
 
     test(
+      'LAN reader opens from the selected peer, even with no thumbnail manifest entries',
+      () async {
+        const url = 'https://exhentai.org/g/12/abcdef1234/';
+        final pageFile = await File(
+          p.join(tempDir.path, 'page.jpg'),
+        ).writeAsString('peer page');
+        final pendingPage = Completer<GalleryImage?>();
+        final pageRequested = Completer<void>();
+        final manager = NativeReaderSessionManager(
+          imageResolver: NativeImageResolver(
+            cacheDirectoryProvider: () async => tempDir,
+          ),
+          readProgressLoader: (_) async => 0,
+          bookmarkLoader: (_) async => [],
+          thumbnailPageLoader:
+              (_, _) async => throw StateError('unexpected internet request'),
+          lanManifestLoader: ({required galleryUrl, sourceDeviceId}) async {
+            expect(galleryUrl, url);
+            expect(sourceDeviceId, 'authenticated-peer');
+            return const LanGalleryManifest(
+              galleryUrl: url,
+              pageCount: 2,
+              thumbnailsCountPerPage: 40,
+              pages: [],
+            );
+          },
+          lanPageLoader: (
+            href, {
+            galleryUrl,
+            pageIndex,
+            sourceDeviceId,
+            returnLocalPath = false,
+          }) async {
+            expect(href, '');
+            expect(galleryUrl, url);
+            expect(sourceDeviceId, 'authenticated-peer');
+            expect(returnLocalPath, isTrue);
+            if (pageIndex == 1) {
+              pageRequested.complete();
+              return pendingPage.future;
+            }
+            return GalleryImage(
+              url: 'https://example.test/1.jpg',
+              path: pageFile.path,
+            );
+          },
+        );
+        final opened = await manager.openSession({
+          'source': 'lan',
+          'gid': 12,
+          'title': 'Peer gallery',
+          'galleryUrl': url,
+          'sourceDeviceId': 'authenticated-peer',
+        });
+        expect(opened['totalPages'], 2);
+        final args = {'sessionId': opened['sessionId']};
+        final page = await manager.getPageImage({...args, 'pageIndex': 0});
+        expect(page['filePath'], pageFile.path);
+        expect(page['source'], 'lan');
+        final thumbnail = await manager.getThumbnails(args);
+        expect(
+          (thumbnail['thumbnails'] as List).single['localPath'],
+          pageFile.path,
+        );
+        final late = manager.getPageImage({
+          ...args,
+          'pageIndex': 1,
+          'preferTranslation': true,
+        });
+        final closed = expectLater(
+          late,
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'SESSION_NOT_FOUND',
+            ),
+          ),
+        );
+        await pageRequested.future;
+        manager.closeSession(args);
+        pendingPage.complete(
+          GalleryImage(url: 'https://example.test/2.jpg', path: pageFile.path),
+        );
+        await closed;
+      },
+    );
+
+    test(
+      'native translation reports failures, returns a repaired file, and cancels active work on close',
+      () async {
+        final original = await File(
+          p.join(tempDir.path, 'page.jpg'),
+        ).writeAsString('source');
+        final translation = _FixtureTranslation();
+        final repair = _FixtureInpainting();
+        final manager = NativeReaderSessionManager(
+          imageResolver: NativeImageResolver(
+            cacheDirectoryProvider: () async => tempDir,
+          ),
+          translationService: translation,
+          inpaintingService: repair,
+          bookmarkLoader: (_) async => [],
+        );
+        final opened = await manager.openSession({
+          'source': 'local',
+          'localPath': tempDir.path,
+        });
+        final args = {
+          'sessionId': opened['sessionId'],
+          'pageIndex': 0,
+          'preferTranslation': true,
+        };
+        for (final code in [
+          'OCR_NOT_CONFIGURED',
+          'TRANSLATOR_NOT_CONFIGURED',
+          'TRANSLATION_NOT_INSTALLED',
+          'TRANSLATION_UNAVAILABLE',
+          'TRANSLATION_TIMEOUT',
+        ]) {
+          translation.result = ImageTranslationResult(
+            status: ImageTranslationStatus.failed,
+            errorMessage: code,
+          );
+          final page = await manager.getPageImage(args);
+          expect(page['filePath'], original.path);
+          expect(page['isTranslated'], isFalse);
+          expect(page['translationError'], code);
+        }
+        final previous =
+            imageTranslationSetting.imageProcessingDisplayMode.value;
+        addTearDown(
+          () =>
+              imageTranslationSetting.imageProcessingDisplayMode.value =
+                  previous,
+        );
+        imageTranslationSetting.imageProcessingDisplayMode.value =
+            ImageProcessingDisplayMode.repairedBackgroundEmbeddedText;
+        repair.path =
+            (await File(
+              p.join(tempDir.path, 'repaired.png'),
+            ).writeAsString('repaired')).path;
+        translation.result = const ImageTranslationResult(
+          status: ImageTranslationStatus.success,
+          imageWidth: 100,
+          imageHeight: 100,
+          translatedText: 'Translated',
+          blocks: [
+            RecognizedTextBlock(
+              text: '原文',
+              confidence: 1,
+              left: 10,
+              top: 10,
+              width: 20,
+              height: 20,
+            ),
+          ],
+        );
+        final page = await manager.getPageImage(args);
+        expect(page['isTranslated'], isTrue);
+        expect(page['filePath'], original.path);
+        expect(page['translatedImagePath'], repair.path);
+        expect(page['translationImageEmbedded'], isFalse);
+        expect((page['translatedBlocks'] as List).single['text'], 'Translated');
+        repair.path = null;
+        final fallback = await manager.getPageImage(args);
+        expect(fallback['translationError'], 'INPAINT_FALLBACK');
+        expect(fallback['isTranslated'], isTrue);
+
+        translation.pending = Completer<void>();
+        final late = manager.getPageImage(args);
+        final closed = expectLater(
+          late,
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'SESSION_NOT_FOUND',
+            ),
+          ),
+        );
+        final activeKey = await translation.started.future;
+        manager.closeSession(args);
+        await closed;
+        expect(translation.cancelledKey, activeKey);
+      },
+    );
+
+    test(
       'reader session lifecycle (open, getPageImage, prefetch, saveProgress, toggleBookmark, close)',
       () async {
         final File p1 = File(p.join(tempDir.path, '1.jpg'));
@@ -542,6 +905,37 @@ void main() {
             'reverseTurnPageDirection',
             'enableKeyboardNavigation',
           ]),
+        );
+
+        // A Downloads/Bookmarks launch carries no detail-page thumbnail map.
+        // Metadata still resolves every local preview in natural page order,
+        // without requesting or decoding full-sized online reader images.
+        final thumbs = await service.dispatch(
+          NativeBridgeMethod.readerGetThumbnails,
+          <String, dynamic>{
+            'sessionId': sessionId,
+            'startIndex': 0,
+            'count': 80,
+          },
+        );
+        expect((thumbs['thumbnails'] as List).map((t) => t['localPath']), [
+          p1.path,
+          p2.path,
+          p10.path,
+        ]);
+        final marks = await service.dispatch(
+          NativeBridgeMethod.readerListBookmarks,
+          <String, dynamic>{'sessionId': sessionId},
+        );
+        expect(marks['bookmarks'], [
+          <String, dynamic>{'pageIndex': 1},
+        ]);
+        await expectLater(
+          () => service.dispatch(
+            NativeBridgeMethod.readerToggleBookmark,
+            <String, dynamic>{'sessionId': sessionId, 'pageIndex': 3},
+          ),
+          throwsA(isA<PlatformException>()),
         );
 
         // Natural sort order: 1.jpg -> 2.png -> 10.webp
@@ -1216,4 +1610,52 @@ class _MemoryStyleSetting extends StyleSetting {
 class _SilentAppearanceTestLog extends LogService {
   @override
   Future<void> debug(Object msg, [bool withStack = false]) async {}
+}
+
+class _FixtureTranslation extends ImageTranslationService {
+  ImageTranslationResult result = const ImageTranslationResult(
+    status: ImageTranslationStatus.idle,
+  );
+  final started = Completer<String>();
+  Completer<void>? pending;
+  String? cancelledKey;
+
+  @override
+  String get configurationKey => 'fixture';
+
+  @override
+  ImageTranslationResult resultFor(String cacheKey) => result;
+
+  @override
+  Future<void> translate(
+    ImageTranslationRequest request, {
+    bool force = false,
+  }) async {
+    final gate = pending;
+    if (gate != null) {
+      started.complete(request.cacheKey);
+      await gate.future;
+    }
+  }
+
+  @override
+  void cancelActiveRequest(String key) {
+    cancelledKey = key;
+    pending?.complete();
+  }
+}
+
+class _FixtureInpainting extends ImageInpaintingService {
+  String? path;
+
+  @override
+  Future<InpaintingResult> detectAndRepair({
+    required String requestKey,
+    required String sourcePath,
+    bool force = false,
+    bool Function()? isCancelled,
+  }) async => InpaintingResult(
+    status: path == null ? InpaintingStatus.failed : InpaintingStatus.success,
+    outputPath: path,
+  );
 }

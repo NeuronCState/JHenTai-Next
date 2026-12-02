@@ -9,6 +9,7 @@ public struct DownloadsView: View {
         case galleries = "Galleries"
         case archives = "Archives"
         case local = "Local"
+        case bookmarks = "Bookmarks"
 
         public var id: String { rawValue }
     }
@@ -23,6 +24,22 @@ public struct DownloadsView: View {
 
     @ObservedObject var client: JHenTaiBridgeClient
     @ObservedObject var navModel: JHenTaiNavigationModel
+
+    @State private var bookmarkGalleries: [BookmarkGalleryDTO] = []
+    @State private var bookmarkError = false
+    @State private var summaryLoad = DownloadsRequestGeneration()
+    @State private var bookmarkLoad = DownloadsRequestGeneration()
+    @State private var lanLoad = DownloadsRequestGeneration()
+    @State private var lanGroups: [LanDownloadGroup] = []
+    @State private var lanEnabled = false
+    @State private var hasTrustedLanPeers = false
+    @State private var lanError = false
+
+    private struct LanDownloadGroup: Identifiable {
+        let id: String
+        let name: String
+        let galleries: [GalleryDTO]
+    }
 
     @State private var segment: Segment = .galleries
     @State private var sortOrder: SortOrder = .newest
@@ -52,16 +69,17 @@ public struct DownloadsView: View {
                 Text(l10n.t("galleries")).tag(Segment.galleries)
                 Text(l10n.t("archives")).tag(Segment.archives)
                 Text(l10n.t("local")).tag(Segment.local)
+                Text(l10n.t("bookmarks")).tag(Segment.bookmarks)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
 
             Group {
-                if isLoading && summary == .empty {
+                if isLoading && summary == .empty && (segment == .galleries || segment == .archives) {
                     ProgressView(l10n.t("loading"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorMessage, summary == .empty {
+                } else if let errorMessage, summary == .empty, segment == .galleries || segment == .archives {
                     ContentUnavailableView {
                         Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
                     } description: {
@@ -86,7 +104,7 @@ public struct DownloadsView: View {
                     Label(l10n.t("searchDownloads"), systemImage: "magnifyingglass")
                 }
 
-                if segment != .local {
+                if segment == .galleries || segment == .archives {
                     Menu {
                         Button {
                             Task { await pauseAll() }
@@ -130,7 +148,7 @@ public struct DownloadsView: View {
                                 : "line.3.horizontal.decrease.circle.fill"
                         )
                     }
-                } else {
+                } else if segment == .local {
                     Button {
                         Task { await refreshLocal() }
                     } label: {
@@ -172,8 +190,24 @@ public struct DownloadsView: View {
         } message: {
             Text(l10n.t("confirmDeleteMessage"))
         }
-        .task {
-            await loadSummary()
+        .task { await loadSummary() }
+        .task(id: segment) {
+            if segment == .local { await loadLanGalleries() }
+            if segment == .bookmarks { await loadBookmarkGalleries() }
+        }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "lan" else { return }
+            _ = lanLoad.begin()
+            lanGroups = []
+            lanEnabled = false
+            hasTrustedLanPeers = false
+            lanError = false
+            if segment == .local { Task { await loadLanGalleries() } }
+        }
+        .onChange(of: navModel.activeReaderRequest?.id) { _, requestID in
+            if requestID == nil && segment == .bookmarks {
+                Task { await loadBookmarkGalleries() }
+            }
         }
     }
 
@@ -271,66 +305,158 @@ public struct DownloadsView: View {
             }
 
         case .local:
-            if isRefreshingLocal && summary.localGalleries.isEmpty {
-                ProgressView(l10n.t("scanningLocalGalleries"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if summary.localGalleries.isEmpty {
-                ScrollView {
-                    ContentUnavailableView {
-                        Label(l10n.t("noLocalGalleries"), systemImage: "folder")
-                    } description: {
-                        Text(l10n.t("noLocalGalleriesHint"))
-                    } actions: {
-                        Button {
-                            Task { await refreshLocal() }
-                        } label: {
-                            Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(isRefreshingLocal)
-                    }
-                    .padding(.top, 48)
-                }
-                .refreshable { await refreshLocal() }
-            } else {
-                List(summary.localGalleries) { item in
-                    HStack(spacing: 12) {
-                        EHNativeImage(
-                            url: nil,
-                            localPath: item.coverPath,
-                            maxPixelSize: 320
-                        )
-                        .frame(width: 64, height: 90)
-                        .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            localContent
+        case .bookmarks:
+            bookmarksContent
+        }
+    }
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(2)
-                            Text("\(item.pageCount) \(l10n.t("pagesUnit"))")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(item.path)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
+    private var localContent: some View {
+        List {
+            Section(client.t("localDeviceGalleries")) {
+                if summary.localGalleries.isEmpty {
+                    Text(client.t("noLocalGalleries")).foregroundStyle(.secondary)
+                }
+                ForEach(summary.localGalleries) { item in
+                    Button {
+                        navModel.openReader(ReaderLaunchRequest(source: .local, localPath: item.path,
+                            title: item.title, pageCount: item.pageCount))
+                    } label: {
+                        HStack(spacing: 12) {
+                            EHNativeImage(url: nil, localPath: item.coverPath, maxPixelSize: 220)
+                                .frame(width: 64, height: 90)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                Text(item.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            .foregroundStyle(.primary)
                         }
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        navModel.openReader(
-                            ReaderLaunchRequest(
-                                source: .local,
-                                localPath: item.path,
-                                title: item.title,
-                                pageCount: item.pageCount
-                            )
-                        )
+                    .buttonStyle(.plain)
+                }
+            }
+            ForEach(lanGroups) { group in
+                Section("\(client.t("lanSharedGalleries")) · \(group.name)") {
+                    ForEach(group.galleries) { gallery in
+                        Button {
+                            navModel.openReader(ReaderLaunchRequest(
+                                source: .lan, sourceDeviceId: gallery.sourceDeviceId ?? group.id,
+                                gid: gallery.gid, token: gallery.token, galleryUrl: gallery.galleryUrl,
+                                title: gallery.title, pageCount: gallery.pageCount
+                            ))
+                        } label: {
+                            HStack(spacing: 12) {
+                                EHNativeImage(url: gallery.coverUrl, localPath: gallery.coverPath, galleryId: gallery.gid, maxPixelSize: 220)
+                                    .frame(width: 64, height: 90)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(gallery.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                    Text("\(gallery.pageCount ?? 0) \(client.t("pagesUnit"))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                .foregroundStyle(.primary)
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .refreshable { await refreshLocal() }
             }
+            if lanError {
+                Text(client.t("unableToLoad")).font(.footnote).foregroundStyle(.secondary)
+            } else if lanEnabled && lanGroups.isEmpty {
+                Text(client.t(hasTrustedLanPeers ? "lanNoSharedGalleries" : "lanNoConnectedPeers")).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .refreshable { await refreshLocal() }
+    }
+
+    private var bookmarksContent: some View {
+        List {
+            if bookmarkError {
+                Button(client.t("retry")) { Task { await loadBookmarkGalleries() } }
+            } else if bookmarkGalleries.isEmpty {
+                ContentUnavailableView(client.t("noBookmarks"), systemImage: "bookmark")
+            }
+            ForEach(bookmarkGalleries) { gallery in
+                VStack(alignment: .leading, spacing: 10) {
+                    Button { openBookmarkedGallery(gallery) } label: {
+                        HStack(spacing: 12) {
+                            EHNativeImage(url: gallery.coverUrl, localPath: gallery.coverPath, galleryId: gallery.gid, maxPixelSize: 220)
+                                .frame(width: 64, height: 90)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(gallery.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                Text(client.t("bookmarkCount").replacingOccurrences(of: "{count}", with: String(gallery.pageIndices.count)))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .foregroundStyle(.primary)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(gallery.pageIndices, id: \.self) { page in
+                                Button(client.l10n.pageLabel(page)) { openBookmarkedGallery(gallery, pageIndex: page) }
+                                    .buttonStyle(.bordered)
+                                    .buttonBorderShape(.capsule)
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .refreshable { await loadBookmarkGalleries() }
+    }
+
+    private func openBookmarkedGallery(_ gallery: BookmarkGalleryDTO, pageIndex: Int? = nil) {
+        guard let request = gallery.launchRequest(pageIndex: pageIndex) else {
+            client.showLocalToast(client.t("bookmarkUnavailable"))
+            return
+        }
+        navModel.openReader(request)
+    }
+
+    private func loadBookmarkGalleries() async {
+        let generation = bookmarkLoad.begin()
+        do {
+            let response = try await client.getBookmarkGalleries()
+            guard bookmarkLoad.accepts(generation), !Task.isCancelled else { return }
+            bookmarkGalleries = response.galleries
+            bookmarkError = false
+        } catch {
+            if bookmarkLoad.accepts(generation), !Task.isCancelled { bookmarkError = true }
+        }
+    }
+
+    private func loadLanGalleries() async {
+        let generation = lanLoad.begin()
+        do {
+            let status = try await client.getLanStatus()
+            guard lanLoad.accepts(generation), !Task.isCancelled else { return }
+            var groups: [LanDownloadGroup] = []
+            var hadError = false
+            if status.enabled {
+                for peer in status.peers where peer.trusted {
+                    do {
+                        let result = try await client.fetchLanPeerGalleries(peerId: peer.peerId)
+                        if !result.galleries.isEmpty {
+                            groups.append(LanDownloadGroup(id: peer.peerId, name: peer.name, galleries: result.galleries))
+                        }
+                    } catch { hadError = true }
+                    guard lanLoad.accepts(generation), !Task.isCancelled else { return }
+                }
+            }
+            lanEnabled = status.enabled
+            hasTrustedLanPeers = status.peers.contains { $0.trusted }
+            lanGroups = groups
+            lanError = hadError
+        } catch {
+            if lanLoad.accepts(generation), !Task.isCancelled { lanError = true }
         }
     }
 
@@ -702,20 +828,19 @@ public struct DownloadsView: View {
     }
 
     private func loadSummary() async {
+        let generation = summaryLoad.begin()
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if summaryLoad.accepts(generation) { isLoading = false } }
         do {
             async let fetchedSummary = client.getDownloadSummary()
             async let fetchedGroups = try? client.getDownloadGroups()
-            summary = try await fetchedSummary
-            if let groups = await fetchedGroups {
-                availableGroups = groups.allGroups
-            } else {
-                availableGroups = summary.groups
-            }
+            let (nextSummary, groups) = try await (fetchedSummary, fetchedGroups)
+            guard summaryLoad.accepts(generation), !Task.isCancelled else { return }
+            summary = nextSummary
+            availableGroups = groups?.allGroups ?? nextSummary.groups
         } catch {
-            errorMessage = error.localizedDescription
+            if summaryLoad.accepts(generation), !Task.isCancelled { errorMessage = error.localizedDescription }
         }
     }
 
@@ -801,6 +926,7 @@ public struct DownloadsView: View {
 
     private func refreshLocal() async {
         isRefreshingLocal = true
+        async let lanRefresh: Void = loadLanGalleries()
         defer { isRefreshingLocal = false }
         do {
             let res = try await client.refreshLocalGalleries()
@@ -809,5 +935,18 @@ public struct DownloadsView: View {
         } catch {
             client.showLocalToast(error.localizedDescription)
         }
+        await lanRefresh
     }
+}
+
+
+struct DownloadsRequestGeneration {
+    private var current = 0
+
+    mutating func begin() -> Int {
+        current += 1
+        return current
+    }
+
+    func accepts(_ generation: Int) -> Bool { current == generation }
 }

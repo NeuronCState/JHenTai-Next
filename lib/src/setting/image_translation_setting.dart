@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:get/get.dart';
-import 'package:flutter/material.dart';
 
 import '../enum/config_enum.dart';
 import '../service/engine/context_translation_contract.dart';
@@ -36,7 +36,14 @@ enum ImageOcrEngine {
 class ImageTranslationSetting
     with JHLifeCircleBeanWithConfigStorage
     implements JHLifeCircleBean {
-  final Rx<ImageOcrEngine> ocrEngine = ImageOcrEngine.onnx.obs;
+  ImageTranslationSetting({bool? isApplePlatform})
+    : _isApplePlatform =
+          isApplePlatform ?? (Platform.isIOS || Platform.isMacOS);
+
+  final bool _isApplePlatform;
+  late final Rx<ImageOcrEngine> ocrEngine =
+      (_isApplePlatform ? ImageOcrEngine.appleLiveText : ImageOcrEngine.onnx)
+          .obs;
 
   /// The active ONNX OCR model manifest id (e.g. PP-OCRv6 small vs tiny). The
   /// engine resolves model files lazily against this id.
@@ -56,6 +63,10 @@ class ImageTranslationSetting
   /// manual engine choice.
   final RxBool appleLiveTextAutoSelected = false.obs;
 
+  // The earlier OCR migration could finish while translation was still on the
+  // unconfigured API default.
+  bool _appleOnDeviceDefaultsApplied = false;
+
   /// Legacy compatibility mirror for settings written before OCR and
   /// translation became independent. New UI must use [translatorEngine].
   final RxBool appleLiveTextUseThirdPartyApi = false.obs;
@@ -64,8 +75,11 @@ class ImageTranslationSetting
   final Rx<ImageOcrEngine> lastCustomOcrEngine = ImageOcrEngine.onnx.obs;
   final Rx<ImageTranslationProvider> translatorProvider =
       ImageTranslationProvider.openAICompatible.obs;
-  final Rx<ImageTranslationEngine> translatorEngine =
-      ImageTranslationEngine.api.obs;
+  late final Rx<ImageTranslationEngine> translatorEngine =
+      (_isApplePlatform
+              ? ImageTranslationEngine.appleOnDevice
+              : ImageTranslationEngine.api)
+          .obs;
 
   /// Verified GGUF catalog id used by the local llama.cpp adapter.
   final RxString localModelId = 'qwen35-0.8b-q4-k-m'.obs;
@@ -82,12 +96,15 @@ class ImageTranslationSetting
   /// Merge OCR lines from the same bubble/text box into one translation unit.
   /// Enabled by default to preserve the bubble-aware translation behavior.
   final RxBool autoMergeText = true.obs;
+
   /// Detect complete speech bubbles before OCR so lines can share one layout
   /// container. If the detector is unavailable, OCR falls back to full-image
   /// recognition.
   final RxBool enableBubbleDetection = true.obs;
+
   /// Color of the backing plate drawn behind translated text.
-  final Rx<Color> translationBackgroundColor = Colors.white.obs;
+  final Rx<Color> translationBackgroundColor = const Color(0xFFFFFFFF).obs;
+
   /// Opacity of the backing plate, independent from the selected color.
   final RxDouble translationBackgroundOpacity = 0.9.obs;
   final RxBool translateSubsequentPages = false.obs;
@@ -114,8 +131,7 @@ class ImageTranslationSetting
   @override
   void applyBeanConfig(String configString) {
     final Map<String, dynamic> config = jsonDecode(configString);
-    // Custom mode is fixed to ONNX; stored values for removed engines
-    // (tesseract/paddle) fall back to the current default via orElse.
+    // Stored values for removed engines fall back to the current selection.
     ocrEngine.value = ImageOcrEngine.values.firstWhere(
       (engine) => engine.name == config['ocrEngine'],
       orElse: () => ocrEngine.value,
@@ -127,9 +143,8 @@ class ImageTranslationSetting
         config['appleLiveTextLanguage'] ?? appleLiveTextLanguage.value;
     appleLiveTextAutoSelected.value =
         config['appleLiveTextAutoSelected'] ?? appleLiveTextAutoSelected.value;
-    appleLiveTextUseThirdPartyApi.value =
-        config['appleLiveTextUseThirdPartyApi'] ??
-        appleLiveTextUseThirdPartyApi.value;
+    _appleOnDeviceDefaultsApplied =
+        config['appleOnDeviceDefaultsApplied'] ?? _appleOnDeviceDefaultsApplied;
     lastCustomOcrEngine.value = ImageOcrEngine.values.firstWhere(
       (engine) => engine.name == config['lastCustomOcrEngine'],
       orElse: () => lastCustomOcrEngine.value,
@@ -145,16 +160,22 @@ class ImageTranslationSetting
         (engine) => engine.name == configuredTranslatorEngine,
         orElse: () => translatorEngine.value,
       );
-      appleLiveTextUseThirdPartyApi.value =
-          translatorEngine.value == ImageTranslationEngine.api;
-    } else if (ocrEngine.value == ImageOcrEngine.appleLiveText) {
+    } else if (config['ocrEngine'] == ImageOcrEngine.appleLiveText.name) {
       // P0 settings only had the Apple OCR mode plus this API toggle. Migrate
       // that representation to the independent translator selection.
       translatorEngine.value =
           (config['appleLiveTextUseThirdPartyApi'] as bool? ?? false)
               ? ImageTranslationEngine.api
               : ImageTranslationEngine.appleOnDevice;
+    } else if (_isApplePlatform &&
+        (config['ocrEngine'] != null ||
+            (config['translatorApiKey'] as String?)?.trim().isNotEmpty ==
+                true)) {
+      // Older custom OCR settings used the API implicitly.
+      translatorEngine.value = ImageTranslationEngine.api;
     }
+    appleLiveTextUseThirdPartyApi.value =
+        translatorEngine.value == ImageTranslationEngine.api;
     translatorEndpoint.value =
         config.containsKey('translatorEndpoint')
             ? config['translatorEndpoint']
@@ -180,8 +201,9 @@ class ImageTranslationSetting
     final Object? configuredBackgroundColor =
         config['translationBackgroundColor'];
     if (configuredBackgroundColor is num) {
-      translationBackgroundColor.value =
-          Color(configuredBackgroundColor.toInt()).withAlpha(255);
+      translationBackgroundColor.value = Color(
+        configuredBackgroundColor.toInt(),
+      ).withAlpha(255);
     }
     final Object? configuredOpacity = config['translationBackgroundOpacity'];
     if (configuredOpacity is num) {
@@ -215,6 +237,7 @@ class ImageTranslationSetting
     'mangaOcrAutoSuggest': mangaOcrAutoSuggest.value,
     'appleLiveTextLanguage': appleLiveTextLanguage.value,
     'appleLiveTextAutoSelected': appleLiveTextAutoSelected.value,
+    'appleOnDeviceDefaultsApplied': _appleOnDeviceDefaultsApplied,
     'appleLiveTextUseThirdPartyApi': appleLiveTextUseThirdPartyApi.value,
     'lastCustomOcrEngine': lastCustomOcrEngine.value.name,
     'translatorProvider': translatorProvider.value.name,
@@ -242,24 +265,27 @@ class ImageTranslationSetting
 
   @override
   Future<void> doAfterBeanReady() async {
-    await _autoSelectAppleLiveTextIfNeeded();
-  }
+    if (!_isApplePlatform || _appleOnDeviceDefaultsApplied) {
+      return;
+    }
 
-  /// On Apple platforms, switch the OCR engine to the on-device Apple Live Text
-  /// engine once (and only once) so image translation works out of the box.
-  /// A later manual engine choice is never overridden again.
-  Future<void> _autoSelectAppleLiveTextIfNeeded() async {
-    if (!Platform.isIOS && !Platform.isMacOS) {
-      return;
+    final bool hasApiKey = translatorApiKey.value?.trim().isNotEmpty == true;
+    final bool usesUnconfiguredApi =
+        translatorEngine.value == ImageTranslationEngine.api &&
+        !isTranslatorConfigured;
+    if (!hasApiKey &&
+        !isLocalTranslationSelected &&
+        (!appleLiveTextAutoSelected.value || usesUnconfiguredApi)) {
+      if (ocrEngine.value != ImageOcrEngine.appleLiveText) {
+        lastCustomOcrEngine.value = ocrEngine.value;
+        ocrEngine.value = ImageOcrEngine.appleLiveText;
+      }
+      translatorEngine.value = ImageTranslationEngine.appleOnDevice;
+      appleLiveTextUseThirdPartyApi.value = false;
+      contextBatchSize.value = ContextBatchSize.one;
+      appleLiveTextAutoSelected.value = true;
     }
-    if (appleLiveTextAutoSelected.value) {
-      return;
-    }
-    if (ocrEngine.value != ImageOcrEngine.appleLiveText) {
-      lastCustomOcrEngine.value = ocrEngine.value;
-      ocrEngine.value = ImageOcrEngine.appleLiveText;
-    }
-    appleLiveTextAutoSelected.value = true;
+    _appleOnDeviceDefaultsApplied = true;
     await saveBeanConfig();
   }
 

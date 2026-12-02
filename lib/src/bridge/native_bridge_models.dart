@@ -1,5 +1,7 @@
 import 'dart:collection';
 
+// Retain compatibility with stable Flutter SDKs before the Material package split.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/model/gallery.dart';
@@ -70,11 +72,15 @@ class NativeBridgeMethod {
       'details.startArchiveDownload';
 
   // Reader (v2)
+  static const String bookmarksListGalleries = 'bookmarks.listGalleries';
+  static const String readerGetThumbnails = 'reader.getThumbnails';
+  static const String readerListBookmarks = 'reader.listBookmarks';
   static const String readerOpenSession = 'reader.openSession';
   static const String readerGetPageImage = 'reader.getPageImage';
   static const String readerPrefetchPages = 'reader.prefetchPages';
   static const String readerSaveProgress = 'reader.saveProgress';
   static const String readerToggleBookmark = 'reader.toggleBookmark';
+  static const String readerRemoveBookmark = 'reader.removeBookmark';
   static const String readerCloseSession = 'reader.closeSession';
 
   // Downloads

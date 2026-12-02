@@ -649,9 +649,12 @@ class LanDeviceTrustService extends GetxController
 
   /// Merges the downloaded-gallery lists from every connected trusted peer.
   /// A peer only appears here if it granted us the `downloads` permission.
-  Future<List<LanSharedGallerySummary>> listDownloadedGalleries() async {
+  Future<List<LanSharedGallerySummary>> listDownloadedGalleries({
+    String? sourceDeviceId,
+  }) async {
     final List<LanSharedGallerySummary> result = [];
-    final String? preferred = advancedSetting.lanPreferredServerDeviceId.value;
+    final String? preferred =
+        sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
     final Iterable<MapEntry<String, LanPeerSession>> entries =
         preferred == null || preferred.isEmpty
             ? _sessions.entries

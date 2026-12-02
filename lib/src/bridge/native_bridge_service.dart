@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+// Retain compatibility with stable Flutter SDKs before the Material package split.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -29,6 +31,7 @@ import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
+import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
@@ -75,6 +78,7 @@ class NativeBridgeService {
   final List<Worker> _workers = <Worker>[];
   Timer? _downloadProgressTimer;
   VoidCallback? _lanPairingListenerDisposer;
+  VoidCallback? _lanAuthorizationListenerDisposer;
   final Set<String> _emittedPairingRequestIds = <String>{};
 
   int _snackActionSeq = 0;
@@ -208,10 +212,28 @@ class NativeBridgeService {
     );
 
     _lanPairingListenerDisposer?.call();
+    _lanAuthorizationListenerDisposer?.call();
+    _lanAuthorizationListenerDisposer = lanDeviceTrustService.addListenerId(
+      LanDeviceTrustService.devicesChangedId,
+      _emitLanAuthorizationChanged,
+    );
+    _workers.add(
+      ever(
+        advancedSetting.enableLanSharing,
+        (_) => _emitLanAuthorizationChanged(),
+      ),
+    );
     _lanPairingListenerDisposer = lanDeviceTrustService.addListenerId(
       LanDeviceTrustService.incomingPairingsChangedId,
       _emitPendingLanPairingRequests,
     );
+  }
+
+  void _emitLanAuthorizationChanged() {
+    emitEvent(NativeBridgeEvent.settingsChanged, {
+      'section': 'lan',
+      'key': 'authorization',
+    });
   }
 
   void _emitPendingLanPairingRequests() {
@@ -436,6 +458,13 @@ class NativeBridgeService {
       case NativeBridgeMethod.detailsStartArchiveDownload:
         return _handleDetailsStartArchiveDownload(args);
 
+      case NativeBridgeMethod.bookmarksListGalleries:
+        return v3Handlers.handleBookmarksListGalleries();
+      case NativeBridgeMethod.readerGetThumbnails:
+        return readerSessionManager.getThumbnails(args);
+      case NativeBridgeMethod.readerListBookmarks:
+        return readerSessionManager.listBookmarks(args);
+
       // Reader (v2)
       case NativeBridgeMethod.readerOpenSession:
         return readerSessionManager.openSession(args);
@@ -445,6 +474,8 @@ class NativeBridgeService {
         return readerSessionManager.prefetchPages(args);
       case NativeBridgeMethod.readerSaveProgress:
         return readerSessionManager.saveProgress(args);
+      case NativeBridgeMethod.readerRemoveBookmark:
+        return readerSessionManager.removeBookmark(args);
       case NativeBridgeMethod.readerToggleBookmark:
         return readerSessionManager.toggleBookmark(args);
       case NativeBridgeMethod.readerCloseSession:
@@ -562,7 +593,14 @@ class NativeBridgeService {
       case NativeBridgeMethod.aiGetStatus:
         return v3Handlers.handleAIGetStatus();
       case NativeBridgeMethod.aiUpdateConfig:
-        return v3Handlers.handleAIUpdateConfig(args);
+        final result = await v3Handlers.handleAIUpdateConfig(args);
+        if (args['area'] == 'imageTranslation') {
+          emitEvent(NativeBridgeEvent.settingsChanged, {
+            'section': 'ai',
+            'key': 'imageTranslation',
+          });
+        }
+        return result;
       case NativeBridgeMethod.aiListModels:
         return v3Handlers.handleAIListModels();
       case NativeBridgeMethod.aiDownloadModel:
@@ -1879,6 +1917,8 @@ class NativeBridgeService {
     _downloadProgressTimer = null;
     _lanPairingListenerDisposer?.call();
     _lanPairingListenerDisposer = null;
+    _lanAuthorizationListenerDisposer?.call();
+    _lanAuthorizationListenerDisposer = null;
     _emittedPairingRequestIds.clear();
     if (_initialized) {
       _methodChannel.setMethodCallHandler(null);

@@ -8,7 +8,10 @@ import 'package:bonsoir/bonsoir.dart';
 import 'package:crypto/crypto.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:extended_image/extended_image.dart'
-    show extendedImageDiskCacheDirectory, ExtendedNetworkImageProvider;
+    show
+        extendedImageDiskCacheDirectory,
+        ExtendedNetworkImageProvider,
+        getExtendedImageDiskCacheDirectory;
 import 'package:flutter/foundation.dart' show VoidCallback;
 import 'package:get/get.dart' show RxInterface, Worker, everAll;
 import 'package:jhentai/src/model/image_translation.dart';
@@ -603,6 +606,7 @@ class LanSharingRuntime
     String? galleryUrl,
     int? pageIndex,
     String? sourceDeviceId,
+    bool returnLocalPath = false,
   }) async {
     if (!_started || !trustService.isEnabled) {
       return null;
@@ -631,7 +635,9 @@ class LanSharingRuntime
       effectiveEHImageUrl(image.url),
     );
     final String? cacheDirectory =
-        _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory;
+        _imageCacheDirectoryOverride ??
+        extendedImageDiskCacheDirectory ??
+        (returnLocalPath ? await getExtendedImageDiskCacheDirectory() : null);
     if (cacheDirectory == null) {
       return null;
     }
@@ -650,8 +656,10 @@ class LanSharingRuntime
         }
       }
     }
-    await recordImagePage(imagePageHref, image);
-    return image;
+    if (imagePageHref.isNotEmpty) {
+      await recordImagePage(imagePageHref, image);
+    }
+    return returnLocalPath ? image.copyWith(path: target.path) : image;
   }
 
   Future<void> recordImagePage(String imagePageHref, GalleryImage image) async {

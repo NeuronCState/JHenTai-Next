@@ -7,11 +7,13 @@ public enum ReaderSourceKind: String, Sendable, Equatable, Hashable, Codable {
     case downloaded
     case archive
     case local
+    case lan
 }
 
 /// Launch descriptor used to open `ReaderView` from Gallery Detail, Downloads, or Local Galleries.
 public struct ReaderLaunchRequest: Sendable, Equatable, Hashable, Identifiable {
     public let id: UUID
+    public let sourceDeviceId: String?
     public let source: ReaderSourceKind
     public let gid: Int?
     public let token: String?
@@ -27,6 +29,7 @@ public struct ReaderLaunchRequest: Sendable, Equatable, Hashable, Identifiable {
 
     public init(
         source: ReaderSourceKind,
+        sourceDeviceId: String? = nil,
         gid: Int? = nil,
         token: String? = nil,
         galleryUrl: String? = nil,
@@ -38,6 +41,7 @@ public struct ReaderLaunchRequest: Sendable, Equatable, Hashable, Identifiable {
     ) {
         self.id = UUID()
         self.source = source
+        self.sourceDeviceId = sourceDeviceId
         self.gid = gid
         self.token = token
         self.galleryUrl = galleryUrl
@@ -157,7 +161,23 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
     public let isTranslated: Bool
     public let source: String
     public let mimeType: String?
+    public let translationError: String?
+    public let translatedImagePath: String?
+    public let translationImageEmbedded: Bool?
     public let translatedBlocks: [TranslatedTextBlockDTO]?
+
+    func displayPath(showTranslation: Bool) -> String {
+        showTranslation ? translatedImagePath ?? filePath : filePath
+    }
+
+    func showsTranslationBlocks(showTranslation: Bool, decodedPath: String?) -> Bool {
+        showTranslation && !(decodedPath == translatedImagePath && translationImageEmbedded == true)
+    }
+
+    var originalImage: ReaderPageImageDTO {
+        ReaderPageImageDTO(pageIndex: pageIndex, filePath: filePath, width: width, height: height,
+                           imageUrl: imageUrl, isSuperResolved: isSuperResolved, source: source, mimeType: mimeType)
+    }
 
     public var resolvedAspectRatio: CGFloat? {
         if let w = imageWidth, let h = imageHeight, w > 0, h > 0 {
@@ -181,7 +201,10 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
         isTranslated: Bool = false,
         source: String = "online",
         mimeType: String? = nil,
-        translatedBlocks: [TranslatedTextBlockDTO]? = nil
+        translatedBlocks: [TranslatedTextBlockDTO]? = nil,
+        translationError: String? = nil,
+        translatedImagePath: String? = nil,
+        translationImageEmbedded: Bool? = nil
     ) {
         self.pageIndex = pageIndex
         self.filePath = filePath
@@ -195,6 +218,9 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
         self.source = source
         self.mimeType = mimeType
         self.translatedBlocks = translatedBlocks
+        self.translationError = translationError
+        self.translatedImagePath = translatedImagePath
+        self.translationImageEmbedded = translationImageEmbedded
     }
 }
 
@@ -277,4 +303,56 @@ public struct DownloadSearchResponse: Sendable, Equatable, Codable {
     public var isEmpty: Bool {
         galleries.isEmpty && archives.isEmpty && localGalleries.isEmpty
     }
+}
+
+// MARK: - Thumbnail and bookmark library DTOs
+public struct ReaderThumbnailDTO: Sendable, Equatable, Codable, Identifiable {
+    public let pageIndex: Int
+    public let localPath: String?
+    public let thumbnail: ThumbnailDTO?
+    public var id: Int { pageIndex }
+}
+
+public struct ReaderThumbnailsResponse: Sendable, Equatable, Codable {
+    public let thumbnails: [ReaderThumbnailDTO]
+}
+
+public struct ReaderBookmarkDTO: Sendable, Equatable, Codable, Identifiable {
+    public let pageIndex: Int
+    public let note: String?
+    public var id: Int { pageIndex }
+}
+
+public struct ReaderBookmarksResponse: Sendable, Equatable, Codable {
+    public let bookmarks: [ReaderBookmarkDTO]
+}
+
+public struct BookmarkGalleryDTO: Sendable, Equatable, Codable, Identifiable {
+    public let galleryKey: String
+    public let title: String
+    public let coverUrl: String?
+    public let coverPath: String?
+    public let gid: Int?
+    public let token: String?
+    public let galleryUrl: String?
+    public let localPath: String?
+    public let sourceDeviceId: String?
+    public let source: ReaderSourceKind
+    public let pageCount: Int
+    public let pageIndices: [Int]
+    public let latestPageIndex: Int
+    public let updatedAt: String
+    public var id: String { galleryKey }
+
+    public func launchRequest(pageIndex: Int? = nil) -> ReaderLaunchRequest? {
+        guard source != .lan || (sourceDeviceId != nil && galleryUrl != nil) else { return nil }
+        guard source == .local ? localPath != nil : (source != .online || galleryUrl != nil || (gid != nil && token != nil)) else { return nil }
+        return ReaderLaunchRequest(source: source, sourceDeviceId: sourceDeviceId, gid: gid, token: token, galleryUrl: galleryUrl,
+                                   localPath: localPath, title: title, initialIndex: pageIndex ?? latestPageIndex,
+                                   pageCount: pageCount > 0 ? pageCount : nil)
+    }
+}
+
+public struct BookmarkGalleriesResponse: Sendable, Equatable, Codable {
+    public let galleries: [BookmarkGalleryDTO]
 }

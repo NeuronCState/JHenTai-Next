@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:drift/drift.dart';
 import 'package:get/get.dart' hide Value;
 import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
 import 'package:jhentai/src/database/dao/reader_bookmark_dao.dart';
@@ -604,17 +603,7 @@ class LanUnifiedStateService extends GetxController
       if (_bookmarkSaverOverride != null) {
         await _bookmarkSaverOverride(parsed);
       } else {
-        await ReaderBookmarkDao.upsert(
-          ReaderBookmarkTableCompanion.insert(
-            galleryKey: parsed.galleryKey,
-            pageIndex: parsed.pageIndex,
-            createdAt: parsed.createdAt.toUtc().toIso8601String(),
-            updatedAt: parsed.updatedAt.toUtc().toIso8601String(),
-            note: Value(parsed.note),
-            sourceDeviceId: Value(parsed.sourceDeviceId),
-            deletedAt: Value(parsed.deletedAt?.toUtc().toIso8601String()),
-          ),
-        );
+        await _readerBookmarkService.mergeSynced(parsed);
         updatedBookmarkGalleries.add(parsed.galleryKey);
       }
     }
