@@ -398,6 +398,8 @@ public struct ReaderView: View {
         switch activeMode {
         case .vertical:
             verticalCanvas
+        case .horizontalContinuousLTR, .horizontalContinuousRTL:
+            horizontalContinuousCanvas
         case .doublePageLTR, .doublePageRTL, .horizontalLTR, .horizontalRTL:
             horizontalCanvas
         }
@@ -426,9 +428,14 @@ public struct ReaderView: View {
         TabView(selection: spreadBinding) {
             ForEach(Array(spreads.enumerated()), id: \.offset) { spreadIdx, pages in
                 GeometryReader { spreadProxy in
-                    HStack(spacing: 4) {
-                        ForEach(pages, id: \.self) { index in
-                            pageSurface(for: index, isVerticalFit: false, handleTapLocally: false)
+                    HStack(spacing: 0) {
+                        ForEach(Array(pages.enumerated()), id: \.element) { position, index in
+                            let alignment: HorizontalAlignment = pages.count == 2 ? (position == 0 ? .trailing : .leading) : .center
+                            pageSurface(
+                                for: index,
+                                fitMode: .paged(horizontalAlignment: alignment),
+                                handleTapLocally: false
+                            )
                         }
                     }
                     .contentShape(Rectangle())
@@ -458,9 +465,14 @@ public struct ReaderView: View {
         let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
         let pages = spreads.indices.contains(spreadIdx) ? spreads[spreadIdx] : [currentPage]
         GeometryReader { spreadProxy in
-            HStack(spacing: 4) {
-                ForEach(pages, id: \.self) { index in
-                    pageSurface(for: index, isVerticalFit: false, handleTapLocally: false)
+            HStack(spacing: 0) {
+                ForEach(Array(pages.enumerated()), id: \.element) { position, index in
+                    let alignment: HorizontalAlignment = pages.count == 2 ? (position == 0 ? .trailing : .leading) : .center
+                    pageSurface(
+                        for: index,
+                        fitMode: .paged(horizontalAlignment: alignment),
+                        handleTapLocally: false
+                    )
                 }
             }
             .contentShape(Rectangle())
@@ -497,9 +509,9 @@ public struct ReaderView: View {
     private var verticalCanvas: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                LazyVStack(spacing: 4) {
+                LazyVStack(spacing: 0) {
                     ForEach(0..<totalPages, id: \.self) { index in
-                        pageSurface(for: index, isVerticalFit: true)
+                        pageSurface(for: index, fitMode: .verticalContinuous)
                             .id(index)
                             .onAppear {
                                 guard pendingVerticalJump == nil else { return }
@@ -534,7 +546,53 @@ public struct ReaderView: View {
         }
     }
 
-    private func pageSurface(for index: Int, isVerticalFit: Bool, handleTapLocally: Bool = true) -> some View {
+    private var horizontalContinuousCanvas: some View {
+        GeometryReader { viewportProxy in
+            let viewportHeight = max(1, viewportProxy.size.height)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(0..<totalPages, id: \.self) { index in
+                            pageSurface(
+                                for: index,
+                                fitMode: .horizontalContinuous(viewportHeight: viewportHeight)
+                            )
+                            .id(index)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .onAppear {
+                                guard pendingVerticalJump == nil else { return }
+                                lastAppearedVerticalPage = index
+                                if currentPage != index {
+                                    currentPage = index
+                                }
+                                Task { await loadPage(index) }
+                            }
+                        }
+                    }
+                }
+                .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
+                .scrollEdgeEffectHidden(true, for: [.leading, .trailing, .top, .bottom])
+                .onAppear {
+                    lastAppearedVerticalPage = currentPage
+                    proxy.scrollTo(currentPage, anchor: .center)
+                }
+                .onChange(of: jumpSerial) { _, _ in
+                    lastAppearedVerticalPage = currentPage
+                    proxy.scrollTo(currentPage, anchor: .center)
+                }
+                .onChange(of: currentPage) { _, targetPage in
+                    if targetPage != lastAppearedVerticalPage {
+                        lastAppearedVerticalPage = targetPage
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(targetPage, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func pageSurface(for index: Int, fitMode: ReaderPageFitMode, handleTapLocally: Bool = true) -> some View {
         let tapHandler: ((ReaderTapZone) -> Void)? = handleTapLocally ? { zone in handleTapZone(zone) } : nil
         return ZoomableReaderPageView(
             pageIndex: index,
@@ -547,7 +605,7 @@ public struct ReaderView: View {
             doubleTapZoomEnabled: doubleTapZoomEnabled,
             enableTappingToTurnPage: enableTappingToTurnPage,
             reverseTurnPageDirection: reverseTurnPageDirection,
-            isVerticalFit: isVerticalFit,
+            fitMode: fitMode,
             showTranslationOverlay: showTranslationOverlay,
             retryLabel: client.t("retry"),
             aiProcessingLabel: activeAIProcessingLabel,
@@ -775,7 +833,9 @@ public struct ReaderView: View {
                     }
                 }
 
-                Toggle(l10n.t("smartAutoSpread"), isOn: $smartAutoSpread)
+                if baseMode.isSinglePageHorizontal {
+                    Toggle(l10n.t("smartAutoSpread"), isOn: $smartAutoSpread)
+                }
                 Toggle(l10n.t("displayFirstPageAlone"), isOn: $displayFirstPageAlone)
                 Toggle(l10n.t("showStatusInfo"), isOn: $showStatusInfo)
 
@@ -896,7 +956,7 @@ public struct ReaderView: View {
 
     private func jumpToBookmark(_ index: Int) {
         guard let target = ReaderBookmarkNavigation.targetPage(index, totalPages: totalPages) else { return }
-        if activeMode == .vertical {
+        if activeMode == .vertical || activeMode.isHorizontalContinuous {
             verticalJumpTask?.cancel()
             pendingVerticalJump = target
             verticalJumpTask = Task {
@@ -1053,6 +1113,7 @@ public struct ReaderView: View {
         }
         let previous = pageStates[index]
         if !forceRefresh, case .loaded(let existing) = previous,
+           FileManager.default.fileExists(atPath: existing.filePath),
            (!useTranslation || existing.isTranslated), (!useSuperRes || existing.isSuperResolved) {
             return true
         }

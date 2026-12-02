@@ -67,6 +67,13 @@ typedef NativeBridgeEventEmitter =
 /// Archive Bot, AI Model Download & Config, Cloud Sync, Logs, Detailed
 /// Settings sections, and Image-Page Deep Links.
 class NativeBridgeV3Handlers {
+  final LanSharingRuntime? _lanRuntime;
+  LanSharingRuntime get _runtime => _lanRuntime ?? lanSharingRuntime;
+  bool get _isLanClient =>
+      advancedSetting.enableLanSharing.value &&
+      !advancedSetting.lanServerMode.value;
+  Future<int>? _cacheMigration;
+
   final Future<List<ReaderBookmark>> Function()? bookmarkRowsLoader;
   final Future<Map<String, dynamic>?> Function(String)? bookmarkMetadataLoader;
 
@@ -223,11 +230,13 @@ class NativeBridgeV3Handlers {
   }
 
   NativeBridgeV3Handlers({
+    LanSharingRuntime? lanRuntime,
     this.bookmarkRowsLoader,
     this.bookmarkMetadataLoader,
     Future<Directory?> Function()? logsDirectoryProvider,
     NativeBridgeEventEmitter? eventEmitter,
-  }) : _logsDirectoryProvider = logsDirectoryProvider,
+  }) : _lanRuntime = lanRuntime,
+       _logsDirectoryProvider = logsDirectoryProvider,
        _eventEmitter = eventEmitter;
 
   void attachEventEmitter(NativeBridgeEventEmitter emitter) {
@@ -754,17 +763,103 @@ class NativeBridgeV3Handlers {
     return items;
   }
 
+  Future<Map<String, dynamic>> handleLanRemoteDownloadGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final gid = args['gid'];
+    final token = args['token'];
+    if (gid is! int ||
+        gid <= 0 ||
+        token is! String ||
+        !RegExp(r'^[a-z0-9]{10}$').hasMatch(token)) {
+      return {'ok': false, 'error': 'lanInvalidGallery'};
+    }
+    final suppliedUrl = args['galleryUrl'] as String?;
+    final parsed =
+        suppliedUrl == null || suppliedUrl.isEmpty
+            ? GalleryUrl(
+              isEH: ehSetting.site.value == 'EH',
+              gid: gid,
+              token: token,
+            )
+            : GalleryUrl.tryParse(suppliedUrl);
+    if (parsed == null || parsed.gid != gid || parsed.token != token) {
+      return {'ok': false, 'error': 'lanInvalidGallery'};
+    }
+    final host =
+        _isLanClient
+            ? _runtime.trustService.connectedOffloadPeer(
+              permissions: {LanSharePermission.downloads},
+              targetDeviceId: args['targetDeviceId'] as String?,
+            )
+            : null;
+    if (host == null) {
+      return {'ok': false, 'error': 'lanNoDownloadHost'};
+    }
+    final ok = await _runtime.trustService.requestDownloadGallery(
+      host.deviceId,
+      LanRemoteDownloadRequest(
+        gid: gid,
+        token: token,
+        galleryUrl: parsed.url,
+        title: args['title'] as String? ?? 'Gallery $gid',
+        category: args['category'] as String? ?? '',
+        pageCount: args['pageCount'] as int? ?? 0,
+        uploader: args['uploader'] as String?,
+        publishTime: args['publishTime'] as String? ?? '',
+        tags: (args['tags'] as List?)?.whereType<String>().toList() ?? const [],
+        downloadOriginalImage:
+            args['downloadOriginalImage'] as bool? ??
+            downloadSetting.downloadOriginalImageByDefault.value,
+      ),
+    );
+    return {
+      'ok': ok,
+      'deviceName': host.displayName,
+      if (!ok) 'error': 'lanDownloadRejected',
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLanMoveCacheToHost() async {
+    final host =
+        _isLanClient
+            ? _runtime.trustService.connectedOffloadPeer(
+              permissions: {LanSharePermission.imageCache},
+              requiresIndexedCache: true,
+            )
+            : null;
+    if (host == null) {
+      return {'ok': false, 'message': 'lanNoCacheHost'};
+    }
+    final migration =
+        _cacheMigration ??= _runtime.pushIndexedImageCacheToServer(
+          sourceDeviceId: host.deviceId,
+          removeUploadedFiles: true,
+        );
+    try {
+      return {'ok': true, 'movedCount': await migration};
+    } on Object catch (error) {
+      log.warning('LAN cache migration failed: $error');
+      return {'ok': false, 'message': 'lanCacheMoveFailed'};
+    } finally {
+      if (identical(_cacheMigration, migration)) {
+        _cacheMigration = null;
+      }
+    }
+  }
+
   Future<Map<String, dynamic>> handleLanGetStatus() async {
     await _ensureLanPrefsLoaded();
+    final trust = _runtime.trustService;
     final List<Map<String, dynamic>> peers =
-        lanDeviceTrustService.discoveredPeers
+        trust.discoveredPeers
             .map(
               (LanDiscoveredPeer peer) => <String, dynamic>{
                 'peerId': peer.deviceId,
                 'name': peer.displayName,
                 'host': peer.host,
                 'port': peer.port,
-                'trusted': lanDeviceTrustService.trustedDevices.any(
+                'trusted': trust.trustedDevices.any(
                   (d) => d.deviceId == peer.deviceId,
                 ),
                 'galleryCount': null,
@@ -773,7 +868,7 @@ class NativeBridgeV3Handlers {
             .toList();
 
     final List<Map<String, dynamic>> trusted =
-        lanDeviceTrustService.trustedDevices
+        trust.trustedDevices
             .map(
               (TrustedLanDevice d) => <String, dynamic>{
                 'deviceId': d.deviceId,
@@ -785,7 +880,7 @@ class NativeBridgeV3Handlers {
             .toList();
 
     final List<Map<String, dynamic>> pendingPairings =
-        lanDeviceTrustService.incomingPairingRequests
+        trust.incomingPairingRequests
             .map(
               (LanIncomingPairingRequest req) => <String, dynamic>{
                 'requestId': req.requestId,
@@ -809,13 +904,24 @@ class NativeBridgeV3Handlers {
     final List<Map<String, dynamic>> handoffItems =
         await _collectHandoffItems();
 
+    final activeHost = _isLanClient ? trust.connectedOffloadPeer() : null;
+    final downloadHost =
+        _isLanClient
+            ? trust.connectedOffloadPeer(
+              permissions: {LanSharePermission.downloads},
+            )
+            : null;
     return <String, dynamic>{
       'enabled': advancedSetting.enableLanSharing.value,
-      'serverRunning': lanSharingRuntime.isRunning,
-      'serverPort': lanSharingRuntime.serverPort,
-      'deviceName': lanDeviceTrustService.localDisplayName,
-      'deviceId': lanDeviceTrustService.localDeviceId,
+      'serverRunning': _runtime.isRunning,
+      'serverPort': _runtime.serverPort,
+      'deviceName': trust.localDisplayName,
+      'deviceId': trust.localDeviceId,
       'hostRoleEnabled': advancedSetting.lanServerMode.value,
+      'hasActiveHost': activeHost != null,
+      'activeHostName': activeHost?.displayName,
+      'activeHostDeviceId': activeHost?.deviceId,
+      'downloadHostDeviceId': downloadHost?.deviceId,
       'computeWorkerEnabled': _shareTranslationCompute || _shareOcrCompute,
       'shareDownloads': _shareDownloads,
       'shareImageCache': _shareImageCache,

@@ -47,6 +47,14 @@ public struct JHL10n: Sendable, Equatable {
         return key
     }
 
+    public func lanDownloadSent(to name: String) -> String {
+        t("lanDownloadSent").replacingOccurrences(of: "{name}", with: name)
+    }
+
+    public func lanCacheMoved(_ count: Int) -> String {
+        t("lanCacheMoved").replacingOccurrences(of: "{count}", with: String(count))
+    }
+
     public func pageLabel(_ zeroBasedIndex: Int) -> String {
         t("bookmarkPage").replacingOccurrences(of: "{page}", with: String(zeroBasedIndex + 1))
     }
@@ -115,6 +123,8 @@ public struct JHL10n: Sendable, Equatable {
         switch mode {
         case .horizontalLTR: return t("modeHorizontalLTR")
         case .horizontalRTL: return t("modeHorizontalRTL")
+        case .horizontalContinuousLTR: return t("left2rightList")
+        case .horizontalContinuousRTL: return t("right2leftList")
         case .vertical: return t("modeVertical")
         case .doublePageLTR: return t("modeDoubleLTR")
         case .doublePageRTL: return t("modeDoubleRTL")
@@ -540,6 +550,16 @@ public struct JHL10n: Sendable, Equatable {
 
         // LAN Handoff & Sharing (replacing Cloud Sync)
         "lanHandoffAndSharing": Entry(zhHans: "局域网接力与共享", zhHant: "區域網路接力與共享", en: "LAN Handoff & Sharing"),
+        "lanDownloadToHost": Entry(zhHans: "下载到局域网主机", zhHant: "下載到區域網路主機", en: "Download to LAN Host"),
+        "lanDownloadOriginalToHost": Entry(zhHans: "下载原图到局域网主机", zhHant: "下載原圖到區域網路主機", en: "Download Originals to LAN Host"),
+        "lanDownloadSent": Entry(zhHans: "已发送至局域网主机 {name} 下载", zhHant: "已傳送至區域網路主機 {name} 下載", en: "Download sent to LAN host {name}"),
+        "lanInvalidGallery": Entry(zhHans: "画廊信息无效", zhHant: "畫廊資訊無效", en: "Invalid gallery information"),
+        "lanNoDownloadHost": Entry(zhHans: "未连接具有下载权限的局域网主机", zhHant: "未連線至具有下載權限的區域網路主機", en: "No connected LAN host with download permission"),
+        "lanDownloadRejected": Entry(zhHans: "局域网主机未接受下载请求", zhHant: "區域網路主機未接受下載請求", en: "The LAN host did not accept the download request"),
+        "lanMoveCacheToHost": Entry(zhHans: "将本机缓存迁移到主机", zhHant: "將本機快取移轉到主機", en: "Move Local Cache to Host"),
+        "lanCacheMoved": Entry(zhHans: "已迁移 {count} 个缓存文件到主机", zhHant: "已將 {count} 個快取檔案移轉到主機", en: "Cache files moved to host: {count}"),
+        "lanNoCacheHost": Entry(zhHans: "未连接支持缓存迁移的局域网主机", zhHant: "未連線至支援快取移轉的區域網路主機", en: "No connected LAN host supports cache migration"),
+        "lanCacheMoveFailed": Entry(zhHans: "无法将缓存迁移到局域网主机", zhHant: "無法將快取移轉到區域網路主機", en: "Could not move cache to the LAN host"),
         "lanHostSettings": Entry(zhHans: "主机与共享设置", zhHant: "主機與共享設定", en: "Host & Sharing Settings"),
         "lanHostRole": Entry(zhHans: "作为主机对外提供服务", zhHant: "作為主機對外提供服務", en: "Serve as LAN Host"),
         "lanComputeWorker": Entry(zhHans: "作为局域网算力节点", zhHant: "作為區域網路算力節點", en: "LAN Compute Worker"),

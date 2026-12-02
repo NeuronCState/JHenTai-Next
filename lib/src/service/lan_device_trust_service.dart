@@ -749,6 +749,38 @@ class LanDeviceTrustService extends GetxController
     }
   }
 
+  /// Selects an authenticated peer for a content offload. Discovery alone
+  /// does not establish a usable session.
+  TrustedLanDevice? connectedOffloadPeer({
+    Set<LanSharePermission> permissions = const {
+      LanSharePermission.downloads,
+      LanSharePermission.imageCache,
+    },
+    String? targetDeviceId,
+    bool requiresIndexedCache = false,
+  }) {
+    if (!isEnabled) {
+      return null;
+    }
+    final String preferred = advancedSetting.lanPreferredServerDeviceId.value;
+    final String? target =
+        targetDeviceId ?? (preferred.isEmpty ? null : preferred);
+    for (final device in trustedDevices) {
+      final session = _sessions[device.deviceId];
+      if ((target == null || device.deviceId == target) &&
+          session != null &&
+          connectionFor(device.deviceId).state ==
+              LanPeerConnectionState.connected &&
+          (!requiresIndexedCache || session is LanIndexedCacheSession) &&
+          permissions.any(
+            (permission) => allowsSync(device.deviceId, permission),
+          )) {
+        return device;
+      }
+    }
+    return null;
+  }
+
   /// Whether any trusted device currently has a live session (used to gate
   /// LAN-only actions such as moving the cache to the server).
   bool get hasConnectedDevice => trustedDevices.any(
@@ -789,8 +821,10 @@ class LanDeviceTrustService extends GetxController
     required List<int> bytes,
     required String imagePageHref,
     required Map<String, dynamic> image,
+    String? sourceDeviceId,
   }) async {
-    final String? preferred = advancedSetting.lanPreferredServerDeviceId.value;
+    final String? preferred =
+        sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
     final Iterable<MapEntry<String, LanPeerSession>> entries =
         preferred == null || preferred.isEmpty
             ? _sessions.entries
@@ -1858,8 +1892,14 @@ class LanDeviceTrustService extends GetxController
   }
 
   void _setConnection(String deviceId, LanConnectionSnapshot snapshot) {
+    final wasConnected =
+        _connectionStates[deviceId]?.state == LanPeerConnectionState.connected;
     _connectionStates[deviceId] = snapshot;
-    update([connectionId(deviceId)]);
+    update([
+      connectionId(deviceId),
+      if (wasConnected != (snapshot.state == LanPeerConnectionState.connected))
+        devicesChangedId,
+    ]);
   }
 
   String _generateDeviceId() => 'jht_${_randomBase64Url(24)}';

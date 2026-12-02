@@ -5,6 +5,8 @@ import Foundation
 public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable {
     case horizontalLTR
     case horizontalRTL
+    case horizontalContinuousLTR
+    case horizontalContinuousRTL
     case vertical
     case doublePageLTR
     case doublePageRTL
@@ -15,6 +17,8 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
         switch self {
         case .horizontalLTR: return "Left to Right"
         case .horizontalRTL: return "Right to Left (Manga)"
+        case .horizontalContinuousLTR: return "Left to Right (Continuous)"
+        case .horizontalContinuousRTL: return "Right to Left (Continuous)"
         case .vertical: return "Vertical Continuous"
         case .doublePageLTR: return "Double Page (LTR)"
         case .doublePageRTL: return "Double Page (RTL)"
@@ -25,6 +29,8 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
         switch self {
         case .horizontalLTR: return "arrow.right.square"
         case .horizontalRTL: return "arrow.left.square"
+        case .horizontalContinuousLTR: return "arrow.right.to.line"
+        case .horizontalContinuousRTL: return "arrow.left.to.line"
         case .vertical: return "arrow.down.square"
         case .doublePageLTR: return "book.pages"
         case .doublePageRTL: return "book.pages.fill"
@@ -32,11 +38,19 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
     }
 
     public var isRTL: Bool {
-        self == .horizontalRTL || self == .doublePageRTL
+        self == .horizontalRTL || self == .horizontalContinuousRTL || self == .doublePageRTL
     }
 
     public var isDoublePage: Bool {
         self == .doublePageLTR || self == .doublePageRTL
+    }
+
+    public var isSinglePageHorizontal: Bool {
+        self == .horizontalLTR || self == .horizontalRTL
+    }
+
+    public var isHorizontalContinuous: Bool {
+        self == .horizontalContinuousLTR || self == .horizontalContinuousRTL
     }
 
     /// Maps native `ReaderMode` back to Dart's `ReadDirection` enum name for persistence.
@@ -44,6 +58,8 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
         switch self {
         case .horizontalLTR: return "left2rightSinglePage"
         case .horizontalRTL: return "right2leftSinglePage"
+        case .horizontalContinuousLTR: return "left2rightList"
+        case .horizontalContinuousRTL: return "right2leftList"
         case .vertical: return "top2bottomList"
         case .doublePageLTR: return "left2rightDoubleColumn"
         case .doublePageRTL: return "right2leftDoubleColumn"
@@ -55,6 +71,9 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
         let lower = readDirection.lowercased()
         if lower.contains("top2bottom") || lower.contains("vertical") {
             return .vertical
+        }
+        if lower.contains("list") || lower.contains("continuous") {
+            return lower.contains("right2left") ? .horizontalContinuousRTL : .horizontalContinuousLTR
         }
         if lower.contains("double") {
             return lower.contains("right2left") ? .doublePageRTL : .doublePageLTR
@@ -73,7 +92,8 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
         switch self {
         case .horizontalLTR: return .doublePageLTR
         case .horizontalRTL: return .doublePageRTL
-        case .vertical, .doublePageLTR, .doublePageRTL: return self
+        case .vertical, .horizontalContinuousLTR, .horizontalContinuousRTL, .doublePageLTR, .doublePageRTL:
+            return self
         }
     }
 }

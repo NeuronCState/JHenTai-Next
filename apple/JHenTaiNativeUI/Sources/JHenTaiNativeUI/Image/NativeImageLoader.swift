@@ -117,7 +117,9 @@ public actor NativeImageLoader {
             ), epoch == self.cacheEpoch else { return nil }
             // Dart already maintains the original-file disk cache. Persist only small
             // decoded/cropped derivatives here, keyed by source + crop + resolution.
-            let diskURL = maxPixelSize <= 220 ? self.thumbnailDiskURL(key: cacheKey, sourcePath: filePath) : nil
+            let isTransientLanPage = URL(fileURLWithPath: filePath).lastPathComponent.hasPrefix("lan-reader-")
+            let diskURL = maxPixelSize <= 220 && !isTransientLanPage
+                ? self.thumbnailDiskURL(key: cacheKey, sourcePath: filePath) : nil
             if let diskURL, FileManager.default.fileExists(atPath: diskURL.path), let cached = await Task.detached(operation: {
                 Self.decodeImage(atPath: diskURL.path, maxPixelSize: maxPixelSize)
             }).value { return cached }

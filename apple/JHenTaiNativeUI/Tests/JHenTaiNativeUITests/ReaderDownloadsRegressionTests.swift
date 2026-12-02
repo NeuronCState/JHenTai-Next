@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import SwiftUI
 import Testing
 @testable import JHenTaiNativeUI
 
@@ -38,6 +39,19 @@ struct ReaderDownloadsRegressionTests {
         let rect = ZoomableReaderPageView.aspectFitRect(imageSize: CGSize(width: 100, height: 200),
                                                        in: CGSize(width: 400, height: 400))
         #expect(rect == CGRect(x: 100, y: 0, width: 200, height: 400))
+        let leadingRect = ZoomableReaderPageView.aspectFitRect(
+            imageSize: CGSize(width: 100, height: 200),
+            in: CGSize(width: 400, height: 400),
+            horizontalAlignment: .leading
+        )
+        #expect(leadingRect == CGRect(x: 0, y: 0, width: 200, height: 400))
+        let trailingRect = ZoomableReaderPageView.aspectFitRect(
+            imageSize: CGSize(width: 100, height: 200),
+            in: CGSize(width: 400, height: 400),
+            horizontalAlignment: .trailing
+        )
+        #expect(trailingRect == CGRect(x: 200, y: 0, width: 200, height: 400))
+        #expect(trailingRect.maxX == 400)
         let block = TranslatedTextBlockDTO(x: 0.75, y: 0.25, width: 0.5, height: 0.5, text: "Text")
         #expect(ZoomableReaderPageView.blockRect(block, in: rect) == CGRect(x: 250, y: 100, width: 50, height: 200))
         #expect(JHL10n.translationStatusKey("ENGINE_NOT_READY") == "translationNeedsModel")
