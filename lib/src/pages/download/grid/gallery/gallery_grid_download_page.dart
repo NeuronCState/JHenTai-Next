@@ -1,3 +1,5 @@
+import '../../../../service/read_progress_service.dart';
+import '../../mixin/gallery/download_read_progress_label.dart';
 import 'dart:math';
 
 import 'package:blur/blur.dart';
@@ -50,8 +52,19 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
   MultiSelectDownloadPageStateMixin get multiSelectDownloadPageState => state;
 
   @override
+  Widget buildBody(BuildContext context) => GetBuilder<ReadProgressService>(
+    id: ReadProgressService.downloadReadFilterId,
+    builder: (_) => super.buildBody(context),
+  );
+
+  @override
   List<Widget> buildAppBarActions(BuildContext context) {
     return [
+      EHAppleIconButton(
+        icon: const Icon(Icons.filter_list),
+        tooltip: 'readingProgressFilter'.tr,
+        onPressed: () => logic.showReadFilterMenu(context),
+      ),
       GetBuilder<GalleryGridDownloadPageLogic>(
         global: false,
         init: logic,
@@ -229,13 +242,33 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
           id: '${logic.downloadService.galleryDownloadSuccessId}::${gallery.gid}',
           builder: (_) {
             if (logic.downloadService.galleryDownloadInfos[gallery.gid]?.downloadProgress.downloadStatus == DownloadStatus.downloaded) {
-              if (state.selectedGids.contains(gallery.gid)) {
-                return Stack(
-                  children: [_buildCover(gallery), _buildSelectedIcon()],
-                );
-              } else {
-                return _buildCover(gallery);
-              }
+              return Stack(
+                children: [
+                  _buildCover(gallery),
+                  if (state.selectedGids.contains(gallery.gid)) _buildSelectedIcon(),
+                  Positioned(
+                    right: 6,
+                    bottom: 6,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: UIConfig.downloadPageGridCoverBlurColor.withValues(alpha: 0.8),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                        child: DownloadReadProgressLabel(
+                          gid: gallery.gid,
+                          pageCount: gallery.pageCount,
+                          style: const TextStyle(
+                            fontSize: UIConfig.downloadPageGridViewInfoTextSize,
+                            color: UIConfig.downloadPageGridTextColor,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
             }
 
             GalleryDownloadProgress downloadProgress = logic.downloadService.galleryDownloadInfos[gallery.gid]!.downloadProgress;
@@ -252,7 +285,8 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
                     child: _buildCover(gallery),
                   ),
                 ),
-                _buildCircularProgressIndicator(gallery, downloadProgress),
+                if (downloadProgress.downloadStatus != DownloadStatus.downloaded)
+                  _buildCircularProgressIndicator(gallery, downloadProgress),
                 _buildDownloadProgress(gallery, downloadProgress),
                 _buildActionButton(gallery, downloadProgress, speedComputer),
                 if (state.selectedGids.contains(gallery.gid)) _buildSelectedIcon(),
@@ -330,10 +364,16 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
     return Center(
       child: GetBuilder<GalleryDownloadService>(
         id: '${logic.downloadService.galleryDownloadProgressId}::${gallery.gid}',
-        builder: (_) => Text(
-          '${downloadProgress.curCount} / ${downloadProgress.totalCount}',
-          style: const TextStyle(fontSize: UIConfig.downloadPageGridViewInfoTextSize, color: UIConfig.downloadPageGridTextColor),
-        ),
+        builder: (_) {
+          const style = TextStyle(
+            fontSize: UIConfig.downloadPageGridViewInfoTextSize,
+            color: UIConfig.downloadPageGridTextColor,
+          );
+          return Text(
+            '${downloadProgress.curCount} / ${downloadProgress.totalCount}',
+            style: style,
+          );
+        },
       ).marginOnly(top: 60),
     );
   }

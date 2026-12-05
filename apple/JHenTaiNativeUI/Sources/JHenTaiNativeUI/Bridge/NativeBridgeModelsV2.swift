@@ -63,6 +63,10 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
     public var autoModeInterval: Double
     public var enablePageTurnByVolumeKeys: Bool
     public var enableDoubleTapToScaleUp: Bool
+    public var readerBackground: String
+    public var doubleTapZoomScale: Double
+    public var followSwipe: Bool
+    public var reloadImageBindings: [String]
     public var enableTappingToTurnPage: Bool
     public var reverseTurnPageDirection: Bool
     public var enableKeyboardNavigation: Bool
@@ -77,6 +81,10 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         autoModeInterval: Double = 3.0,
         enablePageTurnByVolumeKeys: Bool = false,
         enableDoubleTapToScaleUp: Bool = true,
+        readerBackground: String = "black",
+        doubleTapZoomScale: Double = 2.5,
+        followSwipe: Bool = true,
+        reloadImageBindings: [String] = [],
         enableTappingToTurnPage: Bool = true,
         reverseTurnPageDirection: Bool = false,
         enableKeyboardNavigation: Bool = true
@@ -90,6 +98,10 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         self.autoModeInterval = autoModeInterval
         self.enablePageTurnByVolumeKeys = enablePageTurnByVolumeKeys
         self.enableDoubleTapToScaleUp = enableDoubleTapToScaleUp
+        self.readerBackground = readerBackground
+        self.doubleTapZoomScale = doubleTapZoomScale
+        self.followSwipe = followSwipe
+        self.reloadImageBindings = reloadImageBindings
         self.enableTappingToTurnPage = enableTappingToTurnPage
         self.reverseTurnPageDirection = reverseTurnPageDirection
         self.enableKeyboardNavigation = enableKeyboardNavigation
@@ -98,6 +110,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case readDirection, keepScreenAwake, enableImmersiveMode, showThumbnails, showStatusInfo
         case displayFirstPageAlone, autoModeInterval, enablePageTurnByVolumeKeys, enableDoubleTapToScaleUp
+        case readerBackground, doubleTapZoomScale, followSwipe, reloadImageBindings
         case enableTappingToTurnPage, reverseTurnPageDirection, enableKeyboardNavigation
     }
 
@@ -112,6 +125,10 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         self.autoModeInterval = try c.decodeIfPresent(Double.self, forKey: .autoModeInterval) ?? 3.0
         self.enablePageTurnByVolumeKeys = try c.decodeIfPresent(Bool.self, forKey: .enablePageTurnByVolumeKeys) ?? false
         self.enableDoubleTapToScaleUp = try c.decodeIfPresent(Bool.self, forKey: .enableDoubleTapToScaleUp) ?? true
+        self.readerBackground = try c.decodeIfPresent(String.self, forKey: .readerBackground) ?? "black"
+        self.doubleTapZoomScale = try c.decodeIfPresent(Double.self, forKey: .doubleTapZoomScale) ?? 2.5
+        self.followSwipe = try c.decodeIfPresent(Bool.self, forKey: .followSwipe) ?? true
+        self.reloadImageBindings = try c.decodeIfPresent([String].self, forKey: .reloadImageBindings) ?? []
         self.enableTappingToTurnPage = try c.decodeIfPresent(Bool.self, forKey: .enableTappingToTurnPage) ?? true
         self.reverseTurnPageDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseTurnPageDirection) ?? false
         self.enableKeyboardNavigation = try c.decodeIfPresent(Bool.self, forKey: .enableKeyboardNavigation) ?? true

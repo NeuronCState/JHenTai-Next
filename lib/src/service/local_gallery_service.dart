@@ -1,6 +1,6 @@
-import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
@@ -26,7 +26,41 @@ class LocalGalleryService extends GetxController with GridBasePageServiceMixin, 
   // this bean behind DownloadSetting when startup initialization is parallel;
   // otherwise the late field can be read before its config is initialized.
   @override
-  List<JHLifeCircleBean> get initDependencies => [pathService, log, downloadSetting];
+  List<JHLifeCircleBean> get initDependencies => [
+    pathService,
+    log,
+    downloadSetting,
+  ];
+
+  LocalGalleryService({
+    @visibleForTesting
+    Stream<FileSystemEntity> Function(Directory)? listDirectory,
+  }) : _listDirectory = listDirectory ?? ((directory) => directory.list());
+
+  final Stream<FileSystemEntity> Function(Directory) _listDirectory;
+
+  LocalGallerySort localGallerySort = LocalGallerySort.name;
+
+  void setSort(LocalGallerySort sort) {
+    localGallerySort = sort;
+    _sortGalleries();
+    update([galleryCountChangedId]);
+  }
+
+  void _sortGalleries() {
+    int compare(LocalGallery a, LocalGallery b) {
+      if (localGallerySort == LocalGallerySort.lastModified) {
+        final byTime = b.modified.compareTo(a.modified);
+        if (byTime != 0) return byTime;
+      }
+      return FileUtil.naturalCompare(a.title, b.title);
+    }
+
+    allGalleries.sort(compare);
+    for (final galleries in path2GalleryDir.values) {
+      galleries.sort(compare);
+    }
+  }
 
   LoadingState loadingState = LoadingState.idle;
 
@@ -113,103 +147,90 @@ class LocalGalleryService extends GetxController with GridBasePageServiceMixin, 
     update([galleryCountChangedId]);
   }
 
-  Future<void> _loadGalleriesFromDisk() {
-    List<Future> futures = downloadSetting.extraGalleryScanPath.map((path) => _parseDirectory(Directory(path), true)).toList();
-
-    return Future.wait(futures).onError((error, stackTrace) {
-      log.error('_loadGalleriesFromDisk failed, path: ${downloadSetting.extraGalleryScanPath}', error, stackTrace);
-      return [];
-    }).whenComplete(() {
-      allGalleries.sort((a, b) => FileUtil.naturalCompare(a.title, b.title));
-      for (List<LocalGallery> dirs in path2GalleryDir.values) {
-        dirs.sort((a, b) => FileUtil.naturalCompare(a.title, b.title));
-      }
-    });
+  Future<void> _loadGalleriesFromDisk() async {
+    await Future.wait(
+      downloadSetting.extraGalleryScanPath.map(
+        (path) => _parseDirectory(Directory(path), true, const {}),
+      ),
+    );
+    _sortGalleries();
   }
 
-  Future<LocalGalleryParseResult> _parseDirectory(Directory directory, bool isRootDir) {
-    Completer<LocalGalleryParseResult> completer = Completer();
-    LocalGalleryParseResult result = LocalGalleryParseResult();
+  Future<LocalGalleryParseResult> _parseDirectory(
+    Directory directory,
+    bool isRootDir,
+    Set<String> ancestors,
+  ) async {
+    final result = LocalGalleryParseResult();
+    final List<Future<LocalGalleryParseResult>> children = [];
+    File? cover;
+    final parentPath = isRootDir ? rootPath : directory.parent.path;
 
-    Future<bool> future = directory.exists();
-
-    /// skip if it is JHenTai gallery directory -> metadata file exists
-    future = future.then<bool>((success) {
-      if (success) {
-        return File(join(directory.path, GalleryDownloadService.metadataFileName)).exists().then((value) => !value);
-      } else {
-        completer.isCompleted ? null : completer.complete(result);
-        return false;
+    try {
+      if (!await directory.exists() ||
+          await File(
+            join(directory.path, GalleryDownloadService.metadataFileName),
+          ).exists() ||
+          await File(
+            join(directory.path, ArchiveDownloadService.metadataFileName),
+          ).exists()) {
+        return result;
       }
-    }).catchError((e, stack) {
-      completer.isCompleted ? null : completer.completeError(e, stack);
-      return false;
-    });
 
-    future = future.then<bool>((success) {
-      if (success) {
-        return File(join(directory.path, ArchiveDownloadService.metadataFileName)).exists().then((value) => !value);
-      } else {
-        completer.isCompleted ? null : completer.complete(result);
-        return false;
+      final resolvedPath = await directory.resolveSymbolicLinks();
+      if (ancestors.contains(resolvedPath)) {
+        return result;
       }
-    }).catchError((e, stack) {
-      completer.isCompleted ? null : completer.completeError(e, stack);
-      return false;
-    });
-
-    /// recursively list all files in directory
-    future = future.then<bool>((success) {
-      if (success) {
-        List<Future> subFutures = [];
-        List<File> images = [];
-        String parentPath = isRootDir ? rootPath : directory.parent.path;
-
-        directory.list().listen(
-          (entity) {
-            if (entity is File && FileUtil.isImageExtension(entity.path) && result.isLegalGalleryDir == false) {
-              result.isLegalGalleryDir = true;
-              images.add(entity);
-            } else if (entity is Directory) {
-              subFutures.add(
-                _parseDirectory(entity, false).then((subResult) {
-                  if (subResult.isLegalGalleryDir || subResult.isLegalNestedGalleryDir) {
-                    result.isLegalNestedGalleryDir = true;
-                    (path2SubDir[parentPath] ??= []).addIfNotExists(directory.path);
-                    path2SubDir[parentPath]!.sort((a, b) => FileUtil.naturalCompare(basenameWithoutExtension(a), basenameWithoutExtension(b)));
-                  }
-                }),
-              );
-            }
-          },
-          onDone: () {
-            if (result.isLegalGalleryDir) {
-              images.sort(FileUtil.naturalCompareFile);
-              _initGalleryInfoInMemory(directory, images[0], parentPath);
-            }
-
-            Future.wait(subFutures).then((_) {
-              completer.isCompleted ? null : completer.complete(result);
-            });
-          },
-          onError: completer.completeError,
-        );
-      } else {
-        completer.isCompleted ? null : completer.complete(result);
+      final childAncestors = {...ancestors, resolvedPath};
+      await for (final entity in _listDirectory(directory)) {
+        if (entity is Directory) {
+          children.add(_parseDirectory(entity, false, childAncestors));
+        } else if (entity is File &&
+            FileUtil.isImageExtension(entity.path) &&
+            (cover == null || FileUtil.naturalCompareFile(entity, cover) < 0)) {
+          cover = entity;
+        }
       }
-      return success;
-    }).catchError((e, stack) {
-      completer.isCompleted ? null : completer.completeError(e, stack);
-      return false;
-    });
 
-    return completer.future;
+      if (cover != null) {
+        final modified = (await directory.stat()).modified;
+        _initGalleryInfoInMemory(directory, cover, parentPath, modified);
+        result.isLegalGalleryDir = true;
+      }
+    } on FileSystemException catch (error, stackTrace) {
+      await log.error(
+        'Could not scan local gallery directory ${directory.path}',
+        error,
+        stackTrace,
+      );
+    }
+
+    final subResults = await Future.wait(children);
+    if (subResults.any(
+      (child) => child.isLegalGalleryDir || child.isLegalNestedGalleryDir,
+    )) {
+      result.isLegalNestedGalleryDir = true;
+      (path2SubDir[parentPath] ??= []).addIfNotExists(directory.path);
+      path2SubDir[parentPath]!.sort(
+        (a, b) => FileUtil.naturalCompare(
+          basenameWithoutExtension(a),
+          basenameWithoutExtension(b),
+        ),
+      );
+    }
+    return result;
   }
 
-  void _initGalleryInfoInMemory(Directory galleryDir, File coverImage, String parentPath) {
+  void _initGalleryInfoInMemory(
+    Directory galleryDir,
+    File coverImage,
+    String parentPath,
+    DateTime modified,
+  ) {
     LocalGallery gallery = LocalGallery(
       title: basename(galleryDir.path),
       path: galleryDir.path,
+      modified: modified,
       cover: GalleryImage(
         url: '',
         path: relative(coverImage.path, from: pathService.getVisibleDir().path),
@@ -222,12 +243,20 @@ class LocalGalleryService extends GetxController with GridBasePageServiceMixin, 
   }
 }
 
+enum LocalGallerySort { name, lastModified }
+
 class LocalGallery {
   String title;
   String path;
   GalleryImage cover;
+  final DateTime modified;
 
-  LocalGallery({required this.title, required this.path, required this.cover});
+  LocalGallery({
+    required this.title,
+    required this.path,
+    required this.cover,
+    DateTime? modified,
+  }) : modified = modified ?? DateTime.fromMillisecondsSinceEpoch(0);
 }
 
 class LocalGalleryParseResult {

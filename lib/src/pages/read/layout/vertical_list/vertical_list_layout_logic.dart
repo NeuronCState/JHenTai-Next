@@ -261,12 +261,17 @@ class VerticalListLayoutLogic extends BaseLayoutLogic with ListLayoutLogicMixin 
       visibleItems.map((position) => position.index),
       hydrateTranslation: hydrateTranslation,
     );
-    final int? firstImageIndex = visibleItems.firstOrNull?.index;
+    final int? firstImageIndex = visibleReadIndex(visibleItems);
 
     if (firstImageIndex == null) {
       return;
     }
 
+    if (firstImageIndex == readPageState.readPageInfo.pageCount - 1) {
+      _pendingReadProgressIndex = null;
+      _handleReadProgress(firstImageIndex);
+      return;
+    }
     if (_readProgressThrottleTimer != null) {
       _pendingReadProgressIndex = firstImageIndex;
       return;

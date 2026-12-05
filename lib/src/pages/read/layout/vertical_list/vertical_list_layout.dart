@@ -2,9 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/pages/read/layout/vertical_list/vertical_list_layout_state.dart';
-import 'package:photo_view/photo_view_gallery.dart';
+import 'package:photo_view/photo_view.dart';
+import '../../../../widget/eh_wheel_scroll_listener.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
-import 'package:zoom_view/zoom_view.dart';
 
 import '../../../../setting/read_setting.dart';
 import '../../../../utils/screen_size_util.dart';
@@ -23,17 +23,11 @@ class VerticalListLayout extends BaseLayout {
   Widget buildBody(BuildContext context) {
     return GetBuilder<VerticalListLayoutLogic>(
       id: logic.verticalLayoutId,
-      builder: (_) => PhotoViewGallery.builder(
-        enableCtrlScrollZoom: true,
-        scrollDirection: Axis.vertical,
-        itemCount: 1,
-        builder: (_, __) => PhotoViewGalleryPageOptions.customChild(
+      builder: (_) => PhotoViewGestureDetectorScope(
+        axis: Axis.vertical,
+        child: EHReaderZoom(
           controller: state.photoViewController,
-          initialScale: 1.0,
-          minScale: 1.0,
-          maxScale: 2.5,
-          scaleStateCycle: readSetting.enableDoubleTapToScaleUp.isTrue ? logic.scaleStateCycle : null,
-          enableTapDragZoom: readSetting.enableTapDragToScaleUp.isTrue,
+          scaleStateCycle: logic.scaleStateCycle,
           child: EHWheelSpeedControllerForReadPage(
             scrollOffsetController: state.scrollOffsetController,
             stopScrollWhenCtrlPressed: true,

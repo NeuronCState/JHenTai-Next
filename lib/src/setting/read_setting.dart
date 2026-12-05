@@ -25,6 +25,13 @@ class ReadSetting
   RxBool enableBookmarkFloatingBall = false.obs;
   RxBool enablePageTurnByVolumeKeys = (GetPlatform.isIOS ? false : true).obs;
   RxBool enablePageTurnAnime = true.obs;
+  final RxBool enableSwipePageTurnAnimation = true.obs;
+  final Rx<ReaderBackground> readerBackground = ReaderBackground.black.obs;
+  final RxDouble doubleTapZoomScale = 2.5.obs;
+  bool get followSwipe =>
+      enablePageTurnAnime.value || enableSwipePageTurnAnimation.value;
+  double get readerMaxZoom =>
+      enableDoubleTapToScaleUp.value ? doubleTapZoomScale.value : 2.5;
   RxBool enableDoubleTapToScaleUp = false.obs;
   RxBool enableTapDragToScaleUp = false.obs;
   RxBool enableBottomMenu = false.obs;
@@ -162,6 +169,17 @@ class ReadSetting
   @override
   void applyBeanConfig(String configString) {
     Map map = jsonDecode(configString);
+    enableSwipePageTurnAnimation.value =
+        map['enableSwipePageTurnAnimation'] as bool? ?? true;
+    final background = map['readerBackground'];
+    readerBackground.value =
+        ReaderBackground.values.firstWhereOrNull(
+          (value) => value.name == background,
+        ) ??
+        ReaderBackground.black;
+    final zoom = map['doubleTapZoomScale'];
+    doubleTapZoomScale.value =
+        zoom is num && zoom.isFinite ? zoom.toDouble().clamp(1.5, 5.0) : 2.5;
 
     enableImmersiveMode.value =
         map['enableImmersiveMode'] ?? enableImmersiveMode.value;
@@ -309,6 +327,9 @@ class ReadSetting
       'enableBookmarkFloatingBall': enableBookmarkFloatingBall.value,
       'enablePageTurnByVolumeKeys': enablePageTurnByVolumeKeys.value,
       'enablePageTurnAnime': enablePageTurnAnime.value,
+      'enableSwipePageTurnAnimation': enableSwipePageTurnAnimation.value,
+      'readerBackground': readerBackground.value.name,
+      'doubleTapZoomScale': doubleTapZoomScale.value,
       'enableDoubleTapToScaleUp': enableDoubleTapToScaleUp.value,
       'enableTapDragToScaleUp': enableTapDragToScaleUp.value,
       'enableBottomMenu': enableBottomMenu.value,
@@ -532,6 +553,22 @@ class ReadSetting
     await saveBeanConfig();
   }
 
+  Future<void> saveSwipePageTurnAnimation(bool value) async {
+    enableSwipePageTurnAnimation.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveReaderBackground(ReaderBackground value) async {
+    readerBackground.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveDoubleTapZoomScale(double value) async {
+    if (!value.isFinite) return;
+    doubleTapZoomScale.value = value.clamp(1.5, 5.0);
+    await saveBeanConfig();
+  }
+
   Future<void> saveEnablePageTurnAnime(bool value) async {
     log.debug('saveEnablePageTurnAnime:$value');
     enablePageTurnAnime.value = value;
@@ -672,6 +709,18 @@ class ReadSetting
     landscapeReadDirection.value = value;
     await saveBeanConfig();
   }
+}
+
+enum ReaderBackground {
+  black(Color(0xFF000000)),
+  darkGrey(Color(0xFF242424)),
+  white(Color(0xFFFFFFFF));
+
+  const ReaderBackground(this.color);
+
+  final Color color;
+  Color get foreground =>
+      this == white ? const Color(0xFF000000) : const Color(0xFFFFFFFF);
 }
 
 enum DeviceDirection { followSystem, landscape, portrait }

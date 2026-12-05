@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/service/path_service.dart';
@@ -15,6 +16,10 @@ DownloadSetting downloadSetting = DownloadSetting();
 class DownloadSetting
     with JHLifeCircleBeanWithConfigStorage
     implements JHLifeCircleBean {
+  static const _macSaveDirectory = MethodChannel(
+    'jhentai/single_image_save_directory',
+  );
+
   late String defaultDownloadPath;
   late RxString downloadPath;
   RxBool downloadOriginalImageByDefault = false.obs;
@@ -45,8 +50,10 @@ class DownloadSetting
 
     if (!GetPlatform.isIOS) {
       downloadPath.value = map['downloadPath'] ?? downloadPath.value;
-      singleImageSavePath.value =
-          map['singleImageSavePath'] ?? singleImageSavePath.value;
+      if (!Platform.isMacOS) {
+        singleImageSavePath.value =
+            map['singleImageSavePath'] ?? singleImageSavePath.value;
+      }
     }
     if (map['extraGalleryScanPath'] != null) {
       extraGalleryScanPath.addAll(map['extraGalleryScanPath'].cast<String>());
@@ -121,6 +128,16 @@ class DownloadSetting
     tempDownloadPath = pathService.tempDir.path.obs;
 
     await _ensureDownloadDirExists();
+    if (Platform.isMacOS) {
+      try {
+        final restored = await _macSaveDirectory.invokeMethod<String>(
+          'restore',
+        );
+        if (restored != null) singleImageSavePath.value = restored;
+      } on Exception catch (error) {
+        log.warning('Could not restore the macOS image save directory', error);
+      }
+    }
     await _clearTempDownloadPath();
   }
 
@@ -143,6 +160,13 @@ class DownloadSetting
     log.debug('removeExtraGalleryScanPath:$path');
     extraGalleryScanPath.remove(path);
     await saveBeanConfig();
+  }
+
+  Future<bool> pickMacSingleImageSavePath() async {
+    final path = await _macSaveDirectory.invokeMethod<String>('pick');
+    if (path == null) return false;
+    await saveSingleImageSavePath(path);
+    return true;
   }
 
   Future<void> saveSingleImageSavePath(String singleImageSavePath) async {

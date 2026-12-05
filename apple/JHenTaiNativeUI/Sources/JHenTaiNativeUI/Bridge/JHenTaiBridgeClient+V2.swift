@@ -223,6 +223,13 @@ public extension JHenTaiBridgeClient {
     }
 
     @discardableResult
+    func repairGallery(gid: Int) async throws -> Int? {
+        let response = try await transport.invoke(method: "download.repairGallery", arguments: ["gid": gid])
+        struct RepairResult: Decodable { let count: Int? }
+        return try response.decode(RepairResult.self).count
+    }
+
+    @discardableResult
     func reDownloadGallery(gid: Int) async throws -> DownloadActionResponse {
         let box = try await transport.invoke(method: "download.reDownloadGallery", arguments: ["gid": gid])
         return try box.decode(DownloadActionResponse.self)

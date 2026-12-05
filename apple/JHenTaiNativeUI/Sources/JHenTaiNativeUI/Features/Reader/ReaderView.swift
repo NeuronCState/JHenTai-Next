@@ -52,6 +52,18 @@ public struct ReaderView: View {
     @State private var keepScreenAwake: Bool = true
     @State private var volumeKeyPaging: Bool = false
     @State private var doubleTapZoomEnabled: Bool = true
+    @State private var doubleTapZoomScale: CGFloat = 2.5
+    @State private var readerBackgroundName = "black"
+    @State private var followSwipe = true
+    @State private var reloadImageBindings: [String] = []
+
+    private var readerBackground: Color {
+        switch readerBackgroundName {
+        case "white": .white
+        case "darkGrey": Color(white: 0.14)
+        default: .black
+        }
+    }
     @State private var showStatusInfo: Bool = true
     @State private var enableTappingToTurnPage: Bool = true
     @State private var reverseTurnPageDirection: Bool = false
@@ -114,7 +126,7 @@ public struct ReaderView: View {
         NavigationStack {
             ZStack {
                 // Full-bleed reading canvas extending under iPhone Duo's vertical bar.
-                Color.black
+                readerBackground
                     .ignoresSafeArea()
 
                 if isLoadingSession && session == nil {
@@ -150,6 +162,26 @@ public struct ReaderView: View {
                     .jhGlassCard(cornerRadius: 20)
                 } else {
                     readerCanvas
+                        #if os(macOS)
+                        .background {
+                            ReaderInputMonitor(
+                                reloadBindings: reloadImageBindings,
+                                keyboardFocused: keyboardFocused && enableKeyboardNavigation,
+                                reload: {
+                                    let page = currentPage
+                                    Task { await loadPage(page, forceRefresh: true) }
+                                },
+                                zoom: { factor in
+                                    let page = currentPage
+                                    let transform = pageTransforms[page] ?? ReaderPageTransform()
+                                    let scale = min(5, max(1, transform.scale * factor))
+                                    pageTransforms[page] = scale <= 1.01
+                                        ? ReaderPageTransform()
+                                        : ReaderPageTransform(scale: scale, offset: transform.offset)
+                                }
+                            )
+                        }
+                        #endif
                         .ignoresSafeArea()
                 }
 
@@ -418,75 +450,54 @@ public struct ReaderView: View {
         let spreads = activeMode.isDoublePage
             ? ReaderSpreadLayout.computeSpreads(totalPages: totalPages, displayFirstPageAlone: displayFirstPageAlone, isRTL: activeMode.isRTL)
             : (0..<totalPages).map { [$0] }
-        let spreadBinding = Binding<Int>(
-            get: {
-                ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
-            },
-            set: { newSpreadIdx in
-                guard spreads.indices.contains(newSpreadIdx),
-                      let leadPage = spreads[newSpreadIdx].min() else { return }
-                if !spreads[newSpreadIdx].contains(currentPage) {
+        let spreadIndex = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
+        let pages = spreads.indices.contains(spreadIndex) ? spreads[spreadIndex] : [currentPage]
+        #if os(iOS)
+        if followSwipe {
+            TabView(selection: Binding(
+                get: { spreadIndex },
+                set: { next in
+                    guard spreads.indices.contains(next),
+                          let leadPage = spreads[next].min(),
+                          !spreads[next].contains(currentPage) else { return }
                     currentPage = leadPage
                 }
-            }
-        )
-
-        #if os(iOS)
-        TabView(selection: spreadBinding) {
-            ForEach(Array(spreads.enumerated()), id: \.offset) { spreadIdx, pages in
-                GeometryReader { spreadProxy in
-                    HStack(spacing: 0) {
-                        ForEach(Array(pages.enumerated()), id: \.element) { position, index in
-                            let alignment: HorizontalAlignment = pages.count == 2 ? (position == 0 ? .trailing : .leading) : .center
-                            pageSurface(
-                                for: index,
-                                fitMode: .paged(horizontalAlignment: alignment),
-                                handleTapLocally: false
-                            )
+            )) {
+                ForEach(Array(spreads.enumerated()), id: \.offset) { index, pages in
+                    spreadSurface(pages)
+                        .tag(index)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .onAppear {
+                            for page in pages { Task { await loadPage(page) } }
                         }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 1) { location in
-                        let width = max(1, spreadProxy.size.width)
-                        let zone = ReaderTapZone.resolve(
-                            normalizedX: location.x / width,
-                            mode: activeMode,
-                            enableTappingToTurnPage: enableTappingToTurnPage,
-                            reverseTurnPageDirection: reverseTurnPageDirection
-                        )
-                        handleTapZone(zone)
-                    }
-                }
-                .tag(spreadIdx)
-                .environment(\.layoutDirection, .leftToRight)
-                .onAppear {
-                    for index in pages {
-                        Task { await loadPage(index) }
-                    }
                 }
             }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
+        } else {
+            spreadSurface(pages)
+                .id(spreadIndex)
+                .simultaneousGesture(horizontalSwipeGesture)
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
         #else
-        let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
-        let pages = spreads.indices.contains(spreadIdx) ? spreads[spreadIdx] : [currentPage]
-        GeometryReader { spreadProxy in
+        spreadSurface(pages)
+            .id(spreadIndex)
+            .simultaneousGesture(horizontalSwipeGesture)
+        #endif
+    }
+
+    private func spreadSurface(_ pages: [Int]) -> some View {
+        GeometryReader { proxy in
             HStack(spacing: 0) {
                 ForEach(Array(pages.enumerated()), id: \.element) { position, index in
                     let alignment: HorizontalAlignment = pages.count == 2 ? (position == 0 ? .trailing : .leading) : .center
-                    pageSurface(
-                        for: index,
-                        fitMode: .paged(horizontalAlignment: alignment),
-                        handleTapLocally: false
-                    )
+                    pageSurface(for: index, fitMode: .paged(horizontalAlignment: alignment), handleTapLocally: false)
                 }
             }
             .contentShape(Rectangle())
             .onTapGesture(count: 1) { location in
-                let width = max(1, spreadProxy.size.width)
                 let zone = ReaderTapZone.resolve(
-                    normalizedX: location.x / width,
+                    normalizedX: location.x / max(1, proxy.size.width),
                     mode: activeMode,
                     enableTappingToTurnPage: enableTappingToTurnPage,
                     reverseTurnPageDirection: reverseTurnPageDirection
@@ -494,16 +505,13 @@ public struct ReaderView: View {
                 handleTapZone(zone)
             }
         }
-        .id("spread-\(spreadIdx)")
-        .highPriorityGesture(macOSHorizontalSwipeGesture)
-        #endif
     }
 
-    #if os(macOS)
-    private var macOSHorizontalSwipeGesture: some Gesture {
+    private var horizontalSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 48)
             .onEnded { value in
-                guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                guard (pageTransforms[currentPage]?.scale ?? 1) <= 1.05,
+                      abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
                 if value.translation.width < -50 {
                     handleStep(activeMode.isRTL ? -1 : 1)
                 } else if value.translation.width > 50 {
@@ -511,7 +519,6 @@ public struct ReaderView: View {
                 }
             }
     }
-    #endif
 
     private var verticalCanvas: some View {
         ScrollViewReader { proxy in
@@ -610,6 +617,8 @@ public struct ReaderView: View {
             ),
             mode: activeMode,
             doubleTapZoomEnabled: doubleTapZoomEnabled,
+            doubleTapZoomScale: doubleTapZoomScale,
+            readerBackground: readerBackground,
             enableTappingToTurnPage: enableTappingToTurnPage,
             reverseTurnPageDirection: reverseTurnPageDirection,
             fitMode: fitMode,
@@ -1154,6 +1163,10 @@ public struct ReaderView: View {
             autoTurnInterval = max(1.0, settings.autoModeInterval)
             volumeKeyPaging = settings.enablePageTurnByVolumeKeys
             doubleTapZoomEnabled = settings.enableDoubleTapToScaleUp
+            doubleTapZoomScale = settings.doubleTapZoomScale
+            readerBackgroundName = settings.readerBackground
+            followSwipe = settings.followSwipe
+            reloadImageBindings = settings.reloadImageBindings
             enableTappingToTurnPage = settings.enableTappingToTurnPage
             reverseTurnPageDirection = settings.reverseTurnPageDirection
             enableKeyboardNavigation = settings.enableKeyboardNavigation
@@ -1404,15 +1417,21 @@ public struct ReaderView: View {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = sourceURL.lastPathComponent
         panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let destURL = panel.url {
-            do {
-                if FileManager.default.fileExists(atPath: destURL.path) {
-                    try FileManager.default.removeItem(at: destURL)
+        Task { @MainActor in
+            if let settings = try? await client.getDetailedSettingsSection("download"),
+               let path = settings.values["singleImageSavePath"]?.stringValue {
+                panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
+            }
+            if panel.runModal() == .OK, let destURL = panel.url {
+                do {
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try FileManager.default.removeItem(at: destURL)
+                    }
+                    try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                    client.showLocalToast(client.t("savedImageToPhotos"))
+                } catch {
+                    client.showLocalToast("\(client.t("saveImageFailed")): \(error.localizedDescription)")
                 }
-                try FileManager.default.copyItem(at: sourceURL, to: destURL)
-                client.showLocalToast(client.t("savedImageToPhotos"))
-            } catch {
-                client.showLocalToast("\(client.t("saveImageFailed")): \(error.localizedDescription)")
             }
         }
         #endif
@@ -1498,3 +1517,70 @@ public struct ReaderView: View {
         onDismiss()
     }
 }
+
+#if os(macOS)
+@available(macOS 26.0, *)
+private struct ReaderInputMonitor: NSViewRepresentable {
+    let reloadBindings: [String]
+    let keyboardFocused: Bool
+    let reload: () -> Void
+    let zoom: (CGFloat) -> Void
+
+    final class MonitorView: NSView {
+        var handleInput: ((NSEvent, Bool) -> Bool)?
+        private var token: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard window != nil else { return }
+            token = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .otherMouseDown, .keyDown]) { [weak self] event in
+                guard let self, event.window == self.window else { return event }
+                let overReader = self.visibleRect.contains(self.convert(event.locationInWindow, from: nil))
+                return self.handleInput?(event, overReader) == true ? nil : event
+            }
+        }
+
+        func stop() {
+            if let token {
+                NSEvent.removeMonitor(token)
+                self.token = nil
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private func keyName(_ event: NSEvent) -> String? {
+        guard let characters = event.charactersIgnoringModifiers, let scalar = characters.unicodeScalars.first else { return nil }
+        if (0xF704...0xF716).contains(scalar.value) { return "f\(scalar.value - 0xF703)" }
+        return characters.lowercased()
+    }
+
+    func makeNSView(context: Context) -> MonitorView { MonitorView() }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.handleInput = { event, overReader in
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+            switch event.type {
+            case .scrollWheel where overReader && !modifiers.intersection([.command, .control]).isEmpty && event.scrollingDeltaY != 0:
+                zoom(exp(event.scrollingDeltaY * 0.008))
+                return true
+            case .otherMouseDown where overReader:
+                let name = event.buttonNumber == 4 ? "mouseButton4" : event.buttonNumber == 3 ? "mouseButton5" : ""
+                guard reloadBindings.contains(name), !name.isEmpty else { return false }
+                reload()
+                return true
+            case .keyDown where keyboardFocused && modifiers.isEmpty && !event.isARepeat:
+                guard let name = keyName(event), reloadBindings.contains(name) else { return false }
+                reload()
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    static func dismantleNSView(_ view: MonitorView, coordinator: ()) { view.stop() }
+}
+#endif

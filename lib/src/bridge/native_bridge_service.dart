@@ -29,6 +29,7 @@ import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
+import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
@@ -505,6 +506,14 @@ class NativeBridgeService {
         return _handleDownloadPauseGallery(args);
       case NativeBridgeMethod.downloadResumeGallery:
         return _handleDownloadResumeGallery(args);
+      case NativeBridgeMethod.downloadRepairGallery:
+        final gid = _requireGid(args, NativeBridgeMethod.downloadRepairGallery);
+        final gallery = galleryDownloadService.galleryDownloadInfos[gid];
+        final count =
+            gallery == null
+                ? null
+                : await galleryDownloadService.repairBrokenImages(gallery);
+        return <String, dynamic>{'count': count};
       case NativeBridgeMethod.downloadRetryGallery:
         return _handleDownloadRetryGallery(args);
       case NativeBridgeMethod.downloadReDownloadGallery:
@@ -813,6 +822,10 @@ class NativeBridgeService {
   // Gallery & Search handlers
   // ---------------------------------------------------------------------------
 
+  bool _parseUseCacheIfAvailable(Map<String, dynamic> args) {
+    return args['useCacheIfAvailable'] != false && args['forceRefresh'] != true;
+  }
+
   Future<Map<String, dynamic>> _handleGalleryFetchList(
     Map<String, dynamic> args,
   ) async {
@@ -821,6 +834,7 @@ class NativeBridgeService {
     final String? nextGid = args['nextGid']?.toString();
     final int pageIndex = (args['pageIndex'] as num?)?.toInt() ?? 0;
     final String? category = args['category']?.toString();
+    final bool useCacheIfAvailable = _parseUseCacheIfAvailable(args);
     final Map<String, dynamic>? rawSearchConfig = args['searchConfig'] is Map
         ? coerceBridgeMap(args['searchConfig'])
         : null;
@@ -898,6 +912,7 @@ class NativeBridgeService {
       prevGid: prevGid,
       nextGid: nextGid,
       searchConfig: searchConfig,
+      useCacheIfAvailable: useCacheIfAvailable,
       parser: EHSpiderParser.galleryPage2GalleryPageInfo,
     );
 
@@ -1048,10 +1063,12 @@ class NativeBridgeService {
     Map<String, dynamic> args,
   ) async {
     final String galleryUrl = _resolveGalleryUrl(args);
+    final bool useCacheIfAvailable = _parseUseCacheIfAvailable(args);
     final ({GalleryDetail galleryDetails, String apikey}) parsed =
         await ehRequest.requestDetailPage(
       galleryUrl: galleryUrl,
       thumbnailsPageIndex: 0,
+      useCacheIfAvailable: useCacheIfAvailable,
       parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
     );
     if (parsed.apikey.isNotEmpty) {
@@ -1068,10 +1085,12 @@ class NativeBridgeService {
   ) async {
     final String galleryUrl = _resolveGalleryUrl(args);
     final int pageIndex = (args['pageIndex'] as num?)?.toInt() ?? 0;
+    final bool useCacheIfAvailable = _parseUseCacheIfAvailable(args);
     final List<GalleryThumbnail> thumbnails =
         await ehRequest.requestDetailPage<List<GalleryThumbnail>>(
       galleryUrl: galleryUrl,
       thumbnailsPageIndex: pageIndex,
+      useCacheIfAvailable: useCacheIfAvailable,
       parser: EHSpiderParser.detailPage2Thumbnails,
     );
     return <String, dynamic>{
@@ -1084,10 +1103,12 @@ class NativeBridgeService {
     Map<String, dynamic> args,
   ) async {
     final String galleryUrl = _resolveGalleryUrl(args);
+    final bool useCacheIfAvailable = _parseUseCacheIfAvailable(args);
     final List<GalleryComment> comments =
         await ehRequest.requestDetailPage<List<GalleryComment>>(
       galleryUrl: galleryUrl,
       thumbnailsPageIndex: 0,
+      useCacheIfAvailable: useCacheIfAvailable,
       parser: EHSpiderParser.detailPage2Comments,
     );
     return <String, dynamic>{
@@ -1272,12 +1293,19 @@ class NativeBridgeService {
       );
     }
     final String galleryUrl = _resolveGalleryUrl(args);
-    final String group = args['group']?.toString().isNotEmpty == true
-        ? args['group'].toString()
-        : 'default'.tr;
-    final bool downloadOriginal = args['downloadOriginal'] is bool
-        ? args['downloadOriginal'] as bool
-        : downloadSetting.downloadOriginalImageByDefault.value;
+    final requestedGroup = args['group']?.toString().trim();
+    final String group =
+        requestedGroup != null && requestedGroup.isNotEmpty
+            ? requestedGroup
+            : downloadSetting.defaultGalleryGroup.value ??
+                downloadSetting.preferredGalleryGroups
+                    .where(galleryDownloadService.allGroups.contains)
+                    .firstOrNull ??
+                'default'.tr;
+    final bool downloadOriginal =
+        args['downloadOriginal'] is bool
+            ? args['downloadOriginal'] as bool
+            : downloadSetting.downloadOriginalImageByDefault.value;
 
     String title = args['title']?.toString() ?? '';
     String category = args['category']?.toString() ?? 'Misc';
@@ -1317,6 +1345,7 @@ class NativeBridgeService {
       tagRefreshTime: DateTime.now().toString(),
     );
 
+    unawaited(downloadSetting.saveRecentGalleryGroup(group));
     unawaited(galleryDownloadService.downloadGallery(request));
     return <String, dynamic>{
       'started': true,
@@ -1392,11 +1421,17 @@ class NativeBridgeService {
   // Download summary handler
   // ---------------------------------------------------------------------------
 
-  Map<String, dynamic> _handleDownloadGetSummary() {
-    final List<Map<String, dynamic>> galleries = galleryDownloadService
-        .galleries
-        .map(downloadedGalleryToBridgeMap)
-        .toList();
+  Future<Map<String, dynamic>> _handleDownloadGetSummary() async {
+    final indices = await readProgressService.loadSavedReadIndices();
+    final List<Map<String, dynamic>> galleries =
+        galleryDownloadService.galleries
+            .map(
+              (gallery) => {
+                ...downloadedGalleryToBridgeMap(gallery),
+                'readIndex': indices[gallery.gid.toString()],
+              },
+            )
+            .toList();
 
     final List<Map<String, dynamic>> archives = archiveDownloadService.archives
         .map(

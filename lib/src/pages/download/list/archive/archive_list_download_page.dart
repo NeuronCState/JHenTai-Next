@@ -612,17 +612,28 @@ class ArchiveListDownloadPage extends StatelessWidget
       id: '${ArchiveDownloadService.archiveStatusId}::${archive.gid}',
       builder: (_) {
         return GestureDetector(
-          onTap: () => archiveDownloadInfo.archiveStatus == ArchiveStatus.paused
-              ? archiveDownloadService.resumeDownloadArchive(archive.gid)
-              : archiveDownloadService.pauseDownloadArchive(archive.gid),
-          child: Icon(
-            archiveDownloadInfo.archiveStatus.code <= ArchiveStatus.paused.code
-                ? Icons.play_arrow
-                : archiveDownloadInfo.archiveStatus == ArchiveStatus.completed
-                    ? Icons.done
-                    : Icons.pause,
-            size: 22,
-            color: UIConfig.resumePauseButtonColor(context),
+          behavior: HitTestBehavior.opaque,
+          onTap:
+              () =>
+                  archiveDownloadInfo.archiveStatus == ArchiveStatus.paused
+                      ? archiveDownloadService.resumeDownloadArchive(
+                        archive.gid,
+                      )
+                      : archiveDownloadService.pauseDownloadArchive(
+                        archive.gid,
+                      ),
+          child: Padding(
+            padding: const EdgeInsets.all(11),
+            child: Icon(
+              archiveDownloadInfo.archiveStatus.code <=
+                      ArchiveStatus.paused.code
+                  ? Icons.play_arrow
+                  : archiveDownloadInfo.archiveStatus == ArchiveStatus.completed
+                  ? Icons.done
+                  : Icons.pause,
+              size: 22,
+              color: UIConfig.resumePauseButtonColor(context),
+            ),
           ),
         );
       },

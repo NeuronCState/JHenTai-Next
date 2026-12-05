@@ -91,6 +91,7 @@ public struct JHenTaiRootView: View {
 
     @Environment(\.duoLayoutMetrics) private var duo
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var wasBackgrounded = false
 
     public init(
@@ -332,6 +333,8 @@ public struct JHenTaiRootView: View {
                             .padding(.vertical, 10)
                         }
                         .buttonStyle(.plain)
+
+                        appearanceToggle.padding(.horizontal, 14).padding(.vertical, 10)
                     }
                 }
                 .padding(.horizontal, 8)
@@ -476,6 +479,23 @@ public struct JHenTaiRootView: View {
 
     // MARK: - iPhone Duo Unfolded / iPadOS / macOS 26+ Shell (Liquid Glass NavigationSplitView)
 
+    private var appearanceToggle: some View {
+        let dark = (client.preferredColorScheme ?? systemColorScheme) == .dark
+        return Button {
+            Task {
+                do {
+                    _ = try await client.setThemeMode(dark ? "light" : "dark")
+                } catch {
+                    client.showLocalToast(error.localizedDescription)
+                }
+            }
+        } label: {
+            Label(client.t(dark ? "switchToLightTheme" : "switchToDarkTheme"),
+                  systemImage: dark ? "sun.max" : "moon")
+        }
+        .buttonStyle(.plain)
+    }
+
     private var splitViewShell: some View {
         let l10n = client.l10n
         return NavigationSplitView(columnVisibility: $navModel.columnVisibility) {
@@ -502,6 +522,7 @@ public struct JHenTaiRootView: View {
                             Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
                         }
                         .buttonStyle(.plain)
+                        appearanceToggle
                     }
                 }
 
@@ -550,7 +571,7 @@ public struct JHenTaiRootView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .navigationTitle("JHenTai")
+            .navigationTitle("JHenTai-Next")
             .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
         } detail: {
             destinationStack(for: navModel.selectedDestination)

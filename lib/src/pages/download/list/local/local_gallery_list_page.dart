@@ -62,6 +62,11 @@ class LocalGalleryListPage extends StatelessWidget with Scroll2TopPageMixin {
             isShort: false),
       ),
       actions: [
+        EHAppleIconButton(
+          icon: const Icon(Icons.sort),
+          tooltip: 'sort'.tr,
+          onPressed: () => logic.showSortMenu(context),
+        ),
         ThemeConfig.isApple
             ? EHGlassMenu(
                 triggerBuilder: (context, toggle) => EHAppleIconButton(

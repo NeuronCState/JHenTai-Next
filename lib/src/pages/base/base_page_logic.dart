@@ -45,6 +45,25 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
   final String refreshStateId = 'refreshStateId';
   final String loadingStateId = 'loadingStateId';
 
+  int _galleryRequestGeneration = 0;
+
+  @protected
+  int get galleryRequestGeneration => _galleryRequestGeneration;
+
+  @protected
+  bool acceptsGalleryResponse(int generation) =>
+      !isClosed && generation == _galleryRequestGeneration;
+
+  @protected
+  void invalidateGalleryRequests() {
+    _galleryRequestGeneration++;
+    state.refreshState = LoadingState.idle;
+  }
+
+  /// Query changes on the search page can replace an in-progress request.
+  @protected
+  bool get restartGalleryRequestsOnClear => false;
+
   /// Whether the gallery with [gid] is present in the currently loaded list.
   /// Used by [UpdateGlobalGalleryStatusLogicMixin] to skip rebuilds of pages
   /// that cannot be affected by a favorite/rating/download change.
@@ -126,18 +145,25 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
     state.refreshState = LoadingState.loading;
     updateSafely([refreshStateId]);
 
+    final generation = galleryRequestGeneration;
     GalleryPageInfo galleryPage;
     try {
       // explicit refresh must bypass the cache; the fresh response is still
       // written back so subsequent opens read the updated copy
       galleryPage = await getGalleryPage(useCacheIfAvailable: false);
     } on DioException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('refreshGalleryFailed'.tr, e.errorMsg);
       snack('refreshGalleryFailed'.tr, e.errorMsg ?? '', isShort: true);
       state.refreshState = LoadingState.error;
       updateSafely([refreshStateId]);
       return;
     } on EHSiteException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('refreshGalleryFailed'.tr, e.message);
       snack(
         'refreshGalleryFailed'.tr,
@@ -149,6 +175,9 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       updateSafely([refreshStateId]);
       return;
     } catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('refreshGalleryFailed'.tr, e.toString());
       snack('refreshGalleryFailed'.tr, e.toString(), isShort: true);
       state.refreshState = LoadingState.error;
@@ -156,7 +185,13 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       return;
     }
 
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
     List<Gallery> galleries = await postHandleNewGalleries(galleryPage.galleries, cleanDuplicate: false);
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
 
     state.galleries = galleries;
     state.totalCount = galleryPage.totalCount;
@@ -184,10 +219,11 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
 
   /// clear current data first, then refresh
   Future<void> handleClearAndRefresh() async {
-    if (state.loadingState == LoadingState.loading) {
+    if (state.loadingState == LoadingState.loading && !restartGalleryRequestsOnClear) {
       return;
     }
 
+    invalidateGalleryRequests();
     state.loadingState = LoadingState.loading;
 
     state.galleries.clear();
@@ -214,16 +250,23 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
     LoadingState prevState = state.loadingState;
     state.loadingState = LoadingState.loading;
 
+    final generation = galleryRequestGeneration;
     GalleryPageInfo galleryPage;
     try {
       galleryPage = await getGalleryPage(prevGid: state.prevGid);
     } on DioException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.errorMsg);
       snack('getGalleriesFailed'.tr, e.errorMsg ?? '', isShort: true);
       state.loadingState = prevState;
       updateSafely([loadingStateId]);
       return;
     } on EHSiteException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.message);
       snack(
         'getGalleriesFailed'.tr,
@@ -235,6 +278,9 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       updateSafely([loadingStateId]);
       return;
     } catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.toString());
       snack('getGalleriesFailed'.tr, e.toString(), isShort: true);
       state.loadingState = prevState;
@@ -242,7 +288,13 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       return;
     }
 
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
     List<Gallery> galleries = await postHandleNewGalleries(galleryPage.galleries);
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
 
     state.galleries.insertAll(0, galleries);
     state.totalCount = galleryPage.totalCount;
@@ -263,16 +315,23 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
     state.loadingState = LoadingState.loading;
     updateSafely([loadingStateId]);
 
+    final generation = galleryRequestGeneration;
     GalleryPageInfo galleryPage;
     try {
       galleryPage = await getGalleryPage(nextGid: state.nextGid, useCacheIfAvailable: useCacheIfAvailable);
     } on DioException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.errorMsg);
       snack('getGalleriesFailed'.tr, e.errorMsg ?? '', isShort: true);
       state.loadingState = LoadingState.error;
       updateSafely([loadingStateId]);
       return;
     } on EHSiteException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.message);
       snack(
         'getGalleriesFailed'.tr,
@@ -284,6 +343,9 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       updateSafely([loadingStateId]);
       return;
     } catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.toString());
       snack('getGalleriesFailed'.tr, e.toString(), isShort: true);
       state.loadingState = LoadingState.error;
@@ -291,7 +353,13 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       return;
     }
 
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
     List<Gallery> galleries = await postHandleNewGalleries(galleryPage.galleries);
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
 
     state.galleries.addAll(galleries);
     state.totalCount = galleryPage.totalCount;
@@ -322,16 +390,23 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
 
     state.scrollController.jumpTo(0);
 
+    final generation = galleryRequestGeneration;
     GalleryPageInfo galleryPage;
     try {
       galleryPage = await getGalleryPage(nextGid: state.nextGid, prevGid: state.prevGid, seek: dateTime);
     } on DioException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.errorMsg);
       snack('getGalleriesFailed'.tr, e.errorMsg ?? '', isShort: true);
       state.loadingState = LoadingState.error;
       updateSafely([loadingStateId]);
       return;
     } on EHSiteException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.message);
       snack(
         'getGalleriesFailed'.tr,
@@ -343,13 +418,22 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       updateSafely([loadingStateId]);
       return;
     } catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('getGalleriesFailed'.tr, e.toString());
       snack('getGalleriesFailed'.tr, e.toString(), isShort: true);
       updateSafely([loadingStateId]);
       return;
     }
 
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
     List<Gallery> galleries = await postHandleNewGalleries(galleryPage.galleries);
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
 
     state.galleries = galleries;
     state.totalCount = galleryPage.totalCount;
@@ -419,7 +503,14 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
 
   void handleSecondaryTapCard(BuildContext context, Gallery gallery, {Offset? position}) async {}
 
-  Future<GalleryPageInfo> getGalleryPage({String? prevGid, String? nextGid, DateTime? seek, bool useCacheIfAvailable = true}) async {
+  SearchConfig get effectiveSearchConfig => state.searchConfig;
+
+  Future<GalleryPageInfo> getGalleryPage({
+    String? prevGid,
+    String? nextGid,
+    DateTime? seek,
+    bool useCacheIfAvailable = true,
+  }) async {
     log.info('$runtimeType get data, prevGid:$prevGid, nextGid:$nextGid');
 
     await state.searchConfigInitCompleter.future;
@@ -428,7 +519,7 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       prevGid: prevGid,
       nextGid: nextGid,
       seek: seek,
-      searchConfig: state.searchConfig,
+      searchConfig: effectiveSearchConfig,
       useCacheIfAvailable: useCacheIfAvailable,
       parser: EHSpiderParser.galleryPage2GalleryPageInfo,
     );

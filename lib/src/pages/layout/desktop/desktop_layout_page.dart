@@ -15,6 +15,7 @@ import '../../../config/ui_config.dart';
 import '../../../routes/routes.dart';
 import '../../../service/windows_service.dart';
 import '../../../setting/preference_setting.dart';
+import '../../../setting/style_setting.dart';
 import '../../../utils/route_util.dart';
 import '../../blank_page.dart';
 import 'desktop_layout_page_logic.dart';
@@ -107,6 +108,13 @@ class DesktopLayoutPage extends StatelessWidget {
                           itemExtent: UIConfig.desktopLeftTabBarItemHeight,
                           itemBuilder: _tabBarIcon,
                         ),
+                      ),
+                    ),
+                    EHAppleIconButton(
+                      icon: Icon(brightness == Brightness.dark ? Icons.light_mode : Icons.dark_mode),
+                      tooltip: (brightness == Brightness.dark ? 'switchToLightTheme' : 'switchToDarkTheme').tr,
+                      onPressed: () => styleSetting.saveThemeMode(
+                        brightness == Brightness.dark ? ThemeMode.light : ThemeMode.dark,
                       ),
                     ),
                     _lanDevicesFooter(context),

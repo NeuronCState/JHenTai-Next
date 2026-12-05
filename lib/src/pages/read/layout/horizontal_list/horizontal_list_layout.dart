@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_list/horizontal_list_layout_state.dart';
-import 'package:photo_view/photo_view_gallery.dart';
+import 'package:photo_view/photo_view.dart';
+import '../../../../widget/eh_wheel_scroll_listener.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
-import 'package:zoom_view/zoom_view.dart';
 
 import '../../../../model/read_page_info.dart';
 import '../../../../setting/read_setting.dart';
@@ -22,17 +22,11 @@ class HorizontalListLayout extends BaseLayout {
 
   @override
   Widget buildBody(BuildContext context) {
-    /// user PhotoViewGallery to scale up the whole gallery list, so set itemCount to 1
-    return PhotoViewGallery.builder(
-      enableCtrlScrollZoom: true,
-      itemCount: 1,
-      builder: (_, __) => PhotoViewGalleryPageOptions.customChild(
+    return PhotoViewGestureDetectorScope(
+      axis: Axis.horizontal,
+      child: EHReaderZoom(
         controller: state.photoViewController,
-        initialScale: 1.0,
-        minScale: 1.0,
-        maxScale: 2.5,
-        scaleStateCycle: readSetting.enableDoubleTapToScaleUp.isTrue ? logic.scaleStateCycle : null,
-        enableTapDragZoom: readSetting.enableTapDragToScaleUp.isTrue,
+        scaleStateCycle: logic.scaleStateCycle,
         child: EHWheelSpeedControllerForReadPage(
           scrollOffsetController: state.scrollOffsetController,
           stopScrollWhenCtrlPressed: true,

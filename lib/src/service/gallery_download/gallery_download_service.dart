@@ -58,6 +58,7 @@ import '../../utils/eh_spider_parser.dart';
 import '../../utils/snack_util.dart';
 import '../jh_service.dart';
 import '../path_service.dart';
+import 'download_image_validation.dart';
 import 'download_path_resolver.dart';
 import 'eh_image_exception_matcher.dart';
 
@@ -571,7 +572,101 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     downloadGallery(request);
   }
 
+  final Set<int> _scanningForBrokenImages = {};
+
+  /// Requeue missing or unreadable pages without removing any gallery files.
+  Future<int?> repairBrokenImages(GalleryDownloadInfo gallery) async {
+    final gid = gallery.gid;
+    final progress = gallery.downloadProgress;
+    if (progress.downloadStatus != DownloadStatus.downloaded ||
+        !_scanningForBrokenImages.add(gid)) {
+      return null;
+    }
+
+    const owner = 'repairBrokenImages';
+    gallery.retainImages(owner: owner);
+    try {
+      await gallery.ensureImagesLoaded();
+      final broken = <int>[];
+      for (int index = 0; index < gallery.pageCount; index++) {
+        if (!identical(galleryDownloadInfos[gid], gallery) ||
+            progress.downloadStatus != DownloadStatus.downloaded) {
+          return null;
+        }
+        final imagePath = gallery.imageAtSync(index)?.path;
+        if (imagePath == null ||
+            !await canDecodeDownloadedImage(
+              io.File(
+                DownloadPathResolver.computeImageDownloadAbsolutePathFromRelativePath(
+                  imagePath,
+                ),
+              ),
+            )) {
+          broken.add(index);
+        }
+      }
+      if (broken.isEmpty) {
+        return 0;
+      }
+      if (!identical(galleryDownloadInfos[gid], gallery)) {
+        return null;
+      }
+
+      final changed = await appDb.transaction(() async {
+        final count = await GalleryDao.updateGallery(
+          GalleryDownloadedCompanion(
+            gid: Value(gid),
+            downloadStatusIndex: Value(DownloadStatus.downloading.index),
+          ),
+          fromStatusIndex: DownloadStatus.downloaded.index,
+        );
+        if (count == 0) {
+          return false;
+        }
+        await (appDb.delete(appDb.image)..where(
+          (row) => row.gid.equals(gid) & row.serialNo.isIn(broken),
+        )).go();
+        return true;
+      });
+      if (!changed || !identical(galleryDownloadInfos[gid], gallery)) {
+        return null;
+      }
+
+      final downloaded = List<bool>.filled(gallery.pageCount, true);
+      for (final index in broken) {
+        downloaded[index] = false;
+        gallery.clearImage(index);
+        gallery.speedComputer.resetProgress(index);
+      }
+      gallery.repairingImages.addAll(broken);
+      progress.hasDownloaded = downloaded;
+      progress.curCount = gallery.pageCount - broken.length;
+      progress.downloadStatus = DownloadStatus.downloading;
+      gallery.cancelToken = CancelToken();
+      gallery.speedComputer.start();
+      _saveGalleryMetadataInDisk(gallery);
+      update([
+        galleryCountChangedId,
+        '$galleryDownloadSuccessId::$gid',
+        '$galleryDownloadProgressId::$gid',
+        for (final index in broken) ...[
+          '$downloadImageId::$gid::$index',
+          '$downloadImageUrlId::$gid::$index',
+        ],
+      ]);
+      final runner = _GalleryDownloadTaskRunner(this, gallery);
+      for (final index in broken) {
+        runner.processImage(index);
+      }
+      return broken.length;
+    } finally {
+      gallery.releaseImages(owner: owner);
+      _scanningForBrokenImages.remove(gid);
+    }
+  }
+
   Future<void> reDownloadImage(int gid, int serialNo) async {
+    if (_scanningForBrokenImages.contains(gid)) return;
     GalleryDownloadInfo? gallery = _findGalleryByGid(gid);
     if (gallery == null) {
       return;
@@ -1188,6 +1283,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     }
     downloadProgress.curCount++;
     downloadProgress.hasDownloaded[serialNo] = true;
+    info.repairingImages.remove(serialNo);
 
     if (downloadProgress.curCount == downloadProgress.totalCount) {
       /// Don't pre-flip memory status before the await — the CAS may fail if
@@ -1219,7 +1315,10 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
       /// retained for list/grid cover display; full list re-loads on next
       /// read page / detail page open.
       live.evictImages();
-      update(['$galleryDownloadSuccessId::${gallery.gid}']);
+      update([
+        galleryCountChangedId,
+        '$galleryDownloadSuccessId::${gallery.gid}',
+      ]);
     }
 
     update(['$galleryDownloadProgressId::${gallery.gid}']);
@@ -1678,6 +1777,7 @@ class GalleryDownloadInfo implements Comparable<GalleryDownloadInfo> {
   int thumbnailsCountPerPage;
   List<AsyncTask> tasks;
   CancelToken cancelToken;
+  final Set<int> repairingImages = {};
   List<GalleryThumbnail?> imageHrefs;
 
   /// Cover image (serialNo == 0), always resident. Loaded at startup from

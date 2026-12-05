@@ -70,9 +70,20 @@ class SearchPageMobileV2 extends BasePage<SearchPageMobileV2Logic, SearchPageMob
       ),
       title: state.totalCount == null ? null : Text(state.totalCount!.toPrintString()),
       titleSpacing: 0,
-      titleTextStyle: Theme.of(context).textTheme.titleLarge?.copyWith(fontSize: 16),
-      bottom: PreferredSize(child: buildSearchField(), preferredSize: const Size(double.infinity, UIConfig.mobileV2SearchBarHeight)),
-      actions: buildActionButtons(visualDensity: const VisualDensity(horizontal: -4)),
+      titleTextStyle: Theme.of(
+        context,
+      ).textTheme.titleLarge?.copyWith(fontSize: 16),
+      bottom: PreferredSize(
+        child: buildSearchField(),
+        preferredSize: const Size(
+          double.infinity,
+          UIConfig.mobileV2SearchBarHeight,
+        ),
+      ),
+      actions: buildActionButtons(
+        context,
+        visualDensity: const VisualDensity(horizontal: -4),
+      ),
     );
   }
 

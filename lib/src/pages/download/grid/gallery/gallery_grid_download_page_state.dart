@@ -1,3 +1,4 @@
+import '../../../../service/read_progress_service.dart';
 import 'package:get/get.dart';
 
 import '../../../../mixin/scroll_to_top_state_mixin.dart';
@@ -12,5 +13,17 @@ class GalleryGridDownloadPageState with Scroll2TopStateMixin, MultiSelectDownloa
 
   @override
   List<GalleryDownloadInfo> galleryObjectsWithGroup(String groupName) =>
-      galleryDownloadService.galleries.where((gallery) => gallery.group == groupName).toList();
+      galleryDownloadService.galleries
+          .where(
+            (gallery) =>
+                gallery.group == groupName &&
+                (inEditMode ||
+                    readProgressService.matchesDownloadFilter(
+                      gallery.gid,
+                      downloaded:
+                          gallery.downloadProgress.downloadStatus ==
+                          DownloadStatus.downloaded,
+                    )),
+          )
+          .toList();
 }

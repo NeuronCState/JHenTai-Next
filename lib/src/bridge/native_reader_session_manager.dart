@@ -24,6 +24,8 @@ import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/model/read_action.dart';
+import 'package:jhentai/src/setting/keyboard_shortcut_setting.dart';
 import 'package:jhentai/src/service/reader_bookmark_service.dart';
 import 'package:jhentai/src/service/reader_page_super_resolution_service.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
@@ -183,6 +185,18 @@ class NativeReaderSessionManager {
       'enablePageTurnByVolumeKeys':
           readSetting.enablePageTurnByVolumeKeys.value,
       'enableDoubleTapToScaleUp': readSetting.enableDoubleTapToScaleUp.value,
+      'readerBackground': readSetting.readerBackground.value.name,
+      'doubleTapZoomScale': readSetting.doubleTapZoomScale.value,
+      'reloadImageBindings': [
+        for (final binding in keyboardShortcutSetting.bindingsFor(
+          ReadAction.reloadCurrentImage,
+        ))
+          if (binding != null)
+            binding.isKeyboard
+                ? binding.logicalKey?.keyLabel.toLowerCase() ?? ''
+                : binding.type.name,
+      ],
+      'followSwipe': readSetting.followSwipe,
       'enableTappingToTurnPage':
           nativeReadPrefs?['enableTappingToTurnPage'] ?? true,
       'reverseTurnPageDirection':

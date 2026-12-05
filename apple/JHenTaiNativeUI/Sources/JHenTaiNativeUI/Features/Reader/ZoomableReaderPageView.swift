@@ -25,6 +25,8 @@ public struct ZoomableReaderPageView: View {
     public let pageState: ReaderPageLoadState
     public let mode: ReaderMode
     public let doubleTapZoomEnabled: Bool
+    public let doubleTapZoomScale: CGFloat
+    public let readerBackground: Color
     public let enableTappingToTurnPage: Bool
     public let reverseTurnPageDirection: Bool
     public let fitMode: ReaderPageFitMode
@@ -43,6 +45,8 @@ public struct ZoomableReaderPageView: View {
     @Binding private var transform: ReaderPageTransform
     @GestureState private var magnification: CGFloat = 1
     @GestureState private var dragTranslation: CGSize = .zero
+    private var readerForeground: Color { readerBackground == .white ? .black : .white }
+
     private var scale: CGFloat { min(5, max(1, transform.scale * magnification)) }
 
     private func offset(in size: CGSize, translation: CGSize) -> CGSize {
@@ -60,6 +64,8 @@ public struct ZoomableReaderPageView: View {
         transform: Binding<ReaderPageTransform>,
         mode: ReaderMode,
         doubleTapZoomEnabled: Bool = true,
+        doubleTapZoomScale: CGFloat = 2.5,
+        readerBackground: Color = .black,
         enableTappingToTurnPage: Bool = true,
         reverseTurnPageDirection: Bool = false,
         fitMode: ReaderPageFitMode? = nil,
@@ -79,6 +85,8 @@ public struct ZoomableReaderPageView: View {
         self._transform = transform
         self.mode = mode
         self.doubleTapZoomEnabled = doubleTapZoomEnabled
+        self.doubleTapZoomScale = doubleTapZoomScale
+        self.readerBackground = readerBackground
         self.enableTappingToTurnPage = enableTappingToTurnPage
         self.reverseTurnPageDirection = reverseTurnPageDirection
         self.fitMode = fitMode ?? (isVerticalFit ? .verticalContinuous : .paged())
@@ -127,7 +135,7 @@ public struct ZoomableReaderPageView: View {
     private func pagedFitBody(horizontalAlignment: HorizontalAlignment) -> some View {
         GeometryReader { proxy in
             ZStack {
-                Color.black
+                readerBackground
 
                 switch pageState {
                 case .idle, .loading:
@@ -171,12 +179,7 @@ public struct ZoomableReaderPageView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) {
-                guard doubleTapZoomEnabled else { return }
-                withAnimation(.spring(duration: 0.25)) {
-                    transform = scale > 1.05 ? ReaderPageTransform() : ReaderPageTransform(scale: 2.4)
-                }
-            }
+            .onTapGesture(count: 2, perform: toggleDoubleTapZoom)
             .gesture(
                 SpatialTapGesture(count: 1)
                     .onEnded { value in
@@ -199,7 +202,7 @@ public struct ZoomableReaderPageView: View {
 
     private var verticalFitBody: some View {
         ZStack {
-            Color.black
+            readerBackground
 
             switch pageState {
             case .idle, .loading:
@@ -215,28 +218,10 @@ public struct ZoomableReaderPageView: View {
             case .loaded(let dto):
                 if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
                     let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
-                    Image(decorative: cgImage, scale: 1.0)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxWidth: .infinity)
-                        .overlay {
-                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
-                                GeometryReader { imgProxy in
-                                    let rect = Self.aspectFitRect(
-                                        imageSize: CGSize(width: cgImage.width, height: cgImage.height),
-                                        in: imgProxy.size
-                                    )
-                                    translatedBlocksOverlay(blocks: blocks, imageRect: rect)
-                                }
-                            }
-                        }
-                        .overlay(alignment: .bottomTrailing) {
-                            aiStatusBadges(for: dto)
-                        }
-                        .aspectRatio(ratio, contentMode: .fit)
-                        .contextMenu {
-                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
-                        }
+                    GeometryReader { proxy in
+                        continuousImage(cgImage, dto: dto, size: proxy.size)
+                    }
+                    .aspectRatio(ratio, contentMode: .fit)
                 } else {
                     loadingPlaceholder
                         .frame(maxWidth: .infinity)
@@ -245,6 +230,7 @@ public struct ZoomableReaderPageView: View {
             }
         }
         .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: toggleDoubleTapZoom)
         .onTapGesture {
             onTapZone?(.toggleHUD)
         }
@@ -255,7 +241,7 @@ public struct ZoomableReaderPageView: View {
     private func horizontalContinuousFitBody(viewportHeight: CGFloat) -> some View {
         let safeHeight = max(1, viewportHeight)
         return ZStack {
-            Color.black
+            readerBackground
 
             switch pageState {
             case .idle, .loading:
@@ -270,27 +256,7 @@ public struct ZoomableReaderPageView: View {
                 if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
                     let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
                     let targetWidth = max(1, safeHeight * ratio)
-                    Image(decorative: cgImage, scale: 1.0)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: targetWidth, height: safeHeight)
-                        .overlay {
-                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
-                                GeometryReader { imgProxy in
-                                    let rect = Self.aspectFitRect(
-                                        imageSize: CGSize(width: cgImage.width, height: cgImage.height),
-                                        in: imgProxy.size
-                                    )
-                                    translatedBlocksOverlay(blocks: blocks, imageRect: rect)
-                                }
-                            }
-                        }
-                        .overlay(alignment: .bottomTrailing) {
-                            aiStatusBadges(for: dto)
-                        }
-                        .contextMenu {
-                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
-                        }
+                    continuousImage(cgImage, dto: dto, size: CGSize(width: targetWidth, height: safeHeight))
                 } else {
                     loadingPlaceholder
                         .frame(width: max(120, safeHeight * (dto.resolvedAspectRatio ?? 0.71)), height: safeHeight)
@@ -299,9 +265,34 @@ public struct ZoomableReaderPageView: View {
         }
         .frame(height: safeHeight)
         .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: toggleDoubleTapZoom)
         .onTapGesture {
             onTapZone?(.toggleHUD)
         }
+    }
+
+    private func continuousImage(_ image: CGImage, dto: ReaderPageImageDTO, size: CGSize) -> some View {
+        Image(decorative: image, scale: 1.0)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size.width, height: size.height)
+            .overlay {
+                if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath),
+                   let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                    let rect = Self.aspectFitRect(imageSize: CGSize(width: image.width, height: image.height), in: size)
+                    translatedBlocksOverlay(blocks: blocks, imageRect: rect)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) { aiStatusBadges(for: dto) }
+            .scaleEffect(scale)
+            .offset(offset(in: size, translation: dragTranslation))
+            .clipped()
+            .contentShape(Rectangle())
+            .simultaneousGesture(magnifyGesture)
+            .highPriorityGesture(scale > 1.01 ? dragGesture(in: size) : nil)
+            .contextMenu {
+                imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
+            }
     }
 
     // MARK: - Subviews
@@ -312,21 +303,21 @@ public struct ZoomableReaderPageView: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(.white)
+                        .tint(readerForeground)
                     Text(aiProcessingLabel)
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(readerForeground)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .jhGlassCapsule()
             } else {
                 ProgressView()
-                    .tint(.white)
+                    .tint(readerForeground)
             }
             Text("\(pageIndex + 1)")
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(readerForeground.opacity(0.65))
         }
     }
 
@@ -337,7 +328,7 @@ public struct ZoomableReaderPageView: View {
                 .foregroundStyle(.orange)
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(readerForeground.opacity(0.8))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 260)
             Button(retryLabel, action: onRetry)
@@ -446,6 +437,13 @@ public struct ZoomableReaderPageView: View {
     private var decodeKey: String {
         if case .loaded(let dto) = pageState { return dto.displayPath(showTranslation: showTranslationOverlay) }
         return "none-\(pageIndex)"
+    }
+
+    private func toggleDoubleTapZoom() {
+        guard doubleTapZoomEnabled else { return }
+        withAnimation(.spring(duration: 0.25)) {
+            transform = scale > 1.05 ? ReaderPageTransform() : ReaderPageTransform(scale: min(5, max(1.5, doubleTapZoomScale)))
+        }
     }
 
     private var magnifyGesture: some Gesture {

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:get/get_utils/src/extensions/internacionalization.dart';
 import 'package:jhentai/src/bridge/native_bridge_models.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/enum/config_type_enum.dart';
@@ -15,6 +16,7 @@ import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
 import 'package:jhentai/src/model/tag_set.dart';
 import 'package:jhentai/src/model/tap_zone_config.dart';
+import 'package:jhentai/src/model/read_action.dart';
 import 'package:jhentai/src/network/archive_bot_request.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/network/jh_request.dart';
@@ -2022,6 +2024,15 @@ class NativeBridgeV3Handlers {
         values['reverseTurnPageDirection'] = _reverseTurnPageDirection;
         values['enableKeyboardNavigation'] = _enableKeyboardNavigation;
         values['wheelScrollSpeed'] = mouseSetting.wheelScrollSpeed.value;
+        final reloadBinding =
+            keyboardShortcutSetting
+                .bindingsFor(ReadAction.reloadCurrentImage)
+                .whereType<ReadActionBinding>()
+                .firstOrNull;
+        values['reloadImageBinding'] =
+            reloadBinding?.isKeyboard == true
+                ? reloadBinding?.logicalKey?.keyLabel.toLowerCase() ?? 'none'
+                : reloadBinding?.type.name ?? 'none';
         values['keyboardShortcuts'] = _safeDecodeConfig(
           keyboardShortcutSetting.toConfigString,
         );
@@ -2085,7 +2096,7 @@ class NativeBridgeV3Handlers {
           'version': version,
           'buildNumber': buildNumber,
           'protocolVersion': kNativeBridgeProtocolVersion,
-          'repositoryUrl': 'https://github.com/jiangtian616/JHenTai',
+          'repositoryUrl': 'https://github.com/NeuronCState/JHenTai-Next',
         };
         break;
       default:
@@ -2195,6 +2206,67 @@ class NativeBridgeV3Handlers {
           );
           updatedKeys.add('enablePageTurnByVolumeKeys');
         }
+        final reloadBinding = values['reloadImageBinding'];
+        if (reloadBinding is String || (reloadBinding == null && values.containsKey('reloadImageBinding'))) {
+          final name = reloadBinding as String?;
+          final binding = switch (name) {
+            'r' => ReadActionBinding.keyboard(LogicalKeyboardKey.keyR.keyId),
+            'f5' => ReadActionBinding.keyboard(LogicalKeyboardKey.f5.keyId),
+            'mouseButton4' => const ReadActionBinding.mouseButton4(),
+            'mouseButton5' => const ReadActionBinding.mouseButton5(),
+            _ => null,
+          };
+          if (binding != null &&
+              keyboardShortcutSetting.bindings.entries.any(
+                (entry) =>
+                    entry.key != ReadAction.reloadCurrentImage &&
+                    entry.value.contains(binding),
+              )) {
+            throw PlatformException(
+              code: 'KEY_BINDING_CONFLICT',
+              message: 'keyConflict'.tr,
+            );
+          }
+          if (name == null || name.isEmpty || name == 'none') {
+            await keyboardShortcutSetting.clearBindings(ReadAction.reloadCurrentImage);
+            updatedKeys.add('reloadImageBinding');
+          } else if (binding != null) {
+            await keyboardShortcutSetting.bind(
+              ReadAction.reloadCurrentImage,
+              0,
+              binding,
+            );
+            updatedKeys.add('reloadImageBinding');
+          }
+        }
+        if (values['readerBackground'] is String) {
+          final background =
+              ReaderBackground.values
+                  .where((item) => item.name == values['readerBackground'])
+                  .firstOrNull;
+          if (background != null) {
+            await readSetting.saveReaderBackground(background);
+            updatedKeys.add('readerBackground');
+          }
+        }
+        if (values['doubleTapZoomScale'] is num) {
+          await readSetting.saveDoubleTapZoomScale(
+            (values['doubleTapZoomScale'] as num).toDouble(),
+          );
+          updatedKeys.add('doubleTapZoomScale');
+        }
+        if (values['enablePageTurnAnime'] is bool) {
+          await readSetting.saveEnablePageTurnAnime(
+            values['enablePageTurnAnime'] as bool,
+          );
+          updatedKeys.add('enablePageTurnAnime');
+        }
+        if (values['enableSwipePageTurnAnimation'] is bool) {
+          await readSetting.saveSwipePageTurnAnimation(
+            values['enableSwipePageTurnAnimation'] as bool,
+          );
+          updatedKeys.add('enableSwipePageTurnAnimation');
+        }
         if (values['enableDoubleTapToScaleUp'] is bool) {
           await readSetting.saveEnableDoubleTapToScaleUp(
             values['enableDoubleTapToScaleUp'] as bool,
@@ -2292,6 +2364,11 @@ class NativeBridgeV3Handlers {
         break;
 
       case 'download':
+        if (Platform.isMacOS &&
+            values['pickSingleImageSavePath'] == true &&
+            await downloadSetting.pickMacSingleImageSavePath()) {
+          updatedKeys.add('singleImageSavePath');
+        }
         if (values['downloadOriginalImageByDefault'] is bool) {
           await downloadSetting.saveDownloadOriginalImageByDefault(
             values['downloadOriginalImageByDefault'] as bool,

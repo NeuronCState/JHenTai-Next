@@ -36,6 +36,11 @@ class LocalGalleryGridPage extends StatelessWidget with Scroll2TopPageMixin, Gri
       titleSpacing: 0,
       title: DownloadPageSegmentControl(galleryType: galleryType),
       actions: [
+        EHAppleIconButton(
+          icon: const Icon(Icons.sort),
+          tooltip: 'sort'.tr,
+          onPressed: () => logic.showSortMenu(context),
+        ),
         ThemeConfig.isApple
             ? EHGlassMenu(
                 triggerBuilder: (context, toggle) =>

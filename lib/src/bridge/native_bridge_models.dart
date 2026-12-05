@@ -87,6 +87,7 @@ class NativeBridgeMethod {
   static const String downloadGetSummary = 'download.getSummary';
   static const String downloadPauseGallery = 'download.pauseGallery';
   static const String downloadResumeGallery = 'download.resumeGallery';
+  static const String downloadRepairGallery = 'download.repairGallery';
   static const String downloadRetryGallery = 'download.retryGallery';
   static const String downloadReDownloadGallery = 'download.reDownloadGallery';
   static const String downloadDeleteGallery = 'download.deleteGallery';
@@ -462,6 +463,7 @@ Map<String, dynamic> localGalleryToBridgeMap(
     'pageCount': pageCount,
     'coverPath': absoluteCoverPath,
     'isFromEHViewer': isFromEHViewer,
+    'modifiedMillis': gallery.modified.millisecondsSinceEpoch,
   };
 }
 

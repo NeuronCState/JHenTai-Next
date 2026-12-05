@@ -206,26 +206,44 @@ class SearchConfig {
     return '${keyword ?? ''} ${computeTagKeywords(withTranslation: false, separator: ' ')}'.trim();
   }
 
-  String computeTagKeywords({required bool withTranslation, required String separator}) {
-    List<String> strs = [];
-
-    tags?.forEach((tag) {
-      /// manual input
-      if (tag.namespace.isEmpty) {
-        strs.add(tag.key);
-        return;
-      }
-
-      if (withTranslation && tag.tagName != null) {
-        strs.add('${tag.translatedNamespace}:${tag.tagName}');
-        return;
-      }
-
-      strs.add('${tag.namespace}:"${tag.key}\$"');
-    });
-
-    return strs.join(separator);
+  String computeTagKeywords({
+    required bool withTranslation,
+    required String separator,
+  }) {
+    return tags
+            ?.map((tag) => formatTag(tag, withTranslation: withTranslation))
+            .join(separator) ??
+        '';
   }
+
+  static bool isExcludedTag(TagData tag) =>
+      (tag.namespace.isEmpty ? tag.key : tag.namespace).startsWith('-');
+
+  static TagData withExcludedTag(TagData tag, bool excluded) {
+    if (isExcludedTag(tag) == excluded) return tag;
+    String toggle(String value) => excluded ? '-$value' : value.substring(1);
+    return tag.namespace.isEmpty
+        ? tag.copyWith(key: toggle(tag.key))
+        : tag.copyWith(namespace: toggle(tag.namespace));
+  }
+
+  static String formatTag(TagData tag, {required bool withTranslation}) {
+    if (tag.namespace.isEmpty) return tag.key;
+    if (withTranslation && tag.tagName != null) {
+      return "${isExcludedTag(tag) ? '-' : ''}${tag.translatedNamespace ?? tag.namespace.replaceFirst(RegExp(r'^-'), '')}:${tag.tagName}";
+    }
+    return '${tag.namespace}:"${tag.key}\$"';
+  }
+
+  SearchConfig withoutFilters() => SearchConfig(
+    searchType: searchType,
+    keyword: keyword,
+    tags: tags,
+    onlySearchExpungedGalleries: onlySearchExpungedGalleries,
+    disableFilterForLanguage: true,
+    disableFilterForUploader: true,
+    disableFilterForTags: true,
+  );
 
   int _computeFCats() {
     int fCats = 0;
@@ -365,7 +383,7 @@ class SearchConfig {
       disableFilterForLanguage: disableFilterForLanguage ?? this.disableFilterForLanguage,
       disableFilterForUploader: disableFilterForUploader ?? this.disableFilterForUploader,
       disableFilterForTags: disableFilterForTags ?? this.disableFilterForTags,
-      searchFavoriteCategoryIndex: searchFavoriteCategoryIndex ?? searchFavoriteCategoryIndex,
+      searchFavoriteCategoryIndex: searchFavoriteCategoryIndex,
     );
   }
 

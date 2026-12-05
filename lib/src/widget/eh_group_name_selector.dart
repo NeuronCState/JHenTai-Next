@@ -1,14 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:simple_animations/animation_controller_extension/animation_controller_extension.dart';
 import 'package:simple_animations/animation_mixin/animation_mixin.dart';
 
 import '../config/ui_config.dart';
-
-class EHGroupNameSelectorLogic extends GetxController {}
 
 class EHGroupNameSelector extends StatefulWidget {
   final String? currentGroup;
@@ -22,42 +19,26 @@ class EHGroupNameSelector extends StatefulWidget {
 }
 
 class _EHGroupNameSelectorState extends State<EHGroupNameSelector> {
-  EHGroupNameSelectorLogic logic = EHGroupNameSelectorLogic();
-
-  TextEditingController textEditingController = TextEditingController();
-
-  bool hasSelectedCandidate = false;
-
-  static const String chipsId = 'chipsId';
+  late final TextEditingController textEditingController;
 
   @override
   void initState() {
-    if (widget.listener != null) {
-      textEditingController.addListener(() {
-        widget.listener!.call(textEditingController.text);
-      });
-    }
-
-    if (widget.currentGroup != null) {
-      textEditingController.text = widget.currentGroup!;
-      _updateSelectedCandidate();
-    }
-
     super.initState();
+    textEditingController = TextEditingController(text: widget.currentGroup);
+    textEditingController.addListener(
+      () => widget.listener?.call(textEditingController.text),
+    );
   }
 
   @override
   void dispose() {
-    super.dispose();
-
-    logic.dispose();
     textEditingController.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: UIConfig.groupSelectorHeight,
       width: UIConfig.groupSelectorWidth,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -83,34 +64,31 @@ class _EHGroupNameSelectorState extends State<EHGroupNameSelector> {
   }
 
   Widget _buildChips() {
-    return SizedBox(
-      height: UIConfig.groupSelectorChipsHeight,
-      child: Center(
-        child: GetBuilder<EHGroupNameSelectorLogic>(
-          id: chipsId,
-          global: false,
-          init: logic,
-          builder: (_) => ListView.builder(
-            scrollDirection: Axis.horizontal,
-            padding: EdgeInsets.zero,
-            itemCount: widget.candidates.length,
-            itemBuilder: (context, index) => _chipBuilder(context, index).marginOnly(right: 4),
-          ).enableMouseDrag(withScrollBar: false),
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 112),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: textEditingController,
+          builder:
+              (_, value, __) => SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    for (final group in widget.candidates)
+                      GroupChip(
+                        key: ValueKey(group),
+                        text: group,
+                        selected: value.text == group,
+                        onTap: () => textEditingController.text = group,
+                      ),
+                  ],
+                ),
+              ),
         ),
-      ),
-    );
-  }
-
-  Widget _chipBuilder(_, int index) {
-    return GroupChip(
-      text: widget.candidates[index],
-      selected: textEditingController.value.text == widget.candidates[index],
-      onTap: () {
-        setState(() {
-          textEditingController.text = widget.candidates[index];
-          _updateSelectedCandidate();
-        });
-      },
+      ).enableMouseDrag(withScrollBar: false),
     );
   }
 
@@ -125,20 +103,8 @@ class _EHGroupNameSelectorState extends State<EHGroupNameSelector> {
         ),
         style: const TextStyle(fontSize: UIConfig.groupSelectorTextFieldTextSize),
         controller: textEditingController,
-        onChanged: (value) {
-          bool hasSelectedCandidateBefore = hasSelectedCandidate;
-          _updateSelectedCandidate();
-          bool hasSelectedCandidateAfter = hasSelectedCandidate;
-          if (hasSelectedCandidateBefore != hasSelectedCandidateAfter) {
-            logic.updateSafely([chipsId]);
-          }
-        },
       ),
     );
-  }
-
-  void _updateSelectedCandidate() {
-    hasSelectedCandidate = widget.candidates.contains(textEditingController.text);
   }
 }
 
@@ -183,30 +149,45 @@ class _GroupChipState extends State<GroupChip> with AnimationMixin {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
-          height: 26,
-          decoration: BoxDecoration(
-            color: _selected ? UIConfig.groupSelectorSelectedChipColor(context) : UIConfig.groupSelectorChipColor(context),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Align(
-                heightFactor: animation.value,
-                widthFactor: animation.value,
-                child: Transform.scale(scale: animation.value, child: Icon(Icons.check, size: 12, color: UIConfig.groupSelectorTextColor(context))),
-              ).marginOnly(right: animation.value),
-              Text(
-                widget.text,
-                style: TextStyle(fontSize: UIConfig.groupSelectorChipTextSize, height: 1, color: UIConfig.groupSelectorTextColor(context)),
+    return GestureDetector(
+      onTap: widget.onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
+        height: 26,
+        decoration: BoxDecoration(
+          color:
+              _selected
+                  ? UIConfig.groupSelectorSelectedChipColor(context)
+                  : UIConfig.groupSelectorChipColor(context),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Align(
+              heightFactor: animation.value,
+              widthFactor: animation.value,
+              child: Transform.scale(
+                scale: animation.value,
+                child: Icon(
+                  Icons.check,
+                  size: 12,
+                  color: UIConfig.groupSelectorTextColor(context),
+                ),
               ),
-            ],
-          ),
+            ).marginOnly(right: animation.value),
+            Flexible(
+              child: Text(
+                widget.text,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: UIConfig.groupSelectorChipTextSize,
+                  height: 1,
+                  color: UIConfig.groupSelectorTextColor(context),
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

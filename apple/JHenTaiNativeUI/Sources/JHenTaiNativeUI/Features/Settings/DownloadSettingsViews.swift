@@ -6,6 +6,7 @@ public struct DownloadSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var values: [String: JSONValue] = [:]
     @State private var isLoading = true
+    @State private var savePathError = false
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -15,6 +16,21 @@ public struct DownloadSettingsView: View {
         let l10n = client.l10n
         JHSettingsForm {
             Section(l10n.t("download")) {
+                #if os(macOS)
+                Button {
+                    Task {
+                        do {
+                            _ = try await client.updateDetailedSettingsSection("download", values: ["pickSingleImageSavePath": .bool(true)])
+                            values = try await client.getDetailedSettingsSection("download").values
+                        } catch {
+                            savePathError = true
+                        }
+                    }
+                } label: {
+                    LabeledContent(l10n.t("singleImageSavePath"), value: values["singleImageSavePath"]?.stringValue ?? "")
+                }
+                #endif
+
                 Toggle(
                     l10n.t("downloadOriginalImageByDefault"),
                     isOn: boolBinding("downloadOriginalImageByDefault", defaultValue: false)
@@ -57,6 +73,9 @@ public struct DownloadSettingsView: View {
             }
         }
         .navigationTitle(l10n.t("downloadAndArchiveBot"))
+        .alert(l10n.t("invalidPath"), isPresented: $savePathError) {
+            Button(l10n.t("ok"), role: .cancel) {}
+        }
         .overlay {
             if isLoading && values.isEmpty {
                 ProgressView()

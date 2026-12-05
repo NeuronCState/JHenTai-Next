@@ -395,6 +395,8 @@ class _SettingKeyboardShortcutsPageState
         return 'toggleMenu'.tr;
       case ReadAction.toggleFirstPageAlone:
         return 'displayFirstPageAlone'.tr;
+      case ReadAction.reloadCurrentImage:
+        return 'reloadCurrentImage'.tr;
       case ReadAction.toggleFullScreen:
         return 'toggleFullScreen'.tr;
     }

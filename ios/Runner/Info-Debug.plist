@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>JHenTai</string>
+	<string>JHenTai-Next</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>jhentai</string>
+	<string>JHenTai-Next</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -39,7 +39,7 @@
 		<string>_jhentai-lan._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Discover and pair with JHenTai devices on your local network.</string>
+	<string>Discover and pair with JHenTai-Next devices on your local network.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Auth identity</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

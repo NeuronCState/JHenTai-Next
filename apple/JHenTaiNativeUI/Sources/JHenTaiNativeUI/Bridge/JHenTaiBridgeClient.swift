@@ -312,9 +312,13 @@ public final class JHenTaiBridgeClient: ObservableObject {
         ranklistType: RanklistType? = nil,
         category: String? = nil,
         favcat: Int? = nil,
-        searchConfig: [String: JSONValue]? = nil
+        searchConfig: [String: JSONValue]? = nil,
+        useCacheIfAvailable: Bool = true
     ) async throws -> GalleryListResponse {
-        var args: [String: any Sendable] = ["source": source.rawValue]
+        var args: [String: any Sendable] = [
+            "source": source.rawValue,
+            "useCacheIfAvailable": useCacheIfAvailable,
+        ]
         if let prevGid { args["prevGid"] = prevGid }
         if let nextGid { args["nextGid"] = nextGid }
         if let pageIndex { args["pageIndex"] = pageIndex }
@@ -361,11 +365,13 @@ public final class JHenTaiBridgeClient: ObservableObject {
     public func fetchGalleryDetail(
         gid: Int,
         token: String,
-        galleryUrl: String? = nil
+        galleryUrl: String? = nil,
+        useCacheIfAvailable: Bool = true
     ) async throws -> GalleryDetailDTO {
         var args: [String: any Sendable] = [
             "gid": gid,
             "token": token,
+            "useCacheIfAvailable": useCacheIfAvailable,
         ]
         if let galleryUrl { args["galleryUrl"] = galleryUrl }
         let box = try await transport.invoke(method: "details.fetch", arguments: args)
@@ -376,12 +382,14 @@ public final class JHenTaiBridgeClient: ObservableObject {
         gid: Int,
         token: String,
         pageIndex: Int,
-        galleryUrl: String? = nil
+        galleryUrl: String? = nil,
+        useCacheIfAvailable: Bool = true
     ) async throws -> FetchThumbnailsResponse {
         var args: [String: any Sendable] = [
             "gid": gid,
             "token": token,
             "pageIndex": pageIndex,
+            "useCacheIfAvailable": useCacheIfAvailable,
         ]
         if let galleryUrl { args["galleryUrl"] = galleryUrl }
         let box = try await transport.invoke(method: "details.fetchThumbnails", arguments: args)
@@ -391,11 +399,13 @@ public final class JHenTaiBridgeClient: ObservableObject {
     public func fetchComments(
         gid: Int,
         token: String,
-        galleryUrl: String? = nil
+        galleryUrl: String? = nil,
+        useCacheIfAvailable: Bool = true
     ) async throws -> [CommentDTO] {
         var args: [String: any Sendable] = [
             "gid": gid,
             "token": token,
+            "useCacheIfAvailable": useCacheIfAvailable,
         ]
         if let galleryUrl { args["galleryUrl"] = galleryUrl }
         let box = try await transport.invoke(method: "details.fetchComments", arguments: args)
@@ -419,6 +429,26 @@ public final class JHenTaiBridgeClient: ObservableObject {
     }
 
     // MARK: - Downloads RPCs
+
+    func reconcileDownloadProgress(with summary: DownloadSummaryDTO) {
+        let activeGalleryKeys = summary.galleries
+            .filter { $0.status == "downloading" }.map { "gallery:\($0.gid)" }
+        let activeArchiveKeys = summary.archives
+            .filter { !["completed", "paused", "needReUnlock"].contains($0.status) }
+            .map { "archive:\($0.gid)" }
+        let activeKeys = Set(activeGalleryKeys + activeArchiveKeys)
+        let reconciled = downloadProgress.filter { activeKeys.contains($0.key) }
+        if reconciled != downloadProgress {
+            downloadProgress = reconciled
+        }
+    }
+
+    func liveDownloadProgress(kind: String, gid: Int, summaryStatus: String) -> DownloadProgressEvent? {
+        // The last active event can still arrive after a terminal summary.
+        guard (kind != "gallery" || summaryStatus != "downloaded"),
+              (kind != "archive" || summaryStatus != "completed") else { return nil }
+        return downloadProgress["\(kind):\(gid)"]
+    }
 
     public func getDownloadSummary() async throws -> DownloadSummaryDTO {
         let box = try await transport.invoke(method: "download.getSummary", arguments: [:])
