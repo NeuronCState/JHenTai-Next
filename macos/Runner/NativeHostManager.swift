@@ -28,6 +28,7 @@ final class NativeHostManager {
   private var isSwitchingMode = false
   private var proxyChannel: FlutterMethodChannel?
   private var liveTextChannel: FlutterMethodChannel?
+  private let singleImageSaveDirectory = SingleImageSaveDirectory()
   private var keepAwakeActivity: NSObjectProtocol?
 
   private var privacyBlurEnabled = false
@@ -156,6 +157,7 @@ final class NativeHostManager {
     lifecycleObservers.removeAll()
     engine.viewController = nil
     windowUtilsViewController = nil
+    singleImageSaveDirectory.stopAccessing()
     engine.shutDownEngine()
   }
 
@@ -219,7 +221,7 @@ final class NativeHostManager {
       guard keepAwakeActivity == nil else { return }
       keepAwakeActivity = ProcessInfo.processInfo.beginActivity(
         options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled],
-        reason: "Reading gallery in JHenTai"
+        reason: "Reading gallery in JHenTai-Next"
       )
     } else if let activity = keepAwakeActivity {
       ProcessInfo.processInfo.endActivity(activity)
@@ -385,6 +387,7 @@ final class NativeHostManager {
     RegisterGeneratedPlugins(registry: engine)
     registerSystemProxyChannel()
     registerLiveTextChannel()
+    singleImageSaveDirectory.register(messenger: engine.binaryMessenger) { [weak self] in self?.window }
   }
 
   private func registerSystemProxyChannel() {

@@ -360,7 +360,10 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
       ({String group, bool downloadOriginalImage})? result = await Get.dialog(
         EHDownloadDialog(
           title: 'chooseGroup'.tr,
-          currentGroup: downloadSetting.defaultGalleryGroup.value,
+          currentGroup:
+              downloadSetting.defaultGalleryGroup.value?.trim().isEmpty == true
+                  ? null
+                  : downloadSetting.defaultGalleryGroup.value,
           candidates: galleryDownloadService.allGroups,
           showDownloadOriginalImageCheckBox: userSetting.hasLoggedIn(),
           downloadOriginalImage: downloadSetting.downloadOriginalImageByDefault.value,

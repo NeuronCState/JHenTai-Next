@@ -45,16 +45,21 @@ public struct GalleryListView: View {
                     Text(errorMessage)
                 } actions: {
                     Button(l10n.t("retry")) {
-                        Task { await loadInitial() }
+                        Task { await loadInitial(useCacheIfAvailable: false) }
                     }
                     .buttonStyle(.borderedProminent)
                 }
             } else if galleries.isEmpty {
-                ContentUnavailableView(
-                    l10n.t("noGalleries"),
-                    systemImage: source.systemImage,
-                    description: Text(l10n.t("pullToRefresh"))
-                )
+                ContentUnavailableView {
+                    Label(l10n.t("noGalleries"), systemImage: source.systemImage)
+                } description: {
+                    Text(l10n.t("pullToRefresh"))
+                } actions: {
+                    Button(l10n.t("refresh")) {
+                        Task { await loadInitial(useCacheIfAvailable: false) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             } else {
                 ScrollView {
                     VStack(spacing: 12) {
@@ -89,7 +94,7 @@ public struct GalleryListView: View {
                     }
                 }
                 .refreshable {
-                    await loadInitial()
+                    await loadInitial(useCacheIfAvailable: false)
                 }
             }
         }
@@ -116,6 +121,13 @@ public struct GalleryListView: View {
             }
 
             ToolbarItemGroup(placement: .automatic) {
+                Button {
+                    Task { await loadInitial(useCacheIfAvailable: false) }
+                } label: {
+                    Label(l10n.t("refresh"), systemImage: "arrow.clockwise")
+                }
+                .disabled(isLoading)
+
                 Button {
                     navModel.isQuickSearchPresented = true
                 } label: {
@@ -183,11 +195,9 @@ public struct GalleryListView: View {
         .buttonStyle(.plain)
     }
 
-    private func loadInitial() async {
+    private func loadInitial(useCacheIfAvailable: Bool = true) async {
         isLoading = true
         errorMessage = nil
-        pageIndex = 0
-        nextGid = nil
         defer { isLoading = false }
 
         do {
@@ -195,13 +205,19 @@ public struct GalleryListView: View {
                 source: source,
                 pageIndex: source == .ranklist || source == .history ? 0 : nil,
                 ranklistType: source == .ranklist ? selectedRanklist : nil,
-                favcat: source == .favorite ? selectedFavCat : nil
+                favcat: source == .favorite ? selectedFavCat : nil,
+                useCacheIfAvailable: useCacheIfAvailable
             )
             galleries = response.galleries.uniqueGalleries()
             nextGid = response.nextGid
+            pageIndex = 0
             hasMore = response.hasMore
         } catch {
-            errorMessage = error.localizedDescription
+            if galleries.isEmpty {
+                errorMessage = error.localizedDescription
+            } else {
+                client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+            }
         }
     }
 

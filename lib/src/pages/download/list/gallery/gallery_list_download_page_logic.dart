@@ -108,7 +108,9 @@ class GalleryListDownloadPageLogic extends GetxController
 
     List<GalleryDownloadInfo> galleries = [];
     for (String group in state.displayGroups) {
-      galleries.addAll(downloadService.galleriesWithGroup(group));
+      galleries.addAll(
+        filterByReadProgress(downloadService.galleriesWithGroup(group)),
+      );
     }
 
     multiSelectDownloadPageState.selectedGids.addAll(galleries.map((gallery) => gallery.gid));

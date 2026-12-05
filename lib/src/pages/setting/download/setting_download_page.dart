@@ -122,8 +122,8 @@ class _SettingDownloadPageState extends State<SettingDownloadPage> {
     return ListTile(
       title: Text('singleImageSavePath'.tr),
       subtitle: Text(downloadSetting.singleImageSavePath.value.breakWord),
-      trailing: GetPlatform.isMacOS ? null : Icon(AppIcons.chevronRight),
-      onTap: GetPlatform.isMacOS ? null : _handleChangeSingleImageSavePath,
+      trailing: Icon(AppIcons.chevronRight),
+      onTap: _handleChangeSingleImageSavePath,
     );
   }
 
@@ -451,6 +451,15 @@ class _SettingDownloadPageState extends State<SettingDownloadPage> {
   }
 
   Future<void> _handleChangeSingleImageSavePath() async {
+    if (io.Platform.isMacOS) {
+      try {
+        await downloadSetting.pickMacSingleImageSavePath();
+      } on Exception catch (error) {
+        log.warning('Pick single image save path failed', error);
+        toast('invalidPath'.tr, isShort: false);
+      }
+      return;
+    }
     String oldPath = downloadSetting.singleImageSavePath.value;
     String? newPath;
 

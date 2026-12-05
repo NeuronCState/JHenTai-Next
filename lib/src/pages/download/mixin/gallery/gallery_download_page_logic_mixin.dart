@@ -10,6 +10,8 @@ import 'package:jhentai/src/setting/super_resolution_setting.dart';
 import '../../../../database/database.dart';
 import '../../../../routes/routes.dart';
 import '../../../../service/gallery_download/download_path_resolver.dart';
+import '../../../../service/log.dart';
+import '../../../../service/read_progress_service.dart';
 import '../../../../service/gallery_download/gallery_download_service.dart';
 import '../../../../setting/read_setting.dart';
 import '../../../../setting/preference_setting.dart';
@@ -140,6 +142,40 @@ mixin GalleryDownloadPageLogicMixin on GetxController
     updateSafely([bodyId]);
   }
 
+  Iterable<GalleryDownloadInfo> filterByReadProgress(
+    Iterable<GalleryDownloadInfo> galleries,
+  ) => galleries.where(
+    (gallery) => readProgressService.matchesDownloadFilter(
+      gallery.gid,
+      downloaded:
+          gallery.downloadProgress.downloadStatus == DownloadStatus.downloaded,
+    ),
+  );
+
+  void showReadFilterMenu(BuildContext context) {
+    showEHContextMenu(
+      context,
+      actions: [
+        for (final filter in DownloadReadFilter.values)
+          EHContextMenuAction(
+            text: 'downloadReadFilter_${filter.name}'.tr,
+            isDefault: readProgressService.downloadReadFilter == filter,
+            icon:
+                readProgressService.downloadReadFilter == filter
+                    ? const Icon(CupertinoIcons.checkmark)
+                    : null,
+            onTap: () async {
+              try {
+                await readProgressService.setDownloadReadFilter(filter);
+              } on Exception catch (error, stackTrace) {
+                log.error('Could not read gallery progress', error, stackTrace);
+              }
+            },
+          ),
+      ],
+    );
+  }
+
   Future<void> handleReDownloadItem(GalleryDownloadInfo gallery) async {
     bool confirmed = await confirmDestructiveAction(title: 'reDownload'.tr + '?');
     if (!confirmed) {
@@ -197,6 +233,30 @@ mixin GalleryDownloadPageLogicMixin on GetxController
           text: 'changePriority'.tr,
           onTap: () => showPrioritySheet(gallery, context, position: position),
         ),
+        if (gallery.downloadProgress.downloadStatus ==
+            DownloadStatus.downloaded)
+          EHContextMenuAction(
+            text: 'repairBrokenImages'.tr,
+            onTap: () async {
+              try {
+                final count = await downloadService.repairBrokenImages(gallery);
+                if (count != null) {
+                  toast(
+                    count == 0
+                        ? 'noBrokenImages'.tr
+                        : 'queuedBrokenImages'.trParams({'count': '$count'}),
+                  );
+                }
+              } on Exception catch (error, stackTrace) {
+                log.error(
+                  'Could not repair downloaded gallery ${gallery.gid}',
+                  error,
+                  stackTrace,
+                );
+                toast('downloadFailed'.tr);
+              }
+            },
+          ),
         EHContextMenuAction(
           text: 'reDownload'.tr,
           onTap: () => handleReDownloadItem(gallery),

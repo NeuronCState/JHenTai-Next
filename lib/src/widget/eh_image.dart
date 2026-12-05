@@ -43,6 +43,9 @@ class EHImage extends StatefulWidget {
   final bool enableSlideOutPage;
   final BorderRadius borderRadius;
   final Object? heroTag;
+
+  /// Changes when the reader explicitly reloads this local file.
+  final int? localReloadRevision;
   final bool clearMemoryCacheWhenDispose;
   final List<BoxShadow>? shadows;
   final bool forceFadeIn;
@@ -96,6 +99,7 @@ class EHImage extends StatefulWidget {
     this.enableSlideOutPage = false,
     this.borderRadius = BorderRadius.zero,
     this.heroTag,
+    this.localReloadRevision,
     this.clearMemoryCacheWhenDispose = false,
     this.shadows,
     this.forceFadeIn = false,
@@ -129,6 +133,7 @@ class EHImage extends StatefulWidget {
     this.enableSlideOutPage = false,
     this.borderRadius = BorderRadius.zero,
     this.heroTag,
+    this.localReloadRevision,
     this.clearMemoryCacheWhenDispose = false,
     this.shadows,
     this.forceFadeIn = false,
@@ -156,6 +161,7 @@ class EHImage extends StatefulWidget {
 }
 
 class _EHImageState extends State<EHImage> {
+  late final _localImageKey = GlobalKey<State<ExtendedImage>>();
   // The gate is shared per-image across widget instances. A cached codec can
   // outlive the widget that created it (the image cache holds the completer),
   // so a per-widget gate would be left permanently paused when its widget is
@@ -179,6 +185,14 @@ class _EHImageState extends State<EHImage> {
   @override
   void didUpdateWidget(covariant EHImage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.localReloadRevision != oldWidget.localReloadRevision) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final Object? imageState = _localImageKey.currentState;
+        if (imageState is ExtendedImageState) {
+          imageState.reLoadImage();
+        }
+      });
+    }
     if ((oldWidget.galleryImage.path ?? oldWidget.galleryImage.url) !=
         _imageKey) {
       _gate?.setPaused(false);
@@ -423,6 +437,7 @@ class _EHImageState extends State<EHImage> {
     }
 
     return ExtendedImage(
+      key: widget.localReloadRevision == null ? null : _localImageKey,
       image: ExtendedResizeImage.resizeIfNeeded(
         provider: provider,
         maxBytes: widget.maxBytes,

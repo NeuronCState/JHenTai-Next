@@ -552,6 +552,7 @@ public struct DownloadedGalleryDTO: Sendable, Equatable, Hashable, Codable, Iden
     public let coverPath: String?
     public let insertTime: String
     public let speed: String?
+    public var readIndex: Int? = nil
 
     public var id: Int { gid }
 
@@ -590,6 +591,7 @@ public struct LocalGalleryDTO: Sendable, Equatable, Hashable, Codable, Identifia
     public let pageCount: Int
     public let coverPath: String?
     public let isFromEHViewer: Bool
+    public var modifiedMillis: Int? = nil
 
     public var id: String { path }
 }

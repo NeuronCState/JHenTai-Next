@@ -75,7 +75,10 @@ class _ReadPageHostState extends State<ReadPage> {
   @override
   Widget build(BuildContext context) {
     if (readPageInfo == null) {
-      return const ColoredBox(color: Colors.black, child: SizedBox.expand());
+      return ColoredBox(
+        color: readSetting.readerBackground.value.color,
+        child: const SizedBox.expand(),
+      );
     }
 
     return _ReadPageBody(
@@ -129,93 +132,102 @@ class _ReadPageBodyState extends State<_ReadPageBody>
   ScrollStatusListerState get scrollStatusListerState => state;
 
   @override
-  Brightness? get titleBarBrightness => Brightness.dark;
+  Brightness? get titleBarBrightness =>
+      readSetting.readerBackground.value == ReaderBackground.white
+          ? Brightness.light
+          : Brightness.dark;
 
   @override
-  Color? get titleBarColor => Colors.black;
+  Color? get titleBarColor => readSetting.readerBackground.value.color;
 
   @override
   double get fullScreenTopPadding => 0;
 
   @override
   Widget build(BuildContext context) {
-    Widget child = AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
-        systemNavigationBarColor: Colors.transparent,
-        systemNavigationBarDividerColor: Colors.transparent,
-        systemNavigationBarContrastEnforced: false,
-        statusBarColor: Colors.transparent,
-        systemNavigationBarIconBrightness: Brightness.light,
-        statusBarIconBrightness: Brightness.light,
-        statusBarBrightness: Brightness.dark,
-      ),
-      child: StreamBuilder<dynamic>(
-        stream: keyboardShortcutSetting.bindings.stream,
-        initialData: keyboardShortcutSetting.bindings,
-        builder: (_, __) => EHMouseButtonListener(
-          mouseHandlers: keyboardShortcutSetting.buildMouseHandlerMap(
-            onToNext: logic.toNext,
-            onToPrev: logic.toPrev,
-            onToLeft: logic.toLeft,
-            onToRight: logic.toRight,
-            onBack: backRoute,
-            onToggleMenu: logic.toggleMenu,
-            onToggleFirstPageAlone: logic.handleM,
-            onToggleFullScreen: toggleFullScreen,
-          ),
-          child: EHKeyboardListener(
-            focusNode: state.focusNode,
-            keyHandlers: {
-              LogicalKeyboardKey.escape: backRoute,
-              ...keyboardShortcutSetting.buildHandlerMap(
-                onToNext: logic.toNext,
-                onToPrev: logic.toPrev,
-                onToLeft: logic.toLeft,
-                onToRight: logic.toRight,
-                onBack: backRoute,
-                onToggleMenu: logic.toggleMenu,
-                onToggleFirstPageAlone: logic.handleM,
-                onToggleFullScreen: toggleFullScreen,
-              ),
-            },
-            child: DefaultTextStyle(
-              style: DefaultTextStyle.of(context).style.copyWith(
-                    color: UIConfig.readPageForeGroundColor,
-                    fontSize: 12,
-                    decoration: TextDecoration.none,
-                  ),
-              child: Container(
-                color: Colors.black,
-                child: Stack(
-                  children: [
-                    EHReadPageStack(
-                      children: [
-                        buildGestureRegion(),
-                        buildLayout(),
-                        GetBuilder<ReadPageLogic>(
-                          id: logic.guideOverlayId,
-                          builder: (_) => state.showTapZoneGuide
-                              ? TapZoneGuideOverlay(
-                                  onDismiss: logic.dismissTapZoneGuide)
-                              : const SizedBox.shrink(),
-                        ),
-                      ],
+    final child = Obx(() {
+      final background = readSetting.readerBackground.value;
+      final lightBackground = background == ReaderBackground.white;
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle(
+          systemNavigationBarColor: Colors.transparent,
+          systemNavigationBarDividerColor: Colors.transparent,
+          systemNavigationBarContrastEnforced: false,
+          statusBarColor: Colors.transparent,
+          systemNavigationBarIconBrightness: lightBackground ? Brightness.dark : Brightness.light,
+          statusBarIconBrightness: lightBackground ? Brightness.dark : Brightness.light,
+          statusBarBrightness: lightBackground ? Brightness.light : Brightness.dark,
+        ),
+        child: StreamBuilder<dynamic>(
+          stream: keyboardShortcutSetting.bindings.stream,
+          initialData: keyboardShortcutSetting.bindings,
+          builder: (_, __) => EHMouseButtonListener(
+            mouseHandlers: keyboardShortcutSetting.buildMouseHandlerMap(
+              onToNext: logic.toNext,
+              onToPrev: logic.toPrev,
+              onToLeft: logic.toLeft,
+              onToRight: logic.toRight,
+              onBack: backRoute,
+              onToggleMenu: logic.toggleMenu,
+              onToggleFirstPageAlone: logic.handleM,
+              onToggleFullScreen: toggleFullScreen,
+              onReloadCurrentImage: logic.reloadCurrentImage,
+            ),
+            child: EHKeyboardListener(
+              focusNode: state.focusNode,
+              keyHandlers: {
+                LogicalKeyboardKey.escape: backRoute,
+                ...keyboardShortcutSetting.buildHandlerMap(
+                  onToNext: logic.toNext,
+                  onToPrev: logic.toPrev,
+                  onToLeft: logic.toLeft,
+                  onToRight: logic.toRight,
+                  onBack: backRoute,
+                  onToggleMenu: logic.toggleMenu,
+                  onToggleFirstPageAlone: logic.handleM,
+                  onToggleFullScreen: toggleFullScreen,
+                  onReloadCurrentImage: logic.reloadCurrentImage,
+                ),
+              },
+              child: DefaultTextStyle(
+                style: DefaultTextStyle.of(context).style.copyWith(
+                      color: background.foreground,
+                      fontSize: 12,
+                      decoration: TextDecoration.none,
                     ),
-                    buildRightBottomInfo(context),
-                    buildSwitchGalleryHint(context),
-                    buildTopMenu(context),
-                    buildTranslationProgress(context),
-                    buildBottomMenu(context),
-                    buildFloatingTranslationBall(context),
-                    buildFloatingBookmarkBall(context),
-                  ],
+                child: Container(
+                  color: background.color,
+                  child: Stack(
+                    children: [
+                      EHReadPageStack(
+                        children: [
+                          buildGestureRegion(),
+                          buildLayout(),
+                          GetBuilder<ReadPageLogic>(
+                            id: logic.guideOverlayId,
+                            builder: (_) => state.showTapZoneGuide
+                                ? TapZoneGuideOverlay(
+                                    onDismiss: logic.dismissTapZoneGuide)
+                                : const SizedBox.shrink(),
+                          ),
+                        ],
+                      ),
+                      buildRightBottomInfo(context),
+                      buildSwitchGalleryHint(context),
+                      buildTopMenu(context),
+                      buildTranslationProgress(context),
+                      buildBottomMenu(context),
+                      buildFloatingTranslationBall(context),
+                      buildFloatingBookmarkBall(context),
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
         ),
-      ),
-    );
+      );
+    });
 
     return GetBuilder<ReadPageLogic>(
       id: logic.pageId,
@@ -338,15 +350,24 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('$boundaryText · $actionText',
-                      style: const TextStyle(
-                          fontSize: 13, fontWeight: FontWeight.w600)),
+                  Text(
+                    '$boundaryText · $actionText',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
                   if (hint.gallery != null)
                     Text(
                       hint.gallery!.title,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, height: 1.4),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        height: 1.4,
+                      ),
                     ).marginOnly(top: 4),
                 ],
               ),

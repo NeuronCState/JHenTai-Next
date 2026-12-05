@@ -232,7 +232,7 @@ class HorizontalListLayoutLogic extends BaseLayoutLogic with ListLayoutLogicMixi
       visibleItems.map((position) => position.index),
       hydrateTranslation: hydrateTranslation,
     );
-    int? firstImageIndex = visibleItems.firstOrNull?.index;
+    int? firstImageIndex = visibleReadIndex(visibleItems);
 
     if (firstImageIndex == null) {
       return;

@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
-import 'package:jhentai/src/setting/download_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
@@ -40,9 +39,10 @@ class _EHDownloadDialogState extends State<EHDownloadDialog> {
   void initState() {
     super.initState();
 
-    group = widget.currentGroup ?? widget.candidates.firstOrNull ?? 'default'.tr;
     final validGroups = widget.candidates.toSet();
-    candidates = <String>{...widget.preferredGroups.where(validGroups.contains), group, ...widget.candidates}.toList();
+    final preferred = widget.preferredGroups.where(validGroups.contains);
+    group = widget.currentGroup ?? preferred.firstOrNull ?? 'default'.tr;
+    candidates = <String>{...preferred, group, ...widget.candidates}.toList();
     downloadOriginalImage = widget.downloadOriginalImage;
   }
 
@@ -79,7 +79,7 @@ class _EHDownloadDialogState extends State<EHDownloadDialog> {
         mainAxisSize: MainAxisSize.min,
         children: [
           EHGroupNameSelector(
-            currentGroup: widget.currentGroup ?? 'default'.tr,
+            currentGroup: group,
             candidates: candidates,
             listener: (g) => group = g,
           ),

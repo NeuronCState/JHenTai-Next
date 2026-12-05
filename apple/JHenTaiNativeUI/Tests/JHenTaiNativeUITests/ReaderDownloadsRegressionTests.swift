@@ -32,6 +32,47 @@ struct ReaderDownloadsRegressionTests {
         #expect(!lan.accepts(latest) && bookmarks.accepts(bookmarkRequest))
     }
 
+    @MainActor
+    @Test("A download summary clears progress for completed and removed galleries")
+    func completedDownloadDropsStaleProgress() {
+        let client = JHenTaiBridgeClient(transport: MockBridgeTransport())
+        func sendProgress(for gid: Int) {
+            client.handle(event: .downloadProgress(DownloadProgressEvent(
+                kind: "gallery", gid: gid, status: "downloading",
+                downloadedCount: 1, totalCount: 2, speed: "1 B/s", progress: 0.5
+            )))
+        }
+        func gallery(gid: Int, status: String) -> DownloadedGalleryDTO {
+            DownloadedGalleryDTO(gid: gid, token: "token", title: "Gallery", category: "Manga",
+                                 pageCount: 2, downloadedCount: 2, status: status, group: "default",
+                                 coverUrl: "", coverPath: nil, insertTime: "", speed: nil)
+        }
+        [1, 2, 3].forEach(sendProgress)
+        client.reconcileDownloadProgress(with: DownloadSummaryDTO(
+            galleries: [gallery(gid: 1, status: "downloaded"), gallery(gid: 2, status: "downloading")],
+            archives: [], localGalleries: [], groups: []
+        ))
+        #expect(client.downloadProgress["gallery:1"] == nil)
+        #expect(client.downloadProgress["gallery:3"] == nil)
+        #expect(client.liveDownloadProgress(kind: "gallery", gid: 2, summaryStatus: "downloading")?.progress == 0.5)
+
+        sendProgress(for: 1)
+        #expect(client.liveDownloadProgress(kind: "gallery", gid: 1, summaryStatus: "downloaded") == nil)
+    }
+
+    @Test("A new search generation rejects both a previous search and its pagination")
+    func searchGenerations() {
+        var requests = SearchRequestGeneration()
+        let oldSearch = requests.begin()
+        let oldPagination = requests.current
+        let toggled = requests.begin()
+        #expect(!requests.accepts(oldSearch))
+        #expect(!requests.accepts(oldPagination))
+        #expect(requests.accepts(toggled))
+        let newSearch = requests.begin()
+        #expect(requests.current == newSearch && !requests.accepts(toggled))
+    }
+
     @available(iOS 26.0, macOS 26.0, *)
     @MainActor
     @Test("Translation blocks occupy the fitted image rectangle and stay inside its edges")

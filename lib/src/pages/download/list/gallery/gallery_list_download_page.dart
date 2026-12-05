@@ -1,3 +1,5 @@
+import '../../../../service/read_progress_service.dart';
+import '../../mixin/gallery/download_read_progress_label.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:get/get.dart';
@@ -114,6 +116,11 @@ class GalleryListDownloadPage extends StatelessWidget
       title: const DownloadPageSegmentControl(
           galleryType: DownloadPageGalleryType.download),
       actions: [
+        EHAppleIconButton(
+          icon: const Icon(Icons.filter_list),
+          tooltip: 'readingProgressFilter'.tr,
+          onPressed: () => logic.showReadFilterMenu(context),
+        ),
         ThemeConfig.isApple
             ? EHGlassMenu(
                 triggerBuilder: (context, toggle) => EHAppleIconButton(
@@ -235,32 +242,80 @@ class GalleryListDownloadPage extends StatelessWidget
   }
 
   Widget buildBody(BuildContext context) {
-    return GetBuilder<GalleryDownloadService>(
-      id: logic.downloadService.galleryCountChangedId,
-      builder: (_) => GetBuilder<GalleryListDownloadPageLogic>(
-        id: logic.bodyId,
-        builder: (_) => NotificationListener<UserScrollNotification>(
-          onNotification: logic.onUserScroll,
-          child: FutureBuilder(
-            future: state.displayGroupsCompleter.future,
-            builder: (_, __) => !state.displayGroupsCompleter.isCompleted
-                ? const Center()
-                : GroupedList<String, GalleryDownloadInfo>(
-                    maxGalleryNum4Animation: performanceSetting.maxGalleryNum4Animation.value,
-                    scrollController: state.scrollController,
-                    controller: state.groupedListController,
-                    bottomPadding: UIConfig.liquidGlassNavContentInset(context),
-                    groups: Map.fromEntries(logic.downloadService.allGroups.map((e) => MapEntry(e, state.displayGroups.contains(e)))),
-                    elements: logic.downloadService.galleries,
-                    elementGroup: (GalleryDownloadInfo gallery) => gallery.group,
-                    groupBuilder: (context, groupName, isOpen) => _groupBuilder(context, groupName, isOpen).marginAll(5),
-                    elementBuilder: (BuildContext context, String group, GalleryDownloadInfo gallery, isOpen) => _itemBuilder(context, gallery),
-                    groupUniqueKey: (String group) => group,
-                    elementUniqueKey: (GalleryDownloadInfo gallery) => gallery.gid.toString(),
-                  ),
+    return GetBuilder<ReadProgressService>(
+      id: ReadProgressService.downloadReadFilterId,
+      builder:
+          (_) => GetBuilder<GalleryDownloadService>(
+            id: logic.downloadService.galleryCountChangedId,
+            builder:
+                (_) => GetBuilder<GalleryListDownloadPageLogic>(
+                  id: logic.bodyId,
+                  builder:
+                      (_) => NotificationListener<UserScrollNotification>(
+                        onNotification: logic.onUserScroll,
+                        child: FutureBuilder(
+                          future: state.displayGroupsCompleter.future,
+                          builder:
+                              (_, __) =>
+                                  !state.displayGroupsCompleter.isCompleted
+                                      ? const Center()
+                                      : GroupedList<
+                                        String,
+                                        GalleryDownloadInfo
+                                      >(
+                                        maxGalleryNum4Animation:
+                                            performanceSetting
+                                                .maxGalleryNum4Animation
+                                                .value,
+                                        scrollController:
+                                            state.scrollController,
+                                        controller: state.groupedListController,
+                                        bottomPadding:
+                                            UIConfig.liquidGlassNavContentInset(
+                                              context,
+                                            ),
+                                        groups: Map.fromEntries(
+                                          logic.downloadService.allGroups.map(
+                                            (e) => MapEntry(
+                                              e,
+                                              state.displayGroups.contains(e),
+                                            ),
+                                          ),
+                                        ),
+                                        elements:
+                                            logic
+                                                .filterByReadProgress(
+                                                  logic
+                                                      .downloadService
+                                                      .galleries,
+                                                )
+                                                .toList(),
+                                        elementGroup:
+                                            (GalleryDownloadInfo gallery) =>
+                                                gallery.group,
+                                        groupBuilder:
+                                            (context, groupName, isOpen) =>
+                                                _groupBuilder(
+                                                  context,
+                                                  groupName,
+                                                  isOpen,
+                                                ).marginAll(5),
+                                        elementBuilder:
+                                            (
+                                              BuildContext context,
+                                              String group,
+                                              GalleryDownloadInfo gallery,
+                                              isOpen,
+                                            ) => _itemBuilder(context, gallery),
+                                        groupUniqueKey: (String group) => group,
+                                        elementUniqueKey:
+                                            (GalleryDownloadInfo gallery) =>
+                                                gallery.gid.toString(),
+                                      ),
+                        ),
+                      ),
+                ),
           ),
-        ),
-      ),
     );
   }
 
@@ -294,7 +349,7 @@ class GalleryListDownloadPage extends StatelessWidget
                 width: UIConfig.downloadPageGroupHeaderWidth,
                 child: Center(child: Icon(Icons.folder_open))),
             Text(
-              '$groupName${'(' + logic.downloadService.galleriesWithGroup(groupName).length.toString() + ')'}',
+              '$groupName${'(' + logic.filterByReadProgress(logic.downloadService.galleriesWithGroup(groupName)).length.toString() + ')'}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -641,19 +696,23 @@ class GalleryListDownloadPage extends StatelessWidget
         DownloadStatus downloadStatus = logic.downloadService
             .galleryDownloadInfos[gallery.gid]!.downloadProgress.downloadStatus;
         return GestureDetector(
+          behavior: HitTestBehavior.opaque,
           onTap: () {
             downloadStatus == DownloadStatus.paused
                 ? logic.downloadService.resumeDownloadGallery(gallery)
                 : logic.downloadService.pauseDownloadGallery(gallery);
           },
-          child: Icon(
-            downloadStatus == DownloadStatus.paused
-                ? Icons.play_arrow
-                : downloadStatus == DownloadStatus.downloading
-                    ? Icons.pause
-                    : Icons.done,
-            size: 26,
-            color: UIConfig.resumePauseButtonColor(context),
+          child: Padding(
+            padding: const EdgeInsets.all(11),
+            child: Icon(
+              downloadStatus == DownloadStatus.paused
+                  ? Icons.play_arrow
+                  : downloadStatus == DownloadStatus.downloading
+                  ? Icons.pause
+                  : Icons.done,
+              size: 26,
+              color: UIConfig.resumePauseButtonColor(context),
+            ),
           ),
         );
       },
@@ -684,9 +743,20 @@ class GalleryListDownloadPage extends StatelessWidget
                     ),
                   ),
                 const Expanded(child: SizedBox()),
-                Text(
-                  '${downloadProgress.curCount}/${downloadProgress.totalCount}',
-                  style: TextStyle(
+                if (downloadProgress.downloadStatus ==
+                    DownloadStatus.downloaded)
+                  DownloadReadProgressLabel(
+                    gid: gallery.gid,
+                    pageCount: gallery.pageCount,
+                    style: TextStyle(
+                      fontSize: UIConfig.downloadPageCardTextSize,
+                      color: UIConfig.downloadPageCardTextColor(context),
+                    ),
+                  )
+                else
+                  Text(
+                    '${downloadProgress.curCount}/${downloadProgress.totalCount}',
+                    style: TextStyle(
                       fontSize: UIConfig.downloadPageCardTextSize,
                       color: UIConfig.downloadPageCardTextColor(context)),
                 ),

@@ -1258,4 +1258,76 @@ struct QAP0P1AuditFixTests {
             shareApplicationSettings: true
         ).ok)
     }
+
+    @MainActor
+    @Test("Bridge gallery/detail/comment fetches forward useCacheIfAvailable flag")
+    func bridgeCacheBypassFlagForwarding() async throws {
+        let transport = MockBridgeTransport()
+        let lock = NSLock()
+        nonisolated(unsafe) var recorded: [(String, Bool?)] = []
+
+        transport.register(method: "gallery.fetchList") { args in
+            lock.withLock {
+                recorded.append(("gallery.fetchList", args?["useCacheIfAvailable"] as? Bool))
+            }
+            return [
+                "source": "gallery",
+                "galleries": [],
+                "hasMore": false,
+            ]
+        }
+        transport.register(method: "details.fetch") { args in
+            lock.withLock {
+                recorded.append(("details.fetch", args?["useCacheIfAvailable"] as? Bool))
+            }
+            return [
+                "gid": 123456,
+                "token": "abcdef1234",
+                "galleryUrl": "https://e-hentai.org/g/123456/abcdef1234/",
+                "rawTitle": "Sample",
+                "category": "Doujinshi",
+                "coverUrl": "https://ehgt.org/cover.jpg",
+                "pageCount": 10,
+                "rating": 4.5,
+                "realRating": 4.5,
+                "hasRated": false,
+                "ratingCount": 12,
+                "isFavorite": false,
+                "favoriteCount": 3,
+                "language": "Japanese",
+                "publishTime": "2026-12-05 12:00",
+                "isExpunged": false,
+                "size": "10 MiB",
+                "torrentCount": "0",
+                "thumbnailsPageCount": 1,
+                "tags": [:],
+                "thumbnails": [],
+                "comments": [],
+            ]
+        }
+        transport.register(method: "details.fetchComments") { args in
+            lock.withLock {
+                recorded.append(("details.fetchComments", args?["useCacheIfAvailable"] as? Bool))
+            }
+            return ["comments": []]
+        }
+
+        let client = JHenTaiBridgeClient(transport: transport)
+        _ = try await client.fetchGalleryList(source: .gallery)
+        _ = try await client.fetchGalleryList(source: .gallery, useCacheIfAvailable: false)
+        _ = try await client.fetchGalleryDetail(gid: 123456, token: "abcdef1234")
+        _ = try await client.fetchGalleryDetail(gid: 123456, token: "abcdef1234", useCacheIfAvailable: false)
+        _ = try await client.fetchComments(gid: 123456, token: "abcdef1234")
+        _ = try await client.fetchComments(gid: 123456, token: "abcdef1234", useCacheIfAvailable: false)
+
+        let captured = lock.withLock { recorded }
+        #expect(captured.count == 6)
+        #expect(captured[0].0 == "gallery.fetchList" && captured[0].1 == true)
+        #expect(captured[1].0 == "gallery.fetchList" && captured[1].1 == false)
+        #expect(captured[2].0 == "details.fetch" && captured[2].1 == true)
+        #expect(captured[3].0 == "details.fetch" && captured[3].1 == false)
+        #expect(captured[4].0 == "details.fetchComments" && captured[4].1 == true)
+        #expect(captured[5].0 == "details.fetchComments" && captured[5].1 == false)
+        #expect(JHL10n(locale: "zh_CN").t("refresh") == "刷新")
+    }
 }

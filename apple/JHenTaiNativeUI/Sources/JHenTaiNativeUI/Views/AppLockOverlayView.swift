@@ -82,7 +82,7 @@ public struct AppLockOverlayView: View {
         do {
             let success = try await context.evaluatePolicy(
                 policy,
-                localizedReason: "Unlock JHenTai"
+                localizedReason: "Unlock JHenTai-Next"
             )
             if success {
                 onUnlocked()

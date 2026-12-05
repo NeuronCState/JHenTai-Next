@@ -57,6 +57,11 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   /// table is `static const`, so it is safe to evaluate once at construction.
   final Set<String> _allIPs = networkSetting.allIPs;
 
+  EHRequest();
+
+  @visibleForTesting
+  EHRequest.withDio(Dio dio) : _dio = dio;
+
   List<Cookie> get cookies => List.unmodifiable(_cookieManager.cookies);
 
   /// Builds the cache [Options] for a request, optionally tagging it as
@@ -562,6 +567,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> requestSubmitRating<T>(int gid, String token, int apiuid, String apikey, int rating, HtmlParser<T> parser) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'apikey': apikey,
         'apiuid': apiuid,
@@ -876,6 +882,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> voteTag<T>(int gid, String token, int apiuid, String apikey, String tag, bool isVotingUp, {HtmlParser<T>? parser}) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'apikey': apikey,
         'apiuid': apiuid,
@@ -892,6 +899,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> voteComment<T>(int gid, String token, int apiuid, String apikey, int commentId, bool isVotingUp, {HtmlParser<T>? parser}) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
+      options: Options(contentType: Headers.jsonContentType),
       data: {
         'apikey': apikey,
         'apiuid': apiuid,
@@ -908,10 +916,8 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> requestTagSuggestion<T>(String keyword, HtmlParser<T> parser) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EApi,
-      data: {
-        'method': "tagsuggest",
-        'text': keyword,
-      },
+      options: Options(contentType: Headers.jsonContentType),
+      data: {'method': "tagsuggest", 'text': keyword},
     );
     return _parseResponse(response, parser);
   }
@@ -956,7 +962,8 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     try {
       await _postWithErrorHandler(
         EHConsts.ELookup,
-        data: {
+        options: Options(followRedirects: false),
+        data: FormData.fromMap({
           'sfile': MultipartFile.fromFileSync(
             imagePath,
             filename: imageName,
@@ -965,7 +972,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
           'f_sfile': "File Search",
           'fs_similar': 'on',
           'fs_exp': 'on',
-        },
+        }),
       );
     } on DioException catch (e) {
       if (e.response?.statusCode != 302) {
@@ -1003,6 +1010,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     Response response = await _postWithErrorHandler(
       url,
       cancelToken: cancelToken,
+      options: Options(contentType: Headers.formUrlEncodedContentType),
       data: {'invalidate_sessions': 1},
     );
 
@@ -1016,6 +1024,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }) async {
     Response response = await _postWithErrorHandler(
       url,
+      options: Options(contentType: Headers.formUrlEncodedContentType),
       data: {'hathdl_xres': resolution},
     );
 
@@ -1037,9 +1046,8 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   Future<T> requestResetImageLimit<T>({HtmlParser<T>? parser}) async {
     Response response = await _postWithErrorHandler(
       EHConsts.EHome,
-      data: {
-        'reset_imagelimit': 'Reset Limit',
-      },
+      options: Options(contentType: Headers.formUrlEncodedContentType),
+      data: {'reset_imagelimit': 'Reset Limit'},
     );
 
     return _parseResponse(response, parser);
@@ -1212,19 +1220,64 @@ class _GalleryHttpAdapter extends IOHttpClientAdapter {
   bool _retired = false;
 
   @override
-  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
-    final String host = options.extra[EHRequest.domainFrontingExtraKey]?['host'] ?? options.uri.host;
-    if (host != 'e-hentai.org' && host != 'exhentai.org' && host != 'api.e-hentai.org') {
-      return super.fetch(options, requestStream, cancelFuture);
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    final String host =
+        options.extra[EHRequest.domainFrontingExtraKey]?['host'] ??
+        options.uri.host;
+    if (host != 'e-hentai.org' &&
+        host != 'exhentai.org' &&
+        host != 'api.e-hentai.org') {
+      return _fetchWithHandshakeRetry(options, requestStream, cancelFuture);
     }
     final Stopwatch watch = Stopwatch()..start();
     try {
-      final response = await super.fetch(options, requestStream, cancelFuture);
-      if (!_retired) galleryNetworkHealth.recordPage(host, watch.elapsed, response.statusCode);
+      final response = await _fetchWithHandshakeRetry(
+        options,
+        requestStream,
+        cancelFuture,
+      );
+      if (!_retired)
+        galleryNetworkHealth.recordPage(
+          host,
+          watch.elapsed,
+          response.statusCode,
+        );
       return response;
     } catch (_) {
       if (!_retired) galleryNetworkHealth.recordPage(host, watch.elapsed, null);
       rethrow;
+    }
+  }
+
+  Future<ResponseBody> _fetchWithHandshakeRetry(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    try {
+      return await super.fetch(options, requestStream, cancelFuture);
+    } catch (error) {
+      final cause = error is DioException ? error.error : error;
+      final method = options.method.toUpperCase();
+      if (requestStream != null ||
+          (method != 'GET' && method != 'HEAD') ||
+          cause is! HandshakeException ||
+          (error is DioException &&
+              error.type == DioExceptionType.badCertificate) ||
+          cause.toString().toUpperCase().contains(
+            'CERTIFICATE_VERIFY_FAILED',
+          )) {
+        rethrow;
+      }
+
+      if (options.cancelToken?.isCancelled ?? false) {
+        throw options.cancelToken!.cancelError!;
+      }
+      return super.fetch(options, null, cancelFuture);
     }
   }
 

@@ -72,8 +72,44 @@ class SettingReadPage extends StatelessWidget {
                   _buildEnableBookmarkFloatingBall().center(),
                 if (GetPlatform.isMobile)
                   _buildEnablePageTurnByVolumeKeys().center(),
+                _buildReaderBackground().center(),
                 _buildEnablePageTurnAnime().center(),
+                if (readSetting.enablePageTurnAnime.isFalse &&
+                    !readSetting.isEveryInListReadDirection)
+                  EHAppleSwitchListTile(
+                    title: Text('enableSwipePageTurnAnimation'.tr),
+                    value: readSetting.enableSwipePageTurnAnimation.value,
+                    onChanged: readSetting.saveSwipePageTurnAnimation,
+                  ).center(),
                 _buildEnableDoubleTapToScaleUp().center(),
+                if (readSetting.enableDoubleTapToScaleUp.isTrue)
+                  ListTile(
+                    title: Text('doubleTapZoomScale'.tr),
+                    trailing: EHCodexStyleDropdown<double>(
+                      value: readSetting.doubleTapZoomScale.value,
+                      items: [
+                        for (final scale
+                            in {
+                                1.5,
+                                2.0,
+                                2.5,
+                                3.0,
+                                4.0,
+                                5.0,
+                                readSetting.doubleTapZoomScale.value,
+                              }.toList()
+                              ..sort())
+                          DropdownMenuItem(
+                            value: scale,
+                            child: Text('${scale.toStringAsFixed(1)}×'),
+                          ),
+                      ],
+                      onChanged: (value) {
+                        if (value != null)
+                          readSetting.saveDoubleTapZoomScale(value);
+                      },
+                    ),
+                  ).center(),
                 _buildEnableTapDragToScaleUp().center(),
                 _buildEnableBottomMenu().center(),
                 _buildEnableAutoSwitchGallery().center(),
@@ -299,6 +335,25 @@ class SettingReadPage extends StatelessWidget {
           GetPlatform.isIOS ? Text('enablePageTurnByVolumeKeysHint'.tr) : null,
       value: readSetting.enablePageTurnByVolumeKeys.value,
       onChanged: readSetting.saveEnablePageTurnByVolumeKeys,
+    );
+  }
+
+  Widget _buildReaderBackground() {
+    return ListTile(
+      title: Text('readerBackground'.tr),
+      trailing: EHCodexStyleDropdown<ReaderBackground>(
+        value: readSetting.readerBackground.value,
+        items: [
+          for (final background in ReaderBackground.values)
+            DropdownMenuItem(
+              value: background,
+              child: Text('readerBackground_${background.name}'.tr),
+            ),
+        ],
+        onChanged: (value) {
+          if (value != null) readSetting.saveReaderBackground(value);
+        },
+      ),
     );
   }
 

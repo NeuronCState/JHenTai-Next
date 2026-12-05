@@ -114,14 +114,39 @@ class ReadActionBinding {
 
 class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements JHLifeCircleBean {
   static final Map<ReadAction, List<ReadActionBinding?>> _defaults = {
-    ReadAction.toNext: [ReadActionBinding.keyboard(LogicalKeyboardKey.pageDown.keyId), null],
-    ReadAction.toPrev: [ReadActionBinding.keyboard(LogicalKeyboardKey.pageUp.keyId), null],
-    ReadAction.toLeft: [ReadActionBinding.keyboard(LogicalKeyboardKey.arrowLeft.keyId), null],
-    ReadAction.toRight: [ReadActionBinding.keyboard(LogicalKeyboardKey.arrowRight.keyId), null],
-    ReadAction.back: [ReadActionBinding.keyboard(LogicalKeyboardKey.escape.keyId), null],
-    ReadAction.toggleMenu: [ReadActionBinding.keyboard(LogicalKeyboardKey.space.keyId), null],
-    ReadAction.toggleFirstPageAlone: [ReadActionBinding.keyboard(LogicalKeyboardKey.keyM.keyId), null],
-    ReadAction.toggleFullScreen: [ReadActionBinding.keyboard(LogicalKeyboardKey.f11.keyId), null],
+    ReadAction.toNext: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.pageDown.keyId),
+      null,
+    ],
+    ReadAction.toPrev: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.pageUp.keyId),
+      null,
+    ],
+    ReadAction.toLeft: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.arrowLeft.keyId),
+      null,
+    ],
+    ReadAction.toRight: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.arrowRight.keyId),
+      null,
+    ],
+    ReadAction.back: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.escape.keyId),
+      null,
+    ],
+    ReadAction.toggleMenu: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.space.keyId),
+      null,
+    ],
+    ReadAction.toggleFirstPageAlone: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.keyM.keyId),
+      null,
+    ],
+    ReadAction.toggleFullScreen: [
+      ReadActionBinding.keyboard(LogicalKeyboardKey.f11.keyId),
+      null,
+    ],
+    ReadAction.reloadCurrentImage: [null, null],
   };
 
   /// Two binding slots per action (keyboard key or mouse side button, or null).
@@ -221,6 +246,11 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
     await saveBeanConfig();
   }
 
+  Future<void> clearBindings(ReadAction action) async {
+    bindings[action] = [null, null];
+    await saveBeanConfig();
+  }
+
   Future<void> resetAndSave() async {
     log.debug('resetKeyboardShortcuts to default');
     resetToDefault();
@@ -241,6 +271,7 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
     required VoidCallback onToggleMenu,
     required VoidCallback onToggleFirstPageAlone,
     required VoidCallback onToggleFullScreen,
+    VoidCallback? onReloadCurrentImage,
   }) {
     final Map<ReadAction, VoidCallback> callbacks = _buildCallbackMap(
       onToNext: onToNext,
@@ -251,6 +282,7 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
       onToggleMenu: onToggleMenu,
       onToggleFirstPageAlone: onToggleFirstPageAlone,
       onToggleFullScreen: onToggleFullScreen,
+      onReloadCurrentImage: onReloadCurrentImage,
     );
 
     final Map<LogicalKeyboardKey, VoidCallback> result = {};
@@ -258,7 +290,8 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
       for (final ReadActionBinding? b in entry.value) {
         if (b == null || !b.isKeyboard) continue;
         final LogicalKeyboardKey? key = b.logicalKey;
-        if (key != null) result[key] = callbacks[entry.key]!;
+        final callback = callbacks[entry.key];
+        if (key != null && callback != null) result[key] = callback;
       }
     }
     return result;
@@ -274,6 +307,7 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
     required VoidCallback onToggleMenu,
     required VoidCallback onToggleFirstPageAlone,
     required VoidCallback onToggleFullScreen,
+    VoidCallback? onReloadCurrentImage,
   }) {
     final Map<ReadAction, VoidCallback> callbacks = _buildCallbackMap(
       onToNext: onToNext,
@@ -284,6 +318,7 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
       onToggleMenu: onToggleMenu,
       onToggleFirstPageAlone: onToggleFirstPageAlone,
       onToggleFullScreen: onToggleFullScreen,
+      onReloadCurrentImage: onReloadCurrentImage,
     );
 
     final Map<int, VoidCallback> result = {};
@@ -291,7 +326,8 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
       for (final ReadActionBinding? b in entry.value) {
         if (b == null) continue;
         final int? button = b.mouseButton;
-        if (button != null) result[button] = callbacks[entry.key]!;
+        final callback = callbacks[entry.key];
+        if (button != null && callback != null) result[button] = callback;
       }
     }
     return result;
@@ -306,6 +342,7 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
     required VoidCallback onToggleMenu,
     required VoidCallback onToggleFirstPageAlone,
     required VoidCallback onToggleFullScreen,
+    VoidCallback? onReloadCurrentImage,
   }) {
     return {
       ReadAction.toNext: onToNext,
@@ -316,6 +353,8 @@ class KeyboardShortcutSetting with JHLifeCircleBeanWithConfigStorage implements 
       ReadAction.toggleMenu: onToggleMenu,
       ReadAction.toggleFirstPageAlone: onToggleFirstPageAlone,
       ReadAction.toggleFullScreen: onToggleFullScreen,
+      if (onReloadCurrentImage != null)
+        ReadAction.reloadCurrentImage: onReloadCurrentImage,
     };
   }
 }

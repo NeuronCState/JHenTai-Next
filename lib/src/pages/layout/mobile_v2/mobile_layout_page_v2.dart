@@ -27,6 +27,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import '../../../model/tab_bar_icon.dart';
 import '../../../network/eh_request.dart';
 import '../../../setting/preference_setting.dart';
+import '../../../setting/style_setting.dart';
 import '../../../widget/eh_alert_dialog.dart';
 import 'notification/tap_tab_bat_button_notification.dart';
 
@@ -92,6 +93,7 @@ class MobileLayoutPageV2 extends StatelessWidget {
     BuildContext context, {
     ValueChanged<int>? onItemTapped,
   }) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
     // Displayed indices map back to the full state.icons list the logic uses.
     final List<int> visibleIndices = ThemeConfig.isApple
         ? [
@@ -159,6 +161,12 @@ class MobileLayoutPageV2 extends StatelessWidget {
                   },
                 ),
               ),
+            ),
+            ListTile(
+              dense: true,
+              leading: Icon(dark ? Icons.light_mode : Icons.dark_mode),
+              title: Text((dark ? 'switchToLightTheme' : 'switchToDarkTheme').tr),
+              onTap: () => styleSetting.saveThemeMode(dark ? ThemeMode.light : ThemeMode.dark),
             ),
           ],
         ),

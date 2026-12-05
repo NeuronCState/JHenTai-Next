@@ -54,10 +54,30 @@ public struct ReadSettingsView: View {
                 )
                 #endif
 
+                Picker(l10n.t("readerBackground"), selection: stringBinding("readerBackground", defaultValue: "black")) {
+                    ForEach(["black", "darkGrey", "white"], id: \.self) { background in
+                        Text(l10n.t("readerBackground_\(background)")).tag(background)
+                    }
+                }
+
+                Toggle(l10n.t("enablePageTurnAnime"), isOn: boolBinding("enablePageTurnAnime", defaultValue: true))
+                if values["enablePageTurnAnime"]?.boolValue == false {
+                    Toggle(l10n.t("enableSwipePageTurnAnimation"), isOn: boolBinding("enableSwipePageTurnAnimation", defaultValue: true))
+                }
+
                 Toggle(
                     l10n.t("doubleTapZoom"),
                     isOn: boolBinding("enableDoubleTapToScaleUp", defaultValue: true)
                 )
+
+                if values["enableDoubleTapToScaleUp"]?.boolValue ?? true {
+                    let zoom = values["doubleTapZoomScale"]?.doubleValue ?? 2.5
+                    Picker(l10n.t("doubleTapZoomScale"), selection: doubleBinding("doubleTapZoomScale", defaultValue: 2.5)) {
+                        ForEach(Set([1.5, 2, 2.5, 3, 4, 5, zoom]).sorted(), id: \.self) { scale in
+                            Text(String(format: "%.1f×", scale)).tag(scale)
+                        }
+                    }
+                }
 
                 Toggle(
                     l10n.t("showThumbnails"),
@@ -241,6 +261,28 @@ public struct KeyboardShortcutsSettingsView: View {
                 LabeledContent(l10n.t("previousPage"), value: "← / ↑")
                 LabeledContent(l10n.t("nextPage"), value: "→ / ↓ / Space")
                 LabeledContent(l10n.t("closeReader"), value: "Esc")
+                let binding = values["reloadImageBinding"]?.stringValue ?? "none"
+                let presets = ["none", "r", "f5", "mouseButton4", "mouseButton5"]
+                Picker(l10n.t("reloadCurrentImage"), selection: Binding(
+                    get: { binding },
+                    set: { next in
+                        Task {
+                            do {
+                                _ = try await client.updateDetailedSettingsSection("read", values: ["reloadImageBinding": .string(next)])
+                                values["reloadImageBinding"] = .string(next)
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
+                        }
+                    }
+                )) {
+                    Text(l10n.t("none")).tag("none")
+                    Text("R").tag("r")
+                    Text("F5").tag("f5")
+                    Text(l10n.t("mouseButton4Name")).tag("mouseButton4")
+                    Text(l10n.t("mouseButton5Name")).tag("mouseButton5")
+                    if !presets.contains(binding) { Text(binding.uppercased()).tag(binding) }
+                }
             }
 
             Section(l10n.t("behavior")) {

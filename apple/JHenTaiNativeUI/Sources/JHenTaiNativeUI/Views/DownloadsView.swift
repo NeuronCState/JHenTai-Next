@@ -22,6 +22,14 @@ public struct DownloadsView: View {
         public var id: String { rawValue }
     }
 
+    private enum ReadFilter: String, CaseIterable {
+        case all, read, unread
+    }
+
+    private enum LocalSort: String, CaseIterable {
+        case name, lastModified
+    }
+
     @ObservedObject var client: JHenTaiBridgeClient
     @ObservedObject var navModel: JHenTaiNavigationModel
 
@@ -43,6 +51,8 @@ public struct DownloadsView: View {
 
     @State private var segment: Segment = .galleries
     @State private var sortOrder: SortOrder = .newest
+    @State private var readFilter: ReadFilter = .all
+    @State private var localSort: LocalSort = .name
     @State private var summary: DownloadSummaryDTO = .empty
     @State private var availableGroups: [String] = []
     @State private var selectedGroup: String? = nil
@@ -125,6 +135,14 @@ public struct DownloadsView: View {
                             Text(l10n.t("sortPages")).tag(SortOrder.pages)
                         }
 
+                        if segment == .galleries {
+                            Picker(l10n.t("readingProgressFilter"), selection: $readFilter) {
+                                ForEach(ReadFilter.allCases, id: \.self) { filter in
+                                    Text(l10n.t("downloadReadFilter_\(filter.rawValue)")).tag(filter)
+                                }
+                            }
+                        }
+
                         if !groups.isEmpty {
                             Divider()
                             Button {
@@ -149,6 +167,14 @@ public struct DownloadsView: View {
                         )
                     }
                 } else if segment == .local {
+                    Menu {
+                        Picker(l10n.t("sortBy"), selection: $localSort) {
+                            Text(l10n.t("sortByName")).tag(LocalSort.name)
+                            Text(l10n.t("sortByLastModified")).tag(LocalSort.lastModified)
+                        }
+                    } label: {
+                        Label(l10n.t("sortBy"), systemImage: "arrow.up.arrow.down")
+                    }
                     Button {
                         Task { await refreshLocal() }
                     } label: {
@@ -205,8 +231,11 @@ public struct DownloadsView: View {
             if segment == .local { Task { await loadLanGalleries() } }
         }
         .onChange(of: navModel.activeReaderRequest?.id) { _, requestID in
-            if requestID == nil && segment == .bookmarks {
+            guard requestID == nil else { return }
+            if segment == .bookmarks {
                 Task { await loadBookmarkGalleries() }
+            } else if segment == .galleries {
+                Task { await loadSummary() }
             }
         }
     }
@@ -216,7 +245,12 @@ public struct DownloadsView: View {
         let l10n = client.l10n
         switch segment {
         case .galleries:
-            let items = sortedGalleries(summary.galleries.filter { selectedGroup == nil || $0.group == selectedGroup })
+            let items = sortedGalleries(summary.galleries.filter { item in
+                guard selectedGroup == nil || item.group == selectedGroup else { return false }
+                guard readFilter != .all else { return true }
+                let status = client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)?.status ?? item.status
+                return status == "downloaded" && ((item.readIndex != nil) == (readFilter == .read))
+            })
             if items.isEmpty {
                 ScrollView {
                     ContentUnavailableView(
@@ -318,7 +352,12 @@ public struct DownloadsView: View {
                 if summary.localGalleries.isEmpty {
                     Text(client.t("noLocalGalleries")).foregroundStyle(.secondary)
                 }
-                ForEach(summary.localGalleries) { item in
+                ForEach(summary.localGalleries.sorted { lhs, rhs in
+                    let left = lhs.modifiedMillis ?? 0
+                    let right = rhs.modifiedMillis ?? 0
+                    if localSort == .lastModified && left != right { return left > right }
+                    return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+                }) { item in
                     Button {
                         navModel.openReader(ReaderLaunchRequest(source: .local, localPath: item.path,
                             title: item.title, pageCount: item.pageCount))
@@ -513,6 +552,24 @@ public struct DownloadsView: View {
             Label(l10n.t("retry"), systemImage: "arrow.clockwise")
         }
 
+        if (client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)?.status ?? item.status) == "downloaded" {
+            Button {
+                Task {
+                    do {
+                        if let count = try await client.repairGallery(gid: item.gid) {
+                            client.showLocalToast(count == 0 ? l10n.t("noBrokenImages")
+                                : l10n.t("queuedBrokenImages").replacingOccurrences(of: "@count", with: String(count)))
+                        }
+                        await loadSummary()
+                    } catch {
+                        client.showLocalToast(error.localizedDescription)
+                    }
+                }
+            } label: {
+                Label(l10n.t("repairBrokenImages"), systemImage: "wrench")
+            }
+        }
+
         Button {
             Task { await reDownloadGallery(item) }
         } label: {
@@ -571,14 +628,14 @@ public struct DownloadsView: View {
     // MARK: - Rows
 
     private func downloadedGalleryRow(_ item: DownloadedGalleryDTO) -> some View {
-        let live = client.downloadProgress["gallery:\(item.gid)"]
+        let live = client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)
         let progress = live?.progress ?? item.progress
         let downloaded = live?.downloadedCount ?? item.downloadedCount
         let total = live?.totalCount ?? item.pageCount
         let status = live?.status ?? item.status
         let speed = live?.speed ?? item.speed
         let isPaused = status.lowercased().contains("pause")
-        let isDone = progress >= 1.0 || status.lowercased().contains("downloaded")
+        let isDone = status == "downloaded"
         let showGroupTag = !item.group.isEmpty && item.group.lowercased() != "default"
 
         return HStack(alignment: .top, spacing: 12) {
@@ -612,6 +669,9 @@ public struct DownloadsView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    Text(item.readIndex.map { "\(min($0 + 1, total))/\(total)" } ?? client.t("downloadReadFilter_unread"))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 6) {
                         CategoryBadge(category: item.category)
@@ -630,6 +690,8 @@ public struct DownloadsView: View {
                             Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
                                 .font(.title3)
                                 .foregroundStyle(.tint)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -655,7 +717,7 @@ public struct DownloadsView: View {
     }
 
     private func downloadedArchiveRow(_ item: DownloadedArchiveDTO) -> some View {
-        let live = client.downloadProgress["archive:\(item.gid)"]
+        let live = client.liveDownloadProgress(kind: "archive", gid: item.gid, summaryStatus: item.status)
         let progress = live?.progress ?? item.progress
         let status = live?.status ?? item.status
         let speed = live?.speed ?? item.speed
@@ -838,6 +900,7 @@ public struct DownloadsView: View {
             async let fetchedGroups = try? client.getDownloadGroups()
             let (nextSummary, groups) = try await (fetchedSummary, fetchedGroups)
             guard summaryLoad.accepts(generation), !Task.isCancelled else { return }
+            client.reconcileDownloadProgress(with: nextSummary)
             summary = nextSummary
             availableGroups = groups?.allGroups ?? nextSummary.groups
         } catch {
@@ -846,7 +909,7 @@ public struct DownloadsView: View {
     }
 
     private func pauseOrResumeGallery(_ item: DownloadedGalleryDTO) async {
-        let isPaused = (client.downloadProgress["gallery:\(item.gid)"]?.status ?? item.status)
+        let isPaused = (client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)?.status ?? item.status)
             .lowercased()
             .contains("pause")
         do {
@@ -900,7 +963,7 @@ public struct DownloadsView: View {
     }
 
     private func pauseOrResumeArchive(_ item: DownloadedArchiveDTO) async {
-        let isPaused = (client.downloadProgress["archive:\(item.gid)"]?.status ?? item.status)
+        let isPaused = (client.liveDownloadProgress(kind: "archive", gid: item.gid, summaryStatus: item.status)?.status ?? item.status)
             .lowercased()
             .contains("pause")
         do {

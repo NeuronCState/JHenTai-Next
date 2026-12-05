@@ -6,7 +6,10 @@ import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_double_column/horizontal_double_column_layout_state.dart';
 import 'package:jhentai/src/widget/eh_wheel_scroll_listener.dart';
-import 'package:photo_view/photo_view_gallery.dart';
+import 'package:photo_view/photo_view.dart';
+// CachedPageView keeps the existing preload distance on earlier Flutter SDKs.
+// ignore: implementation_imports
+import 'package:photo_view/src/core/cached_page_view.dart';
 
 import '../../../../service/gallery_download/gallery_download_service.dart';
 import '../../../../setting/read_setting.dart';
@@ -23,38 +26,49 @@ class HorizontalDoubleColumnLayout extends BaseLayout {
 
   @override
   Widget buildBody(BuildContext context) {
-    return EHWheelListener(
-      onPointerScroll: logic.onPointerScroll,
-      child: FutureBuilder(
-        future: logic.initCompleter.future,
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.done) {
-            return PhotoViewGallery.builder(
-              enableCtrlScrollZoom: true,
-              scrollPhysics: const ClampingScrollPhysics(),
-              pageController: state.pageController,
-              cacheExtent: readPageState.readPageInfo.mode == ReadMode.online
-                  ? (readSetting.preloadPageCount.value.toDouble() + 1) / 2
-                  : (readSetting.preloadPageCountLocal.value.toDouble() + 1) / 2,
-              reverse: logic.readPageLogic.isInRight2LeftDirection,
-              itemCount: state.pageCount,
-              builder: (context, index) => PhotoViewGalleryPageOptions.customChild(
-                initialScale: 1.0,
-                minScale: 1.0,
-                maxScale: 2.5,
-                scaleStateCycle: readSetting.enableDoubleTapToScaleUp.isTrue ? logic.scaleStateCycle : null,
-                enableTapDragZoom: readSetting.enableTapDragToScaleUp.isTrue,
-                child: index < 0 || index >= state.pageCount
-                    ? null
-                    : readPageState.readPageInfo.mode == ReadMode.online
-                        ? _buildDoubleColumnItemInOnlineMode(context, index)
-                        : _buildDoubleColumnItemInLocalMode(context, index),
-              ),
-            );
-          }
-          return Container();
-        },
-      ),
+    return FutureBuilder(
+      future: logic.initCompleter.future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done)
+          return const SizedBox.shrink();
+        final cache =
+            (readPageState.readPageInfo.mode == ReadMode.online
+                ? readSetting.preloadPageCount.value + 1
+                : readSetting.preloadPageCountLocal.value + 1) /
+            2;
+        final followSwipe = readSetting.followSwipe;
+        return PhotoViewGestureDetectorScope(
+          axis: Axis.horizontal,
+          child: CachedPageView.builder(
+            physics:
+                followSwipe
+                    ? const ClampingScrollPhysics()
+                    : const NeverScrollableScrollPhysics(),
+            controller: state.pageController,
+            cacheExtent: cache,
+            reverse: logic.readPageLogic.isInRight2LeftDirection,
+            itemCount: state.pageCount,
+            itemBuilder:
+                (context, index) => EHReaderZoom(
+                  onPointerScroll: logic.onPointerScroll,
+                  onInstantSwipe:
+                      followSwipe
+                          ? null
+                          : (leftward) =>
+                              leftward ? logic.toRight() : logic.toLeft(),
+                  scaleStateCycle: logic.scaleStateCycle,
+                  child:
+                      (readPageState.readPageInfo.mode == ReadMode.online
+                          ? _buildDoubleColumnItemInOnlineMode(context, index)
+                          : _buildDoubleColumnItemInLocalMode(
+                            context,
+                            index,
+                          )) ??
+                      const SizedBox.shrink(),
+                ),
+          ),
+        );
+      },
     );
   }
 

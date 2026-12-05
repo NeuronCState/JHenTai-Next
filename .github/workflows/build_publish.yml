@@ -284,7 +284,7 @@ jobs:
           chmod +x appimage-builder
           ./appimage-builder --skip-tests --recipe ../../linux/assets/AppImageBuilder.yml
           
-          mv JHenTai-latest-x86_64.AppImage JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-x64.AppImage
+          mv JHenTai*-latest-x86_64.AppImage JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-x64.AppImage
       # Upload Artifacts
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
@@ -298,6 +298,11 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
     name: Publish
+    outputs:
+      tag: ${{ steps.release_meta.outputs.tag }}
+      version: ${{ steps.release_meta.outputs.version }}
+      build_version: ${{ steps.release_meta.outputs.build_version }}
+      ipa_size: ${{ steps.get_ipa_size.outputs.ipa_size }}
     needs: Build
     runs-on: ubuntu-latest
     permissions:
@@ -320,11 +325,12 @@ jobs:
       - name: Resolve release metadata
         id: release_meta
         shell: bash
+        env:
+          FULL_VERSION: ${{ needs.Build.outputs.version }}
         run: |
-          FULL_VERSION="${{ needs.Build.outputs.version }}"
           VERSION="${FULL_VERSION%%+*}"
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
           else
             TAG="v${VERSION}"
           fi
@@ -353,6 +359,12 @@ jobs:
             } > "$NOTES_FILE"
           fi
 
+          PRERELEASE=false
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ||
+                ( "$TAG" != "v$VERSION" && "$TAG" != "v$FULL_VERSION" ) ]]; then
+            PRERELEASE=true
+          fi
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build_version=$BUILD_VERSION" >> "$GITHUB_OUTPUT"
@@ -365,6 +377,9 @@ jobs:
           tag: ${{ steps.release_meta.outputs.tag }}
           name: ${{ steps.release_meta.outputs.tag }}
           allowUpdates: true
+          prerelease: ${{ steps.release_meta.outputs.prerelease }}
+          omitPrereleaseDuringUpdate: true
+          omitDraftDuringUpdate: true
           bodyFile: ${{ steps.release_meta.outputs.notes_file }}
           artifacts: /tmp/artifacts/release-Android/*.apk,/tmp/artifacts/release-iOS/*.ipa,/tmp/artifacts/release-macOS/*.dmg,/tmp/artifacts/release-Windows/*.zip,/tmp/artifacts/release-Linux-x64-deb/*.deb,/tmp/artifacts/release-Linux-arm64-deb/*.deb
           artifactErrorsFailBuild: true
@@ -377,43 +392,65 @@ jobs:
           IPA_SIZE=$(stat -c %s /tmp/artifacts/release-iOS/*.ipa)
           echo "ipa_size=$IPA_SIZE" >> $GITHUB_OUTPUT
 
-      # Update AltSource.json on master
-      - name: Update AltSource.json
+  UpdateAltSource:
+    name: Update stable AltSource
+    needs: [Build, Publish]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: altsource-master
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Advance stable AltSource
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.Publish.outputs.version }}
+          BUILD_VERSION: ${{ needs.Publish.outputs.build_version }}
+          FULL_VERSION: ${{ needs.Build.outputs.version }}
+          RELEASE_TAG: ${{ needs.Publish.outputs.tag }}
+          IPA_SIZE: ${{ needs.Publish.outputs.ipa_size }}
+        shell: bash
         run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ||
+                ! "$BUILD_VERSION" =~ ^[0-9]+$ ||
+                ( "$RELEASE_TAG" != "v$VERSION" && "$RELEASE_TAG" != "v$FULL_VERSION" ) ]]; then
+            echo "Skipping non-stable tag $RELEASE_TAG."
+            exit 0
+          fi
+
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,body,publishedAt > /tmp/alt-release.json
+          if jq -e '.isDraft or .isPrerelease' /tmp/alt-release.json >/dev/null; then
+            echo "Skipping draft or prerelease $RELEASE_TAG."
+            exit 0
+          fi
+
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git fetch origin master
-          git checkout -B master origin/master
-
-          FULL_VERSION="${{ needs.Build.outputs.version }}"
-          VERSION="${{ steps.release_meta.outputs.version }}"
-          BUILD_VERSION="${{ steps.release_meta.outputs.build_version }}"
-          RELEASE_TAG="${{ steps.release_meta.outputs.tag }}"
-          DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-
-          jq --arg version "$VERSION" \
-             --arg build "$BUILD_VERSION" \
-             --arg date "$DATE" \
-             --rawfile desc "${{ steps.release_meta.outputs.notes_file }}" \
-             --arg url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}/JHenTai-Next_${FULL_VERSION}.ipa" \
-             --arg size "${{ steps.get_ipa_size.outputs.ipa_size }}" \
-             '.apps[0].versions[0] = {
-                "version": $version,
-                "buildVersion": $build,
-                "date": $date,
-                "localizedDescription": $desc,
-                "downloadURL": $url,
-                "size": ($size | tonumber)
-              }' altsource/AltSource.json > altsource/AltSource.json.tmp
-          mv altsource/AltSource.json.tmp altsource/AltSource.json
-
-      # Commit and push updated AltSource.json if changed
-      - name: Commit changes
-        run: |
-          git add altsource/AltSource.json
-          if git diff --cached --quiet; then
-            echo "AltSource.json unchanged; skipping commit."
-          else
-            git commit -m "chore: update AltSource.json for ${{ steps.release_meta.outputs.tag }} [skip ci]"
-            git push origin master
-          fi
+          for attempt in 1 2 3; do
+            git fetch origin master
+            git checkout --force -B master origin/master
+            FILE=altsource/AltSource.json
+            jq --arg version "$VERSION" --arg build "$BUILD_VERSION" \
+               --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/JHenTai-Next_${FULL_VERSION}.ipa" \
+               --argjson size "$IPA_SIZE" --slurpfile release /tmp/alt-release.json \
+               -f altsource/update-stable.jq "$FILE" > "$FILE.tmp"
+            # Compare JSON values so formatting alone cannot generate a commit.
+            if cmp -s <(jq -S . "$FILE") <(jq -S . "$FILE.tmp"); then
+              rm "$FILE.tmp"
+              echo "Stable AltSource already has this release or a newer one."
+              exit 0
+            fi
+            mv "$FILE.tmp" "$FILE"
+            git add "$FILE"
+            git commit -m "chore: update AltSource.json for $RELEASE_TAG [skip ci]"
+            if git push origin HEAD:master; then
+              exit 0
+            fi
+            echo "AltSource push failed (attempt $attempt); fetching master and recomputing."
+          done
+          exit 1

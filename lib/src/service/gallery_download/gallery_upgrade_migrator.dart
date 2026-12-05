@@ -43,7 +43,7 @@ class _GalleryUpgradeMigrator {
       }
 
       GalleryImage? oldImage = oldGallery.imageAtSync(oldImageSerialNo);
-      if (oldImage == null) {
+      if (oldImage == null || oldImage.path == null) {
         continue;
       }
 
@@ -57,15 +57,21 @@ class _GalleryUpgradeMigrator {
         downloadStatus: DownloadStatus.downloaded,
       );
 
-      log.download('Copy old image, new serialNo: $serialNo');
-      io.File oldFile = io.File(path.join(pathService.getVisibleDir().path, oldImage.path!));
-      await oldFile.copy(path.join(pathService.getVisibleDir().path, newImage.path!));
+      final existing = newGallery.imageAtSync(serialNo);
+      final destinationPath = existing?.path ?? newImage.path!;
+      final oldFile = io.File(path.join(pathService.getVisibleDir().path, oldImage.path!));
+      final destination = path.join(pathService.getVisibleDir().path, destinationPath);
+      if (!await copyVerifiedDownloadedImage(oldFile, destination)) {
+        continue;
+      }
 
-      if (newGallery.imageAtSync(serialNo) == null) {
-        await _service._saveNewImageInfoInDatabase(newImage, serialNo, newGallery.gid);
+      if (existing == null) {
+        if (!await _service._saveNewImageInfoInDatabase(newImage, serialNo, newGallery.gid)) {
+          continue;
+        }
         newGallery.upsertImage(serialNo, newImage);
-      } else {
-        await _service._updateImageStatus(newGallery, newImage, serialNo, DownloadStatus.downloaded);
+      } else if (!await _service._updateImageStatus(newGallery, existing, serialNo, DownloadStatus.downloaded)) {
+        continue;
       }
 
       await _service._updateProgressAfterImageDownloaded(newGallery, serialNo);
@@ -86,7 +92,6 @@ class _GalleryUpgradeMigrator {
       newGallery: newGallery,
       newImageSerialNo: newImageSerialNo,
       newImageHash: newImageHash,
-      newImageDownloadStatus: DownloadStatus.downloading,
       preSaveNewImage: true,
     );
   }
@@ -105,7 +110,6 @@ class _GalleryUpgradeMigrator {
       newGallery: newGallery,
       newImageSerialNo: newImageSerialNo,
       newImageHash: newImageHash,
-      newImageDownloadStatus: null,
       preSaveNewImage: false,
     );
   }
@@ -117,7 +121,6 @@ class _GalleryUpgradeMigrator {
     required GalleryDownloadInfo newGallery,
     required int newImageSerialNo,
     required String? newImageHash,
-    required DownloadStatus? newImageDownloadStatus,
     required bool preSaveNewImage,
   }) async {
     if (newImageHash == null) {
@@ -138,34 +141,44 @@ class _GalleryUpgradeMigrator {
     }
 
     GalleryImage? oldImage = oldGallery.imageAtSync(oldImageSerialNo);
-    if (oldImage == null) {
+    if (oldImage == null || oldImage.path == null) {
+      return;
+    }
+
+    GalleryImage? newImage = newGallery.imageAtSync(newImageSerialNo);
+    if (preSaveNewImage) {
+      final oldDownloadUrl = _downloadUrlFor(oldGallery.toGalleryDownloadedData(), oldImage);
+      newImage = oldImage.copyWith(
+        path: DownloadPathResolver.computeImageDownloadRelativePath(newGallery.toGalleryDownloadedData(), oldDownloadUrl, newImageSerialNo),
+        downloadStatus: DownloadStatus.downloaded,
+      );
+    }
+
+    final newImagePath = newImage?.path;
+    if (newImage == null || newImagePath == null) {
+      return;
+    }
+    final oldFile = io.File(path.join(pathService.getVisibleDir().path, oldImage.path!));
+    final destination = path.join(pathService.getVisibleDir().path, newImagePath);
+    if (!await copyVerifiedDownloadedImage(oldFile, destination)) {
       return;
     }
 
     if (preSaveNewImage) {
-      final String oldDownloadUrl = _downloadUrlFor(oldGallery.toGalleryDownloadedData(), oldImage);
-      GalleryImage newImage = oldImage.copyWith(
-        path: DownloadPathResolver.computeImageDownloadRelativePath(newGallery.toGalleryDownloadedData(), oldDownloadUrl, newImageSerialNo),
-        downloadStatus: newImageDownloadStatus!,
-      );
-      await _service._saveNewImageInfoInDatabase(newImage, newImageSerialNo, newGallery.gid);
+      if (!await _service._saveNewImageInfoInDatabase(newImage, newImageSerialNo, newGallery.gid)) {
+        return;
+      }
       newGallery.upsertImage(newImageSerialNo, newImage);
+    } else if (!await _service._updateImageStatus(newGallery, newImage, newImageSerialNo, DownloadStatus.downloaded)) {
+      return;
     }
 
-    await _copyImageInfo(oldImage, newGallery, newImageSerialNo);
-    await superResolutionService.copyImageInfo(oldGallery.toGalleryDownloadedData(), newGallery.toGalleryDownloadedData(), oldImageSerialNo, newImageSerialNo);
-  }
-
-  Future<void> _copyImageInfo(GalleryImage oldImage, GalleryDownloadInfo newGallery, int newImageSerialNo) async {
-    log.download('Copy old image, new serialNo: $newImageSerialNo');
-
-    GalleryImage newImage = newGallery.imageAtSync(newImageSerialNo)!;
-
-    io.File oldFile = io.File(path.join(pathService.getVisibleDir().path, oldImage.path!));
-    await oldFile.copy(path.join(pathService.getVisibleDir().path, newImage.path!));
-
-    await _service._updateImageStatus(newGallery, newImage, newImageSerialNo, DownloadStatus.downloaded);
-
     await _service._updateProgressAfterImageDownloaded(newGallery, newImageSerialNo);
+    await superResolutionService.copyImageInfo(
+      oldGallery.toGalleryDownloadedData(),
+      newGallery.toGalleryDownloadedData(),
+      oldImageSerialNo,
+      newImageSerialNo,
+    );
   }
 }

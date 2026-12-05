@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:async';
 import 'dart:io';
 
@@ -7,7 +8,6 @@ import 'package:extended_image/extended_image.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_instance/get_instance.dart';
 import 'package:get/get_navigation/get_navigation.dart';
@@ -58,16 +58,19 @@ abstract class BaseLayoutLogic extends GetxController
   final ReadPageState readPageState = Get.find<ReadPageLogic>().state;
 
   Timer? autoModeTimer;
-  Worker? doubleTapGestureSwitcherListener;
+  Worker? zoomAndPageTurnListener;
   Worker? tapDragGestureSwitcherListener;
   Worker? showScrollBarListener;
 
   @override
   void onInit() {
-    doubleTapGestureSwitcherListener = ever(
+    zoomAndPageTurnListener = everAll([
       readSetting.enableDoubleTapToScaleUp,
-      (value) => updateSafely([pageId]),
-    );
+      readSetting.doubleTapZoomScale,
+      readSetting.enableSwipePageTurnAnimation,
+      readSetting.enablePageTurnAnime,
+      readSetting.readerBackground,
+    ], (_) => updateSafely([pageId]));
     tapDragGestureSwitcherListener = ever(
       readSetting.enableTapDragToScaleUp,
       (value) => updateSafely([pageId]),
@@ -82,7 +85,7 @@ abstract class BaseLayoutLogic extends GetxController
   @override
   void onClose() {
     autoModeTimer?.cancel();
-    doubleTapGestureSwitcherListener?.dispose();
+    zoomAndPageTurnListener?.dispose();
     tapDragGestureSwitcherListener?.dispose();
     showScrollBarListener?.dispose();
     super.onClose();
@@ -138,15 +141,6 @@ abstract class BaseLayoutLogic extends GetxController
   }
 
   void onPointerScroll(PointerScrollEvent value) {
-    final ctrlPressed = HardwareKeyboard.instance.logicalKeysPressed.any(
-      (key) =>
-          key == LogicalKeyboardKey.controlLeft ||
-          key == LogicalKeyboardKey.controlRight,
-    );
-    if (ctrlPressed) {
-      return;
-    }
-
     if (value.scrollDelta.dy > 0) {
       toNext();
     } else if (value.scrollDelta.dy < 0) {

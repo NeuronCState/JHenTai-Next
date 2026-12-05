@@ -83,7 +83,7 @@ abstract class BaseLayout extends StatelessWidget {
         }
 
         return Center(
-          child: Container(color: UIConfig.readPageBackGroundColor),
+          child: Container(color: readSetting.readerBackground.value.color),
         );
       },
     );
@@ -305,7 +305,9 @@ abstract class BaseLayout extends StatelessWidget {
           ),
         ),
         ColoredBox(
-          color: UIConfig.readPageBackGroundColor.withValues(alpha: 0.46),
+          color: readSetting.readerBackground.value.color.withValues(
+            alpha: 0.46,
+          ),
         ),
         Center(child: status),
       ],
@@ -384,13 +386,16 @@ abstract class BaseLayout extends StatelessWidget {
     return GetBuilder<GalleryDownloadService>(
       id:
           '${galleryDownloadService.downloadImageId}::${readPageState.readPageInfo.gid}::$index',
-      builder: (_) {
-        /// step 1: wait for parsing image's href for this image. But if image's url has been parsed,
-        /// we don't need to wait parsing thumbnail.
-        if (readPageState.thumbnails[index] == null &&
-            readPageState.images[index] == null) {
-          return _buildWaitParsingHrefsIndicator(context, index);
-        }
+      builder:
+          (_) => GetBuilder<ReadPageLogic>(
+            id: '${ReadPageLogic.localImageReloadId}::$index',
+            builder: (_) {
+              /// step 1: wait for parsing image's href for this image. But if image's url has been parsed,
+              /// we don't need to wait parsing thumbnail.
+              if (readPageState.thumbnails[index] == null &&
+                  readPageState.images[index] == null) {
+                return _buildWaitParsingHrefsIndicator(context, index);
+              }
 
         /// step 2: wait for parsing image's url.
         if (readPageState.images[index] == null) {
@@ -406,9 +411,10 @@ abstract class BaseLayout extends StatelessWidget {
           return _buildLocalSuperResolutionImage(context, index);
         }
 
-        /// step 4: wait for downloading or display it
-        return _buildLocalImage(context, index);
-      },
+              /// step 4: wait for downloading or display it
+              return _buildLocalImage(context, index);
+            },
+          ),
     );
   }
 
@@ -443,6 +449,8 @@ abstract class BaseLayout extends StatelessWidget {
           child: _wrapWithTranslationOverlay(
             context,
             EHImage(
+              localReloadRevision:
+                  readPageLogic.localImageReloadRevisions[index] ?? 0,
               galleryImage: readPageState.images[index]!.copyWith(
                 path: superResolutionService.computeImageOutputRelativePath(
                   readPageState.images[index]!.path!,
@@ -492,6 +500,8 @@ abstract class BaseLayout extends StatelessWidget {
       child: _wrapWithTranslationOverlay(
         context,
         EHImage(
+          localReloadRevision:
+              readPageLogic.localImageReloadRevisions[index] ?? 0,
           galleryImage: _readerDisplayImage(index),
           absoluteFilePath: outputPath,
           containerWidth:
@@ -615,6 +625,8 @@ abstract class BaseLayout extends StatelessWidget {
       child: _wrapWithTranslationOverlay(
         context,
         EHImage(
+          localReloadRevision:
+              readPageLogic.localImageReloadRevisions[index] ?? 0,
           galleryImage: readPageState.images[index]!,
           containerWidth:
               logic.readPageState.imageContainerSizes[index]?.width ??

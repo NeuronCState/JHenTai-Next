@@ -1181,6 +1181,25 @@ class ReadPageLogic extends GetxController
     );
   }
 
+  final Map<int, int> localImageReloadRevisions = {};
+  static const localImageReloadId = 'localImageReload';
+
+  void reloadCurrentImage() {
+    final info = state.readPageInfo;
+    final page = info.currentImageIndex;
+    if (page < 0 || page >= info.pageCount) return;
+    if (info.mode == ReadMode.online) {
+      unawaited(reloadImage(page));
+      return;
+    }
+    localImageReloadRevisions.update(
+      page,
+      (revision) => revision + 1,
+      ifAbsent: () => 1,
+    );
+    updateSafely(['$localImageReloadId::$page']);
+  }
+
   Future<void> reloadImage(int index, {bool automatic = false}) async {
     if (isClosed) {
       return;

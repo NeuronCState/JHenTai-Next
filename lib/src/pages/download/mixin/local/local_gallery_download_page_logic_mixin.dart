@@ -101,7 +101,33 @@ mixin LocalGalleryDownloadPageLogicMixin on GetxController {
     });
   }
 
-  void showBottomSheet(LocalGallery gallery, BuildContext context, {Offset? position}) {
+  void showSortMenu(BuildContext context) {
+    showEHContextMenu(
+      context,
+      actions: [
+        for (final sort in LocalGallerySort.values)
+          EHContextMenuAction(
+            text:
+                (sort == LocalGallerySort.name
+                        ? 'sortByName'
+                        : 'sortByLastModified')
+                    .tr,
+            isDefault: localGalleryService.localGallerySort == sort,
+            icon:
+                localGalleryService.localGallerySort == sort
+                    ? const Icon(CupertinoIcons.checkmark)
+                    : null,
+            onTap: () => localGalleryService.setSort(sort),
+          ),
+      ],
+    );
+  }
+
+  void showBottomSheet(
+    LocalGallery gallery,
+    BuildContext context, {
+    Offset? position,
+  }) {
     showEHContextMenu(
       context,
       position: position,

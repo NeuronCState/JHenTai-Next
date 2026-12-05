@@ -24,7 +24,9 @@ class _GalleryDownloadTaskRunner {
       }
 
       /// If this is a update from old gallery, try to fetch image hashes from JHenTai Server
-      if (gallery.oldVersionGalleryUrl != null && downloadSetting.useJH2UpdateGallery.isTrue) {
+      if (gallery.repairingImages.isEmpty &&
+          gallery.oldVersionGalleryUrl != null &&
+          downloadSetting.useJH2UpdateGallery.isTrue) {
         List<String> imageHashes = await fetchImageHashesFromJHenTaiServer();
 
         if (imageHashes.length == gallery.pageCount) {
@@ -102,7 +104,14 @@ class _GalleryDownloadTaskRunner {
 
     /// step 2: has parsed href => parse url
     if (galleryDownloadInfo.imageHrefs[serialNo] != null) {
-      return _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+      return _service._submitImageTask(
+        gallery,
+        serialNo,
+        () => parseImageUrlTask(
+          serialNo,
+          reParse: gallery.repairingImages.contains(serialNo),
+        ),
+      );
     }
 
     /// step 1: has not parsed href => parse href
@@ -168,7 +177,14 @@ class _GalleryDownloadTaskRunner {
       }
 
       /// Next step: parse image url
-      _service._submitImageTask(gallery, serialNo, () => parseImageUrlTask(serialNo));
+      _service._submitImageTask(
+        gallery,
+        serialNo,
+        () => parseImageUrlTask(
+          serialNo,
+          reParse: gallery.repairingImages.contains(serialNo),
+        ),
+      );
     };
   }
 
@@ -181,8 +197,13 @@ class _GalleryDownloadTaskRunner {
       GalleryDownloadInfo galleryDownloadInfo = _service.galleryDownloadInfos[gallery.gid]!;
 
       /// If this is a update from old gallery, try to copy from existing old image first
-      if (gallery.oldVersionGalleryUrl != null) {
-        await _service._upgradeMigrator.tryCopyImageInfoFromHref(gallery.oldVersionGalleryUrl!, gallery, serialNo);
+      if (gallery.oldVersionGalleryUrl != null &&
+          !gallery.repairingImages.contains(serialNo)) {
+        await _service._upgradeMigrator.tryCopyImageInfoFromHref(
+          gallery.oldVersionGalleryUrl!,
+          gallery,
+          serialNo,
+        );
 
         if (galleryDownloadInfo.imageAtSync(serialNo) != null) {
           return;
@@ -274,8 +295,13 @@ class _GalleryDownloadTaskRunner {
       await _service._updateImageStatus(gallery, image, serialNo, DownloadStatus.downloading);
 
       /// If this is a update from old gallery, try to copy from existing old image first
-      if (gallery.oldVersionGalleryUrl != null) {
-        await _service._upgradeMigrator.tryCopyImageInfoFromImage(gallery.oldVersionGalleryUrl!, gallery, serialNo);
+      if (gallery.oldVersionGalleryUrl != null &&
+          !gallery.repairingImages.contains(serialNo)) {
+        await _service._upgradeMigrator.tryCopyImageInfoFromImage(
+          gallery.oldVersionGalleryUrl!,
+          gallery,
+          serialNo,
+        );
 
         if (image.downloadStatus == DownloadStatus.downloaded) {
           return;
@@ -286,7 +312,14 @@ class _GalleryDownloadTaskRunner {
       String path = DownloadPathResolver.computeImageDownloadAbsolutePath(gallery.toGalleryDownloadedData(), downloadUrl, serialNo);
       final String tempPath = '$path.download';
 
-      await tryLoadFromCacheInsteadDownload(image, downloadUrl, serialNo, path);
+      if (!gallery.repairingImages.contains(serialNo)) {
+        await tryLoadFromCacheInsteadDownload(
+          image,
+          downloadUrl,
+          serialNo,
+          path,
+        );
+      }
       if (image.downloadStatus == DownloadStatus.downloaded) {
         return;
       }
@@ -334,27 +367,47 @@ class _GalleryDownloadTaskRunner {
         return;
       }
 
-      /// what we downloaded is not an valid image
-      if (!response.isRedirect && (response.headers[Headers.contentTypeHeader]?.contains("text/html; charset=UTF-8") ?? false)) {
-        String data = io.File(tempPath).readAsStringSync();
-
-        EHImageException? exception = EHImageExceptionMatcher.match(data);
-        log.error('Download ${gallery.title} image: $serialNo failed: $exception');
-
-        if (exception != null) {
-          if (exception.operation == EHImageExceptionAfterOperation.reParse) {
-            await _deleteTempImageFile(tempPath);
-            return _reParseImageUrlAndDownload(serialNo);
+      final tempFile = io.File(tempPath);
+      if (!await hasDownloadedImageBytes(tempFile, headers: response.headers)) {
+        EHImageException? exception;
+        if (await hasDownloadedImageBytes(tempFile)) {
+          try {
+            exception = EHImageExceptionMatcher.match(
+              utf8.decode(await tempFile.readAsBytes(), allowMalformed: true),
+            );
+          } on io.FileSystemException catch (error) {
+            log.warning('Could not read rejected image response', error);
           }
-          await _deleteTempImageFile(tempPath);
-          return _service._pauseOnSiteError(
-            gallery: gallery,
-            pauseAll: exception.operation == EHImageExceptionAfterOperation.pauseAll,
-            message: exception.message,
-          );
         }
         await _deleteTempImageFile(tempPath);
-        return _service._pauseOnSiteError(gallery: gallery, pauseAll: false, message: 'downloadFailed'.tr);
+        log.warning(
+          'Rejected image response, gid: ${gallery.gid}, index: $serialNo',
+          exception,
+        );
+
+        if (exception?.operation == EHImageExceptionAfterOperation.reParse) {
+          return _reParseImageUrlAndDownload(serialNo);
+        }
+        return _service._pauseOnSiteError(
+          gallery: gallery,
+          pauseAll:
+              exception?.operation == EHImageExceptionAfterOperation.pauseAll,
+          message: exception?.message ?? 'downloadFailed'.tr,
+        );
+      }
+
+      if (!await canDecodeDownloadedImage(tempFile)) {
+        await _deleteTempImageFile(tempPath);
+        return _service._pauseOnSiteError(
+          gallery: gallery,
+          pauseAll: false,
+          message: 'downloadFailed'.tr,
+        );
+      }
+
+      if (_service._taskHasBeenPausedOrRemoved(gallery)) {
+        await _deleteTempImageFile(tempPath);
+        return;
       }
 
       try {
@@ -368,9 +421,14 @@ class _GalleryDownloadTaskRunner {
       log.download('Download ${gallery.title} image: $serialNo success');
       _resetNetworkFailures();
 
-      await _service._updateImageStatus(gallery, image, serialNo, DownloadStatus.downloaded);
-
-      await _service._updateProgressAfterImageDownloaded(gallery, serialNo);
+      if (await _service._updateImageStatus(
+        gallery,
+        image,
+        serialNo,
+        DownloadStatus.downloaded,
+      )) {
+        await _service._updateProgressAfterImageDownloaded(gallery, serialNo);
+      }
     };
   }
 
@@ -395,7 +453,13 @@ class _GalleryDownloadTaskRunner {
     return _service._submitImageTask(gallery, serialNo, () => parseImageHrefTask(serialNo));
   }
 
-  Future<void> tryLoadFromCacheInsteadDownload(GalleryImage image, String downloadUrl, int serialNo, String path) async {
+  Future<void> tryLoadFromCacheInsteadDownload(
+    GalleryImage image,
+    String downloadUrl,
+    int serialNo,
+    String path,
+  ) async {
+    final String tempPath = '$path.download';
     try {
       final List<String> candidates = <String>[
         downloadUrl,
@@ -404,27 +468,54 @@ class _GalleryDownloadTaskRunner {
       io.File? cachedImageFile;
       for (final String candidate in candidates) {
         final String? cacheDirectory = extendedImageDiskCacheDirectory;
-        cachedImageFile = cacheDirectory == null
-            ? await getCachedImageFile(candidate, cacheKey: normalizedImageCacheKey(candidate))
-            : await findCompatibleImageCacheFile(directory: cacheDirectory, url: candidate);
-        if (cachedImageFile != null && await cachedImageFile.exists()) {
+        cachedImageFile =
+            cacheDirectory == null
+                ? await getCachedImageFile(
+                  candidate,
+                  cacheKey: normalizedImageCacheKey(candidate),
+                )
+                : await findCompatibleImageCacheFile(
+                  directory: cacheDirectory,
+                  url: candidate,
+                );
+        if (cachedImageFile != null &&
+            await hasDownloadedImageBytes(cachedImageFile)) {
           break;
         }
       }
-      if (cachedImageFile == null || !await cachedImageFile.exists()) {
+      if (cachedImageFile == null ||
+          !await hasDownloadedImageBytes(cachedImageFile)) {
         return;
       }
       log.debug('download image from cache, gallery: ${gallery.gid}, serialNo:$serialNo');
       final int cacheSize = await cachedImageFile.length();
-      gallery.speedComputer.updateProgress(cacheSize, cacheSize, serialNo);
-      final String tempPath = '$path.download';
+      if (cacheSize <= 0) {
+        return;
+      }
       await cachedImageFile.copy(tempPath);
+      if (!await canDecodeDownloadedImage(io.File(tempPath)) ||
+          _service._taskHasBeenPausedOrRemoved(gallery)) {
+        await _deleteTempImageFile(tempPath);
+        return;
+      }
+      gallery.speedComputer.updateProgress(cacheSize, cacheSize, serialNo);
       await FileUtil.moveFileAtomic(tempPath, path);
-      await _service._updateImageStatus(gallery, image, serialNo, DownloadStatus.downloaded);
-      await _service._updateProgressAfterImageDownloaded(gallery, serialNo);
-      _resetNetworkFailures();
+      if (await _service._updateImageStatus(
+        gallery,
+        image,
+        serialNo,
+        DownloadStatus.downloaded,
+      )) {
+        await _service._updateProgressAfterImageDownloaded(gallery, serialNo);
+        _resetNetworkFailures();
+      }
     } on Exception catch (e) {
-      log.warning('Load image from cache failed, will download, gid: ${gallery.gid}, serialNo: $serialNo', e, true);
+      await _deleteTempImageFile(tempPath);
+      log.warning(
+        'Load image from cache failed, will download, gid: ${gallery.gid}, serialNo: $serialNo',
+        e,
+        true,
+      );
     }
   }
 

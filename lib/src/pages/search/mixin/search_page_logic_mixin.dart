@@ -1,3 +1,4 @@
+import 'package:jhentai/src/model/search_config.dart';
 import 'dart:async';
 import 'dart:math';
 
@@ -74,6 +75,9 @@ mixin SearchPageLogicMixin on BasePageLogic {
   }
 
   @override
+  bool get restartGalleryRequestsOnClear => true;
+
+  @override
   Future<void> handleClearAndRefresh() async {
     state.searchFieldFocusNode.unfocus();
 
@@ -110,6 +114,8 @@ mixin SearchPageLogicMixin on BasePageLogic {
     }
 
     log.info('File search');
+    invalidateGalleryRequests();
+    final generation = galleryRequestGeneration;
 
     state.hasSearched = true;
 
@@ -125,16 +131,26 @@ mixin SearchPageLogicMixin on BasePageLogic {
 
     state.loadingState = LoadingState.loading;
     await state.searchConfigInitCompleter.future;
+    if (!acceptsGalleryResponse(generation)) {
+      return;
+    }
     state.searchConfig.keyword = null;
     updateSafely();
 
     try {
-      state.redirectUrl = await ehRequest.requestLookup(
+      final redirectUrl = await ehRequest.requestLookup(
         imagePath: result.files.first.path!,
         imageName: result.files.first.name,
         parser: EHSpiderParser.imageLookup2RedirectUrl,
       );
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
+      state.redirectUrl = redirectUrl;
     } on DioException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('fileSearchFailed'.tr, e.errorMsg);
       snack('fileSearchFailed'.tr, e.errorMsg ?? '');
       state.hasSearched = false;
@@ -142,6 +158,9 @@ mixin SearchPageLogicMixin on BasePageLogic {
       updateSafely();
       return;
     } on EHSiteException catch (e) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       log.error('fileSearchFailed'.tr, e.message);
       snack('fileSearchFailed'.tr, e.message);
       state.hasSearched = false;
@@ -149,6 +168,9 @@ mixin SearchPageLogicMixin on BasePageLogic {
       updateSafely();
       return;
     } on CheckException catch (_) {
+      if (!acceptsGalleryResponse(generation)) {
+        return;
+      }
       state.hasSearched = false;
       state.loadingState = LoadingState.idle;
       updateSafely();
@@ -260,6 +282,27 @@ mixin SearchPageLogicMixin on BasePageLogic {
     }
     state.hasSearched = true;
     super.jumpPage(dateTime);
+  }
+
+  bool searchFiltersEnabled = true;
+
+  @override
+  SearchConfig get effectiveSearchConfig =>
+      searchFiltersEnabled
+          ? state.searchConfig
+          : state.searchConfig.withoutFilters();
+
+  Future<void> toggleSearchFilters() async {
+    await state.searchConfigInitCompleter.future;
+    searchFiltersEnabled = !searchFiltersEnabled;
+    return handleClearAndRefresh();
+  }
+
+  Future<void> toggleExpungedSearch() async {
+    await state.searchConfigInitCompleter.future;
+    state.searchConfig.onlySearchExpungedGalleries =
+        !state.searchConfig.onlySearchExpungedGalleries;
+    return handleClearAndRefresh();
   }
 
   @override

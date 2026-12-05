@@ -270,7 +270,7 @@ public struct AboutSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
-            Section("JHenTai") {
+            Section("JHenTai-Next") {
                 LabeledContent(l10n.t("bridgeProtocol"), value: "v\(client.bootstrapState.protocolVersion)")
                 LabeledContent(l10n.t("activeLocale"), value: client.bootstrapState.locale)
                 LabeledContent(

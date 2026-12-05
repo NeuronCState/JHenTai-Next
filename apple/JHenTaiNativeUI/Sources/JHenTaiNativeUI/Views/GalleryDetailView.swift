@@ -136,6 +136,9 @@ public struct GalleryDetailView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 16)
         }
+        .refreshable {
+            await loadDetail(useCacheIfAvailable: false)
+        }
         .background(alignment: .top) {
             // Edge-to-edge ambient hero background that never widens the ScrollView.
             heroBackdrop
@@ -626,7 +629,7 @@ public struct GalleryDetailView: View {
         )
     }
 
-    private func loadDetail() async {
+    private func loadDetail(useCacheIfAvailable: Bool = true) async {
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
@@ -635,7 +638,8 @@ public struct GalleryDetailView: View {
             let fetched = try await client.fetchGalleryDetail(
                 gid: gallery.gid,
                 token: gallery.token,
-                galleryUrl: gallery.galleryUrl
+                galleryUrl: gallery.galleryUrl,
+                useCacheIfAvailable: useCacheIfAvailable
             )
             detail = fetched
             thumbnails = fetched.thumbnails
@@ -985,7 +989,12 @@ public struct CommentsSheetView: View {
     private func refreshComments() async {
         isRefreshing = true
         defer { isRefreshing = false }
-        if let fresh = try? await client.fetchComments(gid: gid, token: token, galleryUrl: galleryUrl) {
+        if let fresh = try? await client.fetchComments(
+            gid: gid,
+            token: token,
+            galleryUrl: galleryUrl,
+            useCacheIfAvailable: false
+        ) {
             comments = fresh
         }
     }

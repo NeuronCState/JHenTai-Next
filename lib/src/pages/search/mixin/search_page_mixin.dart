@@ -1,3 +1,4 @@
+import 'package:jhentai/src/widget/eh_context_menu.dart';
 import 'package:animate_do/animate_do.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -31,7 +32,8 @@ mixin SearchPageMixin<L extends SearchPageLogicMixin, S extends SearchPageStateM
   @override
   S get state;
 
-  List<Widget> buildActionButtons({
+  List<Widget> buildActionButtons(
+    BuildContext context, {
     VisualDensity? visualDensity,
     double? compactSize,
     double? spacing,
@@ -63,7 +65,38 @@ mixin SearchPageMixin<L extends SearchPageLogicMixin, S extends SearchPageStateM
       ),
       EHAppleToolbarItem(
         icon: const Icon(Icons.filter_alt_outlined),
-        onPressed: () => logic.handleTapFilterButton(EHSearchConfigDialogType.filter),
+        tooltip: 'filter'.tr,
+        onPressed:
+            () => showEHContextMenu(
+              context,
+              actions: [
+                EHContextMenuAction(
+                  text: 'editSearchFilters'.tr,
+                  onTap:
+                      () => logic.handleTapFilterButton(
+                        EHSearchConfigDialogType.filter,
+                      ),
+                ),
+                EHContextMenuAction(
+                  text: 'useSearchFilters'.tr,
+                  icon:
+                      logic.searchFiltersEnabled
+                          ? const Icon(Icons.check)
+                          : null,
+                  isDefault: logic.searchFiltersEnabled,
+                  onTap: logic.toggleSearchFilters,
+                ),
+                EHContextMenuAction(
+                  text: 'onlySearchExpungedGalleries'.tr,
+                  icon:
+                      state.searchConfig.onlySearchExpungedGalleries
+                          ? const Icon(Icons.check)
+                          : null,
+                  isDefault: state.searchConfig.onlySearchExpungedGalleries,
+                  onTap: logic.toggleExpungedSearch,
+                ),
+              ],
+            ),
         visualDensity: visualDensity,
         constraints: buttonConstraints,
         padding: buttonPadding,
