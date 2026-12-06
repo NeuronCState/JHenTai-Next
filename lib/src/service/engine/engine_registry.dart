@@ -18,6 +18,7 @@ import 'migan_inpaint_engine.dart';
 import 'model_catalog.dart';
 import 'manga_ocr_engine_adapter.dart';
 import 'onnx_engine_adapters.dart';
+import 'ppocr_det_engine_adapter.dart';
 import '../inference/inference_task.dart';
 import '../inference/onnx_model_store.dart';
 import '../inference/onnx_vision_worker.dart';
@@ -95,8 +96,10 @@ class EngineRegistry {
     InferenceService Function()? inferenceResolver,
     ImageTranslationSetting? setting,
     CtdDetectionRunner? ctdRunner,
+    CtdDetectionRunner? ppocrDetRunner,
     BubbleDetectionRunner? bubbleRunner,
     DetectionEngine? detectionEngine,
+    DetectionEngine? ppocrDetDetectionEngine,
     DetectionEngine? bubbleDetectionEngine,
     InpaintEngine? inpaintEngine,
     this.capabilityMatrix = const EngineCapabilityMatrix(),
@@ -210,6 +213,39 @@ class EngineRegistry {
                   );
                   try {
                     return await visionRunner.detectCtd(
+                      imagePath: imagePath,
+                      cancellationToken: token,
+                      onProgress: onProgress,
+                    );
+                  } finally {
+                    await subscription.cancel();
+                  }
+                },
+          ),
+    );
+    registerDetection(
+      ppocrDetDetectionEngine ??
+          PpocrDetDetectionEngineAdapter(
+            ready:
+                ppocrDetRunner == null
+                    ? () =>
+                        visionRunner.isPpocrDetReady() &&
+                        visionRunner.detectionProviderResolver().isNotEmpty
+                    : null,
+            runner:
+                ppocrDetRunner ??
+                (
+                  String imagePath,
+                  EngineCancellationToken cancellation,
+                  void Function(double progress) onProgress,
+                ) async {
+                  final InferenceCancellationToken token =
+                      InferenceCancellationToken();
+                  final subscription = cancellation.onCancel.listen(
+                    token.cancel,
+                  );
+                  try {
+                    return await visionRunner.detectPpocrDet(
                       imagePath: imagePath,
                       cancellationToken: token,
                       onProgress: onProgress,

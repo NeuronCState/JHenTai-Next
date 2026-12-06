@@ -1116,6 +1116,18 @@ class NativeBridgeService {
     };
   }
 
+  void _invalidateGalleryDetailCache(String galleryUrl) {
+    try {
+      unawaited(
+        ehRequest.removeCacheByGalleryUrlAndPage(galleryUrl, 0).catchError(
+          (_) {},
+        ),
+      );
+    } catch (_) {
+      // Cache manager may not be initialized in unit tests.
+    }
+  }
+
   Future<Map<String, dynamic>> _handleDetailsToggleFavorite(
     Map<String, dynamic> args,
   ) async {
@@ -1127,11 +1139,19 @@ class NativeBridgeService {
         message: 'details.toggleFavorite requires gid and token',
       );
     }
+    if (!userSetting.hasLoggedIn()) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required to manage favorites',
+      );
+    }
     final int? favIndex = (args['favIndex'] as num?)?.toInt();
     final String note = args['note']?.toString() ?? '';
+    final String galleryUrl = _resolveGalleryUrl(args);
 
     if (favIndex == null) {
       await ehRequest.requestRemoveFavorite(gid, token);
+      _invalidateGalleryDetailCache(galleryUrl);
       return <String, dynamic>{
         'gid': gid,
         'isFavorite': false,
@@ -1140,8 +1160,16 @@ class NativeBridgeService {
       };
     }
 
+    if (favIndex < 0 || favIndex > 9) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.toggleFavorite favIndex must be between 0 and 9',
+      );
+    }
+
     await ehRequest.requestAddFavorite(gid, token, favIndex, note);
     favoriteSetting.incrementFavByIndex(favIndex);
+    _invalidateGalleryDetailCache(galleryUrl);
     final String? tagName = favIndex >= 0 &&
             favIndex < favoriteSetting.favoriteTagNames.length
         ? favoriteSetting.favoriteTagNames[favIndex]
@@ -1302,6 +1330,28 @@ class NativeBridgeService {
                     .where(galleryDownloadService.allGroups.contains)
                     .firstOrNull ??
                 'default'.tr;
+
+    if (galleryDownloadService.containGallery(gid)) {
+      final GalleryDownloadInfo? existingInfo =
+          galleryDownloadService.galleryDownloadInfos[gid];
+      final String existingGroup = existingInfo?.group ?? group;
+      if (existingInfo?.downloadProgress.downloadStatus == DownloadStatus.paused) {
+        unawaited(galleryDownloadService.resumeDownloadGalleryByGid(gid));
+        return <String, dynamic>{
+          'started': true,
+          'alreadyExists': false,
+          'gid': gid,
+          'group': existingGroup,
+        };
+      }
+      return <String, dynamic>{
+        'started': false,
+        'alreadyExists': true,
+        'gid': gid,
+        'group': existingGroup,
+      };
+    }
+
     final bool downloadOriginal =
         args['downloadOriginal'] is bool
             ? args['downloadOriginal'] as bool
@@ -1349,6 +1399,7 @@ class NativeBridgeService {
     unawaited(galleryDownloadService.downloadGallery(request));
     return <String, dynamic>{
       'started': true,
+      'alreadyExists': false,
       'gid': gid,
       'group': group,
     };
@@ -1365,13 +1416,51 @@ class NativeBridgeService {
         message: 'details.startArchiveDownload requires gid and token',
       );
     }
+    final bool useArchiveBot = args['useArchiveBot'] == true;
+    if (useArchiveBot && !archiveBotSetting.isReady) {
+      throw PlatformException(
+        code: 'ARCHIVE_BOT_NOT_READY',
+        message: 'Archive Bot is not configured',
+      );
+    }
+    if (!useArchiveBot && !userSetting.hasLoggedIn()) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required for official archive download',
+      );
+    }
     final String galleryUrl = _resolveGalleryUrl(args);
-    final String group = args['group']?.toString().isNotEmpty == true
-        ? args['group'].toString()
-        : 'default'.tr;
+    final String? requestedGroup = args['group']?.toString().trim();
+    final String? defaultArchiveGroup =
+        downloadSetting.defaultArchiveGroup.value?.trim();
+    final String group =
+        requestedGroup != null && requestedGroup.isNotEmpty
+            ? requestedGroup
+            : (defaultArchiveGroup != null && defaultArchiveGroup.isNotEmpty
+                ? defaultArchiveGroup
+                : 'default'.tr);
     final bool isOriginal = args['isOriginal'] != false;
-    final bool useArchiveBot = args['useArchiveBot'] == true &&
-        archiveBotSetting.isReady;
+
+    if (archiveDownloadService.containArchive(gid)) {
+      final ArchiveDownloadInfo? existingInfo =
+          archiveDownloadService.archiveDownloadInfos[gid];
+      final String existingGroup = existingInfo?.group ?? group;
+      if (existingInfo?.archiveStatus == ArchiveStatus.paused) {
+        unawaited(archiveDownloadService.resumeDownloadArchive(gid));
+        return <String, dynamic>{
+          'started': true,
+          'alreadyExists': false,
+          'gid': gid,
+          'group': existingGroup,
+        };
+      }
+      return <String, dynamic>{
+        'started': false,
+        'alreadyExists': true,
+        'gid': gid,
+        'group': existingGroup,
+      };
+    }
 
     final ({GalleryDetail galleryDetails, String apikey}) parsed =
         await ehRequest.requestDetailPage(
@@ -1412,6 +1501,7 @@ class NativeBridgeService {
     unawaited(archiveDownloadService.downloadArchive(archive));
     return <String, dynamic>{
       'started': true,
+      'alreadyExists': false,
       'gid': gid,
       'group': group,
     };

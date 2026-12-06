@@ -51,6 +51,8 @@ class OnnxModelStore extends GetxController {
 
   static const String miganInpaintManifestId = 'migan-pipeline-v2';
   static const String ctdDetectionManifestId = 'comic-text-detector-beta-0.3';
+  static const String ppocrDetDetectionManifestId =
+      'ppocr-v6-det-small-detection';
   static const String bubbleSegmentationManifestId =
       'manga109-segmentation-bubble-onnx';
 
@@ -268,6 +270,29 @@ class OnnxModelStore extends GetxController {
           urls: {
             OnnxModelSource.github:
                 'https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: ppocrDetDetectionManifestId,
+      kind: 'detection',
+      version: 'RapidOCR-v3.9.2-PP-OCRv6-small',
+      displayName: 'PP-OCRv6 det small（轻量文字检测）',
+      description: 'onnxModelDescPpocrDetSmall',
+      licenseName: 'Apache-2.0',
+      licenseUrl: 'https://github.com/RapidAI/RapidOCR/blob/main/LICENSE',
+      sourceProjectUrl: 'https://github.com/RapidAI/RapidOCR',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: 'PP-OCRv6_det_small.onnx',
+          sha256:
+              '090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f',
+          sizeBytes: 9929594,
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv6/det/PP-OCRv6_det_small.onnx',
           },
         ),
       ],

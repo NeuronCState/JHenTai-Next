@@ -85,7 +85,10 @@ public struct ReaderView: View {
     @State private var isAutoTurnActive: Bool = false
     @State private var autoTurnInterval: Double = 3.0
     @State private var autoTurnTask: Task<Void, Never>?
-    @State private var lastAppearedVerticalPage: Int = -1
+    @State private var sliderValue: Double
+    @State private var isScrubbingSlider: Bool = false
+    @State private var lastGeometryResolvedPage: Int = -1
+    @State private var scrollTracker = ContinuousScrollTracker()
 
     @State private var isLoadingSession: Bool = true
     @State private var sessionError: String?
@@ -103,8 +106,27 @@ public struct ReaderView: View {
         self.client = client
         self.request = request
         self.onDismiss = onDismiss
+        let initialPage = max(0, request.initialIndex ?? 0)
         _totalPages = State(initialValue: max(1, request.pageCount ?? 1))
-        _currentPage = State(initialValue: max(0, request.initialIndex ?? 0))
+        _currentPage = State(initialValue: initialPage)
+        _sliderValue = State(initialValue: Double(initialPage))
+    }
+
+    private var displayedPageIndex: Int {
+        if isScrubbingSlider {
+            return max(0, min(totalPages - 1, Int(sliderValue.rounded())))
+        }
+        return currentPage
+    }
+
+    private var currentVisibleActionPages: [Int] {
+        guard totalPages > 0 else { return [] }
+        return ReaderVisiblePageResolver.visiblePages(
+            currentPage: currentPage,
+            mode: activeMode,
+            totalPages: totalPages,
+            displayFirstPageAlone: displayFirstPageAlone
+        )
     }
 
     private var activeMode: ReaderMode {
@@ -193,7 +215,7 @@ public struct ReaderView: View {
                             Spacer()
                             TimelineView(.periodic(from: .now, by: 30)) { context in
                                 HStack(spacing: 8) {
-                                    Text("\(currentPage + 1) / \(totalPages)")
+                                    Text("\(displayedPageIndex + 1) / \(totalPages)")
                                         .monospacedDigit()
                                     Text(context.date, format: .dateTime.hour().minute())
                                         .monospacedDigit()
@@ -269,7 +291,7 @@ public struct ReaderView: View {
 
                 ToolbarItem(placement: .principal) {
                     if totalPages > 0 {
-                        Text("\(currentPage + 1) / \(totalPages)")
+                        Text("\(displayedPageIndex + 1) / \(totalPages)")
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.primary)
                     }
@@ -391,6 +413,9 @@ public struct ReaderView: View {
             }
         }
         .onChange(of: currentPage) { _, newPage in
+            if !isScrubbingSlider {
+                sliderValue = Double(newPage)
+            }
             onPageChanged(to: newPage)
         }
         .onChange(of: preferSuperResolution) { _, enabled in
@@ -399,6 +424,15 @@ public struct ReaderView: View {
             }
         }
         .onChange(of: baseMode) { _, newMode in
+            scrollTracker.frames.removeAll()
+            scrollTracker.geometry = nil
+            lastGeometryResolvedPage = -1
+            let resolvedMode = newMode.effectiveMode(for: duo, smartAutoSpread: smartAutoSpread)
+            if resolvedMode == .vertical || resolvedMode.isHorizontalContinuous {
+                armContinuousJump(to: currentPage)
+                lastGeometryResolvedPage = currentPage
+                jumpSerial += 1
+            }
             persistReadSetting("readDirection", value: .string(newMode.dartReadDirection))
         }
         .onChange(of: displayFirstPageAlone) { _, enabled in
@@ -474,6 +508,7 @@ public struct ReaderView: View {
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
+            .id("\(activeMode.rawValue)-\(totalPages)-\(displayFirstPageAlone)")
         } else {
             spreadSurface(pages)
                 .id(spreadIndex)
@@ -527,31 +562,55 @@ public struct ReaderView: View {
                     ForEach(0..<totalPages, id: \.self) { index in
                         pageSurface(for: index, fitMode: .verticalContinuous)
                             .id(index)
+                            .onGeometryChange(for: CGRect.self) { geo in
+                                geo.frame(in: .named("readerContinuousViewport"))
+                            } action: { frame in
+                                scrollTracker.frames[index] = frame
+                                reconcileContinuousCurrentPage()
+                            }
                             .onAppear {
-                                guard pendingVerticalJump == nil else { return }
-                                lastAppearedVerticalPage = index
-                                if currentPage != index {
-                                    currentPage = index
-                                }
                                 Task { await loadPage(index) }
+                            }
+                            .onDisappear {
+                                scrollTracker.frames.removeValue(forKey: index)
                             }
                     }
                 }
             }
+            .coordinateSpace(name: "readerContinuousViewport")
+            .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
+                ScrollGeometrySnapshot(
+                    contentOffset: geo.contentOffset,
+                    contentSize: geo.contentSize,
+                    containerSize: geo.containerSize,
+                    contentInsets: geo.contentInsets
+                )
+            } action: { _, snapshot in
+                scrollTracker.geometry = snapshot
+                reconcileContinuousCurrentPage()
+            }
             .scrollEdgeEffectHidden(true, for: [.top, .bottom])
             .onAppear {
-                lastAppearedVerticalPage = currentPage
+                if currentPage > 0 {
+                    armContinuousJump(to: currentPage)
+                }
+                lastGeometryResolvedPage = currentPage
                 proxy.scrollTo(currentPage, anchor: .top)
             }
+            .task(id: session?.sessionId) {
+                await Task.yield()
+                if activeMode == .vertical {
+                    proxy.scrollTo(currentPage, anchor: .top)
+                }
+            }
             .onChange(of: jumpSerial) { _, _ in
-                lastAppearedVerticalPage = currentPage
+                lastGeometryResolvedPage = currentPage
                 proxy.scrollTo(currentPage, anchor: .top)
             }
             .onChange(of: currentPage) { _, targetPage in
-                // Only programmatically scroll when triggered by slider / bookmark / HUD jump
-                // rather than organic vertical scrolling.
-                if targetPage != lastAppearedVerticalPage {
-                    lastAppearedVerticalPage = targetPage
+                // Only programmatically scroll when triggered by step/HUD rather than organic scrolling.
+                if targetPage != lastGeometryResolvedPage {
+                    lastGeometryResolvedPage = targetPage
                     withAnimation(.easeInOut(duration: 0.2)) {
                         proxy.scrollTo(targetPage, anchor: .top)
                     }
@@ -573,30 +632,55 @@ public struct ReaderView: View {
                             )
                             .id(index)
                             .environment(\.layoutDirection, .leftToRight)
+                            .onGeometryChange(for: CGRect.self) { geo in
+                                geo.frame(in: .named("readerContinuousViewport"))
+                            } action: { frame in
+                                scrollTracker.frames[index] = frame
+                                reconcileContinuousCurrentPage()
+                            }
                             .onAppear {
-                                guard pendingVerticalJump == nil else { return }
-                                lastAppearedVerticalPage = index
-                                if currentPage != index {
-                                    currentPage = index
-                                }
                                 Task { await loadPage(index) }
+                            }
+                            .onDisappear {
+                                scrollTracker.frames.removeValue(forKey: index)
                             }
                         }
                     }
                 }
+                .coordinateSpace(name: "readerContinuousViewport")
+                .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
+                    ScrollGeometrySnapshot(
+                        contentOffset: geo.contentOffset,
+                        contentSize: geo.contentSize,
+                        containerSize: geo.containerSize,
+                        contentInsets: geo.contentInsets
+                    )
+                } action: { _, snapshot in
+                    scrollTracker.geometry = snapshot
+                    reconcileContinuousCurrentPage()
+                }
                 .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
                 .scrollEdgeEffectHidden(true, for: [.leading, .trailing, .top, .bottom])
                 .onAppear {
-                    lastAppearedVerticalPage = currentPage
+                    if currentPage > 0 {
+                        armContinuousJump(to: currentPage)
+                    }
+                    lastGeometryResolvedPage = currentPage
                     proxy.scrollTo(currentPage, anchor: .center)
                 }
+                .task(id: session?.sessionId) {
+                    await Task.yield()
+                    if activeMode.isHorizontalContinuous {
+                        proxy.scrollTo(currentPage, anchor: .center)
+                    }
+                }
                 .onChange(of: jumpSerial) { _, _ in
-                    lastAppearedVerticalPage = currentPage
+                    lastGeometryResolvedPage = currentPage
                     proxy.scrollTo(currentPage, anchor: .center)
                 }
                 .onChange(of: currentPage) { _, targetPage in
-                    if targetPage != lastAppearedVerticalPage {
-                        lastAppearedVerticalPage = targetPage
+                    if targetPage != lastGeometryResolvedPage {
+                        lastGeometryResolvedPage = targetPage
                         withAnimation(.easeInOut(duration: 0.2)) {
                             proxy.scrollTo(targetPage, anchor: .center)
                         }
@@ -641,11 +725,15 @@ public struct ReaderView: View {
 
     @ViewBuilder
     private var readerToolbarTrailingItems: some View {
+        let visiblePages = currentVisibleActionPages
         let isCurrentTranslated: Bool = {
-            if case .loaded(let dto) = pageStates[currentPage] {
-                return dto.isTranslated && showTranslationOverlay
+            guard !visiblePages.isEmpty else { return false }
+            return showTranslationOverlay && visiblePages.allSatisfy { page in
+                if case .loaded(let dto) = pageStates[page] {
+                    return dto.isTranslated
+                }
+                return false
             }
-            return false
         }()
         let isTranslatingNow = !translatingPages.isEmpty
 
@@ -787,14 +875,27 @@ public struct ReaderView: View {
 
                 if totalPages > 1 {
                     Slider(
-                        value: Binding(
-                            get: { Double(currentPage) },
-                            set: { currentPage = Int($0.rounded()) }
-                        ),
+                        value: $sliderValue,
                         in: 0...Double(totalPages - 1),
-                        step: 1
+                        step: 1,
+                        onEditingChanged: { editing in
+                            isScrubbingSlider = editing
+                            if !editing {
+                                let target = max(0, min(totalPages - 1, Int(sliderValue.rounded())))
+                                if target != currentPage {
+                                    jumpToPage(target)
+                                }
+                            }
+                        }
                     )
                     .tint(.accentColor)
+                    .onChange(of: sliderValue) { _, newValue in
+                        guard !isScrubbingSlider else { return }
+                        let target = max(0, min(totalPages - 1, Int(newValue.rounded())))
+                        if target != currentPage {
+                            jumpToPage(target)
+                        }
+                    }
                 } else {
                     Spacer()
                 }
@@ -1074,17 +1175,94 @@ public struct ReaderView: View {
     }
 
     private func jumpToBookmark(_ index: Int) {
+        jumpToPage(index)
+    }
+
+    private func jumpToPage(_ index: Int) {
         guard let target = ReaderBookmarkNavigation.targetPage(index, totalPages: totalPages) else { return }
         if activeMode == .vertical || activeMode.isHorizontalContinuous {
-            verticalJumpTask?.cancel()
-            pendingVerticalJump = target
-            verticalJumpTask = Task {
-                try? await Task.sleep(for: .milliseconds(450))
-                if !Task.isCancelled { pendingVerticalJump = nil }
-            }
+            armContinuousJump(to: target)
+            lastGeometryResolvedPage = target
         }
         currentPage = target
+        sliderValue = Double(target)
         jumpSerial += 1
+    }
+
+    private func armContinuousJump(to target: Int) {
+        verticalJumpTask?.cancel()
+        pendingVerticalJump = target
+        verticalJumpTask = Task {
+            try? await Task.sleep(for: .milliseconds(550))
+            if !Task.isCancelled { pendingVerticalJump = nil }
+        }
+    }
+
+    private func reconcileContinuousCurrentPage() {
+        guard activeMode == .vertical || activeMode.isHorizontalContinuous,
+              !isScrubbingSlider,
+              let snapshot = scrollTracker.geometry,
+              !scrollTracker.frames.isEmpty else {
+            return
+        }
+        let isVertical = activeMode == .vertical
+        let viewportLength = max(1, isVertical ? snapshot.containerSize.height : snapshot.containerSize.width)
+
+        let isAtStart: Bool = {
+            guard let firstFrame = scrollTracker.frames[0] else { return false }
+            if isVertical {
+                return firstFrame.minY >= snapshot.contentInsets.top - 2
+                    && firstFrame.minY <= snapshot.contentInsets.top + 4
+            } else if activeMode.isRTL {
+                let trailingEdge = viewportLength - snapshot.contentInsets.trailing
+                return firstFrame.maxX >= trailingEdge - 4 && firstFrame.maxX <= trailingEdge + 2
+            } else {
+                return firstFrame.minX >= snapshot.contentInsets.leading - 2
+                    && firstFrame.minX <= snapshot.contentInsets.leading + 4
+            }
+        }()
+
+        let isAtEnd: Bool = {
+            guard totalPages > 1,
+                  let lastFrame = scrollTracker.frames[totalPages - 1] else {
+                return false
+            }
+            let contentLength = isVertical ? snapshot.contentSize.height : snapshot.contentSize.width
+            guard contentLength > viewportLength + 4 else { return false }
+            if isVertical {
+                let bottomEdge = viewportLength - snapshot.contentInsets.bottom
+                return lastFrame.maxY <= bottomEdge + 2 && lastFrame.maxY >= bottomEdge - 4
+            } else if activeMode.isRTL {
+                return lastFrame.minX >= snapshot.contentInsets.leading - 2
+                    && lastFrame.minX <= snapshot.contentInsets.leading + 4
+            } else {
+                let trailingEdge = viewportLength - snapshot.contentInsets.trailing
+                return lastFrame.maxX <= trailingEdge + 2 && lastFrame.maxX >= trailingEdge - 4
+            }
+        }()
+
+        guard let resolved = ReaderVisiblePageResolver.dominantPage(
+            frames: scrollTracker.frames,
+            viewportLength: viewportLength,
+            isVertical: isVertical,
+            isAtStart: isAtStart,
+            isAtEnd: isAtEnd
+        ) else {
+            return
+        }
+
+        if let pending = pendingVerticalJump {
+            guard resolved == pending else { return }
+            verticalJumpTask?.cancel()
+            pendingVerticalJump = nil
+        }
+
+        if resolved != currentPage {
+            lastGeometryResolvedPage = resolved
+            currentPage = resolved
+        } else {
+            lastGeometryResolvedPage = resolved
+        }
     }
 
     private func removeBookmark(_ index: Int) async {
@@ -1150,13 +1328,13 @@ public struct ReaderView: View {
             }
             session = opened
             totalPages = max(1, opened.totalPages)
-            let targetIndex = request.initialIndex ?? opened.lastReadIndex
-            currentPage = max(0, min(totalPages - 1, targetIndex))
+            let targetIndex = max(0, min(totalPages - 1, request.initialIndex ?? opened.lastReadIndex))
             bookmarks = Set(opened.bookmarks)
 
             let settings = opened.readSettings
             hasLoadedSessionSettings = false
-            baseMode = ReaderMode.from(readDirection: settings.readDirection)
+            let resolvedBaseMode = ReaderMode.from(readDirection: settings.readDirection)
+            baseMode = resolvedBaseMode
             keepScreenAwake = settings.keepScreenAwake
             displayFirstPageAlone = settings.displayFirstPageAlone
             showStatusInfo = settings.showStatusInfo
@@ -1171,6 +1349,15 @@ public struct ReaderView: View {
             reverseTurnPageDirection = settings.reverseTurnPageDirection
             enableKeyboardNavigation = settings.enableKeyboardNavigation
             hasLoadedSessionSettings = true
+
+            let resolvedMode = resolvedBaseMode.effectiveMode(for: duo, smartAutoSpread: smartAutoSpread)
+            if resolvedMode == .vertical || resolvedMode.isHorizontalContinuous {
+                armContinuousJump(to: targetIndex)
+                lastGeometryResolvedPage = targetIndex
+            }
+            currentPage = targetIndex
+            sliderValue = Double(targetIndex)
+            jumpSerial += 1
 
             applyKeepAwake(keepScreenAwake)
             configureVolumePaging(volumeKeyPaging)
@@ -1303,8 +1490,18 @@ public struct ReaderView: View {
     }
 
     private func handleTranslateButtonTap() {
-        // If current page already has a translation, toggle overlay visibility in-place without re-fetching.
-        if case .loaded(let dto) = pageStates[currentPage], dto.isTranslated {
+        reconcileContinuousCurrentPage()
+        let visiblePages = currentVisibleActionPages
+        guard !visiblePages.isEmpty else { return }
+
+        let allTranslated = visiblePages.allSatisfy { page in
+            if case .loaded(let dto) = pageStates[page] {
+                return dto.isTranslated
+            }
+            return false
+        }
+        // If visible page(s) already have translations, toggle overlay visibility in-place without re-fetching.
+        if allTranslated {
             showTranslationOverlay.toggle()
             client.showLocalToast(
                 showTranslationOverlay ? client.t("translationShown") : client.t("translationHidden")
@@ -1313,15 +1510,16 @@ public struct ReaderView: View {
         }
 
         showTranslationOverlay = true
-        let count = max(1, translateBatchCount)
-        startBatchTranslation(startingAt: currentPage, count: count)
+        let targets = ReaderVisiblePageResolver.translationTargets(
+            visiblePages: visiblePages,
+            totalPages: totalPages,
+            batchCount: max(1, translateBatchCount)
+        )
+        startBatchTranslation(targets: targets)
     }
 
-    private func startBatchTranslation(startingAt startPage: Int, count: Int) {
-        guard batchTranslateTask == nil, let sessionId = session?.sessionId else { return }
-        let endPage = min(totalPages, startPage + max(1, count))
-        guard startPage < endPage else { return }
-        let targets = Array(startPage..<endPage)
+    private func startBatchTranslation(targets: [Int]) {
+        guard batchTranslateTask == nil, let sessionId = session?.sessionId, !targets.isEmpty else { return }
 
         batchTranslateTask = Task {
             let total = targets.count
@@ -1371,6 +1569,7 @@ public struct ReaderView: View {
     }
 
     private func toggleBookmark() async {
+        reconcileContinuousCurrentPage()
         guard let sessionId = session?.sessionId else { return }
         do {
             let response = try await client.toggleReaderBookmark(
@@ -1469,7 +1668,11 @@ public struct ReaderView: View {
 
         let target = max(0, min(totalPages - 1, currentPage + delta))
         if target != currentPage {
+            if activeMode == .vertical || activeMode.isHorizontalContinuous {
+                armContinuousJump(to: target)
+            }
             currentPage = target
+            sliderValue = Double(target)
         }
     }
 
@@ -1516,6 +1719,19 @@ public struct ReaderView: View {
         batchTranslateTask = nil
         onDismiss()
     }
+}
+
+private struct ScrollGeometrySnapshot: Equatable, Sendable {
+    let contentOffset: CGPoint
+    let contentSize: CGSize
+    let containerSize: CGSize
+    let contentInsets: EdgeInsets
+}
+
+@MainActor
+private final class ContinuousScrollTracker {
+    var frames: [Int: CGRect] = [:]
+    var geometry: ScrollGeometrySnapshot?
 }
 
 #if os(macOS)

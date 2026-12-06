@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart';
 
+import '../setting/image_translation_setting.dart';
 import 'engine/engine.dart';
 import 'inference_service.dart';
 import 'jh_service.dart';
@@ -157,11 +158,19 @@ class ImageInpaintingService extends GetxController
     if (isCancelled?.call() == true) {
       return const InpaintingResult(status: InpaintingStatus.canceled);
     }
-    final DetectionEngine? detector = engineRegistry.findDetection(
-      'ctd-detection',
-    );
+    final bool usePpocrDet =
+        imageTranslationSetting.inpaintingDetectionEngine.value ==
+        InpaintingDetectionEngine.ppocrV6DetSmall;
+    final String engineId =
+        usePpocrDet ? 'ppocr-v6-det-small' : 'ctd-detection';
+    final String notReadyCode =
+        usePpocrDet ? 'ppocr_det_not_ready' : 'ctd_not_ready';
+    final String failedCode =
+        usePpocrDet ? 'ppocr_det_failed' : 'ctd_failed';
+
+    final DetectionEngine? detector = engineRegistry.findDetection(engineId);
     if (detector == null || !detector.isReady) {
-      return _fail(requestKey, 'ctd_not_ready');
+      return _fail(requestKey, notReadyCode);
     }
     final EngineTask<DetectionResult> task = detector.detect(
       EngineImageRequest(imagePath: sourcePath),
@@ -194,7 +203,7 @@ class ImageInpaintingService extends GetxController
     } on EngineException catch (error) {
       return _fail(requestKey, error.code);
     } catch (_) {
-      return _fail(requestKey, 'ctd_failed');
+      return _fail(requestKey, failedCode);
     } finally {
       if (identical(_activeDetectionTasks[requestKey], task)) {
         _activeDetectionTasks.remove(requestKey);

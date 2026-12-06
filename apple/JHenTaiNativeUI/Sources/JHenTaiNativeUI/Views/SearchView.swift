@@ -705,7 +705,7 @@ public struct SearchView: View {
     private var resultsGrid: some View {
         let l10n = client.l10n
         return ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: 12) {
                 if let totalCount {
                     Text("\(l10n.t("totalResults")): \(totalCount)")
                         .font(.caption)
@@ -719,9 +719,7 @@ public struct SearchView: View {
                     mode: listMode,
                     onOpen: { navModel.openGallery($0) },
                     onAppear: { gallery in
-                        if hasMore, !isLoadingMore, gallery.gid == results.last?.gid {
-                            Task { await loadMoreResults() }
-                        }
+                        triggerLoadMoreIfNeeded(current: gallery)
                     }
                 )
                 .padding(.horizontal, 16)
@@ -734,6 +732,12 @@ public struct SearchView: View {
                         Spacer()
                     }
                     .padding(.vertical, 16)
+                } else if hasMore && !isSearching {
+                    Color.clear
+                        .frame(height: 1)
+                        .onAppear {
+                            Task { await loadMoreResults() }
+                        }
                 }
             }
         }
@@ -873,6 +877,21 @@ public struct SearchView: View {
             errorMessage = error.localizedDescription
             isShowingResults = false
         }
+    }
+
+    private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
+        guard isShowingResults else { return }
+        guard let idx = results.firstIndex(where: { $0.gid == current.gid }),
+              NativePaginationTrigger.shouldAutoLoadMore(
+                  visibleIndex: idx,
+                  totalCount: results.count,
+                  hasMore: hasMore,
+                  isLoading: isSearching || isLoadingMore,
+                  threshold: 6
+              ) else {
+            return
+        }
+        Task { await loadMoreResults() }
     }
 
     private func loadMoreResults() async {

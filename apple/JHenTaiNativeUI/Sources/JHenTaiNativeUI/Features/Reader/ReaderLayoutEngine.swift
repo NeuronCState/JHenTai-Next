@@ -199,6 +199,147 @@ extension ReaderBookmarkNavigation {
     }
 }
 
+/// Resolves which pages are visible in the active reader canvas and which pages
+/// toolbar actions (progress display, bookmark, translation) should target.
+public enum ReaderVisiblePageResolver {
+    /// Returns overlapping page indices sorted by index using frames in viewport coordinates.
+    public static func visiblePages(
+        frames: [Int: CGRect],
+        viewportLength: CGFloat,
+        isVertical: Bool,
+        viewportOrigin: CGFloat = 0
+    ) -> [Int] {
+        let length = max(1, viewportLength)
+        let start = viewportOrigin
+        let end = start + length
+
+        let overlapping: [Int] = frames.compactMap { page, rect in
+            let minEdge = isVertical ? rect.minY : rect.minX
+            let maxEdge = isVertical ? rect.maxY : rect.maxX
+            let overlap = min(end, maxEdge) - max(start, minEdge)
+            return overlap > 1 ? page : nil
+        }
+        return overlapping.sorted()
+    }
+
+    /// Resolves the dominant (active/current) page in a continuous scroll viewport.
+    public static func dominantPage(
+        frames: [Int: CGRect],
+        viewportLength: CGFloat,
+        isVertical: Bool,
+        isAtStart: Bool = false,
+        isAtEnd: Bool = false,
+        viewportOrigin: CGFloat = 0
+    ) -> Int? {
+        let length = max(1, viewportLength)
+        let start = viewportOrigin
+        let end = start + length
+        let midpoint = start + length / 2
+
+        let overlapping: [(page: Int, minEdge: CGFloat, maxEdge: CGFloat, overlap: CGFloat, centerDistance: CGFloat)] = frames.compactMap { page, rect in
+            let minEdge = isVertical ? rect.minY : rect.minX
+            let maxEdge = isVertical ? rect.maxY : rect.maxX
+            let overlap = min(end, maxEdge) - max(start, minEdge)
+            guard overlap > 0 else { return nil }
+            let itemMid = (minEdge + maxEdge) / 2
+            return (page: page, minEdge: minEdge, maxEdge: maxEdge, overlap: overlap, centerDistance: abs(itemMid - midpoint))
+        }
+
+        guard !overlapping.isEmpty else { return nil }
+
+        if isAtStart, let first = overlapping.min(by: { $0.page < $1.page }) {
+            return first.page
+        }
+        if isAtEnd, let last = overlapping.max(by: { $0.page < $1.page }) {
+            return last.page
+        }
+
+        return overlapping.max { lhs, rhs in
+            let lhsCoversCenter = lhs.minEdge <= midpoint && lhs.maxEdge >= midpoint
+            let rhsCoversCenter = rhs.minEdge <= midpoint && rhs.maxEdge >= midpoint
+            if lhsCoversCenter != rhsCoversCenter {
+                return !lhsCoversCenter && rhsCoversCenter
+            }
+            if abs(lhs.overlap - rhs.overlap) > 1 {
+                return lhs.overlap < rhs.overlap
+            }
+            if abs(lhs.centerDistance - rhs.centerDistance) > 1 {
+                return lhs.centerDistance > rhs.centerDistance
+            }
+            return lhs.page > rhs.page
+        }?.page
+    }
+
+    /// Resolves the ordered list of currently visible pages for the active mode.
+    public static func visiblePages(
+        currentPage: Int,
+        mode: ReaderMode,
+        totalPages: Int,
+        displayFirstPageAlone: Bool,
+        continuousFrames: [Int: CGRect] = [:],
+        viewportLength: CGFloat = 0
+    ) -> [Int] {
+        guard totalPages > 0 else { return [] }
+        let clampedCurrent = max(0, min(totalPages - 1, currentPage))
+
+        if mode.isDoublePage {
+            let spreads = ReaderSpreadLayout.computeSpreads(
+                totalPages: totalPages,
+                displayFirstPageAlone: displayFirstPageAlone,
+                isRTL: mode.isRTL
+            )
+            let spreadIndex = ReaderSpreadLayout.spreadIndex(forPage: clampedCurrent, in: spreads)
+            if spreads.indices.contains(spreadIndex) {
+                return spreads[spreadIndex].sorted()
+            }
+        }
+
+        if (mode == .vertical || mode.isHorizontalContinuous), viewportLength > 0, !continuousFrames.isEmpty {
+            let visible = visiblePages(
+                frames: continuousFrames,
+                viewportLength: viewportLength,
+                isVertical: mode == .vertical
+            )
+            if !visible.isEmpty {
+                return visible
+            }
+        }
+
+        return [clampedCurrent]
+    }
+
+    /// Builds ordered translation target page indices starting with `visiblePages`
+    /// and expanding forward up to `batchCount` total pages from the highest visible page.
+    public static func translationTargets(
+        visiblePages: [Int],
+        totalPages: Int,
+        batchCount: Int
+    ) -> [Int] {
+        guard totalPages > 0 else { return [] }
+        var seen: Set<Int> = []
+        var result: [Int] = []
+
+        for page in visiblePages where page >= 0 && page < totalPages {
+            if seen.insert(page).inserted {
+                result.append(page)
+            }
+        }
+        guard !result.isEmpty else { return [] }
+
+        let targetTotal = max(result.count, max(1, batchCount))
+        if let anchor = result.max() {
+            var next = anchor + 1
+            while result.count < targetTotal && next < totalPages {
+                if seen.insert(next).inserted {
+                    result.append(next)
+                }
+                next += 1
+            }
+        }
+        return result
+    }
+}
+
 /// Uses the same inputs for background decoding and the visible thumbnail.
 struct ReaderThumbnailSource: Equatable {
     let url: String?

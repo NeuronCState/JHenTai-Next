@@ -338,7 +338,32 @@ public struct ImageTranslationSettingsView: View {
                 }
 
                 if displayMode == "repairedBackgroundEmbeddedText" {
-                    let inpaintModels = models.filter { $0.area == "inpaint" }
+                    let inpaintingDetector = values["inpaintingDetectionEngine"]?.stringValue ?? "ctd"
+                    Picker(
+                        l10n.t("inpaintingDetector"),
+                        selection: stringBinding("inpaintingDetectionEngine", defaultValue: "ctd")
+                    ) {
+                        Text(l10n.t("inpaintingDetectorCtd")).tag("ctd")
+                        Text(l10n.t("inpaintingDetectorPpocrDet")).tag("ppocrV6DetSmall")
+                    }
+
+                    if inpaintingDetector == "ppocrV6DetSmall" {
+                        Text(l10n.t("inpaintingDetectorPpocrDetHint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    let inpaintModels = models.filter { model in
+                        guard model.area == "inpaint" else { return false }
+                        let id = model.id.lowercased()
+                        if id.contains("migan") {
+                            return true
+                        }
+                        if inpaintingDetector == "ppocrV6DetSmall" {
+                            return id.contains("ppocr-v6-det")
+                        }
+                        return id.contains("comic-text-detector")
+                    }
                     ForEach(inpaintModels) { model in
                         AIModelInlineRow(client: client, model: model) {
                             await reloadModels()

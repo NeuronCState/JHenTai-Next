@@ -155,10 +155,13 @@ class OnnxModelCatalog extends ModelCatalog {
               'ocr' => 'onnx-ocr',
               'superResolution' => 'onnx-super-resolution',
               'inpaint' => 'onnx-migan-inpaint',
-              'detection' => manifest.id ==
-                      OnnxModelStore.bubbleSegmentationManifestId
-                  ? 'manga109-bubble-segmentation'
-                  : 'ctd-detection',
+              'detection' => switch (manifest.id) {
+                OnnxModelStore.bubbleSegmentationManifestId =>
+                  'manga109-bubble-segmentation',
+                OnnxModelStore.ppocrDetDetectionManifestId =>
+                  'ppocr-v6-det-small',
+                _ => 'ctd-detection',
+              },
               _ => 'onnx',
             },
           ],

@@ -21,6 +21,8 @@ enum ImageTranslationProvider { openAICompatible, anthropic }
 /// Translation.
 enum ImageTranslationEngine { api, appleOnDevice, localGguf }
 
+enum InpaintingDetectionEngine { ctd, ppocrV6DetSmall }
+
 enum ImageOcrEngine {
   /// 端侧 ONNX 推理（PP-OCRv6，走统一"推理后端"入口）。
   onnx,
@@ -111,6 +113,8 @@ class ImageTranslationSetting
   final Rx<ContextBatchSize> contextBatchSize = ContextBatchSize.one.obs;
   final Rx<ImageProcessingDisplayMode> imageProcessingDisplayMode =
       ImageProcessingDisplayMode.overlay.obs;
+  final Rx<InpaintingDetectionEngine> inpaintingDetectionEngine =
+      InpaintingDetectionEngine.ctd.obs;
 
   /// Whether to auto-translate gallery titles and comments as they appear on
   /// screen. This currently requires Apple on-device translation, independent
@@ -223,6 +227,12 @@ class ImageTranslationSetting
               mode != ImageProcessingDisplayMode.translatedImage,
           orElse: () => ImageProcessingDisplayMode.overlay,
         );
+    inpaintingDetectionEngine.value = InpaintingDetectionEngine.values
+        .firstWhere(
+          (InpaintingDetectionEngine engine) =>
+              engine.name == config['inpaintingDetectionEngine'],
+          orElse: () => InpaintingDetectionEngine.ctd,
+        );
     if (translatorEngine.value == ImageTranslationEngine.appleOnDevice) {
       contextBatchSize.value = ContextBatchSize.one;
     }
@@ -257,6 +267,7 @@ class ImageTranslationSetting
     'translateSubsequentPages': translateSubsequentPages.value,
     'contextBatchSize': contextBatchSize.value.name,
     'imageProcessingDisplayMode': imageProcessingDisplayMode.value.name,
+    'inpaintingDetectionEngine': inpaintingDetectionEngine.value.name,
     'autoTranslateGalleryText': autoTranslateGalleryText.value,
   });
 
@@ -391,6 +402,13 @@ class ImageTranslationSetting
         value == ImageProcessingDisplayMode.translatedImage
             ? ImageProcessingDisplayMode.overlay
             : value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveInpaintingDetectionEngine(
+    InpaintingDetectionEngine value,
+  ) async {
+    inpaintingDetectionEngine.value = value;
     await saveBeanConfig();
   }
 
