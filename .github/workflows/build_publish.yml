@@ -304,6 +304,11 @@ jobs:
       build_version: ${{ steps.release_meta.outputs.build_version }}
       ipa_size: ${{ steps.get_ipa_size.outputs.ipa_size }}
     needs: Build
+    # master auto-releases and tag pushes can publish the same version.
+    # Serialize asset replacement across refs without cancelling an upload.
+    concurrency:
+      group: publish-release-${{ needs.Build.outputs.version }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
