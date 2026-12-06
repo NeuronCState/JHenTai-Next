@@ -308,7 +308,7 @@ public struct GalleryGridCard: View {
                 .padding(8)
             }
 
-            Text(gallery.title)
+            NativeTranslatedText(gallery.title)
                 .font(.subheadline.weight(.medium))
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
@@ -374,7 +374,7 @@ public struct GalleryRowCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(gallery.title)
+                NativeTranslatedText(gallery.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(2)
 

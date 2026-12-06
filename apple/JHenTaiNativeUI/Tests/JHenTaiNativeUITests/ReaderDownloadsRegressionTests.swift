@@ -624,6 +624,44 @@ struct ReaderDownloadsRegressionTests {
         #expect(readerView.contains("reconcileContinuousCurrentPage()"))
         #expect(!readerView.contains("lastAppearedVerticalPage"))
     }
+
+    @Test("Gallery text auto-translation decodes bootstrap flag, caches results, and skips RPC when disabled")
+    @MainActor
+    func galleryTextAutoTranslationCachingAndGuard() async throws {
+        let disabledTransport = MockBridgeTransport()
+        let disabledClient = JHenTaiBridgeClient(
+            transport: disabledTransport,
+            initialBootstrap: NativeBootstrapState(ready: true, autoTranslateGalleryText: false)
+        )
+        #expect(!disabledClient.isGalleryTextAutoTranslateEnabled)
+        let unchanged = await disabledClient.translateGalleryText("テストタイトル")
+        #expect(unchanged == "テストタイトル")
+        #expect(disabledTransport.invocationCount(for: "ai.translateGalleryText") == 0)
+
+        let enabledTransport = MockBridgeTransport()
+        enabledTransport.register(method: "ai.translateGalleryText") { args in
+            let source = args?["text"] as? String ?? ""
+            return ["text": source, "translated": "测试标题", "enabled": true]
+        }
+        let client = JHenTaiBridgeClient(
+            transport: enabledTransport,
+            initialBootstrap: NativeBootstrapState(ready: true, autoTranslateGalleryText: true)
+        )
+        #expect(client.isGalleryTextAutoTranslateEnabled)
+
+        let first = await client.translateGalleryText("テストタイトル")
+        #expect(first == "测试标题")
+        #expect(client.galleryTextTranslations["テストタイトル"] == "测试标题")
+        #expect(enabledTransport.invocationCount(for: "ai.translateGalleryText") == 1)
+
+        let second = await client.translateGalleryText("テストタイトル")
+        #expect(second == "测试标题")
+        #expect(enabledTransport.invocationCount(for: "ai.translateGalleryText") == 1)
+
+        client.updateAutoTranslateGalleryTextEnabled(false)
+        #expect(!client.isGalleryTextAutoTranslateEnabled)
+        #expect(client.galleryTextTranslations.isEmpty)
+    }
 }
 
 private extension ReaderSourceKind {

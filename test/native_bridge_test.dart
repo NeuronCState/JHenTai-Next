@@ -708,6 +708,8 @@ void main() {
         expect(gMap['token'], 'abcdef1234');
         expect(gMap['coverUrl'], 'https://ehgt.org/t/1.jpg');
         expect((gMap['tags'] as List).length, 1);
+        expect((gMap['tags'] as List).first['translatedNamespace'], '作者');
+        expect((gMap['tags'] as List).first['tagName'], '测试作者');
 
         final GalleryDetail detail = GalleryDetail(
           galleryUrl: url,
@@ -758,6 +760,14 @@ void main() {
         final Map<String, dynamic> dMap = galleryDetailToBridgeMap(detail);
         expect(dMap['gid'], 123456);
         expect(dMap['japaneseTitle'], '日本語タイトル');
+        expect(
+          ((dMap['tags'] as Map)['artist'] as List).first['translatedNamespace'],
+          '作者',
+        );
+        expect(
+          ((dMap['tags'] as Map)['artist'] as List).first['tagName'],
+          '测试作者',
+        );
         expect(
           (dMap['comments'] as List).first['contentText'],
           'Great gallery!',
@@ -2224,6 +2234,57 @@ void main() {
               'ARCHIVE_BOT_NOT_READY',
             ),
           ),
+        );
+      },
+    );
+
+    test(
+      'ai.translateGalleryText stays restricted to Apple on-device engine and reflects in bootstrap',
+      () async {
+        final bool prevAuto =
+            imageTranslationSetting.autoTranslateGalleryText.value;
+        final ImageTranslationEngine prevEngine =
+            imageTranslationSetting.translatorEngine.value;
+        final NativeBridgeService service = NativeBridgeService(
+          methodChannel: const MethodChannel('jhentai/test_gallery_text_i18n'),
+          customEventSink: (_) async {},
+        );
+        addTearDown(() {
+          imageTranslationSetting.autoTranslateGalleryText.value = prevAuto;
+          imageTranslationSetting.translatorEngine.value = prevEngine;
+          service.dispose();
+        });
+
+        imageTranslationSetting.translatorEngine.value =
+            ImageTranslationEngine.appleOnDevice;
+        imageTranslationSetting.autoTranslateGalleryText.value = false;
+        expect(service.buildBootstrapState()['autoTranslateGalleryText'], isFalse);
+
+        final Map<String, dynamic> disabledReply = await service.dispatch(
+          NativeBridgeMethod.aiTranslateGalleryText,
+          <String, dynamic>{'text': 'Original Title'},
+        );
+        expect(disabledReply['enabled'], isFalse);
+        expect(disabledReply['translated'], 'Original Title');
+
+        imageTranslationSetting.translatorEngine.value =
+            ImageTranslationEngine.api;
+        imageTranslationSetting.autoTranslateGalleryText.value = true;
+        expect(service.buildBootstrapState()['autoTranslateGalleryText'], isFalse);
+
+        final Map<String, dynamic> apiReply = await service.dispatch(
+          NativeBridgeMethod.aiTranslateGalleryText,
+          <String, dynamic>{'text': 'Original Comment'},
+        );
+        expect(apiReply['enabled'], isFalse);
+        expect(apiReply['translated'], 'Original Comment');
+
+        imageTranslationSetting.translatorEngine.value =
+            ImageTranslationEngine.appleOnDevice;
+        imageTranslationSetting.autoTranslateGalleryText.value = true;
+        expect(
+          service.buildBootstrapState()['autoTranslateGalleryText'],
+          Platform.isIOS || Platform.isMacOS,
         );
       },
     );

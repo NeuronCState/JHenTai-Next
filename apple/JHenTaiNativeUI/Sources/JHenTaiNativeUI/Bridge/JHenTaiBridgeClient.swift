@@ -19,11 +19,14 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public private(set) var aiModelProgress: [String: AIModelProgressEvent] = [:]
     @Published public var incomingPairingRequest: LanPairingRequestDTO?
     @Published public private(set) var cachedLanStatus: LanStatusDTO?
+    @Published public private(set) var isGalleryTextAutoTranslateEnabled: Bool
+    @Published public private(set) var galleryTextTranslations: [String: String] = [:]
 
     private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
     private var eventTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var snackDismissTask: Task<Void, Never>?
+    private var inFlightGalleryTextTranslations: Set<String> = []
     private let decoder = JSONDecoder()
 
     public init(
@@ -36,6 +39,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
         self.bootstrapState = initial
         self.isEngineReady = initial.ready
         self.isLocked = initial.lockEnabled
+        self.isGalleryTextAutoTranslateEnabled = initial.autoTranslateGalleryText ?? false
         self.onRequestSwitchToFlutter = onRequestSwitchToFlutter
     }
 
@@ -179,11 +183,39 @@ public final class JHenTaiBridgeClient: ObservableObject {
         }
     }
 
+    public func updateAutoTranslateGalleryTextEnabled(_ enabled: Bool, clearCache: Bool = false) {
+        isGalleryTextAutoTranslateEnabled = enabled
+        if clearCache || !enabled {
+            galleryTextTranslations.removeAll()
+            inFlightGalleryTextTranslations.removeAll()
+        }
+    }
+
+    internal func isGalleryTextTranslationInFlight(_ text: String) -> Bool {
+        inFlightGalleryTextTranslations.contains(text)
+    }
+
+    internal func setGalleryTextTranslationInFlight(_ text: String, inFlight: Bool) {
+        if inFlight {
+            inFlightGalleryTextTranslations.insert(text)
+        } else {
+            inFlightGalleryTextTranslations.remove(text)
+        }
+    }
+
+    internal func storeGalleryTextTranslation(_ text: String, translated: String) {
+        galleryTextTranslations[text] = translated
+    }
+
     private func applyBootstrapState(_ state: NativeBootstrapState) {
         let wasReady = isEngineReady
         let previousLocale = bootstrapState.locale
         bootstrapState = state
         isEngineReady = state.ready
+        let nextAutoTranslate = state.autoTranslateGalleryText ?? false
+        if isGalleryTextAutoTranslateEnabled != nextAutoTranslate {
+            updateAutoTranslateGalleryTextEnabled(nextAutoTranslate, clearCache: !nextAutoTranslate)
+        }
         if !wasReady && state.ready && state.lockEnabled {
             isLocked = true
         }
@@ -477,5 +509,16 @@ public final class JHenTaiBridgeClient: ObservableObject {
             ]
         )
         return try box.decode(SettingsUpdateResponse.self, decoder: decoder)
+    }
+}
+
+private struct NativeBridgeClientKey: EnvironmentKey {
+    static let defaultValue: JHenTaiBridgeClient? = nil
+}
+
+public extension EnvironmentValues {
+    var nativeBridgeClient: JHenTaiBridgeClient? {
+        get { self[NativeBridgeClientKey.self] }
+        set { self[NativeBridgeClientKey.self] = newValue }
     }
 }

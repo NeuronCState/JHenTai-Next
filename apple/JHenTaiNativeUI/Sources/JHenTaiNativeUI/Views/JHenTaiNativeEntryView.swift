@@ -42,6 +42,7 @@ public struct JHenTaiNativeEntryView: View {
                     )
                 }
                 .environment(\.nativeImageLoader, imageLoader)
+                .environment(\.nativeBridgeClient, bridgeClient)
                 .environment(\.nativeReaderHostHooks, readerHooks)
                 .tint(JHAccentColorPreset.resolve(accentColorKey))
                 .preferredColorScheme(bridgeClient.preferredColorScheme)

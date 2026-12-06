@@ -421,6 +421,12 @@ public struct ImageTranslationSettingsView: View {
             await previous?.value
             do {
                 _ = try await client.updateAIConfig(area: "imageTranslation", values: [key: value])
+                let engine = values["translatorEngine"]?.stringValue ?? "appleOnDevice"
+                let autoTranslate = values["autoTranslateGalleryText"]?.boolValue ?? false
+                let enabled = engine == "appleOnDevice" && autoTranslate
+                let shouldClearCache =
+                    !enabled || key == "targetLanguage" || key == "appleLiveTextLanguage"
+                client.updateAutoTranslateGalleryTextEnabled(enabled, clearCache: shouldClearCache)
             } catch {
                 if values[key] == value,
                    let status = try? await client.getAIStatus(), values[key] == value {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 // Retain compatibility with stable Flutter SDKs before the Material package split.
 // ignore: deprecated_member_use
@@ -37,6 +38,7 @@ import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/favorite_setting.dart';
+import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
@@ -409,6 +411,10 @@ class NativeBridgeService {
       'pageListMode': styleSetting.pageListMode
           .map((String route, ListMode mode) => MapEntry(route, mode.name)),
       'favoriteTagNames': List<String>.from(favoriteSetting.favoriteTagNames),
+      'autoTranslateGalleryText':
+          (Platform.isIOS || Platform.isMacOS) &&
+          imageTranslationSetting.autoTranslateGalleryText.value &&
+          imageTranslationSetting.usesAppleOnDeviceTranslation,
     };
   }
 
@@ -628,9 +634,12 @@ class NativeBridgeService {
           emitEvent(NativeBridgeEvent.settingsChanged, {
             'section': 'ai',
             'key': 'imageTranslation',
+            'bootstrapState': buildBootstrapState(),
           });
         }
         return result;
+      case NativeBridgeMethod.aiTranslateGalleryText:
+        return v3Handlers.handleAITranslateGalleryText(args);
       case NativeBridgeMethod.aiListModels:
         return v3Handlers.handleAIListModels();
       case NativeBridgeMethod.aiDownloadModel:
@@ -865,6 +874,7 @@ class NativeBridgeService {
       );
       final List<Gallery> galleries =
           (result[0] as List).cast<Gallery>();
+      await _translateGalleryListTagsIfNeeded(galleries);
       final int? prevPage = result[2] as int?;
       final int? nextPage = result[3] as int?;
       final int? parsedTotal = parseBridgeTotalCount(result[1]);
@@ -921,6 +931,8 @@ class NativeBridgeService {
         searchConfig.keyword!.trim().isNotEmpty) {
       unawaited(searchHistoryService.writeHistory(searchConfig.keyword!.trim()));
     }
+
+    await _translateGalleryListTagsIfNeeded(pageInfo.galleries);
 
     final String? totalCountDisplay = pageInfo.totalCount?.count;
     return <String, dynamic>{
@@ -1059,6 +1071,20 @@ class NativeBridgeService {
     return galleryUrl.url;
   }
 
+  Future<void> _translateGalleryListTagsIfNeeded(
+    List<Gallery> galleries,
+  ) async {
+    if (!tagTranslationService.isReady || galleries.isEmpty) {
+      return;
+    }
+    await Future.wait(
+      galleries.map(
+        (Gallery gallery) =>
+            tagTranslationService.translateTagsIfNeeded(gallery.tags),
+      ),
+    );
+  }
+
   Future<Map<String, dynamic>> _handleDetailsFetch(
     Map<String, dynamic> args,
   ) async {
@@ -1074,6 +1100,7 @@ class NativeBridgeService {
     if (parsed.apikey.isNotEmpty) {
       _galleryApikeyCache[parsed.galleryDetails.galleryUrl.gid] = parsed.apikey;
     }
+    await tagTranslationService.translateTagsIfNeeded(parsed.galleryDetails.tags);
     final Map<String, dynamic> map =
         galleryDetailToBridgeMap(parsed.galleryDetails);
     map['favoriteTagNames'] = List<String>.from(favoriteSetting.favoriteTagNames);

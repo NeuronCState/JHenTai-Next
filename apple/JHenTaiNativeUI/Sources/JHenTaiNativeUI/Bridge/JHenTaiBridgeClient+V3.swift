@@ -361,6 +361,43 @@ public extension JHenTaiBridgeClient {
         return try box.decode(AIUpdateResponse.self)
     }
 
+    /// Translates a gallery title or comment text via Apple on-device translation
+    /// when `autoTranslateGalleryText` and `appleOnDevice` are active.
+    func translateGalleryText(_ text: String) async -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isGalleryTextAutoTranslateEnabled, !trimmed.isEmpty else {
+            return text
+        }
+        if let cached = galleryTextTranslations[text] {
+            return cached
+        }
+        guard !isGalleryTextTranslationInFlight(text) else {
+            return text
+        }
+        setGalleryTextTranslationInFlight(text, inFlight: true)
+        defer { setGalleryTextTranslationInFlight(text, inFlight: false) }
+
+        do {
+            let box = try await transport.invoke(
+                method: "ai.translateGalleryText",
+                arguments: ["text": text]
+            )
+            let response = try box.decode(TranslateGalleryTextResponse.self)
+            if !response.enabled {
+                updateAutoTranslateGalleryTextEnabled(false, clearCache: true)
+                return text
+            }
+            let cleaned = response.translated.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty, response.translated != text {
+                storeGalleryTextTranslation(text, translated: response.translated)
+                return response.translated
+            }
+        } catch {
+            // Fall back silently to original text on transient translation errors.
+        }
+        return text
+    }
+
     // MARK: - Cloud Sync, Logs, Detailed Settings & Deep Links v3 RPCs
 
     func getCloudStatus() async throws -> CloudStatusDTO {

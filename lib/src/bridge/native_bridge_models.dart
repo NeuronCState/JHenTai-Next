@@ -156,6 +156,7 @@ class NativeBridgeMethod {
   // AI / Inference / Translation / Super-Res (v3 + Model Management)
   static const String aiGetStatus = 'ai.getStatus';
   static const String aiUpdateConfig = 'ai.updateConfig';
+  static const String aiTranslateGalleryText = 'ai.translateGalleryText';
   static const String aiListModels = 'ai.listModels';
   static const String aiDownloadModel = 'ai.downloadModel';
   static const String aiDeleteModel = 'ai.deleteModel';

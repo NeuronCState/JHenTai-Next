@@ -279,7 +279,7 @@ public struct GalleryDetailView: View {
             VStack(alignment: .leading, spacing: 8) {
                 CategoryBadge(category: detail?.category ?? gallery.category)
 
-                Text(detail?.rawTitle ?? gallery.title)
+                NativeTranslatedText(detail?.rawTitle ?? gallery.title, client: client)
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -1061,7 +1061,8 @@ public struct CommentsSheetView: View {
     }
 
     private func commentRow(_ comment: CommentDTO) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let commentSourceText = comment.contentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(comment.username ?? client.t("anonymous"))
                     .font(.subheadline.weight(.semibold))
@@ -1090,8 +1091,15 @@ public struct CommentsSheetView: View {
                     .buttonStyle(.plain)
                 }
             }
-            Text(renderedCommentAttributedString(for: comment))
-                .font(.body)
+            if client.isGalleryTextAutoTranslateEnabled,
+               let translated = client.galleryTextTranslations[commentSourceText],
+               !translated.isEmpty {
+                Text(translated)
+                    .font(.body)
+            } else {
+                Text(renderedCommentAttributedString(for: comment))
+                    .font(.body)
+            }
             HStack(spacing: 8) {
                 Text(comment.time)
                     .font(.caption2)
@@ -1104,6 +1112,10 @@ public struct CommentsSheetView: View {
             }
         }
         .padding(.vertical, 4)
+        .task(id: "\(client.isGalleryTextAutoTranslateEnabled)|\(comment.id)|\(commentSourceText)") {
+            guard client.isGalleryTextAutoTranslateEnabled, !commentSourceText.isEmpty else { return }
+            _ = await client.translateGalleryText(commentSourceText)
+        }
     }
 
     private func renderedCommentAttributedString(for comment: CommentDTO) -> AttributedString {

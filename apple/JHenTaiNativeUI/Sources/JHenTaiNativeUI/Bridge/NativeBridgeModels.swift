@@ -18,6 +18,7 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
     public var pageListMode: [String: String]?
     public var favoriteTagNames: [String]?
     public var enableAuthOnResume: Bool?
+    public var autoTranslateGalleryText: Bool?
 
     public init(
         protocolVersion: Int = NativeBridgeChannels.protocolVersion,
@@ -34,7 +35,8 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         listMode: String = "waterfallFlowBig",
         pageListMode: [String: String]? = nil,
         favoriteTagNames: [String]? = nil,
-        enableAuthOnResume: Bool? = nil
+        enableAuthOnResume: Bool? = nil,
+        autoTranslateGalleryText: Bool? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.ready = ready
@@ -51,7 +53,14 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         self.pageListMode = pageListMode
         self.favoriteTagNames = favoriteTagNames
         self.enableAuthOnResume = enableAuthOnResume
+        self.autoTranslateGalleryText = autoTranslateGalleryText
     }
+}
+
+public struct TranslateGalleryTextResponse: Sendable, Equatable, Codable {
+    public let text: String
+    public let translated: String
+    public let enabled: Bool
 }
 
 public struct SetNativeModeResponse: Sendable, Equatable, Codable {

@@ -27,6 +27,7 @@ import 'package:jhentai/src/service/gallery_download/gallery_download_service.da
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/cloud_service.dart';
+import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/service/engine/gguf_model_store.dart';
 import 'package:jhentai/src/service/engine/model_catalog.dart';
 import 'package:jhentai/src/service/history_service.dart';
@@ -38,6 +39,8 @@ import 'package:jhentai/src/service/local_block_rule_service.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/service/tag_translation_service.dart';
+import 'package:jhentai/src/widget/loading_state_indicator.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
@@ -1507,7 +1510,15 @@ class NativeBridgeV3Handlers {
           onError: (Object _, StackTrace __) {},
         );
         await next;
-        return <String, dynamic>{'ok': true, 'area': area};
+        final bool autoTranslate =
+            (Platform.isIOS || Platform.isMacOS) &&
+            imageTranslationSetting.autoTranslateGalleryText.value &&
+            imageTranslationSetting.usesAppleOnDeviceTranslation;
+        return <String, dynamic>{
+          'ok': true,
+          'area': area,
+          'autoTranslateGalleryText': autoTranslate,
+        };
       case 'superResolution':
         final Map<String, dynamic> merged = _safeDecodeConfig(
           superResolutionSetting.toConfigString,
@@ -1521,6 +1532,30 @@ class NativeBridgeV3Handlers {
           message: 'Unsupported AI config area: $area',
         );
     }
+  }
+
+  Future<Map<String, dynamic>> handleAITranslateGalleryText(
+    Map<String, dynamic> args,
+  ) async {
+    final String text = args['text']?.toString() ?? '';
+    final bool enabled =
+        (Platform.isIOS || Platform.isMacOS) &&
+        imageTranslationSetting.autoTranslateGalleryText.value &&
+        imageTranslationSetting.usesAppleOnDeviceTranslation;
+    if (!enabled || text.trim().isEmpty) {
+      return <String, dynamic>{
+        'text': text,
+        'translated': text,
+        'enabled': enabled,
+      };
+    }
+    final String translated =
+        await imageTranslationService.translateGalleryText(text);
+    return <String, dynamic>{
+      'text': text,
+      'translated': translated,
+      'enabled': true,
+    };
   }
 
   String _formatSizeLabel(int bytes) {
@@ -2356,9 +2391,13 @@ class NativeBridgeV3Handlers {
           updatedKeys.add('redirect2Eh');
         }
         if (values['enableTagTranslation'] is bool) {
-          await preferenceSetting.saveEnableTagZHTranslation(
-            values['enableTagTranslation'] as bool,
-          );
+          final bool enableTags = values['enableTagTranslation'] as bool;
+          await preferenceSetting.saveEnableTagZHTranslation(enableTags);
+          if (enableTags &&
+              !tagTranslationService.isReady &&
+              tagTranslationService.loadingState.value != LoadingState.loading) {
+            unawaited(tagTranslationService.fetchDataFromGithub());
+          }
           updatedKeys.add('enableTagTranslation');
         }
         break;
