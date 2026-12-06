@@ -1414,13 +1414,20 @@ Example 2: Block comments with a score not exceeding 10————Comment Score
       'imageTranslationMethodSection': 'Translation method',
       'onnxModelDescComicTextDetector':
           'Detects comic text and produces precise repair masks. The model is downloaded separately under GPL-3.0.',
+      'onnxModelDescPpocrDetSmall':
+          'Lightweight PP-OCRv6 text line detector (~9.9 MB, Apache-2.0) usable in place of CTD for text erasure; automatically reuses PP-OCRv6 small OCR weights if installed.',
       'imageTranslationImageProcessingSection': 'Image processing',
       'imageTranslationImageProcessingMode': 'Translation display',
       'imageTranslationImageProcessingHint':
           'The source is always preserved. Missing models or processing failures automatically fall back to overlays.',
       'imageTranslationDisplayOverlay': 'Text overlay',
       'imageTranslationDisplayCtdMigan': 'CTD + MI-GAN repaired background',
+      'imageTranslationInpaintingDetector': 'Text erasure detector',
       'imageTranslationCtdModel': 'Comic Text Detector (CTD)',
+      'imageTranslationPpocrDetModel': 'PP-OCRv6 det small (lightweight)',
+      'imageTranslationPpocrDetOption': 'PP-OCRv6 det small (Lightweight)',
+      'imageTranslationPpocrDetHint':
+          'Compact (~9.9 MB, Apache-2.0) and well-suited for clean speech bubbles; reuses installed PP-OCRv6 small OCR weights automatically.',
       'imageTranslationMiganModel': 'Background repair model (MI-GAN)',
       'imageTranslationCtdLicenseNotice':
           'The GPL-3.0 CTD model is downloaded at runtime and is not distributed with the app',

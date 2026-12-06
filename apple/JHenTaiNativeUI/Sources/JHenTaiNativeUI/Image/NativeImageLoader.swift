@@ -456,6 +456,7 @@ public struct EHNativeImage: View {
                 }
             }
             .clipped()
+            .contentShape(Rectangle())
             .task(id: request) {
                 guard let imageLoader, !Task.isCancelled else { return }
                 if request.retryNonce == 0, let cached = cachedImage {

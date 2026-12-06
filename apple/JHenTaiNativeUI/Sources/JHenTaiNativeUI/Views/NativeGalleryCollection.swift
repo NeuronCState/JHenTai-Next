@@ -1,5 +1,22 @@
 import SwiftUI
 
+public enum NativePaginationTrigger {
+    public static func shouldAutoLoadMore(
+        visibleIndex: Int,
+        totalCount: Int,
+        hasMore: Bool,
+        isLoading: Bool,
+        hasError: Bool = false,
+        threshold: Int = 6
+    ) -> Bool {
+        guard hasMore, !isLoading, !hasError, totalCount > 0, visibleIndex >= 0 else {
+            return false
+        }
+        let triggerStart = max(0, totalCount - max(1, threshold))
+        return visibleIndex >= triggerStart
+    }
+}
+
 extension Array where Element == GalleryDTO {
     func uniqueGalleries(excluding existingIDs: Set<GalleryDTO.ID> = []) -> [GalleryDTO] {
         var seen = existingIDs

@@ -15,6 +15,7 @@ import 'package:jhentai/src/service/inference/inference_safety.dart';
 import 'package:jhentai/src/service/inference/inference_task.dart';
 import 'package:jhentai/src/service/inference/inpainting_inference_engine.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/inference/ppocr_det_inference_engine.dart';
 import 'package:jhentai/src/service/inference/onnx_ocr_engine.dart'
     show OnnxProviderResolver;
 import 'package:jhentai/src/service/inference/onnx_runtime.dart';
@@ -79,8 +80,35 @@ class OnnxVisionWorker {
       cancellationToken: cancellationToken,
       onProgress: onProgress,
     );
+    return CtdDetectionOutput(polygonMasks: _decodePolygonMasks(raw));
+  }
+
+  Future<CtdDetectionOutput> detectPpocrDet({
+    required PpocrDetOnnxModelInfo model,
+    required List<ort.OrtProvider> providers,
+    required String imagePath,
+    required InferenceCancellationToken cancellationToken,
+    required InferenceSessionSafetyConfig safetyConfig,
+    InferenceProgressCallback? onProgress,
+  }) async {
+    final Object? raw = await _invoke(
+      op: 'ppocr_det',
+      payload: <String, dynamic>{
+        'modelPath': model.modelPath,
+        'fingerprint': model.fingerprint,
+        'providers': providers.map((ort.OrtProvider p) => p.name).toList(),
+        'imagePath': imagePath,
+        'safetyConfig': safetyConfig.toMap(),
+      },
+      cancellationToken: cancellationToken,
+      onProgress: onProgress,
+    );
+    return CtdDetectionOutput(polygonMasks: _decodePolygonMasks(raw));
+  }
+
+  static List<PolygonMask> _decodePolygonMasks(Object? raw) {
     final Map<dynamic, dynamic> map = raw as Map<dynamic, dynamic>;
-    final List<PolygonMask> masks = (map['masks'] as List)
+    return (map['masks'] as List)
         .cast<Map<dynamic, dynamic>>()
         .map(
           (Map<dynamic, dynamic> item) => PolygonMask(
@@ -97,7 +125,6 @@ class OnnxVisionWorker {
           ),
         )
         .toList(growable: false);
-    return CtdDetectionOutput(polygonMasks: masks);
   }
 
   Future<DetectionResult> detectBubbles({
@@ -376,6 +403,51 @@ class OnnxVisionIsolateRunner {
     );
   });
 
+  bool isPpocrDetReady() =>
+      isModelReady(OnnxModelStore.ppocrDetDetectionManifestId) ||
+      _ocrDetFallbackModel() != null;
+
+  Future<CtdDetectionOutput> detectPpocrDet({
+    required String imagePath,
+    required InferenceCancellationToken cancellationToken,
+    InferenceProgressCallback? onProgress,
+  }) => _queue.run(() async {
+    final PpocrDetOnnxModelInfo model = _ppocrDetModel();
+    final List<ort.OrtProvider> primaryProviders = detectionProviderResolver();
+    final InferenceSessionSafetyConfig primarySafety =
+        detectionSafetyConfigResolver(model.fingerprint);
+    final OnnxVisionWorker worker = await _ensureWorker();
+    return runOnnxWithCpuFallback<CtdDetectionOutput>(
+      primaryProviders: primaryProviders,
+      primarySafetyConfig: primarySafety,
+      modelHash: model.fingerprint,
+      onAcceleratorStarted: onDetectionCanaryStarted,
+      onAcceleratorSucceeded: onDetectionCanarySucceeded,
+      onAcceleratorFailed: onDetectionCanaryFailed,
+      resetAcceleratedSessions: worker.closeSessions,
+      isCancelledError: (Object error) => error is InferenceCancelledException,
+      throwIfCancelled: cancellationToken.throwIfCancelled,
+      attempt: ({required providers, required safetyConfig}) async {
+        cancellationToken.throwIfCancelled();
+        if (model.modelPath == null ||
+            !isPpocrDetReady() ||
+            providers.isEmpty) {
+          throw const InferenceNotReadyException(
+            OnnxModelStore.ppocrDetDetectionManifestId,
+          );
+        }
+        return worker.detectPpocrDet(
+          model: model,
+          providers: providers,
+          imagePath: imagePath,
+          cancellationToken: cancellationToken,
+          safetyConfig: safetyConfig,
+          onProgress: onProgress,
+        );
+      },
+    );
+  });
+
   Future<DetectionResult> detectBubbles({
     required String imagePath,
     required InferenceCancellationToken cancellationToken,
@@ -496,6 +568,39 @@ class OnnxVisionIsolateRunner {
     );
   }
 
+  PpocrDetOnnxModelInfo _ppocrDetModel() {
+    const String id = OnnxModelStore.ppocrDetDetectionManifestId;
+    if (isModelReady(id)) {
+      return PpocrDetOnnxModelInfo(
+        modelPath: OnnxModelStore.instance.manifestFilePaths(id)?['model'],
+        fingerprint: OnnxModelStore.instance.fingerprintOf(id) ?? '',
+      );
+    }
+    return _ocrDetFallbackModel() ??
+        const PpocrDetOnnxModelInfo(modelPath: null, fingerprint: '');
+  }
+
+  PpocrDetOnnxModelInfo? _ocrDetFallbackModel() {
+    const String ocrId = OnnxModelStore.ocrManifestId;
+    if (OnnxModelStore.instance.installStates[ocrId] !=
+        OnnxModelInstallState.ready) {
+      return null;
+    }
+    final String? path =
+        OnnxModelStore.instance.manifestFilePaths(ocrId)?['det'];
+    final String? fingerprint = OnnxModelStore.instance.fingerprintOf(ocrId);
+    if (path == null ||
+        fingerprint == null ||
+        fingerprint.isEmpty ||
+        !File(path).existsSync()) {
+      return null;
+    }
+    return PpocrDetOnnxModelInfo(
+      modelPath: path,
+      fingerprint: '$fingerprint#det',
+    );
+  }
+
   BubbleSegmentationModelInfo _bubbleModel() {
     final String id = OnnxModelStore.bubbleSegmentationManifestId;
     return BubbleSegmentationModelInfo(
@@ -562,6 +667,7 @@ Future<void> onnxVisionWorkerMain((ui.RootIsolateToken, SendPort) args) async {
     }
     switch (message['op'] as String? ?? '') {
       case 'ctd':
+      case 'ppocr_det':
       case 'bubble':
       case 'migan':
         final int id = message['id'] as int;
@@ -658,23 +764,36 @@ Future<void> _handleVisionTask(
       reply.send(<String, dynamic>{
         'done': true,
         'ok': true,
-        'result': <String, dynamic>{
-          'masks': output.polygonMasks
-              .map(
-                (PolygonMask mask) => <String, dynamic>{
-                  'confidence': mask.confidence,
-                  'points': mask.points
-                      .map(
-                        (EnginePoint pt) => <String, double>{
-                          'x': pt.x,
-                          'y': pt.y,
-                        },
-                      )
-                      .toList(growable: false),
-                },
-              )
-              .toList(growable: false),
-        },
+        'result': _encodePolygonMasks(output.polygonMasks),
+      });
+    } else if (op == 'ppocr_det') {
+      final PpocrDetOnnxInferenceEngine engine = PpocrDetOnnxInferenceEngine(
+        runtime: runtime,
+        providerResolver: () => providers,
+        safetyConfig: InferenceSessionSafetyConfig(
+          useArena: safetyConfig.useArena,
+          providerOptions: safetyConfig.providerOptions,
+          sessionConfigEntries: safetyConfig.sessionConfigEntries,
+          mlComputeUnits: safetyConfig.mlComputeUnits,
+          requireStaticShapes: false,
+          memoryBudgetBytes: safetyConfig.memoryBudgetBytes,
+          maxInputPixels: safetyConfig.maxInputPixels,
+        ),
+        modelResolver:
+            () => PpocrDetOnnxModelInfo(
+              modelPath: modelPath,
+              fingerprint: fingerprint,
+            ),
+      );
+      final CtdDetectionOutput output = await engine.detect(
+        message['imagePath'] as String,
+        cancellationToken: token,
+        onProgress: reportProgress,
+      );
+      reply.send(<String, dynamic>{
+        'done': true,
+        'ok': true,
+        'result': _encodePolygonMasks(output.polygonMasks),
       });
     } else if (op == 'bubble') {
       final BubbleSegmentationInferenceEngine engine =
@@ -788,3 +907,19 @@ Future<void> _handleVisionTask(
     onFinished();
   }
 }
+
+Map<String, dynamic> _encodePolygonMasks(List<PolygonMask> masks) =>
+    <String, dynamic>{
+      'masks': masks
+          .map(
+            (PolygonMask mask) => <String, dynamic>{
+              'confidence': mask.confidence,
+              'points': mask.points
+                  .map(
+                    (EnginePoint pt) => <String, double>{'x': pt.x, 'y': pt.y},
+                  )
+                  .toList(growable: false),
+            },
+          )
+          .toList(growable: false),
+    };

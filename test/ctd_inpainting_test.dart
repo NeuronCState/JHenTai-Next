@@ -9,6 +9,8 @@ import 'package:jhentai/src/service/inference/ctd_model_evidence.dart';
 import 'package:jhentai/src/service/inference/ctd_onnx_inference_engine.dart';
 import 'package:jhentai/src/service/inference/migan_model_evidence.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/inference/ppocr_det_inference_engine.dart';
+import 'package:jhentai/src/setting/image_translation_setting.dart';
 
 class _FakeInpaintEngine implements InpaintEngine {
   _FakeInpaintEngine({this.failure});
@@ -52,18 +54,21 @@ class _FakeInpaintEngine implements InpaintEngine {
 }
 
 class _FakeDetectionEngine implements DetectionEngine {
-  _FakeDetectionEngine({this.masks = const <PolygonMask>[]});
+  _FakeDetectionEngine({
+    String id = 'ctd-detection',
+    this.masks = const <PolygonMask>[],
+  }) : descriptor = EngineDescriptor(
+         id: id,
+         kind: EngineKind.detection,
+         displayName: 'fake $id',
+         platforms: <EnginePlatform>{EnginePlatform.macos},
+       );
 
   final List<PolygonMask> masks;
   int calls = 0;
 
   @override
-  final EngineDescriptor descriptor = const EngineDescriptor(
-    id: 'ctd-detection',
-    kind: EngineKind.detection,
-    displayName: 'fake CTD',
-    platforms: <EnginePlatform>{EnginePlatform.macos},
-  );
+  final EngineDescriptor descriptor;
 
   @override
   bool get isReady => true;
@@ -334,6 +339,131 @@ void main() {
     expect(descriptor.engineIds, contains('ctd-detection'));
     expect(descriptor.licenseName, contains('GPL-3.0-only'));
   });
+
+  test('PP-OCRv6 det small standalone manifest is registered in catalog', () {
+    final ModelDescriptor descriptor =
+        OnnxModelCatalog().find(OnnxModelStore.ppocrDetDetectionManifestId)!;
+    final ModelArtifactDescriptor artifact = descriptor.artifacts.single;
+    expect(artifact.fileName, 'PP-OCRv6_det_small.onnx');
+    expect(artifact.sizeBytes, 9929594);
+    expect(descriptor.engineIds, contains('ppocr-v6-det-small'));
+    expect(descriptor.licenseName, 'Apache-2.0');
+  });
+
+  test(
+    'ppocrPolygonsFromProbabilityMap emits clamped polygons and filters low-score noise',
+    () {
+      final Float32List probabilities = Float32List(16 * 16);
+      // High-confidence text component near bottom-right corner to verify clamping.
+      for (int y = 10; y <= 14; y++) {
+        for (int x = 10; x <= 15; x++) {
+          probabilities[y * 16 + x] = 0.92;
+        }
+      }
+      // Low-confidence noise below boxThreshold (0.5).
+      for (int y = 1; y <= 2; y++) {
+        for (int x = 1; x <= 3; x++) {
+          probabilities[y * 16 + x] = 0.35;
+        }
+      }
+
+      final List<PolygonMask> masks = ppocrPolygonsFromProbabilityMap(
+        probabilities: probabilities,
+        mapWidth: 16,
+        mapHeight: 16,
+        sourceWidth: 160,
+        sourceHeight: 160,
+      );
+
+      expect(masks, hasLength(1));
+      final PolygonMask mask = masks.single;
+      expect(mask.isValid, isTrue);
+      expect(mask.points, hasLength(4));
+      for (final EnginePoint point in mask.points) {
+        expect(point.x, inInclusiveRange(0, 160));
+        expect(point.y, inInclusiveRange(0, 160));
+      }
+    },
+  );
+
+  test(
+    'PP-OCRv6 det adapter wraps masks into DetectionResult and rejects invalid runner state',
+    () async {
+      final PpocrDetDetectionEngineAdapter unready =
+          PpocrDetDetectionEngineAdapter();
+      expect(unready.isReady, isFalse);
+
+      final PpocrDetDetectionEngineAdapter adapter =
+          PpocrDetDetectionEngineAdapter(
+            runner: (
+              String path,
+              EngineCancellationToken token,
+              void Function(double) onProgress,
+            ) async {
+              token.throwIfCancelled();
+              onProgress(1);
+              return CtdDetectionOutput(
+                polygonMasks: <PolygonMask>[_squareMask()],
+              );
+            },
+          );
+
+      final DetectionResult result =
+          await adapter
+              .detect(const EngineImageRequest(imagePath: 'page.png'))
+              .future;
+      expect(adapter.isReady, isTrue);
+      expect(adapter.descriptor.id, 'ppocr-v6-det-small');
+      expect(result.polygonMasks, hasLength(1));
+      expect(result.regions.single.width, 4);
+    },
+  );
+
+  test(
+    'ImageInpaintingService dispatches to ppocr-v6-det-small when selected',
+    () async {
+      final InpaintingDetectionEngine previous =
+          imageTranslationSetting.inpaintingDetectionEngine.value;
+      addTearDown(
+        () => imageTranslationSetting.inpaintingDetectionEngine.value = previous,
+      );
+      imageTranslationSetting.inpaintingDetectionEngine.value =
+          InpaintingDetectionEngine.ppocrV6DetSmall;
+
+      final Directory root = await Directory.systemTemp.createTemp(
+        'jhentai-ppocr-det-pipeline-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final File source = File('${root.path}/source.bin')
+        ..writeAsBytesSync(<int>[5, 6, 7]);
+      final _FakeDetectionEngine ctdDetector = _FakeDetectionEngine(
+        id: 'ctd-detection',
+        masks: <PolygonMask>[_squareMask()],
+      );
+      final _FakeDetectionEngine ppocrDetector = _FakeDetectionEngine(
+        id: 'ppocr-v6-det-small',
+        masks: <PolygonMask>[_squareMask()],
+      );
+      final _FakeInpaintEngine inpainter = _FakeInpaintEngine();
+      final ImageInpaintingService service = ImageInpaintingService(
+        registry: EngineRegistry(
+          detectionEngine: ctdDetector,
+          ppocrDetDetectionEngine: ppocrDetector,
+          inpaintEngine: inpainter,
+        ),
+      )..setCacheDirectoryForTesting(Directory('${root.path}/cache'));
+
+      final InpaintingResult result = await service.detectAndRepair(
+        requestKey: 'page-ppocr',
+        sourcePath: source.path,
+      );
+
+      expect(result.status, InpaintingStatus.success);
+      expect(ctdDetector.calls, 0);
+      expect(ppocrDetector.calls, 1);
+      expect(inpainter.calls, 1);
+    },
+  );
 }
 
 extension on File {

@@ -165,28 +165,71 @@ class _SettingImageTranslationPageState
                                 .repairedBackgroundEmbeddedText
                         ? Column(
                           children: [
-                            OnnxModelTile(
-                              manifestId: OnnxModelStore.ctdDetectionManifestId,
-                              title: 'imageTranslationCtdModel'.tr,
-                            ),
+                            _buildInpaintingDetectionEngine(),
+                            if (imageTranslationSetting
+                                    .inpaintingDetectionEngine
+                                    .value ==
+                                InpaintingDetectionEngine.ppocrV6DetSmall) ...[
+                              OnnxModelTile(
+                                manifestId:
+                                    OnnxModelStore.ppocrDetDetectionManifestId,
+                                title: 'imageTranslationPpocrDetModel'.tr,
+                              ),
+                              ListTile(
+                                leading: const Icon(Icons.info_outline),
+                                title: Text('imageTranslationPpocrDetHint'.tr),
+                              ),
+                            ] else ...[
+                              OnnxModelTile(
+                                manifestId:
+                                    OnnxModelStore.ctdDetectionManifestId,
+                                title: 'imageTranslationCtdModel'.tr,
+                              ),
+                              ListTile(
+                                leading: const Icon(Icons.info_outline),
+                                title: Text(
+                                  'imageTranslationCtdLicenseNotice'.tr,
+                                ),
+                                subtitle: Text(
+                                  'imageTranslationCtdFallbackHint'.tr,
+                                ),
+                              ),
+                            ],
                             OnnxModelTile(
                               manifestId: OnnxModelStore.miganInpaintManifestId,
                               title: 'imageTranslationMiganModel'.tr,
-                            ),
-                            ListTile(
-                              leading: const Icon(Icons.info_outline),
-                              title: Text(
-                                'imageTranslationCtdLicenseNotice'.tr,
-                              ),
-                              subtitle: Text(
-                                'imageTranslationCtdFallbackHint'.tr,
-                              ),
                             ),
                           ],
                         )
                         : const SizedBox.shrink(),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInpaintingDetectionEngine() {
+    return ListTile(
+      title: Text('imageTranslationInpaintingDetector'.tr),
+      trailing: EHCodexStyleDropdown<InpaintingDetectionEngine>(
+        value: imageTranslationSetting.inpaintingDetectionEngine.value,
+        elevation: 4,
+        alignment: AlignmentDirectional.centerEnd,
+        onChanged: (InpaintingDetectionEngine? value) {
+          if (value != null) {
+            imageTranslationSetting.saveInpaintingDetectionEngine(value);
+          }
+        },
+        items: <DropdownMenuItem<InpaintingDetectionEngine>>[
+          DropdownMenuItem(
+            value: InpaintingDetectionEngine.ctd,
+            child: Text('imageTranslationCtdModel'.tr),
+          ),
+          DropdownMenuItem(
+            value: InpaintingDetectionEngine.ppocrV6DetSmall,
+            child: Text('imageTranslationPpocrDetOption'.tr),
           ),
         ],
       ),

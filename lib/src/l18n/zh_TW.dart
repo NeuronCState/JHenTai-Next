@@ -1296,12 +1296,19 @@ favnote：配對收藏備註
           'Apple Live Text 僅在 iOS 與 macOS 上可用。',
       'imageTranslationMethodSection': '翻譯方式',
       'onnxModelDescComicTextDetector': '偵測漫畫文字區域並產生精確修復遮罩，模型依 GPL-3.0 條款另行下載。',
+      'onnxModelDescPpocrDetSmall':
+          '輕量級 PP-OCRv6 文本行偵測模型（約 9.9 MB，Apache-2.0），可替代 CTD 用於文字擦除；若已下載 PP-OCRv6 small OCR 模型可自動復用。',
       'imageTranslationImageProcessingSection': '圖片處理',
       'imageTranslationImageProcessingMode': '翻譯顯示方式',
       'imageTranslationImageProcessingHint': '原圖永遠保留；模型未就緒或處理失敗時自動使用覆蓋層。',
       'imageTranslationDisplayOverlay': '文字覆蓋層',
       'imageTranslationDisplayCtdMigan': 'CTD + MI-GAN 修復背景',
+      'imageTranslationInpaintingDetector': '文字擦除偵測器',
       'imageTranslationCtdModel': '漫畫文字偵測模型（CTD）',
+      'imageTranslationPpocrDetModel': 'PP-OCRv6 det small（輕量文字偵測）',
+      'imageTranslationPpocrDetOption': 'PP-OCRv6 det small（輕量）',
+      'imageTranslationPpocrDetHint':
+          '體積小（約 9.9 MB，Apache-2.0），適合白底對話框；若已下載 PP-OCRv6 small OCR 可直接復用，無需重複下載。',
       'imageTranslationMiganModel': '背景修復模型（MI-GAN）',
       'imageTranslationCtdLicenseNotice': 'CTD 模型依 GPL-3.0 條款於執行時下載，不隨應用程式散佈',
       'imageTranslationCtdFallbackHint':

@@ -62,7 +62,7 @@ public struct GalleryListView: View {
                 }
             } else {
                 ScrollView {
-                    VStack(spacing: 12) {
+                    LazyVStack(spacing: 12) {
                         if source == .ranklist {
                             Picker(l10n.t("ranklist"), selection: $selectedRanklist) {
                                 ForEach(RanklistType.allCases) { type in
@@ -90,6 +90,12 @@ public struct GalleryListView: View {
                         if isLoadingMore {
                             ProgressView()
                                 .padding(.vertical, 16)
+                        } else if hasMore && !isLoading {
+                            Color.clear
+                                .frame(height: 1)
+                                .onAppear {
+                                    Task { await loadMore() }
+                                }
                         }
                     }
                 }
@@ -222,9 +228,14 @@ public struct GalleryListView: View {
     }
 
     private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
-        guard hasMore, !isLoadingMore, !isLoading else { return }
         guard let idx = galleries.firstIndex(where: { $0.gid == current.gid }),
-              idx >= galleries.count - 4 else {
+              NativePaginationTrigger.shouldAutoLoadMore(
+                  visibleIndex: idx,
+                  totalCount: galleries.count,
+                  hasMore: hasMore,
+                  isLoading: isLoading || isLoadingMore,
+                  threshold: 6
+              ) else {
             return
         }
 
@@ -234,7 +245,7 @@ public struct GalleryListView: View {
     }
 
     private func loadMore() async {
-        guard hasMore, !isLoadingMore else { return }
+        guard hasMore, !isLoading, !isLoadingMore else { return }
         isLoadingMore = true
         defer { isLoadingMore = false }
 

@@ -354,6 +354,276 @@ struct ReaderDownloadsRegressionTests {
             #expect(l10n.bookBookmarks(3).contains("3"))
         }
     }
+
+    @Test("Continuous visible page resolver tracks dominant page and does not flip on peeking neighbors")
+    func continuousVisiblePageAlignment() {
+        let viewportLength: CGFloat = 800
+        let peeking: [Int: CGRect] = [
+            0: CGRect(x: 0, y: -300, width: 400, height: 1000),
+            1: CGRect(x: 0, y: 700, width: 400, height: 1000),
+        ]
+        #expect(
+            ReaderVisiblePageResolver.dominantPage(
+                frames: peeking,
+                viewportLength: viewportLength,
+                isVertical: true
+            ) == 0
+        )
+
+        let crossedCenter: [Int: CGRect] = [
+            0: CGRect(x: 0, y: -610, width: 400, height: 1000),
+            1: CGRect(x: 0, y: 390, width: 400, height: 1000),
+        ]
+        #expect(
+            ReaderVisiblePageResolver.dominantPage(
+                frames: crossedCenter,
+                viewportLength: viewportLength,
+                isVertical: true
+            ) == 1
+        )
+
+        let scrolledBackUp: [Int: CGRect] = [
+            0: CGRect(x: 0, y: -200, width: 400, height: 1000),
+            1: CGRect(x: 0, y: 800, width: 400, height: 1000),
+        ]
+        #expect(
+            ReaderVisiblePageResolver.dominantPage(
+                frames: scrolledBackUp,
+                viewportLength: viewportLength,
+                isVertical: true
+            ) == 0
+        )
+
+        let shortStartEnd: [Int: CGRect] = [
+            0: CGRect(x: 0, y: 0, width: 400, height: 250),
+            1: CGRect(x: 0, y: 250, width: 400, height: 1000),
+        ]
+        #expect(
+            ReaderVisiblePageResolver.dominantPage(
+                frames: shortStartEnd,
+                viewportLength: viewportLength,
+                isVertical: true,
+                isAtStart: true
+            ) == 0
+        )
+
+        let shortTrailing: [Int: CGRect] = [
+            8: CGRect(x: 0, y: -350, width: 400, height: 900),
+            9: CGRect(x: 0, y: 550, width: 400, height: 250),
+        ]
+        #expect(
+            ReaderVisiblePageResolver.dominantPage(
+                frames: shortTrailing,
+                viewportLength: viewportLength,
+                isVertical: true,
+                isAtEnd: true
+            ) == 9
+        )
+
+        let horizontalFrames: [Int: CGRect] = [
+            2: CGRect(x: -550, y: 0, width: 700, height: 800),
+            3: CGRect(x: 150, y: 0, width: 700, height: 800),
+        ]
+        #expect(
+            ReaderVisiblePageResolver.dominantPage(
+                frames: horizontalFrames,
+                viewportLength: 800,
+                isVertical: false
+            ) == 3
+        )
+    }
+
+    @Test("Visible action pages and translation batch targets cover single, double spread, and gallery end")
+    func translationTargetsIncludeVisiblePages() {
+        let singleVisible = ReaderVisiblePageResolver.visiblePages(
+            currentPage: 3,
+            mode: .vertical,
+            totalPages: 10,
+            displayFirstPageAlone: true
+        )
+        #expect(singleVisible == [3])
+        #expect(
+            ReaderVisiblePageResolver.translationTargets(
+                visiblePages: singleVisible,
+                totalPages: 10,
+                batchCount: 3
+            ) == [3, 4, 5]
+        )
+
+        let spreadVisible = ReaderVisiblePageResolver.visiblePages(
+            currentPage: 2,
+            mode: .doublePageLTR,
+            totalPages: 10,
+            displayFirstPageAlone: true
+        )
+        #expect(spreadVisible == [1, 2])
+        #expect(
+            ReaderVisiblePageResolver.translationTargets(
+                visiblePages: spreadVisible,
+                totalPages: 10,
+                batchCount: 1
+            ) == [1, 2]
+        )
+        #expect(
+            ReaderVisiblePageResolver.translationTargets(
+                visiblePages: spreadVisible,
+                totalPages: 10,
+                batchCount: 3
+            ) == [1, 2, 3]
+        )
+
+        #expect(
+            ReaderVisiblePageResolver.translationTargets(
+                visiblePages: [9],
+                totalPages: 10,
+                batchCount: 5
+            ) == [9]
+        )
+    }
+
+    @Test("Pagination trigger fires within threshold and respects loading, hasMore, and errors")
+    func paginationTriggerThresholdAndGuards() {
+        #expect(
+            !NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 18,
+                totalCount: 25,
+                hasMore: true,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+        #expect(
+            NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 19,
+                totalCount: 25,
+                hasMore: true,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+        #expect(
+            NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 24,
+                totalCount: 25,
+                hasMore: true,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+        #expect(
+            !NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 24,
+                totalCount: 25,
+                hasMore: false,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+        #expect(
+            !NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 24,
+                totalCount: 25,
+                hasMore: true,
+                isLoading: true,
+                threshold: 6
+            )
+        )
+        #expect(
+            !NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 24,
+                totalCount: 25,
+                hasMore: true,
+                isLoading: false,
+                hasError: true,
+                threshold: 6
+            )
+        )
+        #expect(
+            !NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 0,
+                totalCount: 0,
+                hasMore: true,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+        #expect(
+            !NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: -1,
+                totalCount: 10,
+                hasMore: true,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+        #expect(
+            NativePaginationTrigger.shouldAutoLoadMore(
+                visibleIndex: 0,
+                totalCount: 3,
+                hasMore: true,
+                isLoading: false,
+                threshold: 6
+            )
+        )
+    }
+
+    @Test("StartDownloadResponse decodes with and without alreadyExists")
+    func startDownloadResponseDecoding() throws {
+        let legacyData = Data(#"{"started":true,"gid":42,"group":"default"}"#.utf8)
+        let legacy = try JSONDecoder().decode(StartDownloadResponse.self, from: legacyData)
+        #expect(legacy.started)
+        #expect(legacy.gid == 42)
+        #expect(legacy.group == "default")
+        #expect(legacy.alreadyExists == nil)
+
+        let existingData = Data(#"{"started":false,"gid":42,"group":"fav","alreadyExists":true}"#.utf8)
+        let existing = try JSONDecoder().decode(StartDownloadResponse.self, from: existingData)
+        #expect(!existing.started)
+        #expect(existing.alreadyExists == true)
+        #expect(existing.group == "fav")
+    }
+
+    @Test("Detail action, pagination, and auth error labels are localized")
+    func detailAndPaginationLocalizedLabels() {
+        for locale in ["zh_CN", "zh_TW", "en_US"] {
+            let l10n = JHL10n(locale: locale)
+            for key in [
+                "archive",
+                "loadingMoreThumbnails",
+                "loginRequired",
+                "archiveBotNotConfigured",
+                "alreadyInDownloads",
+                "inpaintingDetector",
+                "inpaintingDetectorCtd",
+                "inpaintingDetectorPpocrDet",
+                "inpaintingDetectorPpocrDetHint",
+            ] {
+                #expect(l10n.t(key) != key)
+            }
+        }
+    }
+
+    @Test("Detail hit-testing, separated actions, auto-pagination, and reader alignment source contracts")
+    func nativeUiRegressionSourceContracts() throws {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sources = package.appendingPathComponent("Sources/JHenTaiNativeUI")
+
+        let imageLoader = try String(contentsOf: sources.appendingPathComponent("Image/NativeImageLoader.swift"), encoding: .utf8)
+        #expect(imageLoader.contains(".clipped()\n            .contentShape(Rectangle())"))
+
+        let detailView = try String(contentsOf: sources.appendingPathComponent("Views/GalleryDetailView.swift"), encoding: .utf8)
+        #expect(detailView.contains(".sheet(item: $activeSheet)"))
+        #expect(!detailView.contains(".confirmationDialog("))
+        #expect(detailView.contains(#".accessibilityLabel(client.t("download"))"#))
+        #expect(detailView.contains(#".accessibilityLabel(client.t("archive"))"#))
+        #expect(!detailView.contains(#"client.t("loadMoreThumbnails")"#))
+
+        let readerView = try String(contentsOf: sources.appendingPathComponent("Features/Reader/ReaderView.swift"), encoding: .utf8)
+        #expect(readerView.contains(".onScrollGeometryChange"))
+        #expect(readerView.contains("ReaderVisiblePageResolver"))
+        #expect(readerView.contains("reconcileContinuousCurrentPage()"))
+        #expect(!readerView.contains("lastAppearedVerticalPage"))
+    }
 }
 
 private extension ReaderSourceKind {

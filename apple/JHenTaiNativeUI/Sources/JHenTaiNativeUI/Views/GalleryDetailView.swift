@@ -13,39 +13,47 @@ struct TagFlowLayout: Layout {
     var verticalSpacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
+        guard !subviews.isEmpty else { return .zero }
+        let proposedWidth = proposal.width ?? .infinity
+        let maxWidth = proposedWidth > 0 ? proposedWidth : .infinity
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
+            let rawSize = subview.sizeThatFits(.unspecified)
+            let width = maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width
+            if currentX > 0 && currentX + width > maxWidth {
+                maxLineWidth = max(maxLineWidth, currentX - horizontalSpacing)
                 currentX = 0
                 currentY += lineHeight + verticalSpacing
                 lineHeight = 0
             }
-            currentX += size.width + horizontalSpacing
-            lineHeight = max(lineHeight, size.height)
+            currentX += width + horizontalSpacing
+            lineHeight = max(lineHeight, rawSize.height)
         }
-        return CGSize(width: maxWidth.isFinite ? maxWidth : currentX, height: currentY + lineHeight)
+        maxLineWidth = max(maxLineWidth, max(0, currentX - horizontalSpacing))
+        return CGSize(width: maxWidth.isFinite ? maxWidth : maxLineWidth, height: currentY + lineHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let availableWidth = max(0, bounds.width)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var lineHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+            let rawSize = subview.sizeThatFits(.unspecified)
+            let width = availableWidth > 0 ? min(rawSize.width, availableWidth) : rawSize.width
+            if currentX > bounds.minX && currentX + width > bounds.maxX {
                 currentX = bounds.minX
                 currentY += lineHeight + verticalSpacing
                 lineHeight = 0
             }
-            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
-            currentX += size.width + horizontalSpacing
-            lineHeight = max(lineHeight, size.height)
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(width: width, height: rawSize.height))
+            currentX += width + horizontalSpacing
+            lineHeight = max(lineHeight, rawSize.height)
         }
     }
 }
@@ -71,16 +79,24 @@ public struct GalleryDetailView: View {
     @State private var isLoadingMoreThumbs: Bool = false
     @State private var isTogglingFavorite: Bool = false
     @State private var isFavorite: Bool
+    private enum ActiveSheet: String, Identifiable {
+        case comments
+        case favoritePicker
+        case rating
+        case coverViewer
+
+        var id: String { rawValue }
+    }
+
+    @State private var favoriteTagIndex: Int?
     @State private var favoriteTagName: String?
     @State private var displayedRating: Double
     @State private var hasRated: Bool
     @State private var ratingCount: Int?
     @State private var errorMessage: String?
+    @State private var loadMoreThumbsError: String?
 
-    @State private var isCommentsSheetPresented: Bool = false
-    @State private var isFavoritePickerPresented: Bool = false
-    @State private var isRatingSheetPresented: Bool = false
-    @State private var isCoverViewerPresented: Bool = false
+    @State private var activeSheet: ActiveSheet?
     @State private var pendingRating: Double = 4.0
     @State private var isSubmittingRating: Bool = false
 
@@ -97,6 +113,7 @@ public struct GalleryDetailView: View {
         self.onTagSelected = onTagSelected
         self.onBack = onBack
         _isFavorite = State(initialValue: gallery.isFavorite)
+        _favoriteTagIndex = State(initialValue: gallery.favoriteTagIndex)
         _favoriteTagName = State(initialValue: gallery.favoriteTagName)
         _displayedRating = State(initialValue: gallery.rating)
         _hasRated = State(initialValue: gallery.hasRated)
@@ -105,7 +122,7 @@ public struct GalleryDetailView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 headerCard
 
                 actionBar
@@ -173,43 +190,28 @@ public struct GalleryDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $isCommentsSheetPresented) {
-            CommentsSheetView(
-                client: client,
-                gid: gallery.gid,
-                token: gallery.token,
-                galleryUrl: gallery.galleryUrl,
-                initialComments: comments
-            )
-        }
-        .sheet(isPresented: $isRatingSheetPresented) {
-            ratingSheet
-        }
-        .sheet(isPresented: $isCoverViewerPresented) {
-            SingleImageView(
-                title: detail?.rawTitle ?? gallery.title,
-                url: detail?.coverUrl ?? gallery.coverUrl,
-                localPath: gallery.coverPath,
-                galleryId: gallery.gid
-            )
-        }
-        .confirmationDialog(
-            client.t("chooseFavoriteCategory"),
-            isPresented: $isFavoritePickerPresented,
-            titleVisibility: .visible
-        ) {
-            let tagNames = resolvedFavoriteTagNames
-            ForEach(0..<10, id: \.self) { index in
-                Button(tagNames.indices.contains(index) ? tagNames[index] : "\(client.t("favoriteSlot")) \(index)") {
-                    Task { await performToggleFavorite(favIndex: index) }
-                }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .comments:
+                CommentsSheetView(
+                    client: client,
+                    gid: gallery.gid,
+                    token: gallery.token,
+                    galleryUrl: gallery.galleryUrl,
+                    initialComments: comments
+                )
+            case .favoritePicker:
+                favoritePickerSheet
+            case .rating:
+                ratingSheet
+            case .coverViewer:
+                SingleImageView(
+                    title: detail?.rawTitle ?? gallery.title,
+                    url: detail?.coverUrl ?? gallery.coverUrl,
+                    localPath: gallery.coverPath,
+                    galleryId: gallery.gid
+                )
             }
-            if isFavorite {
-                Button(client.t("removeFromFavorites"), role: .destructive) {
-                    Task { await performToggleFavorite(favIndex: nil) }
-                }
-            }
-            Button(client.t("cancel"), role: .cancel) {}
         }
         .task { await client.refreshLanStatus() }
         .task(id: gallery.gid) {
@@ -258,7 +260,7 @@ public struct GalleryDetailView: View {
     private var headerCard: some View {
         HStack(alignment: .top, spacing: 16) {
             Button {
-                isCoverViewerPresented = true
+                activeSheet = .coverViewer
             } label: {
                 EHNativeImage(
                     url: detail?.coverUrl ?? gallery.coverUrl,
@@ -269,6 +271,7 @@ public struct GalleryDetailView: View {
                 .frame(width: 118, height: 168)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
             }
             .buttonStyle(.plain)
@@ -325,7 +328,7 @@ public struct GalleryDetailView: View {
                 }
 
                 Button {
-                    isRatingSheetPresented = true
+                    activeSheet = .rating
                 } label: {
                     HStack(spacing: 6) {
                         RatingBadgeView(rating: displayedRating, hasRated: hasRated)
@@ -379,85 +382,113 @@ public struct GalleryDetailView: View {
                 Label(client.t("read"), systemImage: "book.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .padding(.horizontal, 14)
                     .background(Color.accentColor, in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
 
-            Button {
-                isFavoritePickerPresented = true
-            } label: {
-                Image(systemName: isFavorite ? "heart.fill" : "heart")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(isFavorite ? .pink : .primary)
-                    .frame(width: 44, height: 44)
-            }
-            .disabled(isTogglingFavorite)
-            .jhGlassCapsule(interactive: true)
-            .accessibilityLabel(isFavorite ? client.t("favorited") : client.t("favorite"))
-
-            Menu {
-                Button {
-                    Task { await triggerGalleryDownload(original: false) }
-                } label: {
-                    Label(client.t("downloadGallery"), systemImage: "arrow.down.circle")
-                }
-                Button {
-                    Task { await triggerGalleryDownload(original: true) }
-                } label: {
-                    Label(client.t("downloadOriginalImages"), systemImage: "arrow.down.circle.fill")
-                }
-                if let lan = client.cachedLanStatus,
-                   lan.enabled, lan.hostRoleEnabled == false, lan.hasActiveHost == true,
-                   let hostId = lan.downloadHostDeviceId {
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
                     Button {
-                        Task { await triggerRemoteDownload(original: false, hostId: hostId) }
+                        activeSheet = .favoritePicker
                     } label: {
-                        Label(client.t("lanDownloadToHost"), systemImage: "externaldrive.badge.plus")
+                        Image(systemName: isFavorite ? "heart.fill" : "heart")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(isFavorite ? .pink : .primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
-                    Button {
-                        Task { await triggerRemoteDownload(original: true, hostId: hostId) }
-                    } label: {
-                        Label(client.t("lanDownloadOriginalToHost"), systemImage: "externaldrive.badge.plus")
-                    }
-                }
-                Divider()
-                Button {
-                    Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: false) }
-                } label: {
-                    Label(client.t("downloadArchiveOriginal"), systemImage: "archivebox.fill")
-                }
-                Button {
-                    Task { await triggerArchiveDownload(isOriginal: false, useArchiveBot: false) }
-                } label: {
-                    Label(client.t("downloadArchiveResample"), systemImage: "archivebox")
-                }
-                Button {
-                    Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: true) }
-                } label: {
-                    Label(client.t("downloadArchiveBot"), systemImage: "bolt.circle")
-                }
-            } label: {
-                Image(systemName: "arrow.down.circle")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
-            }
-            .jhGlassCapsule(interactive: true)
-            .accessibilityLabel(client.t("download"))
+                    .buttonStyle(.plain)
+                    .disabled(isTogglingFavorite)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(isFavorite ? client.t("favorited") : client.t("favorite"))
 
-            Button {
-                isCommentsSheetPresented = true
-            } label: {
-                Image(systemName: "bubble.right")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
+                    Menu {
+                        Button {
+                            Task { await triggerGalleryDownload(original: false) }
+                        } label: {
+                            Label(client.t("downloadGallery"), systemImage: "arrow.down.circle")
+                        }
+                        Button {
+                            Task { await triggerGalleryDownload(original: true) }
+                        } label: {
+                            Label(client.t("downloadOriginalImages"), systemImage: "arrow.down.circle.fill")
+                        }
+                        if let lan = client.cachedLanStatus,
+                           lan.enabled, lan.hostRoleEnabled == false, lan.hasActiveHost == true,
+                           let hostId = lan.downloadHostDeviceId {
+                            Divider()
+                            Button {
+                                Task { await triggerRemoteDownload(original: false, hostId: hostId) }
+                            } label: {
+                                Label(client.t("lanDownloadToHost"), systemImage: "externaldrive.badge.plus")
+                            }
+                            Button {
+                                Task { await triggerRemoteDownload(original: true, hostId: hostId) }
+                            } label: {
+                                Label(client.t("lanDownloadOriginalToHost"), systemImage: "externaldrive.badge.plus")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(client.t("download"))
+
+                    Menu {
+                        Button {
+                            Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: false) }
+                        } label: {
+                            Label(client.t("downloadArchiveOriginal"), systemImage: "archivebox.fill")
+                        }
+                        Button {
+                            Task { await triggerArchiveDownload(isOriginal: false, useArchiveBot: false) }
+                        } label: {
+                            Label(client.t("downloadArchiveResample"), systemImage: "archivebox")
+                        }
+                        Button {
+                            Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: true) }
+                        } label: {
+                            Label(client.t("downloadArchiveBot"), systemImage: "bolt.circle")
+                        }
+                    } label: {
+                        Image(systemName: "archivebox")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(client.t("archive"))
+
+                    Button {
+                        activeSheet = .comments
+                    } label: {
+                        Image(systemName: "bubble.right")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(client.t("comments"))
+                }
             }
-            .jhGlassCapsule(interactive: true)
-            .accessibilityLabel(client.t("comments"))
         }
+        .zIndex(1)
     }
 
     // MARK: - Tags Section
@@ -496,7 +527,7 @@ public struct GalleryDetailView: View {
     // MARK: - Thumbnails Grid
 
     private func thumbnailsSection(_ detail: GalleryDetailDTO) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(client.t("thumbnails"))
                     .font(.title3.weight(.semibold))
@@ -530,35 +561,107 @@ public struct GalleryDetailView: View {
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onAppear {
+                        triggerLoadMoreThumbsIfNeeded(visibleIndex: index, detail: detail)
+                    }
                 }
             }
 
             if currentThumbPage + 1 < detail.thumbnailsPageCount {
-                Button {
-                    Task { await loadNextThumbnailsPage() }
-                } label: {
-                    HStack {
+                if isLoadingMoreThumbs {
+                    HStack(spacing: 8) {
                         Spacer()
-                        if isLoadingMoreThumbs {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Text(client.t("loadMoreThumbnails"))
-                                .font(.subheadline.weight(.medium))
-                        }
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(client.t("loadingMoreThumbnails"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Spacer()
                     }
                     .padding(.vertical, 10)
+                } else if let loadMoreThumbsError {
+                    VStack(spacing: 6) {
+                        Text(loadMoreThumbsError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button {
+                            self.loadMoreThumbsError = nil
+                            Task { await loadNextThumbnailsPage() }
+                        } label: {
+                            Label(client.t("retry"), systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .jhGlassCapsule(interactive: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                } else {
+                    Color.clear
+                        .frame(height: 1)
+                        .onAppear {
+                            Task { await loadNextThumbnailsPage() }
+                        }
                 }
-                .disabled(isLoadingMoreThumbs)
-                .jhGlassCapsule(interactive: true)
             }
         }
     }
 
-    // MARK: - Rating Sheet
+    // MARK: - Favorite Picker & Rating Sheets
+
+    private var favoritePickerSheet: some View {
+        NavigationStack {
+            List {
+                let tagNames = resolvedFavoriteTagNames
+                ForEach(0..<10, id: \.self) { index in
+                    Button {
+                        activeSheet = nil
+                        Task { await performToggleFavorite(favIndex: index) }
+                    } label: {
+                        HStack {
+                            Text(tagNames.indices.contains(index) ? tagNames[index] : "\(client.t("favoriteSlot")) \(index)")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if isFavorite && favoriteTagIndex == index {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(.pink)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if isFavorite {
+                    Section {
+                        Button(role: .destructive) {
+                            activeSheet = nil
+                            Task { await performToggleFavorite(favIndex: nil) }
+                        } label: {
+                            Label(client.t("removeFromFavorites"), systemImage: "heart.slash")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                }
+            }
+            .navigationTitle(client.t("chooseFavoriteCategory"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(client.t("cancel")) { activeSheet = nil }
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium, .large])
+    }
 
     private var ratingSheet: some View {
         NavigationStack {
@@ -590,7 +693,7 @@ public struct GalleryDetailView: View {
             .navigationTitle(client.t("rateGallery"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(client.t("cancel")) { isRatingSheetPresented = false }
+                    Button(client.t("cancel")) { activeSheet = nil }
                 }
             }
         }
@@ -645,11 +748,13 @@ public struct GalleryDetailView: View {
             thumbnails = fetched.thumbnails
             comments = fetched.comments
             isFavorite = fetched.isFavorite
+            favoriteTagIndex = fetched.favoriteTagIndex
             favoriteTagName = fetched.favoriteTagName
             displayedRating = fetched.realRating
             hasRated = fetched.hasRated
             ratingCount = fetched.ratingCount
             currentThumbPage = 0
+            loadMoreThumbsError = nil
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -679,9 +784,28 @@ public struct GalleryDetailView: View {
         client.showLocalToast(client.t("copiedGalleryLink"))
     }
 
+    private func triggerLoadMoreThumbsIfNeeded(visibleIndex: Int, detail: GalleryDetailDTO) {
+        let hasMoreThumbs = currentThumbPage + 1 < detail.thumbnailsPageCount
+        guard NativePaginationTrigger.shouldAutoLoadMore(
+            visibleIndex: visibleIndex,
+            totalCount: thumbnails.count,
+            hasMore: hasMoreThumbs,
+            isLoading: isLoadingMoreThumbs,
+            hasError: loadMoreThumbsError != nil,
+            threshold: 8
+        ) else {
+            return
+        }
+        Task { await loadNextThumbnailsPage() }
+    }
+
     private func loadNextThumbnailsPage() async {
         guard !isLoadingMoreThumbs else { return }
+        if let totalPages = detail?.thumbnailsPageCount, currentThumbPage + 1 >= totalPages {
+            return
+        }
         isLoadingMoreThumbs = true
+        loadMoreThumbsError = nil
         defer { isLoadingMoreThumbs = false }
 
         let nextPage = currentThumbPage + 1
@@ -697,7 +821,9 @@ public struct GalleryDetailView: View {
             thumbnails.append(contentsOf: newThumbs)
             currentThumbPage = response.pageIndex
         } catch {
-            client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+            let message = localizedBridgeErrorMessage(error)
+            loadMoreThumbsError = message
+            client.showLocalToast("\(client.t("unableToLoad")): \(message)")
         }
     }
 
@@ -711,10 +837,11 @@ public struct GalleryDetailView: View {
                 favIndex: favIndex
             )
             isFavorite = response.isFavorite
+            favoriteTagIndex = response.favoriteTagIndex
             favoriteTagName = response.favoriteTagName
             client.showLocalToast(response.isFavorite ? client.t("favoriteAdded") : client.t("favoriteRemoved"))
         } catch {
-            client.showLocalToast("\(client.t("favoriteFailed")): \(error.localizedDescription)")
+            client.showLocalToast("\(client.t("favoriteFailed")): \(localizedBridgeErrorMessage(error))")
         }
     }
 
@@ -733,10 +860,10 @@ public struct GalleryDetailView: View {
             if let count = response.ratingCount {
                 ratingCount = count
             }
-            isRatingSheetPresented = false
+            activeSheet = nil
             client.showLocalToast("\(client.t("ratedGallery")) \(String(format: "%.1f", pendingRating)) ★")
         } catch {
-            client.showLocalToast("\(client.t("ratingFailed")): \(error.localizedDescription)")
+            client.showLocalToast("\(client.t("ratingFailed")): \(localizedBridgeErrorMessage(error))")
         }
     }
 
@@ -779,13 +906,17 @@ public struct GalleryDetailView: View {
                 pageCount: detail?.pageCount ?? gallery.pageCount,
                 downloadOriginal: original
             )
-            client.showLocalToast(
-                response.started
-                    ? "\(client.t("downloadStarted")) (\(response.group))"
-                    : client.t("downloadStarted")
-            )
+            if response.alreadyExists == true {
+                client.showLocalToast(client.t("alreadyInDownloads"))
+            } else {
+                client.showLocalToast(
+                    response.started
+                        ? "\(client.t("downloadStarted")) (\(response.group))"
+                        : client.t("downloadStarted")
+                )
+            }
         } catch {
-            client.showLocalToast("\(client.t("downloadFailed")): \(error.localizedDescription)")
+            client.showLocalToast("\(client.t("downloadFailed")): \(localizedBridgeErrorMessage(error))")
         }
     }
 
@@ -801,14 +932,32 @@ public struct GalleryDetailView: View {
                 isOriginal: isOriginal,
                 useArchiveBot: useArchiveBot ? true : nil
             )
-            client.showLocalToast(
-                response.started
-                    ? client.t("archiveDownloadStarted")
-                    : client.t("downloadStarted")
-            )
+            if response.alreadyExists == true {
+                client.showLocalToast(client.t("alreadyInDownloads"))
+            } else {
+                client.showLocalToast(
+                    response.started
+                        ? client.t("archiveDownloadStarted")
+                        : client.t("downloadStarted")
+                )
+            }
         } catch {
-            client.showLocalToast("\(client.t("downloadFailed")): \(error.localizedDescription)")
+            client.showLocalToast("\(client.t("downloadFailed")): \(localizedBridgeErrorMessage(error))")
         }
+    }
+
+    private func localizedBridgeErrorMessage(_ error: Error) -> String {
+        if case NativeBridgeError.remoteError(let code, let message) = error {
+            switch code {
+            case "AUTH_REQUIRED":
+                return client.t("loginRequired")
+            case "ARCHIVE_BOT_NOT_READY":
+                return client.t("archiveBotNotConfigured")
+            default:
+                return message.isEmpty ? error.localizedDescription : message
+            }
+        }
+        return error.localizedDescription
     }
 }
 
@@ -904,6 +1053,7 @@ public struct CommentsSheetView: View {
                 }
             }
         }
+        .jhSettingsSheet()
         .presentationDetents([.medium, .large])
         .task {
             await refreshComments()

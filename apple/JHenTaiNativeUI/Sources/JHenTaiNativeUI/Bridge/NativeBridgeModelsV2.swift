@@ -285,6 +285,14 @@ public struct StartDownloadResponse: Sendable, Equatable, Codable {
     public let started: Bool
     public let gid: Int
     public let group: String
+    public let alreadyExists: Bool?
+
+    public init(started: Bool, gid: Int, group: String, alreadyExists: Bool? = nil) {
+        self.started = started
+        self.gid = gid
+        self.group = group
+        self.alreadyExists = alreadyExists
+    }
 }
 
 // MARK: - Download Management & Search v2 DTOs

@@ -37,6 +37,8 @@ import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
+import 'package:jhentai/src/setting/archive_bot_setting.dart';
+import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/utils/snack_util.dart';
@@ -2125,6 +2127,106 @@ void main() {
         service.dispose();
       }
     });
+  });
+
+  group('Details actions & download guards', () {
+    test('details.toggleFavorite requires login and validates favIndex', () async {
+      final int? previousMemberId = userSetting.ipbMemberId.value;
+      final NativeBridgeService service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_details_fav_guard'),
+        customEventSink: (_) async {},
+      );
+      addTearDown(() {
+        userSetting.ipbMemberId.value = previousMemberId;
+        service.dispose();
+      });
+
+      userSetting.ipbMemberId.value = null;
+      await expectLater(
+        () => service.dispatch(NativeBridgeMethod.detailsToggleFavorite, {
+          'gid': 123,
+          'token': 'abcdefghij',
+          'favIndex': 0,
+        }),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'AUTH_REQUIRED'),
+        ),
+      );
+
+      userSetting.ipbMemberId.value = 12345;
+      await expectLater(
+        () => service.dispatch(NativeBridgeMethod.detailsToggleFavorite, {
+          'gid': 123,
+          'token': 'abcdefghij',
+          'favIndex': 10,
+        }),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'INVALID_ARGS'),
+        ),
+      );
+    });
+
+    test(
+      'details.startArchiveDownload enforces AUTH_REQUIRED and ARCHIVE_BOT_NOT_READY',
+      () async {
+        final int? previousMemberId = userSetting.ipbMemberId.value;
+        final String? previousApiAddress = archiveBotSetting.apiAddress.value;
+        final String? previousApiKey = archiveBotSetting.apiKey.value;
+        final NativeBridgeService service = NativeBridgeService(
+          methodChannel: const MethodChannel(
+            'jhentai/test_details_archive_guard',
+          ),
+          customEventSink: (_) async {},
+        );
+        addTearDown(() {
+          userSetting.ipbMemberId.value = previousMemberId;
+          archiveBotSetting.apiAddress.value = previousApiAddress;
+          archiveBotSetting.apiKey.value = previousApiKey;
+          service.dispose();
+        });
+
+        userSetting.ipbMemberId.value = null;
+        await expectLater(
+          () => service.dispatch(
+            NativeBridgeMethod.detailsStartArchiveDownload,
+            {
+              'gid': 123,
+              'token': 'abcdefghij',
+              'isOriginal': true,
+              'useArchiveBot': false,
+            },
+          ),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              'AUTH_REQUIRED',
+            ),
+          ),
+        );
+
+        archiveBotSetting.apiAddress.value = null;
+        archiveBotSetting.apiKey.value = null;
+        await expectLater(
+          () => service.dispatch(
+            NativeBridgeMethod.detailsStartArchiveDownload,
+            {
+              'gid': 123,
+              'token': 'abcdefghij',
+              'isOriginal': true,
+              'useArchiveBot': true,
+            },
+          ),
+          throwsA(
+            isA<PlatformException>().having(
+              (e) => e.code,
+              'code',
+              'ARCHIVE_BOT_NOT_READY',
+            ),
+          ),
+        );
+      },
+    );
   });
 }
 
