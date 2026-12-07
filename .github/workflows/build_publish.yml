@@ -1,6 +1,6 @@
 name: Build & Release
 
-# Trigger on push to master branch, tag v*, or manual dispatch
+# Trigger on push to tag v* or manual dispatch
 on:
   workflow_dispatch:
     inputs:
@@ -10,8 +10,6 @@ on:
         required: false
         default: true
   push:
-    branches:
-      - 'master'
     tags:
       - v*
 
