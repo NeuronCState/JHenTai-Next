@@ -60,12 +60,12 @@
       },
       "versions": [
         {
-          "version": "1.2.0",
+          "version": "1.2.1",
           "buildVersion": "1",
-          "date": "2026-12-05T12:44:52Z",
-          "localizedDescription": "## JHenTai-Next v1.2.0 正式版更新内容\n\n### Apple 平台原生 SwiftUI 架构（iOS / iPadOS / macOS 26-27 & iPhone Duo）\n- **纯原生 Liquid Glass 界面**：iOS / macOS 26-27 与 iPhone Duo 迁移至原生 SwiftUI 界面，支持画廊卡片/列表点击 `.zoom` 丝滑展开转场与跟手下拉收回（按每个 `NavigationStack` 独立隔离命名空间）。\n- **iPhone Duo 与折叠屏适配**：适配 iPhone Duo 折叠/展开分栏与智能双页（按需显示「智能双页（Duo / 宽屏）」开关）。\n- **macOS 样式切换与窗口修复**：修复 Apple 视觉样式与 Flutter 切换时的标题栏、工具栏残留及窗口背景透明/崩溃问题；macOS 单张图片保存目录支持原生目录选择器与安全书签持久化恢复。\n\n### 局域网共享与主机卸载（LAN）\n- 支持局域网主机缓存代理（`cache_image`）、委托主机下载（标准/原图）、本机已缓存图片一键迁移至主机、局域网本地与书签画廊下载。\n- 完善多能力同步勾选配置与设备信任/配对体验。\n\n### 阅读器、AI 翻译与加载重试\n- **阅读体验全面升级**：新增「阅读器背景」（黑色 / 深灰色 / 白色）、「双击缩放倍率」、「滑动翻页跟随手指」设置项及「重新加载当前页图片」操作与快捷键绑定（Flutter 与 Apple 原生两端同步支持）。\n- **连续滚动与双页优化**：修复横向连续滚动无缝拼接、双页对开贴合与连续滚动进度计算（含超出一屏的末页），优化桌面端滚轮/触控板边缘缩放时的平移边界。\n- **缩略图与书签增强**：已缓存缩略图内存 `NSCache` 首帧同步直出、后台预热并自动定位当前页；进度条上方新增可点击书签刻度与快捷跳转胶囊。\n- **加载重试与翻译管线**：在线阅读单页失败自动退避重试并携带 `nl` 切换 E-Hentai 图床节点，封面/缩略图失败自动轻量重试并支持点击重载；新增独立翻译按钮、可配置批量翻译页数、无重载覆盖层与 Apple Live Text 默认支持。\n\n### 画廊刷新、搜索与下载管理\n- **修复画廊/搜索/详情刷新命中旧缓存问题**：主页、热门、关注、收藏、搜索、画廊详情及评论下拉刷新与工具栏刷新按钮均跳过旧 SQLite 缓存直连拉取最新数据并写回缓存。\n- **搜索与筛选增强**：支持「包含标签 / 排除标签」快速添加与一键开关「启用搜索筛选条件」，切换筛选条件时自动取消并重启进行中的分页请求。\n- **下载管理与损坏图片修复**：新增下载图片完整性校验与「重新下载损坏的图片」一键修复，下载列表支持按阅读进度筛选与按名称/修改时间排序，修复本地画廊扫描与部分网络请求表单 URL 编码问题。\n\n### 构建发布\n- 完善多平台 CI 构建发布流程（Android / iOS / macOS / Windows / Linux x64 & arm64）与稳定版 `AltSource.json` 自动更新。\n",
-          "downloadURL": "https://github.com/NeuronCState/JHenTai-Next/releases/download/v1.2.0/JHenTai-Next_1.2.0%2B1.ipa",
-          "size": 28095768
+          "date": "2026-12-07T00:31:03Z",
+          "localizedDescription": "## 更新内容\n\n### iOS 26+ 样式切换与 Flutter 黑屏修复\n- **修复 iOS 26+ 切回 Flutter 或重启后黑屏**：通过 `UserDefaults` 持久化原生/Flutter 模式状态，切回 Flutter 后重启直接正常启动 Flutter 引擎而非先进入 `--native-ui` 无头模式；重构 `NativeHostManager.switchToFlutterUI` 与 `showFlutterUI` 的主线程调度与根节点切换逻辑，移除未出帧前的 `UIView.transition` 快照转场，并在 Dart 侧热重启挂载时跳过暗黑闪屏直达主界面，同时对着色器预热增加异常保护。\n- **新增「Apple Flutter」模式选项**：在 iOS 26+ 的 Apple 原生设置中新增「切换到 Apple Flutter 界面」（保留 Apple 视觉风格与 UIKit 底栏壳层，由 Flutter 渲染），并在 Flutter「样式与外观」设置中新增「切换回 Apple 原生界面 (SwiftUI)」入口；三种界面模式（Apple 原生 / Apple Flutter / 普通 Flutter）可自由切换且重启保留。\n\n### Apple 原生界面标题、评论与离线中文标签翻译\n- **标题与评论端侧自动翻译**：Dart 原生桥接新增 `ai.translateGalleryText` 接口与 `autoTranslateGalleryText` 状态，仅在启用 Apple 系统端侧翻译（`appleOnDevice`）且开启自动翻译时对原生画廊列表卡片、详情标题与评论正文自动翻译（第三方 API 与本地 GGUF 模型保持禁用）。\n- **离线中文标签**：在原生画廊列表与详情数据返回前自动填充离线中文标签译文与命名空间；开启标签翻译且离线词库未就绪时自动触发下载。\n\n### 画廊详情页交互、下载 / 归档与自动分页\n- **修复详情页按钮点击无反应**：约束 `EHNativeImage` 与缩略图命中区域、收紧标签流式布局边界、统一详情页弹窗管理并优化 Liquid Glass 按钮样式。\n- **下载与归档独立**：拆分画廊「下载」与「归档」功能按钮，完善 Dart 桥接登录态与 Archive Bot 校验及默认分组支持。\n- **下滑自动加载更多**：画廊列表、搜索瀑布流与详情缩略图改为滚动接近底部自动加载。\n\n### 阅读器对齐与轻量文字擦除检测器\n- **阅读器进度条与翻译目标 1:1 对齐**：连续滚动模式采用滚动几何跟踪实际主导页面，底部进度条草稿拖动并在释放后提交，确保页码指示、书签与翻译目标一致。\n- **新增 PP-OCRv6 det small 擦除检测器**：在「背景修复（MI-GAN）」中支持选用约 9.9 MB 的 `PP-OCRv6 det small`（与 `Comic Text Detector` 并存，支持独立下载或复用已安装的 `PP-OCRv6 small` 检测权重）。\n\n### 验证\n- `flutter test test/native_bridge_test.dart test/style_setting_auto_apple_test.dart`：36 tests 全部通过\n- `swift test --scratch-path /tmp/jhentai-native-build`（`apple/JHenTaiNativeUI`）：15 suites 共 72 tests 全部通过\n",
+          "downloadURL": "https://github.com/NeuronCState/JHenTai-Next/releases/download/v1.2.1/JHenTai-Next_1.2.1+1.ipa",
+          "size": 28157859
         }
       ]
     }
