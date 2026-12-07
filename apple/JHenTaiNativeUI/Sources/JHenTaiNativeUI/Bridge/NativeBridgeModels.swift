@@ -169,6 +169,7 @@ public enum NativeBridgeEvent: Sendable, Equatable {
     case appOpenUrl(String)
     case aiModelProgress(AIModelProgressEvent)
     case lanPairingRequest(LanPairingRequestDTO)
+    case lanSilentModeChanged(Bool)
     case unknown(String)
 
     public static func parse(from box: BridgeBox) -> NativeBridgeEvent? {
@@ -211,6 +212,9 @@ public enum NativeBridgeEvent: Sendable, Equatable {
             if let req = try? payloadBox.decode(LanPairingRequestDTO.self, decoder: decoder) {
                 return .lanPairingRequest(req)
             }
+        case "lan.silentModeChanged":
+            let enabled = payloadBox.dictionary?["enabled"] as? Bool ?? false
+            return .lanSilentModeChanged(enabled)
         default:
             return .unknown(type)
         }

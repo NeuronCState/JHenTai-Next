@@ -103,6 +103,7 @@ public final class JHenTaiNavigationModel: ObservableObject {
     @Published public var pendingQuickSearchConfig: [String: JSONValue]?
     @Published public var isQuickSearchPresented: Bool = false
     @Published public var isUserProfileSheetPresented: Bool = false
+    @Published public var isLanSilentModePresented: Bool = false
     @Published public var activeReaderRequest: ReaderLaunchRequest?
 
     public init() {}

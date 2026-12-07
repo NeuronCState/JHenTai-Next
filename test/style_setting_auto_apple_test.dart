@@ -67,4 +67,39 @@ void main() {
     expect(setting.appleVisualStyle.value, isFalse);
     expect(ThemeConfig.appleVisualStyleEnabled, isFalse);
   });
+
+  test('availableUiStyleModesFor exposes 3 modes on OS 26+ and 2 modes otherwise', () {
+    expect(
+      StyleSetting.availableUiStyleModesFor(supportsSwiftUI: true),
+      const <UiStyleMode>[
+        UiStyleMode.defaultFlutter,
+        UiStyleMode.appleFlutter,
+        UiStyleMode.appleSwiftUI,
+      ],
+    );
+    expect(
+      StyleSetting.availableUiStyleModesFor(supportsSwiftUI: false),
+      const <UiStyleMode>[
+        UiStyleMode.defaultFlutter,
+        UiStyleMode.appleFlutter,
+      ],
+    );
+  });
+
+  test('uiStyleMode resolves defaultFlutter, appleFlutter, and appleSwiftUI', () {
+    final StyleSetting setting = StyleSetting();
+    setting.applyBeanConfig('{"appleVisualStyle":false,"preferNativeAppleUI":false}');
+    expect(setting.uiStyleMode, UiStyleMode.defaultFlutter);
+
+    setting.applyBeanConfig('{"appleVisualStyle":true,"preferNativeAppleUI":false}');
+    expect(setting.uiStyleMode, UiStyleMode.appleFlutter);
+
+    setting.applyBeanConfig('{"appleVisualStyle":true,"preferNativeAppleUI":true}');
+    expect(
+      setting.uiStyleMode,
+      StyleSetting.isAppleOS26Plus
+          ? UiStyleMode.appleSwiftUI
+          : UiStyleMode.appleFlutter,
+    );
+  });
 }

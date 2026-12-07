@@ -33,6 +33,7 @@ class NativeBridgeEvent {
   static const String downloadProgress = 'download.progress';
   static const String aiModelProgress = 'ai.modelProgress';
   static const String lanPairingRequest = 'lan.pairingRequest';
+  static const String lanSilentModeChanged = 'lan.silentModeChanged';
 }
 
 /// Method names handled on [kNativeBridgeChannelName].
@@ -143,6 +144,8 @@ class NativeBridgeMethod {
   static const String lanRevokePeer = 'lan.revokePeer';
   static const String lanRespondPairingRequest = 'lan.respondPairingRequest';
   static const String lanTriggerHandoffSync = 'lan.triggerHandoffSync';
+  static const String lanGetHostDashboardStats = 'lan.getHostDashboardStats';
+  static const String lanSetSilentMode = 'lan.setSilentMode';
 
   // Download Subpages & Archive Bot (v3)
   static const String downloadGetExtraScanPaths = 'download.getExtraScanPaths';

@@ -14,6 +14,7 @@ import '../../../config/theme_config.dart';
 import '../../../config/ui_config.dart';
 import '../../../routes/routes.dart';
 import '../../../service/windows_service.dart';
+import '../../../setting/advanced_setting.dart';
 import '../../../setting/preference_setting.dart';
 import '../../../setting/style_setting.dart';
 import '../../../utils/route_util.dart';
@@ -158,60 +159,89 @@ class DesktopLayoutPage extends StatelessWidget {
     return bar;
   }
 
-  /// Shows trusted LAN devices that are currently connected at the bottom of
-  /// the sidebar, so the server host can see which phone is sharing.
+  /// Shows the 3-state LAN status dot (green=connected, blue=waiting, red=off)
+  /// and connected device names at the bottom-left of the sidebar.
   Widget _lanDevicesFooter(BuildContext context) {
-    return GetBuilder<LanDeviceTrustService>(
-      id: LanDeviceTrustService.devicesChangedId,
-      builder: (service) {
-        if (!service.isEnabled || service.trustedDevices.isEmpty) {
-          return const SizedBox.shrink();
-        }
-        final List<TrustedLanDevice> connected = service.trustedDevices
-            .where(
-              (device) =>
-                  service.connectionFor(device.deviceId).state ==
-                  LanPeerConnectionState.connected,
-            )
-            .toList();
-        if (connected.isEmpty) {
-          return const SizedBox.shrink();
-        }
-        final Color iconColor = Theme.of(context).colorScheme.onSurfaceVariant;
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: connected.map((device) {
-              return InkWell(
+    return Obx(() {
+      final bool settingEnabled = advancedSetting.enableLanSharing.value;
+      return GetBuilder<LanDeviceTrustService>(
+        id: LanDeviceTrustService.devicesChangedId,
+        builder: (service) {
+          final bool enabled = service.isEnabled || settingEnabled;
+          final List<TrustedLanDevice> connected = enabled
+              ? service.trustedDevices
+                  .where(
+                    (device) =>
+                        service.connectionFor(device.deviceId).state ==
+                        LanPeerConnectionState.connected,
+                  )
+                  .toList()
+              : const <TrustedLanDevice>[];
+          final Color dotColor = !enabled
+              ? Colors.red
+              : (connected.isNotEmpty ? Colors.green : Colors.blue);
+          final String tooltip = !enabled
+              ? 'lanOff'.tr
+              : (connected.isNotEmpty
+                  ? '${'lanConnectedDevices'.tr}: ${connected.map((d) => d.displayName).join(', ')}'
+                  : 'lanWaitingConnection'.tr);
+          final Color iconColor =
+              Theme.of(context).colorScheme.onSurfaceVariant;
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Tooltip(
+              message: tooltip,
+              child: InkWell(
                 onTap: () => toRoute(Routes.lanSharing),
                 borderRadius: BorderRadius.circular(8),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.phone_android, size: 18, color: iconColor),
-                      const SizedBox(height: 2),
-                      SizedBox(
-                        width: 56,
-                        child: Text(
-                          device.displayName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(fontSize: 9),
-                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: dotColor,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            enabled ? Icons.wifi : Icons.wifi_off,
+                            size: 16,
+                            color: iconColor,
+                          ),
+                        ],
                       ),
+                      if (connected.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        ...connected.take(2).map(
+                          (device) => SizedBox(
+                            width: 56,
+                            child: Text(
+                              device.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 9),
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
-              );
-            }).toList(),
-          ),
-        );
-      },
-    );
+              ),
+            ),
+          );
+        },
+      );
+    });
   }
 
   Widget _tabBarIcon(BuildContext context, int index) {

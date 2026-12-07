@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/pages/download/download_base_page.dart';
 import 'package:jhentai/src/pages/layout/mobile_v2/mobile_layout_page_v2_logic.dart';
 import 'package:jhentai/src/pages/layout/mobile_v2/mobile_layout_page_v2_state.dart';
@@ -14,7 +15,9 @@ import 'package:jhentai/src/pages/search/quick_search/quick_search_page.dart';
 import 'package:jhentai/src/pages/setting/setting_page.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
+import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
 import 'package:jhentai/src/utils/route_util.dart';
@@ -168,10 +171,66 @@ class MobileLayoutPageV2 extends StatelessWidget {
               title: Text((dark ? 'switchToLightTheme' : 'switchToDarkTheme').tr),
               onTap: () => styleSetting.saveThemeMode(dark ? ThemeMode.light : ThemeMode.dark),
             ),
+            _buildDrawerLanStatusTile(context),
           ],
         ),
       ),
     );
+  }
+
+  Widget _buildDrawerLanStatusTile(BuildContext context) {
+    return Obx(() {
+      final bool settingEnabled = advancedSetting.enableLanSharing.value;
+      return GetBuilder<LanDeviceTrustService>(
+        id: LanDeviceTrustService.devicesChangedId,
+        builder: (service) {
+          final bool enabled = service.isEnabled || settingEnabled;
+          final List<TrustedLanDevice> connected = enabled
+              ? service.trustedDevices
+                  .where(
+                    (device) =>
+                        service.connectionFor(device.deviceId).state ==
+                        LanPeerConnectionState.connected,
+                  )
+                  .toList()
+              : const <TrustedLanDevice>[];
+          final Color dotColor = !enabled
+              ? Colors.red
+              : (connected.isNotEmpty ? Colors.green : Colors.blue);
+          final String subtitle = !enabled
+              ? 'lanOff'.tr
+              : (connected.isNotEmpty
+                  ? connected.map((d) => d.displayName).join('、')
+                  : 'lanWaitingConnection'.tr);
+          return ListTile(
+            dense: true,
+            leading: Container(
+              width: 10,
+              height: 10,
+              margin: const EdgeInsets.symmetric(horizontal: 7),
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+              ),
+            ),
+            title: Text('lanSharing'.tr),
+            subtitle: Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            onTap: () {
+              if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
+                Navigator.of(context).pop();
+              } else {
+                _drawerKey.currentState?.close();
+              }
+              toRoute(Routes.lanSharing);
+            },
+          );
+        },
+      );
+    });
   }
 
   Widget buildLeftDrawer(BuildContext context) {

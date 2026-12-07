@@ -149,8 +149,45 @@ public struct LanTrustedDeviceDTO: Sendable, Equatable, Hashable, Codable, Ident
     public let name: String
     public let trustedAt: String?
     public let permissions: [String]?
+    public let connected: Bool?
+    public let sentBytes: Int?
+    public let receivedBytes: Int?
+    public let transferredBytes: Int?
 
     public var id: String { deviceId }
+}
+
+public struct LanConnectedDeviceTrafficDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let deviceId: String
+    public let name: String
+    public let sentBytes: Int
+    public let receivedBytes: Int
+    public let transferredBytes: Int
+
+    public var id: String { deviceId }
+}
+
+public struct LanHostDashboardStatsDTO: Sendable, Equatable, Codable {
+    public let downloadedGalleryCount: Int
+    public let localGalleryCount: Int
+    public let totalGalleryCount: Int
+    public let localDownloadBytes: Int
+    public let localCacheBytes: Int
+    public let sentBytes: Int
+    public let receivedBytes: Int
+    public let totalTransferredBytes: Int
+    public let connectedDevices: [LanConnectedDeviceTrafficDTO]
+}
+
+public struct LanSilentModeResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let enabled: Bool
+}
+
+public enum LanIndicatorState: Sendable, Equatable {
+    case connected
+    case enabledIdle
+    case disabled
 }
 
 public struct LanPairingRequestDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
@@ -212,8 +249,26 @@ public struct LanStatusDTO: Sendable, Equatable, Codable {
     public let shareReadProgress: Bool?
     public let peers: [LanPeerDTO]
     public let trustedDevices: [LanTrustedDeviceDTO]
+    public let connectedPeerCount: Int?
+    public let sentBytes: Int?
+    public let receivedBytes: Int?
+    public let totalTransferredBytes: Int?
     public let pendingPairingRequests: [LanPairingRequestDTO]?
     public let handoffItems: [LanHandoffItemDTO]?
+
+    public var effectiveConnectedPeerCount: Int {
+        if let connectedPeerCount {
+            return connectedPeerCount
+        }
+        return trustedDevices.filter { $0.connected == true }.count
+    }
+
+    public var indicatorState: LanIndicatorState {
+        if !enabled && !serverRunning {
+            return .disabled
+        }
+        return effectiveConnectedPeerCount > 0 ? .connected : .enabledIdle
+    }
 }
 
 public struct LanUpdateConfigResponse: Sendable, Equatable, Codable {

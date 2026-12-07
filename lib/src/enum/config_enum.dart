@@ -6,6 +6,7 @@ enum ConfigEnum {
   migrateStorageConfig('migrateStorageConfig'),
   renameGallerysPageLogicKey('renameGallerysPageLogicKey'),
   tapZoneGuideShown('tapZoneGuideShown'),
+  lanFirstRunPromptShown('lanFirstRunPromptShown'),
 
   /// settings
   favoriteSetting('favoriteSetting'),

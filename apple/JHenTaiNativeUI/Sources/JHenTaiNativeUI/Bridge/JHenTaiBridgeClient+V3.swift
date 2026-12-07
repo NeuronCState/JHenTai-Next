@@ -184,15 +184,36 @@ public extension JHenTaiBridgeClient {
         return try box.decode(LanMoveCacheResponse.self)
     }
 
+    @discardableResult
     func getLanStatus() async throws -> LanStatusDTO {
         let box = try await transport.invoke(method: "lan.getStatus", arguments: [:])
-        return try box.decode(LanStatusDTO.self)
+        let status = try box.decode(LanStatusDTO.self)
+        cachedLanStatus = status
+        return status
+    }
+
+    func getLanHostDashboardStats() async throws -> LanHostDashboardStatsDTO {
+        let box = try await transport.invoke(method: "lan.getHostDashboardStats", arguments: [:])
+        return try box.decode(LanHostDashboardStatsDTO.self)
+    }
+
+    @discardableResult
+    func setLanSilentMode(_ enabled: Bool) async throws -> LanSilentModeResponse {
+        let box = try await transport.invoke(
+            method: "lan.setSilentMode",
+            arguments: ["enabled": enabled]
+        )
+        let response = try box.decode(LanSilentModeResponse.self)
+        isLanSilentModeActive = response.enabled
+        return response
     }
 
     @discardableResult
     func setLanEnabled(_ enabled: Bool) async throws -> LanSetEnabledResponse {
         let box = try await transport.invoke(method: "lan.setEnabled", arguments: ["enabled": enabled])
-        return try box.decode(LanSetEnabledResponse.self)
+        let resp = try box.decode(LanSetEnabledResponse.self)
+        await refreshLanStatus()
+        return resp
     }
 
     func fetchLanPeerGalleries(peerId: String) async throws -> LanPeerGalleriesResponse {
@@ -229,7 +250,13 @@ public extension JHenTaiBridgeClient {
         if let shareReadProgress { args["shareReadProgress"] = shareReadProgress }
         if let deviceName { args["deviceName"] = deviceName }
         let box = try await transport.invoke(method: "lan.updateConfig", arguments: args)
-        return try box.decode(LanUpdateConfigResponse.self)
+        let resp = try box.decode(LanUpdateConfigResponse.self)
+        if let updated = resp.status {
+            cachedLanStatus = updated
+        } else {
+            await refreshLanStatus()
+        }
+        return resp
     }
 
     @discardableResult

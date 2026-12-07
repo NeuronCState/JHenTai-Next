@@ -21,9 +21,11 @@ final class NativeHostManager {
   private var isEngineStarted = false
   private var isShutDown = false
   private(set) var isNativeUIMode = false
+  private(set) var isSilentModeActive = false
 
   private weak var window: NSWindow?
   private var windowUtilsViewController: MacOSWindowUtilsViewController?
+  private let silentWindowDelegate = SilentCloseWindowDelegate()
   private var requestedNativeMode: Bool?
   private var isSwitchingMode = false
   private var proxyChannel: FlutterMethodChannel?
@@ -197,6 +199,13 @@ final class NativeHostManager {
     window.ignoresMouseEvents = false
     window.setFrame(windowFrame, display: true)
     window.invalidateShadow()
+    window.delegate = silentWindowDelegate
+  }
+
+  func reopenMainWindowIfNeeded() {
+    guard let window else { return }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
   }
 
   // MARK: - Reader Platform Hooks
@@ -266,6 +275,13 @@ final class NativeHostManager {
     window.backgroundColor = .clear
     window.setFrame(windowFrame, display: true)
     window.invalidateShadow()
+    window.delegate = silentWindowDelegate
+  }
+
+  func reopenMainWindowIfNeeded() {
+    guard let window else { return }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
   }
 
   // MARK: - Privacy Blur & Deep Links
@@ -353,6 +369,17 @@ final class NativeHostManager {
 
   // MARK: - Bridge Events
 
+  private static func resolveUseNativeUI(from payload: [String: Any]) -> Bool? {
+    if let useNative = payload["useNativeAppleUI"] as? Bool {
+      return useNative
+    }
+    if let bootstrap = payload["bootstrapState"] as? [String: Any],
+       let useNative = bootstrap["useNativeAppleUI"] as? Bool {
+      return useNative
+    }
+    return payload["appleVisualStyle"] as? Bool
+  }
+
   private func handleBridgeEvent(type: String, payload: [String: Any]) {
     switch type {
     case "engine.ready":
@@ -360,21 +387,26 @@ final class NativeHostManager {
         authOnResumeEnabled = true
       }
       refreshSecurityFlags()
-      if let appleVisualStyle = payload["appleVisualStyle"] as? Bool {
-        requestMode(native: appleVisualStyle)
+      if let useNative = Self.resolveUseNativeUI(from: payload) {
+        requestMode(native: useNative)
       }
     case "settings.changed":
       let section = payload["section"] as? String
       let key = payload["key"] as? String
-      if section == "style", key == "appleVisualStyle",
-         let enabled = payload["value"] as? Bool {
-        requestMode(native: enabled)
+      if section == "style",
+         key == "appleVisualStyle" || key == "preferNativeAppleUI",
+         let useNative = Self.resolveUseNativeUI(from: payload) {
+        requestMode(native: useNative)
       } else if section == "security" {
         if key == "enableBlur", let enabled = payload["value"] as? Bool {
           privacyBlurEnabled = enabled
         } else if key == "enableAuthOnResume", let enabled = payload["value"] as? Bool {
           authOnResumeEnabled = enabled
         }
+      }
+    case "lan.silentModeChanged":
+      if let enabled = payload["enabled"] as? Bool {
+        isSilentModeActive = enabled
       }
     default:
       break
@@ -474,5 +506,16 @@ final class NativeHostManager {
       }
     }
     liveTextChannel = channel
+  }
+}
+
+@MainActor
+private final class SilentCloseWindowDelegate: NSObject, NSWindowDelegate {
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if NativeHostManager.shared.isSilentModeActive {
+      sender.orderOut(nil)
+      return false
+    }
+    return true
   }
 }

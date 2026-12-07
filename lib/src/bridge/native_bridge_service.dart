@@ -622,6 +622,10 @@ class NativeBridgeService {
         return v3Handlers.handleLanRespondPairingRequest(args);
       case NativeBridgeMethod.lanTriggerHandoffSync:
         return v3Handlers.handleLanTriggerHandoffSync();
+      case NativeBridgeMethod.lanGetHostDashboardStats:
+        return v3Handlers.handleLanGetHostDashboardStats();
+      case NativeBridgeMethod.lanSetSilentMode:
+        return v3Handlers.handleLanSetSilentMode(args);
 
       // Download Subpages & Archive Bot (v3)
       case NativeBridgeMethod.downloadGetExtraScanPaths:

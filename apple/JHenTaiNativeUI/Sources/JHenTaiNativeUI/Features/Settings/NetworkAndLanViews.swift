@@ -243,6 +243,19 @@ public struct LanSharingSettingsView: View {
                         )
                     )
 
+                    #if os(macOS)
+                    if status.enabled, (status.hostRoleEnabled ?? true) {
+                        Button {
+                            Task {
+                                _ = try? await client.setLanSilentMode(true)
+                                navModel.isLanSilentModePresented = true
+                            }
+                        } label: {
+                            Label(l10n.t("lanEnterSilentMode"), systemImage: "moon.stars")
+                        }
+                    }
+                    #endif
+
                     Toggle(
                         l10n.t("lanShareDownloads"),
                         isOn: Binding(

@@ -1395,7 +1395,8 @@ class LanSharingRuntime
       return _WebSocketLanPeerSession(
         socket,
         iterator,
-        onBytesReceived: trustService.recordTrafficReceived,
+        onBytesReceived: (int bytes) =>
+            trustService.recordTrafficReceived(bytes, deviceId: peer.deviceId),
         supportsImageCache: true,
         capabilities:
             (ack['capabilities'] as List? ?? const [])
@@ -2338,7 +2339,7 @@ class LanSharingRuntime
         bytes.length,
         uploadedByPeer: true,
       );
-      trustService.recordTrafficReceived(bytes.length);
+      trustService.recordTrafficReceived(bytes.length, deviceId: deviceId);
     }
     await channel.send(<String, dynamic>{
       'type': 'response',
@@ -2414,7 +2415,7 @@ class LanSharingRuntime
         'data': _encodeBytes(bytes),
       },
     });
-    trustService.recordTrafficSent(bytes.length);
+    trustService.recordTrafficSent(bytes.length, deviceId: deviceId);
   }
 
   /// Commands this device to download a gallery on behalf of a trusted peer —
@@ -2711,7 +2712,7 @@ class LanSharingRuntime
         'data': _encodeBytes(shared.bytes.sublist(offset, end)),
       });
     }
-    trustService.recordTrafficSent(shared.bytes.length);
+    trustService.recordTrafficSent(shared.bytes.length, deviceId: deviceId);
     log.debug(
       'LAN image served to $deviceId: $href ${shared.bytes.length} bytes',
     );

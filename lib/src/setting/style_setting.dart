@@ -17,6 +17,12 @@ import 'package:jhentai/src/setting/preference_setting.dart';
 
 import '../model/jh_layout.dart';
 
+enum UiStyleMode {
+  defaultFlutter,
+  appleFlutter,
+  appleSwiftUI,
+}
+
 StyleSetting styleSetting = StyleSetting();
 
 class StyleSetting
@@ -37,6 +43,33 @@ class StyleSetting
 
   bool get shouldUseNativeAppleUI =>
       isAppleOS26Plus && appleVisualStyle.value && preferNativeAppleUI.value;
+
+  static List<UiStyleMode> availableUiStyleModesFor({
+    required bool supportsSwiftUI,
+  }) {
+    return supportsSwiftUI
+        ? const <UiStyleMode>[
+            UiStyleMode.defaultFlutter,
+            UiStyleMode.appleFlutter,
+            UiStyleMode.appleSwiftUI,
+          ]
+        : const <UiStyleMode>[
+            UiStyleMode.defaultFlutter,
+            UiStyleMode.appleFlutter,
+          ];
+  }
+
+  static List<UiStyleMode> get availableUiStyleModes =>
+      availableUiStyleModesFor(supportsSwiftUI: isAppleOS26Plus);
+
+  UiStyleMode get uiStyleMode {
+    if (shouldUseNativeAppleUI) {
+      return UiStyleMode.appleSwiftUI;
+    }
+    return appleVisualStyle.value
+        ? UiStyleMode.appleFlutter
+        : UiStyleMode.defaultFlutter;
+  }
   static Size _safePhysicalSize() {
     final FlutterView? view = PlatformDispatcher.instance.views.firstOrNull;
     return view?.physicalSize ?? Size.zero;
@@ -409,6 +442,29 @@ class StyleSetting
     log.debug('savePreferNativeAppleUI:$enabled');
     preferNativeAppleUI.value = enabled;
     await saveBeanConfig();
+  }
+
+  Future<void> saveUiStyleMode(UiStyleMode mode) async {
+    switch (mode) {
+      case UiStyleMode.defaultFlutter:
+        await saveUiPresentationMode(
+          appleVisualStyle: false,
+          preferNativeAppleUI: false,
+        );
+        return;
+      case UiStyleMode.appleFlutter:
+        await saveUiPresentationMode(
+          appleVisualStyle: true,
+          preferNativeAppleUI: false,
+        );
+        return;
+      case UiStyleMode.appleSwiftUI:
+        await saveUiPresentationMode(
+          appleVisualStyle: true,
+          preferNativeAppleUI: isAppleOS26Plus,
+        );
+        return;
+    }
   }
 
   Future<void> saveUiPresentationMode({

@@ -153,8 +153,15 @@ public struct UserProfileSheetView: View {
     private var lanStatusCard: some View {
         let l10n = client.l10n
         let lan = lanStatus ?? client.cachedLanStatus
-        let isActive = (lan?.enabled ?? false) || (lan?.serverRunning ?? false)
-        let peerNames = lan?.peers.map(\.name) ?? []
+        let state = lan?.indicatorState ?? .disabled
+        let connectedNames = (lan?.trustedDevices ?? [])
+            .filter { $0.connected == true }
+            .map(\.name)
+        let dotColor: Color = switch state {
+        case .connected: .green
+        case .enabledIdle: .blue
+        case .disabled: .red
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -162,14 +169,16 @@ public struct UserProfileSheetView: View {
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Circle()
-                    .fill(isActive ? Color.green : Color.secondary.opacity(0.4))
+                    .fill(dotColor)
                     .frame(width: 8, height: 8)
             }
 
             Text(
-                peerNames.isEmpty
-                    ? l10n.t("lanNoConnectedDevices")
-                    : "\(l10n.t("lanConnectedDevices")): \(peerNames.joined(separator: "、"))"
+                state == .disabled
+                    ? l10n.t("lanOff")
+                    : (connectedNames.isEmpty
+                        ? l10n.t("lanWaitingConnection")
+                        : "\(l10n.t("lanConnectedDevices")): \(connectedNames.joined(separator: "、"))")
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -280,18 +289,34 @@ public struct UserProfileSheetView: View {
             Section(client.t("lanHandoffAndSharing")) {
                 let l10n = client.l10n
                 let lan = lanStatus ?? client.cachedLanStatus
-                let isActive = (lan?.enabled ?? false) || (lan?.serverRunning ?? false)
-                let peerNames = lan?.peers.map(\.name) ?? []
+                let state = lan?.indicatorState ?? .disabled
+                let connectedNames = (lan?.trustedDevices ?? [])
+                    .filter { $0.connected == true }
+                    .map(\.name)
                 let activeScopes = activeLanScopes(lan, l10n: l10n)
+                let dotColor: Color = switch state {
+                case .connected: .green
+                case .enabledIdle: .blue
+                case .disabled: .red
+                }
+                let statusLabel: String = switch state {
+                case .connected: "\(l10n.t("lanConnectedPeers")) \(lan?.effectiveConnectedPeerCount ?? connectedNames.count) \(l10n.t("devicesUnit"))"
+                case .enabledIdle: l10n.t("lanWaitingConnection")
+                case .disabled: l10n.t("lanOff")
+                }
 
-                LabeledContent(
-                    l10n.t("status"),
-                    value: isActive ? l10n.t("running") : l10n.t("stopped")
-                )
+                LabeledContent(l10n.t("status")) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 8, height: 8)
+                        Text(statusLabel)
+                    }
+                }
 
                 profileDetail(
                     l10n.t("lanConnectedDevices"),
-                    value: peerNames.isEmpty ? l10n.t("lanNoConnectedDevices") : peerNames.joined(separator: "、")
+                    value: connectedNames.isEmpty ? l10n.t("lanNoConnectedDevices") : connectedNames.joined(separator: "、")
                 )
 
                 if !activeScopes.isEmpty {

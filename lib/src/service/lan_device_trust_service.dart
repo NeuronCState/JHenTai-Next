@@ -284,8 +284,18 @@ class LanDeviceTrustService extends GetxController
   final List<TrustedLanDevice> trustedDevices = [];
   int sentBytes = 0;
   int receivedBytes = 0;
+  final Map<String, int> _sentBytesByDevice = <String, int>{};
+  final Map<String, int> _receivedBytesByDevice = <String, int>{};
 
   int get totalTransferredBytes => sentBytes + receivedBytes;
+
+  int sentBytesFor(String deviceId) => _sentBytesByDevice[deviceId] ?? 0;
+
+  int receivedBytesFor(String deviceId) =>
+      _receivedBytesByDevice[deviceId] ?? 0;
+
+  int transferredBytesFor(String deviceId) =>
+      sentBytesFor(deviceId) + receivedBytesFor(deviceId);
 
   LanDeviceTrustService({
     LanTrustRepository? repository,
@@ -908,6 +918,8 @@ class LanDeviceTrustService extends GetxController
       await _loadOrCreateLocalIdentity();
       sentBytes = 0;
       receivedBytes = 0;
+      _sentBytesByDevice.clear();
+      _receivedBytesByDevice.clear();
       isEnabled = true;
     } else {
       isEnabled = false;
@@ -927,19 +939,26 @@ class LanDeviceTrustService extends GetxController
   /// settings page smooth during heavy sharing.
   Timer? _trafficUpdateTimer;
 
-  void recordTrafficSent(int bytes) {
+  void recordTrafficSent(int bytes, {String? deviceId}) {
     if (bytes <= 0) {
       return;
     }
     sentBytes += bytes;
+    if (deviceId != null && deviceId.isNotEmpty) {
+      _sentBytesByDevice[deviceId] = (_sentBytesByDevice[deviceId] ?? 0) + bytes;
+    }
     _scheduleTrafficUpdate();
   }
 
-  void recordTrafficReceived(int bytes) {
+  void recordTrafficReceived(int bytes, {String? deviceId}) {
     if (bytes <= 0) {
       return;
     }
     receivedBytes += bytes;
+    if (deviceId != null && deviceId.isNotEmpty) {
+      _receivedBytesByDevice[deviceId] =
+          (_receivedBytesByDevice[deviceId] ?? 0) + bytes;
+    }
     _scheduleTrafficUpdate();
   }
 

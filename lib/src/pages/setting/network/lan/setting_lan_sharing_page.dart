@@ -6,10 +6,12 @@ import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
+import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_unified_state_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/utils/byte_util.dart';
+import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
@@ -287,6 +289,20 @@ class SettingLanSharingPage extends StatelessWidget {
                               value: advancedSetting.lanServerMode.value,
                               onChanged: advancedSetting.saveLanServerMode,
                             ),
+                          ),
+                        if (GetPlatform.isDesktop)
+                          Obx(
+                            () => advancedSetting.lanServerMode.value
+                                ? ListTile(
+                                    leading: const Icon(
+                                      Icons.nights_stay_outlined,
+                                    ),
+                                    title: Text('lanEnterSilentMode'.tr),
+                                    subtitle: Text('lanSilentModeActiveHint'.tr),
+                                    trailing: const Icon(Icons.chevron_right),
+                                    onTap: () => toRoute(Routes.lanSilentMode),
+                                  )
+                                : const SizedBox.shrink(),
                           ),
                         Obx(
                           () => EHAppleSwitchListTile(

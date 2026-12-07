@@ -361,6 +361,39 @@ struct BridgeClientTests {
         )))
         #expect(client.downloadProgress["gallery:99"]?.progress == 0.5)
     }
+
+    @Test("LanStatusDTO indicatorState distinguishes connected (green), enabledIdle (blue), and disabled (red)")
+    func lanIndicatorStates() throws {
+        let decoder = JSONDecoder()
+
+        let disabledData = """
+        {"enabled":false,"serverRunning":false,"deviceName":"Mac","deviceId":"id1","peers":[],"trustedDevices":[]}
+        """.data(using: .utf8)!
+        let disabledStatus = try decoder.decode(LanStatusDTO.self, from: disabledData)
+        #expect(disabledStatus.indicatorState == .disabled)
+
+        let idleData = """
+        {"enabled":true,"serverRunning":true,"deviceName":"Mac","deviceId":"id1","peers":[],"trustedDevices":[],"connectedPeerCount":0}
+        """.data(using: .utf8)!
+        let idleStatus = try decoder.decode(LanStatusDTO.self, from: idleData)
+        #expect(idleStatus.indicatorState == .enabledIdle)
+
+        let connectedData = """
+        {"enabled":true,"serverRunning":true,"deviceName":"Mac","deviceId":"id1","peers":[],"trustedDevices":[{"deviceId":"p1","name":"iPhone","connected":true,"sentBytes":100,"receivedBytes":50,"transferredBytes":150}],"connectedPeerCount":1}
+        """.data(using: .utf8)!
+        let connectedStatus = try decoder.decode(LanStatusDTO.self, from: connectedData)
+        #expect(connectedStatus.indicatorState == .connected)
+        #expect(connectedStatus.trustedDevices.first?.transferredBytes == 150)
+
+        let statsData = """
+        {"downloadedGalleryCount":3,"localGalleryCount":2,"totalGalleryCount":5,"localDownloadBytes":1024,"localCacheBytes":512,"sentBytes":300,"receivedBytes":100,"totalTransferredBytes":400,"connectedDevices":[{"deviceId":"p1","name":"iPhone","sentBytes":300,"receivedBytes":100,"transferredBytes":400}]}
+        """.data(using: .utf8)!
+        let stats = try decoder.decode(LanHostDashboardStatsDTO.self, from: statsData)
+        #expect(stats.totalGalleryCount == 5)
+        #expect(stats.localDownloadBytes == 1024)
+        #expect(stats.localCacheBytes == 512)
+        #expect(stats.connectedDevices.first?.transferredBytes == 400)
+    }
 }
 
 // MARK: - NativeImageLoader Tests

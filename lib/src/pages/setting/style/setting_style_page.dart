@@ -1,6 +1,3 @@
-import 'dart:io';
-
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
@@ -30,9 +27,7 @@ class SettingStylePage extends StatelessWidget {
               children: [
                 _buildBrightness(),
                 _buildThemeColor(),
-                _buildAppleVisualStyle(),
-                if (!kIsWeb && Platform.isIOS && StyleSetting.isAppleOS26Plus)
-                  _buildSwitchToNativeAppleUI(),
+                _buildUiStyleMode(),
                 _buildListMode(),
                 if (styleSetting.isInWaterFlowListMode)
                   _buildCrossAxisCountInWaterFallFlow().fadeIn(),
@@ -78,29 +73,39 @@ class SettingStylePage extends StatelessWidget {
     );
   }
 
-  Widget _buildAppleVisualStyle() {
+  Widget _buildUiStyleMode() {
     return ListTile(
-      title: Text('appleVisualStyle'.tr),
-      subtitle: Text('appleVisualStyleHint'.tr),
-      trailing: EHAppleSwitch(
-        value: styleSetting.appleVisualStyle.value,
-        onChanged: styleSetting.saveAppleVisualStyle,
+      title: Text('uiStyleMode'.tr),
+      trailing: EHCodexStyleDropdown<UiStyleMode>(
+        value: styleSetting.uiStyleMode,
+        elevation: 4,
+        alignment: AlignmentDirectional.centerEnd,
+        onChanged: (UiStyleMode? newValue) {
+          if (newValue != null) {
+            styleSetting.saveUiStyleMode(newValue);
+          }
+        },
+        items: StyleSetting.availableUiStyleModes
+            .map(
+              (UiStyleMode mode) => DropdownMenuItem<UiStyleMode>(
+                value: mode,
+                child: Text(_uiStyleModeLabel(mode)),
+              ),
+            )
+            .toList(),
       ),
-      onTap: () => styleSetting
-          .saveAppleVisualStyle(!styleSetting.appleVisualStyle.value),
     );
   }
 
-  Widget _buildSwitchToNativeAppleUI() {
-    return ListTile(
-      title: Text('switchToNativeAppleUI'.tr),
-      subtitle: Text('switchToNativeAppleUIHint'.tr),
-      trailing: Icon(AppIcons.chevronRight),
-      onTap: () => styleSetting.saveUiPresentationMode(
-        appleVisualStyle: true,
-        preferNativeAppleUI: true,
-      ),
-    );
+  String _uiStyleModeLabel(UiStyleMode mode) {
+    switch (mode) {
+      case UiStyleMode.defaultFlutter:
+        return 'uiStyleDefaultFlutter'.tr;
+      case UiStyleMode.appleFlutter:
+        return 'uiStyleAppleFlutter'.tr;
+      case UiStyleMode.appleSwiftUI:
+        return 'uiStyleAppleSwiftUI'.tr;
+    }
   }
 
   Widget _buildListMode() {

@@ -22,52 +22,20 @@ public struct StyleSettingsView: View {
         let l10n = client.l10n
         JHSettingsForm {
             Section {
-                Toggle(
-                    l10n.t("appleVisualStyle"),
-                    isOn: Binding(
-                        get: { client.bootstrapState.appleVisualStyle },
-                        set: { newValue in
-                            Task {
-                                isSwitchingUI = true
-                                defer { isSwitchingUI = false }
-                                _ = try? await client.setAppleVisualStyle(
-                                    newValue,
-                                    preferNativeUI: newValue
-                                )
-                                if !newValue {
-                                    onRequestSwitchToFlutter?()
-                                }
-                            }
+                Picker(
+                    l10n.t("uiStyleMode"),
+                    selection: Binding(
+                        get: { selectedUiStyleMode },
+                        set: { newMode in
+                            applyUiStyleMode(newMode)
                         }
                     )
-                )
-                .disabled(isSwitchingUI)
-
-                Button {
-                    Task {
-                        isSwitchingUI = true
-                        defer { isSwitchingUI = false }
-                        _ = try? await client.setAppleVisualStyle(false, preferNativeUI: false)
-                        onRequestSwitchToFlutter?()
-                    }
-                } label: {
-                    Label(l10n.t("switchToFlutterUI"), systemImage: "arrow.triangle.2.circlepath")
+                ) {
+                    Text(l10n.t("uiStyleDefaultFlutter")).tag("defaultFlutter")
+                    Text(l10n.t("uiStyleAppleFlutter")).tag("appleFlutter")
+                    Text(l10n.t("uiStyleAppleSwiftUI")).tag("swiftUI")
                 }
                 .disabled(isSwitchingUI)
-
-                #if os(iOS)
-                Button {
-                    Task {
-                        isSwitchingUI = true
-                        defer { isSwitchingUI = false }
-                        _ = try? await client.setAppleVisualStyle(true, preferNativeUI: false)
-                        onRequestSwitchToFlutter?()
-                    }
-                } label: {
-                    Label(l10n.t("switchToAppleFlutterUI"), systemImage: "sparkles.rectangle.stack")
-                }
-                .disabled(isSwitchingUI)
-                #endif
             } header: {
                 Text(l10n.t("styleAndAppearance"))
             }
@@ -133,6 +101,31 @@ public struct StyleSettingsView: View {
         .navigationTitle(l10n.t("styleAndAppearance"))
         .onAppear {
             selectedTheme = client.bootstrapState.themeMode
+        }
+    }
+
+    private var selectedUiStyleMode: String {
+        if client.bootstrapState.effectiveUseNativeAppleUI {
+            return "swiftUI"
+        }
+        return client.bootstrapState.appleVisualStyle ? "appleFlutter" : "defaultFlutter"
+    }
+
+    private func applyUiStyleMode(_ mode: String) {
+        guard mode != selectedUiStyleMode else { return }
+        Task {
+            isSwitchingUI = true
+            defer { isSwitchingUI = false }
+            switch mode {
+            case "defaultFlutter":
+                _ = try? await client.setAppleVisualStyle(false, preferNativeUI: false)
+                onRequestSwitchToFlutter?()
+            case "appleFlutter":
+                _ = try? await client.setAppleVisualStyle(true, preferNativeUI: false)
+                onRequestSwitchToFlutter?()
+            default:
+                _ = try? await client.setAppleVisualStyle(true, preferNativeUI: true)
+            }
         }
     }
 }

@@ -4,6 +4,7 @@ import 'package:args/args.dart';
 import 'package:clipboard/clipboard.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/gallery_image_page_url.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/pages/details/details_page_logic.dart';
@@ -11,6 +12,7 @@ import 'package:jhentai/src/pages/gallery_image/gallery_image_page_logic.dart';
 import 'package:jhentai/src/pages/layout/desktop/desktop_layout_page.dart';
 import 'package:jhentai/src/pages/layout/mobile_v2/mobile_layout_page_v2.dart';
 import 'package:jhentai/src/pages/layout/tablet_v2/tablet_layout_page_v2.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -63,9 +65,58 @@ class _HomePageState extends State<HomePage> with LoginRequiredMixin, WindowList
     _initSharingIntent();
     _handleUrlInClipBoard();
     _initLaunchArguments();
+    _maybePromptLanSharingForUnauthenticatedUser();
 
     _listener = AppLifecycleListener(onResume: _handleUrlInClipBoard);
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  Future<void> _maybePromptLanSharingForUnauthenticatedUser() async {
+    if (userSetting.hasLoggedIn()) {
+      return;
+    }
+    final String? shown = await localConfigService.read(
+      configKey: ConfigEnum.lanFirstRunPromptShown,
+    );
+    if (shown == 'true') {
+      return;
+    }
+    await localConfigService.write(
+      configKey: ConfigEnum.lanFirstRunPromptShown,
+      value: 'true',
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || userSetting.hasLoggedIn()) {
+        return;
+      }
+      showDialog<void>(
+        context: context,
+        builder: (BuildContext dialogContext) => AlertDialog(
+          title: Text('lanUnauthPromptTitle'.tr),
+          content: Text('lanUnauthPromptMessage'.tr),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: Text('later'.tr),
+            ),
+            TextButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                toRoute(Routes.login);
+              },
+              child: Text('login'.tr),
+            ),
+            FilledButton(
+              onPressed: () {
+                Navigator.of(dialogContext).pop();
+                toRoute(Routes.lanSharing);
+              },
+              child: Text('lanQuickEntry'.tr),
+            ),
+          ],
+        ),
+      );
+    });
   }
 
   /// Window resized or rotated, which may change the layout to apply. Called before rebuilding, when the old layout is still alive.

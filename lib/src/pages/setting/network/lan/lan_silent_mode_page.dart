@@ -1,0 +1,290 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_service.dart';
+import 'package:jhentai/src/service/windows_service.dart';
+import 'package:jhentai/src/utils/byte_util.dart';
+import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:jhentai/src/widget/eh_app_bar.dart';
+import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
+
+class LanSilentModePage extends StatefulWidget {
+  const LanSilentModePage({super.key});
+
+  @override
+  State<LanSilentModePage> createState() => _LanSilentModePageState();
+}
+
+class _LanSilentModePageState extends State<LanSilentModePage> {
+  Map<String, dynamic>? _stats;
+  List<Map<String, dynamic>> _models = const <Map<String, dynamic>>[];
+  bool _loading = true;
+  Timer? _refreshTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(windowService.setSilentModeActive(true));
+    unawaited(_refreshAll(initial: true));
+    _refreshTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_refreshAll()),
+    );
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer?.cancel();
+    unawaited(windowService.setSilentModeActive(false));
+    super.dispose();
+  }
+
+  Future<void> _refreshAll({bool initial = false}) async {
+    if (initial && mounted) {
+      setState(() => _loading = true);
+    }
+    try {
+      final results = await Future.wait<dynamic>(<Future<dynamic>>[
+        nativeBridgeService.v3Handlers.handleLanGetHostDashboardStats(),
+        nativeBridgeService.v3Handlers.handleAIListModels(),
+      ]);
+      if (!mounted) {
+        return;
+      }
+      final Map<String, dynamic> stats =
+          results[0] as Map<String, dynamic>;
+      final Map<String, dynamic> modelsPayload =
+          results[1] as Map<String, dynamic>;
+      final List<dynamic> rawModels =
+          modelsPayload['models'] as List<dynamic>? ?? const <dynamic>[];
+      setState(() {
+        _stats = stats;
+        _models = rawModels
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        _loading = false;
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
+  }
+
+  Future<void> _downloadModel(String id, String area) async {
+    try {
+      await nativeBridgeService.v3Handlers.handleAIDownloadModel(
+        <String, dynamic>{'id': id, 'area': area},
+      );
+      await _refreshAll();
+    } catch (e) {
+      toast(e.toString());
+    }
+  }
+
+  Future<void> _exitSilentMode() async {
+    await windowService.setSilentModeActive(false);
+    if (mounted) {
+      Get.back();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final Map<String, dynamic> stats = _stats ?? const <String, dynamic>{};
+    final int downloadedCount =
+        (stats['downloadedGalleryCount'] as num?)?.toInt() ?? 0;
+    final int localCount = (stats['localGalleryCount'] as num?)?.toInt() ?? 0;
+    final int totalCount = (stats['totalGalleryCount'] as num?)?.toInt() ?? 0;
+    final int localDownloadBytes =
+        (stats['localDownloadBytes'] as num?)?.toInt() ?? 0;
+    final int localCacheBytes =
+        (stats['localCacheBytes'] as num?)?.toInt() ?? 0;
+    final int sentBytes = (stats['sentBytes'] as num?)?.toInt() ?? 0;
+    final int receivedBytes = (stats['receivedBytes'] as num?)?.toInt() ?? 0;
+    final int totalTransferredBytes =
+        (stats['totalTransferredBytes'] as num?)?.toInt() ?? 0;
+    final List<Map<String, dynamic>> connectedDevices =
+        (stats['connectedDevices'] as List<dynamic>? ?? const <dynamic>[])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+
+    return Scaffold(
+      appBar: EHAppBar(
+        centerTitle: true,
+        title: Text('lanSilentMode'.tr),
+        actions: [
+          IconButton(
+            tooltip: 'refresh'.tr,
+            onPressed: () => _refreshAll(),
+            icon: const Icon(Icons.refresh),
+          ),
+          TextButton.icon(
+            onPressed: _exitSilentMode,
+            icon: const Icon(Icons.exit_to_app),
+            label: Text('lanExitSilentMode'.tr),
+          ),
+        ],
+      ),
+      body: _loading && _stats == null
+          ? const Center(child: CircularProgressIndicator())
+          : EHAppleSettingsListView(
+              groups: [
+                EHAppleSettingsGroup(
+                  title: 'lanSilentModeStatus'.tr,
+                  children: [
+                    ListTile(
+                      leading: const Icon(
+                        Icons.nights_stay_outlined,
+                        color: Colors.green,
+                      ),
+                      title: Text('lanSilentModeActiveTitle'.tr),
+                      subtitle: Text('lanSilentModeActiveHint'.tr),
+                      trailing: OutlinedButton(
+                        onPressed: _exitSilentMode,
+                        child: Text('lanExitSilentMode'.tr),
+                      ),
+                    ),
+                  ],
+                ),
+                EHAppleSettingsGroup(
+                  title: 'lanHostStorageOverview'.tr,
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.collections_bookmark_outlined),
+                      title: Text('lanLocalGalleryCount'.tr),
+                      subtitle: Text(
+                        '${'download'.tr}: $downloadedCount  ·  ${'local'.tr}: $localCount',
+                      ),
+                      trailing: Text(
+                        '$totalCount',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.folder_outlined),
+                      title: Text('lanLocalFileSize'.tr),
+                      trailing: Text(
+                        byte2String(localDownloadBytes.toDouble()),
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.cached),
+                      title: Text('cacheSize'.tr),
+                      trailing: Text(
+                        byte2String(localCacheBytes.toDouble()),
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.swap_vert_circle_outlined),
+                      title: Text('lanTrafficTotal'.tr),
+                      subtitle: Text(
+                        '${'lanTrafficSent'.tr}: ${byte2String(sentBytes.toDouble())}  ·  '
+                        '${'lanTrafficReceived'.tr}: ${byte2String(receivedBytes.toDouble())}',
+                      ),
+                      trailing: Text(
+                        byte2String(totalTransferredBytes.toDouble()),
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                    ),
+                  ],
+                ),
+                EHAppleSettingsGroup(
+                  title:
+                      '${'lanConnectedDevices'.tr} (${connectedDevices.length})',
+                  children: connectedDevices.isEmpty
+                      ? [
+                          ListTile(
+                            leading: const Icon(
+                              Icons.devices_other_outlined,
+                            ),
+                            title: Text('lanNoConnectedDevices'.tr),
+                            subtitle: Text('lanWaitingConnection'.tr),
+                          ),
+                        ]
+                      : connectedDevices.map((Map<String, dynamic> device) {
+                          final String name =
+                              device['name']?.toString() ?? 'Device';
+                          final int devTotal =
+                              (device['transferredBytes'] as num?)?.toInt() ??
+                              0;
+                          final int devSent =
+                              (device['sentBytes'] as num?)?.toInt() ?? 0;
+                          final int devRecv =
+                              (device['receivedBytes'] as num?)?.toInt() ?? 0;
+                          return ListTile(
+                            leading: Container(
+                              width: 10,
+                              height: 10,
+                              decoration: const BoxDecoration(
+                                color: Colors.green,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            title: Text(name),
+                            subtitle: Text(
+                              '${'lanTrafficSent'.tr}: ${byte2String(devSent.toDouble())}  ·  '
+                              '${'lanTrafficReceived'.tr}: ${byte2String(devRecv.toDouble())}',
+                            ),
+                            trailing: Text(
+                              byte2String(devTotal.toDouble()),
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                          );
+                        }).toList(),
+                ),
+                EHAppleSettingsGroup(
+                  title: 'lanQuickModelDownloads'.tr,
+                  children: _models.map((Map<String, dynamic> model) {
+                    final String id = model['id']?.toString() ?? '';
+                    final String area = model['area']?.toString() ?? '';
+                    final String name = model['name']?.toString() ?? id;
+                    final String? sizeLabel = model['sizeLabel']?.toString();
+                    final bool installed = model['isInstalled'] == true;
+                    final bool downloading = model['isDownloading'] == true;
+                    final double progress =
+                        (model['progress'] as num?)?.toDouble() ?? 0.0;
+                    return ListTile(
+                      leading: Icon(
+                        installed
+                            ? Icons.check_circle_outline
+                            : Icons.download_for_offline_outlined,
+                        color: installed ? Colors.green : null,
+                      ),
+                      title: Text(name),
+                      subtitle: Text(
+                        sizeLabel != null && sizeLabel.isNotEmpty
+                            ? '$area · $sizeLabel'
+                            : area,
+                      ),
+                      trailing: installed
+                          ? Text(
+                              'lanModelInstalled'.tr,
+                              style: const TextStyle(color: Colors.green),
+                            )
+                          : (downloading
+                              ? SizedBox(
+                                  width: 64,
+                                  child: LinearProgressIndicator(
+                                    value: progress > 0 && progress <= 1
+                                        ? progress
+                                        : null,
+                                  ),
+                                )
+                              : FilledButton.tonal(
+                                  onPressed: () => _downloadModel(id, area),
+                                  child: Text('download'.tr),
+                                )),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+    );
+  }
+}

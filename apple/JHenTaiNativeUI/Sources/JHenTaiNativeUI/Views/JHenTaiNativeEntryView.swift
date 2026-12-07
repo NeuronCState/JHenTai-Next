@@ -93,7 +93,10 @@ public struct JHenTaiRootView: View {
     @Environment(\.duoLayoutMetrics) private var duo
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
+    @AppStorage("jhentai.lanFirstRunUnauthPromptShown") private var hasShownUnauthLanPrompt = false
     @State private var wasBackgrounded = false
+    @State private var isUnauthLanAlertPresented = false
+    @State private var isQuickLanSheetPresented = false
 
     public init(
         client: JHenTaiBridgeClient,
@@ -131,6 +134,19 @@ public struct JHenTaiRootView: View {
             ToastSnackOverlayView(client: client)
                 .zIndex(60)
 
+            #if os(macOS)
+            if navModel.isLanSilentModePresented {
+                LanSilentModeView(
+                    client: client,
+                    onExit: {
+                        navModel.isLanSilentModePresented = false
+                    }
+                )
+                .zIndex(65)
+                .transition(.opacity)
+            }
+            #endif
+
             if client.isLocked {
                 AppLockOverlayView(l10n: client.l10n) {
                     client.unlock()
@@ -159,6 +175,46 @@ public struct JHenTaiRootView: View {
         }
         .sheet(isPresented: $navModel.isUserProfileSheetPresented) {
             UserProfileSheetView(client: client, navModel: navModel)
+        }
+        .sheet(isPresented: $isQuickLanSheetPresented, onDismiss: {
+            Task { await client.refreshLanStatus() }
+        }) {
+            NavigationStack {
+                LanSharingSettingsView(client: client, navModel: navModel)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(client.t("done")) {
+                                isQuickLanSheetPresented = false
+                            }
+                        }
+                    }
+            }
+        }
+        .onChange(of: client.isEngineReady) { _, ready in
+            if ready && !client.bootstrapState.hasLoggedIn && !hasShownUnauthLanPrompt {
+                hasShownUnauthLanPrompt = true
+                isUnauthLanAlertPresented = true
+            }
+        }
+        .onAppear {
+            if client.isEngineReady && !client.bootstrapState.hasLoggedIn && !hasShownUnauthLanPrompt {
+                hasShownUnauthLanPrompt = true
+                isUnauthLanAlertPresented = true
+            }
+        }
+        .alert(
+            client.t("lanUnauthPromptTitle"),
+            isPresented: $isUnauthLanAlertPresented
+        ) {
+            Button(client.t("lanQuickEntry")) {
+                isQuickLanSheetPresented = true
+            }
+            Button(client.t("signIn")) {
+                navModel.openUserProfileSheet()
+            }
+            Button(client.t("later"), role: .cancel) {}
+        } message: {
+            Text(client.t("lanUnauthPromptMessage"))
         }
         .onChange(of: navModel.isCompactDrawerOpen) { _, isOpen in
             if isOpen {
@@ -380,14 +436,20 @@ public struct JHenTaiRootView: View {
                             Text(client.bootstrapState.site == "EX" ? "ExHentai" : "E-Hentai")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-
-                            drawerLanStatusBadge(l10n: l10n)
                         }
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                Button {
+                    isQuickLanSheetPresented = true
+                } label: {
+                    drawerLanStatusBadge(l10n: l10n)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(l10n.t("lanSharing"))
 
                 Button {
                     navModel.openUserProfileSheet()
@@ -410,28 +472,34 @@ public struct JHenTaiRootView: View {
     @ViewBuilder
     private func drawerLanStatusBadge(l10n: JHL10n) -> some View {
         let lan = client.cachedLanStatus
-        let peerCount = lan?.peers.count ?? 0
-        let isActive = (lan?.enabled ?? false) || (lan?.serverRunning ?? false)
-        let label: String = {
-            if peerCount > 0 {
-                return "\(l10n.t("lanConnectedPeers")) \(peerCount) \(l10n.t("devicesUnit"))"
-            } else if isActive {
-                return l10n.t("lanHostActive")
-            } else {
-                return l10n.t("lanOff")
-            }
-        }()
+        let state = lan?.indicatorState ?? .disabled
+        let connectedCount = lan?.effectiveConnectedPeerCount ?? 0
+        let dotColor: Color = switch state {
+        case .connected: .green
+        case .enabledIdle: .blue
+        case .disabled: .red
+        }
+        let label: String = switch state {
+        case .connected:
+            "\(l10n.t("lanConnectedPeers")) \(connectedCount) \(l10n.t("devicesUnit"))"
+        case .enabledIdle:
+            l10n.t("lanWaitingConnection")
+        case .disabled:
+            l10n.t("lanOff")
+        }
 
         HStack(spacing: 4) {
             Circle()
-                .fill(isActive ? Color.green : Color.secondary.opacity(0.45))
-                .frame(width: 6, height: 6)
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
             Text(label)
                 .font(.caption2)
-                .foregroundStyle(isActive ? .secondary : .tertiary)
+                .foregroundStyle(state == .disabled ? .tertiary : .secondary)
                 .lineLimit(1)
         }
-        .padding(.top, 1)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(Color.primary.opacity(0.05), in: Capsule())
     }
 
     private func drawerSection(title: String, destinations: [JHenTaiDestination]) -> some View {
@@ -562,6 +630,21 @@ public struct JHenTaiRootView: View {
                             drawerLanStatusBadge(l10n: l10n)
                         }
                         Spacer(minLength: 0)
+                        Button {
+                            isQuickLanSheetPresented = true
+                        } label: {
+                            Image(systemName: (client.cachedLanStatus?.indicatorState == .disabled) ? "wifi.slash" : "wifi")
+                                .font(.caption)
+                                .foregroundStyle(
+                                    client.cachedLanStatus?.indicatorState == .connected
+                                        ? Color.green
+                                        : (client.cachedLanStatus?.indicatorState == .enabledIdle ? Color.blue : Color.red)
+                                )
+                                .padding(4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(l10n.t("lanSharing"))
+
                         Image(systemName: "ellipsis")
                             .font(.caption)
                             .foregroundStyle(.secondary)

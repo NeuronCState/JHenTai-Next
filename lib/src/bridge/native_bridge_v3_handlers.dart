@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
 import 'package:jhentai/src/bridge/native_bridge_models.dart';
+import 'package:jhentai/src/database/dao/dio_cache_dao.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/enum/config_type_enum.dart';
 import 'package:jhentai/src/model/archive_bot_response/archive_bot_response.dart';
@@ -38,9 +40,12 @@ import 'package:jhentai/src/service/lan_unified_state_service.dart';
 import 'package:jhentai/src/service/local_block_rule_service.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
+import 'package:jhentai/src/service/windows_service.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
+import 'package:path/path.dart' as path;
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
@@ -880,9 +885,24 @@ class NativeBridgeV3Handlers {
                 'name': d.displayName,
                 'trustedAt': d.pairedAt.toUtc().toIso8601String(),
                 'permissions': _permissionsToBridgeKeys(d.permissions),
+                'connected':
+                    trust.connectionFor(d.deviceId).state ==
+                    LanPeerConnectionState.connected,
+                'sentBytes': trust.sentBytesFor(d.deviceId),
+                'receivedBytes': trust.receivedBytesFor(d.deviceId),
+                'transferredBytes': trust.transferredBytesFor(d.deviceId),
               },
             )
             .toList();
+
+    final int connectedPeerCount =
+        trust.trustedDevices
+            .where(
+              (TrustedLanDevice d) =>
+                  trust.connectionFor(d.deviceId).state ==
+                  LanPeerConnectionState.connected,
+            )
+            .length;
 
     final List<Map<String, dynamic>> pendingPairings =
         trust.incomingPairingRequests
@@ -939,9 +959,89 @@ class NativeBridgeV3Handlers {
       'shareReadProgress': _shareApplicationHistory,
       'peers': peers,
       'trustedDevices': trusted,
+      'connectedPeerCount': connectedPeerCount,
+      'sentBytes': trust.sentBytes,
+      'receivedBytes': trust.receivedBytes,
+      'totalTransferredBytes': trust.totalTransferredBytes,
       'pendingPairingRequests': pendingPairings,
       'handoffItems': handoffItems,
     };
+  }
+
+  Future<Map<String, dynamic>> handleLanGetHostDashboardStats() async {
+    await _ensureLanPrefsLoaded();
+    final trust = _runtime.trustService;
+
+    final int downloadedGalleryCount = galleryDownloadService.galleries.length;
+    final int localGalleryCount = localGalleryService.allGalleries.length;
+    final int totalGalleryCount = downloadedGalleryCount + localGalleryCount;
+
+    int localDownloadBytes = 0;
+    try {
+      final String downloadRoot = downloadSetting.downloadPath.value.trim();
+      if (downloadRoot.isNotEmpty) {
+        localDownloadBytes = await compute(_computeDirectorySizeBytes, downloadRoot);
+      }
+    } catch (_) {}
+
+    int localCacheBytes = 0;
+    try {
+      final int pageCacheBytes = await DioCacheDao.getTotalSize();
+      final String smartCacheDir = path.join(
+        pathService.tempDir.path,
+        PathService.smartCacheFolderName,
+      );
+      final int imageCacheBytes = await compute(
+        _computeDirectorySizeBytes,
+        smartCacheDir,
+      );
+      localCacheBytes = pageCacheBytes + imageCacheBytes;
+    } catch (_) {}
+
+    final List<Map<String, dynamic>> connectedDevices =
+        trust.trustedDevices
+            .where(
+              (TrustedLanDevice d) =>
+                  trust.connectionFor(d.deviceId).state ==
+                  LanPeerConnectionState.connected,
+            )
+            .map(
+              (TrustedLanDevice d) => <String, dynamic>{
+                'deviceId': d.deviceId,
+                'name': d.displayName,
+                'sentBytes': trust.sentBytesFor(d.deviceId),
+                'receivedBytes': trust.receivedBytesFor(d.deviceId),
+                'transferredBytes': trust.transferredBytesFor(d.deviceId),
+              },
+            )
+            .toList();
+
+    return <String, dynamic>{
+      'downloadedGalleryCount': downloadedGalleryCount,
+      'localGalleryCount': localGalleryCount,
+      'totalGalleryCount': totalGalleryCount,
+      'localDownloadBytes': localDownloadBytes,
+      'localCacheBytes': localCacheBytes,
+      'sentBytes': trust.sentBytes,
+      'receivedBytes': trust.receivedBytes,
+      'totalTransferredBytes': trust.totalTransferredBytes,
+      'connectedDevices': connectedDevices,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLanSetSilentMode(
+    Map<String, dynamic> args,
+  ) async {
+    final bool enabled = args['enabled'] == true;
+    try {
+      await windowService.setSilentModeActive(enabled);
+    } catch (_) {
+      // Safe no-op in headless unit tests without an active desktop window.
+    }
+    _emit(NativeBridgeEvent.lanSilentModeChanged, <String, dynamic>{
+      'enabled': enabled,
+    });
+    return <String, dynamic>{'ok': true, 'enabled': enabled};
   }
 
   Future<Map<String, dynamic>> handleLanSetEnabled(
@@ -2660,4 +2760,21 @@ class NativeBridgeV3Handlers {
     }
     return fallback;
   }
+}
+
+int _computeDirectorySizeBytes(String dirPath) {
+  final Directory dir = Directory(dirPath);
+  if (!dir.existsSync()) {
+    return 0;
+  }
+  int total = 0;
+  for (final FileSystemEntity entity in dir.listSync(
+    recursive: true,
+    followLinks: false,
+  )) {
+    if (entity is File) {
+      total += entity.lengthSync();
+    }
+  }
+  return total;
 }

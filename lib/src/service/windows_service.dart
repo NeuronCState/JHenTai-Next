@@ -39,7 +39,10 @@ class WindowService
   /// True while the "stay resident" mode is active: closing the window hides it
   /// and keeps the app (and its LAN sharing server) running in the background.
   bool _residentModeActive = false;
+  bool _silentModeActive = false;
   bool _quitting = false;
+
+  bool get isSilentModeActive => _silentModeActive;
 
   double windowWidth = 1280;
   double windowHeight = 720;
@@ -143,7 +146,7 @@ class WindowService
       if (isMaximized) {
         await windowManager.maximize();
       }
-      if (advancedSetting.lanStayResident.value) {
+      if (advancedSetting.lanStayResident.value || _silentModeActive) {
         unawaited(_applyResidentMode(true));
       }
     } finally {
@@ -156,11 +159,16 @@ class WindowService
     WidgetsBinding.instance.addObserver(this);
     ever(styleSetting.themeMode, (_) => unawaited(_syncMacOSAppearance()));
     ever(advancedSetting.lanStayResident, (enabled) async {
-      await _applyResidentMode(enabled);
+      await _applyResidentMode(enabled || _silentModeActive);
     });
-    if (advancedSetting.lanStayResident.value) {
+    if (advancedSetting.lanStayResident.value || _silentModeActive) {
       await _applyResidentMode(true);
     }
+  }
+
+  Future<void> setSilentModeActive(bool active) async {
+    _silentModeActive = active;
+    await _applyResidentMode(advancedSetting.lanStayResident.value || _silentModeActive);
   }
 
   @override

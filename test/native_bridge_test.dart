@@ -1863,6 +1863,34 @@ void main() {
           );
           expect(lan['peers'], isA<List>());
           expect(lan['trustedDevices'], isA<List>());
+          expect(lan.containsKey('connectedPeerCount'), isTrue);
+          expect(lan.containsKey('totalTransferredBytes'), isTrue);
+
+          final trustSvc = lanSharingRuntime.trustService;
+          trustSvc.recordTrafficSent(512, deviceId: 'peer-1');
+          trustSvc.recordTrafficReceived(256, deviceId: 'peer-1');
+          expect(trustSvc.sentBytesFor('peer-1'), 512);
+          expect(trustSvc.receivedBytesFor('peer-1'), 256);
+          expect(trustSvc.transferredBytesFor('peer-1'), 768);
+
+          final Map<String, dynamic> dashboardStats = await service.dispatch(
+            NativeBridgeMethod.lanGetHostDashboardStats,
+          );
+          expect(dashboardStats.containsKey('totalGalleryCount'), isTrue);
+          expect(dashboardStats.containsKey('localDownloadBytes'), isTrue);
+          expect(dashboardStats.containsKey('localCacheBytes'), isTrue);
+          expect(dashboardStats['connectedDevices'], isA<List>());
+
+          final Map<String, dynamic> silentResp = await service.dispatch(
+            NativeBridgeMethod.lanSetSilentMode,
+            <String, dynamic>{'enabled': true},
+          );
+          expect(silentResp['ok'], isTrue);
+          expect(silentResp['enabled'], isTrue);
+          await service.dispatch(
+            NativeBridgeMethod.lanSetSilentMode,
+            <String, dynamic>{'enabled': false},
+          );
 
           final Map<String, dynamic> peerGals = await service.dispatch(
             NativeBridgeMethod.lanFetchPeerGalleries,

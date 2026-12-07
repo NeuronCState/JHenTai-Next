@@ -18,7 +18,8 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public var pendingDeepLinkURL: String?
     @Published public private(set) var aiModelProgress: [String: AIModelProgressEvent] = [:]
     @Published public var incomingPairingRequest: LanPairingRequestDTO?
-    @Published public private(set) var cachedLanStatus: LanStatusDTO?
+    @Published public internal(set) var cachedLanStatus: LanStatusDTO?
+    @Published public var isLanSilentModeActive: Bool = false
     @Published public private(set) var isGalleryTextAutoTranslateEnabled: Bool
     @Published public private(set) var galleryTextTranslations: [String: String] = [:]
 
@@ -181,6 +182,8 @@ public final class JHenTaiBridgeClient: ObservableObject {
             aiModelProgress["\(progress.area):\(progress.id)"] = progress
         case .lanPairingRequest(let req):
             incomingPairingRequest = req
+        case .lanSilentModeChanged(let enabled):
+            isLanSilentModeActive = enabled
         case .unknown:
             break
         }
