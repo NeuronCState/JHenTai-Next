@@ -166,9 +166,12 @@ public final class JHenTaiBridgeClient: ObservableObject {
                 Task { [weak self] in await self?.refreshLanStatus() }
             }
             if changed.section == "style",
-               changed.key == "appleVisualStyle",
-               changed.value?.boolValue == false {
-                onRequestSwitchToFlutter?()
+               changed.key == "appleVisualStyle" || changed.key == "preferNativeAppleUI" {
+                let shouldUseNative = changed.bootstrapState?.effectiveUseNativeAppleUI
+                    ?? (changed.key == "appleVisualStyle" ? (changed.value?.boolValue ?? true) : bootstrapState.effectiveUseNativeAppleUI)
+                if !shouldUseNative {
+                    onRequestSwitchToFlutter?()
+                }
             }
         case .downloadProgress(let progress):
             downloadProgress["\(progress.kind):\(progress.gid)"] = progress
@@ -266,14 +269,27 @@ public final class JHenTaiBridgeClient: ObservableObject {
     }
 
     @discardableResult
-    public func setAppleVisualStyle(_ enabled: Bool) async throws -> SetAppleVisualStyleResponse {
+    public func setAppleVisualStyle(
+        _ enabled: Bool,
+        preferNativeUI: Bool? = nil
+    ) async throws -> SetAppleVisualStyleResponse {
+        var args: [String: any Sendable] = ["enabled": enabled]
+        if let preferNativeUI {
+            args["preferNativeUI"] = preferNativeUI
+        }
         let box = try await transport.invoke(
             method: "app.setAppleVisualStyle",
-            arguments: ["enabled": enabled]
+            arguments: args
         )
         let response = try box.decode(SetAppleVisualStyleResponse.self, decoder: decoder)
         bootstrapState.appleVisualStyle = response.appleVisualStyle
-        if !response.appleVisualStyle {
+        if let prefer = response.preferNativeAppleUI {
+            bootstrapState.preferNativeAppleUI = prefer
+        }
+        if let useNative = response.useNativeAppleUI {
+            bootstrapState.useNativeAppleUI = useNative
+        }
+        if !response.effectiveUseNativeAppleUI {
             onRequestSwitchToFlutter?()
         }
         return response

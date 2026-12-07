@@ -361,6 +361,8 @@ class zh_CN {
       'themeColorFixedOnApple': 'macOS / iOS 使用固定强调色',
       'appleVisualStyle': 'Apple 视觉样式',
       'appleVisualStyleHint': '启用 Apple 风格的重设计界面',
+      'switchToNativeAppleUI': '切换回 Apple 原生界面 (SwiftUI)',
+      'switchToNativeAppleUIHint': '使用 iOS 26+ 原生 Liquid Glass 界面',
       'listStyle': '画廊列表样式(全局)',
       'flat': '平坦',
       'flatWithoutTags': '平坦 - 无标签',

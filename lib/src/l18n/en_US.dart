@@ -377,6 +377,9 @@ class en_US {
       'themeColorFixedOnApple': 'Fixed accent on macOS / iOS',
       'appleVisualStyle': 'Apple visual style',
       'appleVisualStyleHint': 'Enable the redesigned Apple-style interface',
+      'switchToNativeAppleUI': 'Switch to Native Apple UI (SwiftUI)',
+      'switchToNativeAppleUIHint':
+          'Use the native iOS 26+ Liquid Glass interface',
       'listStyle': 'Gallery List Style (Global)',
       'flat': 'Flat',
       'flatWithoutTags': 'Flat(Without Tags)',

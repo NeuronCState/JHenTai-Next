@@ -49,6 +49,19 @@ final class NativeHostManager {
     return false
   }
 
+  private static let useNativeUIDefaultsKey = "jhentai.ios.useNativeAppleUI"
+  private static var persistedUseNativeUI: Bool {
+    get {
+      if UserDefaults.standard.object(forKey: useNativeUIDefaultsKey) == nil {
+        return true
+      }
+      return UserDefaults.standard.bool(forKey: useNativeUIDefaultsKey)
+    }
+    set {
+      UserDefaults.standard.set(newValue, forKey: useNativeUIDefaultsKey)
+    }
+  }
+
   private init() {
     self.engine = FlutterEngine(
       name: "jhentai_backend",
@@ -61,7 +74,7 @@ final class NativeHostManager {
     guard !isEngineStarted else { return }
     isEngineStarted = true
 
-    let launchNative = Self.supportsNativeUI
+    let launchNative = Self.supportsNativeUI && Self.persistedUseNativeUI
     isNativeUIMode = launchNative
 
     // FlutterEngine on iOS requires `run(...)` before any channel message
@@ -98,37 +111,52 @@ final class NativeHostManager {
   }
 
   func switchToFlutterUI() {
+    Self.persistedUseNativeUI = false
     guard isNativeUIMode else { return }
     isNativeUIMode = false
     configureVolumeKeyPaging(enabled: false, handler: nil)
     UIApplication.shared.isIdleTimerDisabled = false
     hidePrivacyBlur()
 
-    Task { [transport] in
-      _ = try? await transport?.invoke(
-        method: "app.setNativeMode",
-        arguments: ["enabled": false]
-      )
-    }
-
-    if let window {
-      showFlutterUI(in: window, animated: true)
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.isNativeUIMode else { return }
+      if let window = self.window {
+        self.showFlutterUI(in: window, animated: false)
+      }
+      Task { [transport = self.transport] in
+        do {
+          _ = try await transport?.invoke(
+            method: "app.setNativeMode",
+            arguments: ["enabled": false]
+          )
+        } catch {
+          NSLog("Failed to switch iOS engine to Flutter mode: %@", String(describing: error))
+        }
+      }
     }
   }
 
   func switchToNativeUI() {
+    Self.persistedUseNativeUI = true
     guard Self.supportsNativeUI, !isNativeUIMode else { return }
     isNativeUIMode = true
 
-    Task { [transport] in
-      _ = try? await transport?.invoke(
-        method: "app.setNativeMode",
-        arguments: ["enabled": true]
-      )
-    }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.isNativeUIMode else { return }
+      Task { [transport = self.transport] in
+        do {
+          _ = try await transport?.invoke(
+            method: "app.setNativeMode",
+            arguments: ["enabled": true]
+          )
+        } catch {
+          NSLog("Failed to switch iOS engine to Native mode: %@", String(describing: error))
+        }
+      }
 
-    if let window, #available(iOS 26.0, *) {
-      showNativeSwiftUI(in: window, animated: true)
+      if let window = self.window, #available(iOS 26.0, *) {
+        self.showNativeSwiftUI(in: window, animated: true)
+      }
     }
   }
 
@@ -136,6 +164,8 @@ final class NativeHostManager {
 
   @available(iOS 26.0, *)
   private func showNativeSwiftUI(in window: UIWindow, animated: Bool) {
+    AppleNativeShell.shared.hideTabShell()
+    window.overrideUserInterfaceStyle = .unspecified
     // Detach FlutterViewController while keeping the headless engine alive.
     if engine.viewController != nil {
       engine.viewController = nil
@@ -248,8 +278,12 @@ final class NativeHostManager {
       nibName: nil,
       bundle: nil
     )
+    fvc.view.backgroundColor = .systemBackground
     flutterViewController = fvc
-    setRootViewController(fvc, in: window, animated: animated)
+    setRootViewController(fvc, in: window, animated: false)
+    window.makeKeyAndVisible()
+    fvc.view.setNeedsLayout()
+    fvc.view.layoutIfNeeded()
   }
 
   private func setRootViewController(
@@ -346,6 +380,17 @@ final class NativeHostManager {
 
   // MARK: - Bridge Events
 
+  private static func resolveUseNativeUI(from payload: [String: Any]) -> Bool? {
+    if let useNative = payload["useNativeAppleUI"] as? Bool {
+      return useNative
+    }
+    if let bootstrap = payload["bootstrapState"] as? [String: Any],
+       let useNative = bootstrap["useNativeAppleUI"] as? Bool {
+      return useNative
+    }
+    return payload["appleVisualStyle"] as? Bool
+  }
+
   private func handleBridgeEvent(type: String, payload: [String: Any]) {
     switch type {
     case "engine.ready":
@@ -353,21 +398,24 @@ final class NativeHostManager {
         authOnResumeEnabled = true
       }
       refreshSecurityFlags()
-      if let appleVisualStyle = payload["appleVisualStyle"] as? Bool {
-        if !appleVisualStyle && isNativeUIMode {
+      if let useNative = Self.resolveUseNativeUI(from: payload) {
+        Self.persistedUseNativeUI = useNative
+        if !useNative && isNativeUIMode {
           switchToFlutterUI()
-        } else if appleVisualStyle && !isNativeUIMode && Self.supportsNativeUI {
+        } else if useNative && !isNativeUIMode && Self.supportsNativeUI {
           switchToNativeUI()
         }
       }
     case "settings.changed":
       let section = payload["section"] as? String
       let key = payload["key"] as? String
-      if section == "style", key == "appleVisualStyle",
-         let enabled = payload["value"] as? Bool {
-        if !enabled && isNativeUIMode {
+      if section == "style",
+         key == "appleVisualStyle" || key == "preferNativeAppleUI",
+         let useNative = Self.resolveUseNativeUI(from: payload) {
+        Self.persistedUseNativeUI = useNative
+        if !useNative && isNativeUIMode {
           switchToFlutterUI()
-        } else if enabled && !isNativeUIMode && Self.supportsNativeUI {
+        } else if useNative && !isNativeUIMode && Self.supportsNativeUI {
           switchToNativeUI()
         }
       } else if section == "security" {
@@ -387,10 +435,8 @@ final class NativeHostManager {
   private func registerPluginsOnce() {
     GeneratedPluginRegistrant.register(with: engine)
 
-    // Keep AppleNativeShell strictly for < iOS 26 fallback; completely bypass on iOS 26+.
-    if !Self.supportsNativeUI {
-      AppleNativeShell.register(with: engine)
-    }
+    // Also register AppleNativeShell so iOS 26+ can run Apple Flutter mode.
+    AppleNativeShell.register(with: engine)
 
     registerSystemProxyChannel()
     registerLiveTextChannel()

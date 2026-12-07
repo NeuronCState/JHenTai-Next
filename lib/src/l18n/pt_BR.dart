@@ -384,6 +384,9 @@ class pt_BR {
       'themeColorFixedOnApple': 'Cor de destaque fixa no macOS / iOS',
       'appleVisualStyle': 'Estilo visual Apple',
       'appleVisualStyleHint': 'Ativar a interface redesenhada no estilo Apple',
+      'switchToNativeAppleUI': 'Alternar para UI nativa da Apple (SwiftUI)',
+      'switchToNativeAppleUIHint':
+          'Usar a interface nativa Liquid Glass no iOS 26+',
       'listStyle': 'Estilo da lista da galeria',
       'flat': 'Reto',
       'flatWithoutTags': 'Reto(Sem tags)',

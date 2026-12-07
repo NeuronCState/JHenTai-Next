@@ -2177,6 +2177,12 @@ class NativeBridgeV3Handlers {
           );
           updatedKeys.add('appleVisualStyle');
         }
+        if (values['preferNativeAppleUI'] is bool) {
+          await styleSetting.savePreferNativeAppleUI(
+            values['preferNativeAppleUI'] as bool,
+          );
+          updatedKeys.add('preferNativeAppleUI');
+        }
         if (values['listMode'] != null) {
           final ListMode mode =
               values['listMode'] is int &&

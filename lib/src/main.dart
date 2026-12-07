@@ -146,9 +146,15 @@ Future<void> _initializeFlutterUiResourcesOnce() async {
     return;
   }
   // Pre-warm the liquid-glass shaders once before the first frame.
-  await LiquidGlassWidgets.initialize(
-    warmUpImpellerPipeline: !GetPlatform.isMacOS,
-  );
+  // Never let shader warm-up failure block mounting the Flutter widget tree.
+  try {
+    await LiquidGlassWidgets.initialize(
+      warmUpImpellerPipeline: !GetPlatform.isMacOS,
+    );
+  } catch (e, stack) {
+    log.warning('LiquidGlassWidgets.initialize failed', e, true);
+    log.trace(stack);
+  }
 
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
@@ -161,22 +167,31 @@ Future<void> _initializeFlutterUiResourcesOnce() async {
   _flutterUiResourcesInitialized = true;
 }
 
-void _mountFlutterApp(Future<void> initialization) {
+void _mountFlutterApp(
+  Future<void> initialization, {
+  bool skipSplash = false,
+}) {
+  final Widget wrappedApp = LiquidGlassWidgets.wrap(
+    child: const MyApp(),
+    theme: _buildGlassTheme(),
+    adaptiveQuality: true,
+    adaptiveConfig: GetPlatform.isMacOS
+        ? const GlassAdaptiveScopeConfig(maxQuality: GlassQuality.standard)
+        : null,
+    brightnessResolver: Theme.maybeBrightnessOf,
+  );
   runApp(
-    AppLaunchSplash(
-      initialization: initialization,
-      child: LiquidGlassWidgets.wrap(
-        child: const MyApp(),
-        theme: _buildGlassTheme(),
-        adaptiveQuality: true,
-        adaptiveConfig: GetPlatform.isMacOS
-            ? const GlassAdaptiveScopeConfig(maxQuality: GlassQuality.standard)
-            : null,
-        brightnessResolver: Theme.maybeBrightnessOf,
-      ),
-    ),
+    skipSplash
+        ? wrappedApp
+        : AppLaunchSplash(
+            initialization: initialization,
+            child: wrappedApp,
+          ),
   );
   nativeBridgeService.markFlutterUiMounted();
+  if (skipSplash) {
+    WidgetsBinding.instance.scheduleForcedFrame();
+  }
 }
 
 void main(List<String> args) async {
@@ -198,7 +213,7 @@ void main(List<String> args) async {
     prepareFlutterWindowCallback: windowService.initializeFlutterWindow,
     mountFlutterUiCallback: () async {
       await _initializeFlutterUiResourcesOnce();
-      _mountFlutterApp(initialization);
+      _mountFlutterApp(initialization, skipSplash: true);
     },
   );
 

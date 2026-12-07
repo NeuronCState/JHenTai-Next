@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
@@ -28,6 +31,8 @@ class SettingStylePage extends StatelessWidget {
                 _buildBrightness(),
                 _buildThemeColor(),
                 _buildAppleVisualStyle(),
+                if (!kIsWeb && Platform.isIOS && StyleSetting.isAppleOS26Plus)
+                  _buildSwitchToNativeAppleUI(),
                 _buildListMode(),
                 if (styleSetting.isInWaterFlowListMode)
                   _buildCrossAxisCountInWaterFallFlow().fadeIn(),
@@ -83,6 +88,18 @@ class SettingStylePage extends StatelessWidget {
       ),
       onTap: () => styleSetting
           .saveAppleVisualStyle(!styleSetting.appleVisualStyle.value),
+    );
+  }
+
+  Widget _buildSwitchToNativeAppleUI() {
+    return ListTile(
+      title: Text('switchToNativeAppleUI'.tr),
+      subtitle: Text('switchToNativeAppleUIHint'.tr),
+      trailing: Icon(AppIcons.chevronRight),
+      onTap: () => styleSetting.saveUiPresentationMode(
+        appleVisualStyle: true,
+        preferNativeAppleUI: true,
+      ),
     );
   }
 

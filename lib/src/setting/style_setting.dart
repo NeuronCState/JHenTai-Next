@@ -33,6 +33,10 @@ class StyleSetting
   RxMap<String, ListMode> pageListMode = <String, ListMode>{}.obs;
   RxBool moveCover2RightSide = false.obs;
   RxBool appleVisualStyle = false.obs;
+  RxBool preferNativeAppleUI = false.obs;
+
+  bool get shouldUseNativeAppleUI =>
+      isAppleOS26Plus && appleVisualStyle.value && preferNativeAppleUI.value;
   static Size _safePhysicalSize() {
     final FlutterView? view = PlatformDispatcher.instance.views.firstOrNull;
     return view?.physicalSize ?? Size.zero;
@@ -168,6 +172,8 @@ class StyleSetting
         map['moveCover2RightSide'] ?? moveCover2RightSide.value;
     appleVisualStyle.value =
         map['appleVisualStyle'] ?? appleVisualStyle.value;
+    preferNativeAppleUI.value =
+        map['preferNativeAppleUI'] ?? appleVisualStyle.value;
     ThemeConfig.appleVisualStyleEnabled = appleVisualStyle.value;
     layout.value = _layoutAt(map['layout'], layout.value);
     layoutFollowOrientation.value =
@@ -225,6 +231,7 @@ class StyleSetting
           .map((route, listMode) => MapEntry(route, listMode.index)),
       'moveCover2RightSide': moveCover2RightSide.value,
       'appleVisualStyle': appleVisualStyle.value,
+      'preferNativeAppleUI': preferNativeAppleUI.value,
       'layout': layout.value.index,
       'layoutFollowOrientation': layoutFollowOrientation.value,
       'portraitLayout': portraitLayout.value.index,
@@ -272,6 +279,7 @@ class StyleSetting
   Future<void> doInitBean() async {
     final bool autoApple = shouldAutoEnableAppleVisualStyle();
     appleVisualStyle.value = autoApple;
+    preferNativeAppleUI.value = autoApple;
     ThemeConfig.appleVisualStyleEnabled = autoApple;
   }
 
@@ -389,7 +397,31 @@ class StyleSetting
   Future<void> saveAppleVisualStyle(bool enabled) async {
     log.debug('saveAppleVisualStyle:$enabled');
     await _resetAppleNavigationPreference(enabled);
+    ThemeConfig.appleVisualStyleEnabled = enabled;
     appleVisualStyle.value = enabled;
+    if (!kIsWeb && !Platform.isIOS) {
+      preferNativeAppleUI.value = enabled;
+    }
+    await saveBeanConfig();
+  }
+
+  Future<void> savePreferNativeAppleUI(bool enabled) async {
+    log.debug('savePreferNativeAppleUI:$enabled');
+    preferNativeAppleUI.value = enabled;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveUiPresentationMode({
+    required bool appleVisualStyle,
+    required bool preferNativeAppleUI,
+  }) async {
+    log.debug(
+      'saveUiPresentationMode:appleVisualStyle=$appleVisualStyle,preferNativeAppleUI=$preferNativeAppleUI',
+    );
+    await _resetAppleNavigationPreference(appleVisualStyle);
+    ThemeConfig.appleVisualStyleEnabled = appleVisualStyle;
+    this.appleVisualStyle.value = appleVisualStyle;
+    this.preferNativeAppleUI.value = preferNativeAppleUI;
     await saveBeanConfig();
   }
 

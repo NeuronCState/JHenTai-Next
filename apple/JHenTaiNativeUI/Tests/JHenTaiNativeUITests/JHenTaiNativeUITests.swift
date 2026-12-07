@@ -285,6 +285,37 @@ struct BridgeClientTests {
         #expect(!client.bootstrapState.appleVisualStyle)
     }
 
+    @MainActor
+    @Test("Switching to Apple Flutter keeps appleVisualStyle true while requesting Flutter host")
+    func switchToAppleFlutter() async throws {
+        let transport = MockBridgeTransport()
+        transport.register(method: "app.setAppleVisualStyle") { args in
+            let enabled = (args?["enabled"] as? Bool) ?? true
+            let preferNative = (args?["preferNativeUI"] as? Bool) ?? enabled
+            return [
+                "appleVisualStyle": enabled,
+                "preferNativeAppleUI": preferNative,
+                "useNativeAppleUI": enabled && preferNative,
+            ]
+        }
+
+        var switchedToFlutter = false
+        let client = JHenTaiBridgeClient(
+            transport: transport,
+            onRequestSwitchToFlutter: {
+                switchedToFlutter = true
+            }
+        )
+
+        let resp = try await client.setAppleVisualStyle(true, preferNativeUI: false)
+        #expect(resp.appleVisualStyle == true)
+        #expect(resp.preferNativeAppleUI == false)
+        #expect(resp.useNativeAppleUI == false)
+        #expect(switchedToFlutter)
+        #expect(client.bootstrapState.appleVisualStyle == true)
+        #expect(client.bootstrapState.preferNativeAppleUI == false)
+    }
+
     @Test("JSONValue.sendableFoundationValue strips nulls for FlutterStandardMessageCodec")
     func jsonValueNullStripping() {
         let config: [String: JSONValue] = [

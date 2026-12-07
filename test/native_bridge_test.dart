@@ -13,7 +13,9 @@ import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
 import 'package:jhentai/src/bridge/native_image_resolver.dart';
 import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
+import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/detail_page_info.dart';
 import 'package:jhentai/src/model/image_translation.dart';
@@ -36,6 +38,7 @@ import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
@@ -1122,6 +1125,63 @@ void main() {
         );
 
         service.dispose();
+      },
+    );
+
+    test(
+      'app.setAppleVisualStyle distinguishes Apple Flutter (preferNativeUI: false) from Classic Flutter',
+      () async {
+        final bool origApple = styleSetting.appleVisualStyle.value;
+        final bool origPreferNative = styleSetting.preferNativeAppleUI.value;
+        final LogService previousLog = log;
+        final LocalConfigService previousConfig = localConfigService;
+        log = _NoopDebugLog();
+        localConfigService = _NoopLocalConfigService();
+        final NativeBridgeService service = NativeBridgeService(
+          methodChannel: const MethodChannel('jhentai/test_apple_flutter_mode'),
+        )..initialize(nativeMode: true);
+
+        try {
+          final Map<String, dynamic> appleFlutterResp = await service.dispatch(
+            NativeBridgeMethod.appSetAppleVisualStyle,
+            <String, dynamic>{'enabled': true, 'preferNativeUI': false},
+          );
+          expect(appleFlutterResp['appleVisualStyle'], isTrue);
+          expect(appleFlutterResp['preferNativeAppleUI'], isFalse);
+          expect(appleFlutterResp['useNativeAppleUI'], isFalse);
+          expect(styleSetting.appleVisualStyle.value, isTrue);
+          expect(styleSetting.preferNativeAppleUI.value, isFalse);
+          expect(styleSetting.shouldUseNativeAppleUI, isFalse);
+          expect(ThemeConfig.appleVisualStyleEnabled, isTrue);
+
+          final Map<String, dynamic> classicFlutterResp = await service.dispatch(
+            NativeBridgeMethod.appSetAppleVisualStyle,
+            <String, dynamic>{'enabled': false, 'preferNativeUI': false},
+          );
+          expect(classicFlutterResp['appleVisualStyle'], isFalse);
+          expect(classicFlutterResp['preferNativeAppleUI'], isFalse);
+          expect(classicFlutterResp['useNativeAppleUI'], isFalse);
+          expect(ThemeConfig.appleVisualStyleEnabled, isFalse);
+
+          await styleSetting.saveUiPresentationMode(
+            appleVisualStyle: true,
+            preferNativeAppleUI: true,
+          );
+          final Map<String, dynamic> boot = await service.dispatch(
+            NativeBridgeMethod.appGetBootstrapState,
+          );
+          expect(boot['appleVisualStyle'], isTrue);
+          expect(boot['preferNativeAppleUI'], isTrue);
+          expect(boot.containsKey('useNativeAppleUI'), isTrue);
+        } finally {
+          await styleSetting.saveUiPresentationMode(
+            appleVisualStyle: origApple,
+            preferNativeAppleUI: origPreferNative,
+          );
+          log = previousLog;
+          localConfigService = previousConfig;
+          service.dispose();
+        }
       },
     );
 
@@ -2357,6 +2417,21 @@ class _OffloadTestLog extends LogService {
     Object? error,
     bool withStack = false,
   ]) async {}
+}
+
+class _NoopDebugLog extends LogService {
+  @override
+  Future<void> debug(Object msg, [bool withStack = false]) async {}
+}
+
+class _NoopLocalConfigService extends LocalConfigService {
+  @override
+  Future<int> write({
+    required ConfigEnum configKey,
+    String subConfigKey = LocalConfigService.defaultSubConfigKey,
+    required String value,
+  }) async =>
+      1;
 }
 
 class _OffloadTrust extends LanDeviceTrustService {

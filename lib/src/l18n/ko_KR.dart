@@ -371,6 +371,8 @@ class ko_KR {
       'themeColorFixedOnApple': 'macOS / iOS에서 고정 강조색 사용',
       'appleVisualStyle': 'Apple 시각 스타일',
       'appleVisualStyleHint': 'Apple 스타일의 새롭게 디자인된 인터페이스 사용',
+      'switchToNativeAppleUI': 'Apple 네이티브 UI로 전환 (SwiftUI)',
+      'switchToNativeAppleUIHint': 'iOS 26+ 네이티브 Liquid Glass 인터페이스 사용',
       'listStyle': '갤러리 리스트 스타일 (기본값)',
       'flat': '플랫',
       'flatWithoutTags': '플랫(태그 없음)',

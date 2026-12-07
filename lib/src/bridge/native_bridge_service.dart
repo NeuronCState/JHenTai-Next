@@ -169,6 +169,16 @@ class NativeBridgeService {
           'section': 'style',
           'key': 'appleVisualStyle',
           'value': enabled,
+          'useNativeAppleUI': styleSetting.shouldUseNativeAppleUI,
+          'bootstrapState': buildBootstrapState(),
+        });
+      }),
+      ever(styleSetting.preferNativeAppleUI, (bool enabled) {
+        emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'style',
+          'key': 'preferNativeAppleUI',
+          'value': enabled,
+          'useNativeAppleUI': styleSetting.shouldUseNativeAppleUI,
           'bootstrapState': buildBootstrapState(),
         });
       }),
@@ -399,6 +409,8 @@ class NativeBridgeService {
       'ready': _engineReady,
       'nativeMode': _nativeMode,
       'appleVisualStyle': styleSetting.appleVisualStyle.value,
+      'preferNativeAppleUI': styleSetting.preferNativeAppleUI.value,
+      'useNativeAppleUI': styleSetting.shouldUseNativeAppleUI,
       'themeMode': themeModeToBridgeString(styleSetting.themeMode.value),
       'locale': preferenceSetting.locale.value.toString(),
       'hasLoggedIn': userSetting.hasLoggedIn(),
@@ -741,9 +753,16 @@ class NativeBridgeService {
     Map<String, dynamic> args,
   ) async {
     final bool enabled = args['enabled'] == true;
-    await styleSetting.saveAppleVisualStyle(enabled);
+    final bool preferNative =
+        args['preferNativeUI'] is bool ? args['preferNativeUI'] as bool : enabled;
+    await styleSetting.saveUiPresentationMode(
+      appleVisualStyle: enabled,
+      preferNativeAppleUI: preferNative,
+    );
     return <String, dynamic>{
       'appleVisualStyle': styleSetting.appleVisualStyle.value,
+      'preferNativeAppleUI': styleSetting.preferNativeAppleUI.value,
+      'useNativeAppleUI': styleSetting.shouldUseNativeAppleUI,
     };
   }
 
@@ -1875,6 +1894,7 @@ class NativeBridgeService {
 
   static const Set<String> _reactiveObservedSettingKeys = <String>{
     'style.appleVisualStyle',
+    'style.preferNativeAppleUI',
     'style.themeMode',
     'style.listMode',
     'preference.locale',
@@ -1954,6 +1974,8 @@ class NativeBridgeService {
     switch ('$section.$key') {
       case 'style.appleVisualStyle':
         return styleSetting.appleVisualStyle.value;
+      case 'style.preferNativeAppleUI':
+        return styleSetting.preferNativeAppleUI.value;
       case 'style.themeMode':
         return styleSetting.themeMode.value;
       case 'style.listMode':
@@ -1971,6 +1993,9 @@ class NativeBridgeService {
     switch (key) {
       case 'appleVisualStyle':
         await styleSetting.saveAppleVisualStyle(value == true);
+        return true;
+      case 'preferNativeAppleUI':
+        await styleSetting.savePreferNativeAppleUI(value == true);
         return true;
       case 'themeMode':
         await styleSetting.saveThemeMode(parseBridgeThemeMode(value));

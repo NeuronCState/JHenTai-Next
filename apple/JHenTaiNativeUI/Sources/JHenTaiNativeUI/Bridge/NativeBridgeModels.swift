@@ -7,6 +7,8 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
     public var ready: Bool
     public var nativeMode: Bool
     public var appleVisualStyle: Bool
+    public var preferNativeAppleUI: Bool?
+    public var useNativeAppleUI: Bool?
     public var themeMode: String
     public var locale: String
     public var hasLoggedIn: Bool
@@ -20,11 +22,17 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
     public var enableAuthOnResume: Bool?
     public var autoTranslateGalleryText: Bool?
 
+    public var effectiveUseNativeAppleUI: Bool {
+        useNativeAppleUI ?? appleVisualStyle
+    }
+
     public init(
         protocolVersion: Int = NativeBridgeChannels.protocolVersion,
         ready: Bool = false,
         nativeMode: Bool = true,
         appleVisualStyle: Bool = true,
+        preferNativeAppleUI: Bool? = nil,
+        useNativeAppleUI: Bool? = nil,
         themeMode: String = "system",
         locale: String = "en_US",
         hasLoggedIn: Bool = false,
@@ -42,6 +50,8 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         self.ready = ready
         self.nativeMode = nativeMode
         self.appleVisualStyle = appleVisualStyle
+        self.preferNativeAppleUI = preferNativeAppleUI
+        self.useNativeAppleUI = useNativeAppleUI
         self.themeMode = themeMode
         self.locale = locale
         self.hasLoggedIn = hasLoggedIn
@@ -70,6 +80,12 @@ public struct SetNativeModeResponse: Sendable, Equatable, Codable {
 
 public struct SetAppleVisualStyleResponse: Sendable, Equatable, Codable {
     public let appleVisualStyle: Bool
+    public let preferNativeAppleUI: Bool?
+    public let useNativeAppleUI: Bool?
+
+    public var effectiveUseNativeAppleUI: Bool {
+        useNativeAppleUI ?? appleVisualStyle
+    }
 }
 
 public struct SetThemeModeResponse: Sendable, Equatable, Codable {

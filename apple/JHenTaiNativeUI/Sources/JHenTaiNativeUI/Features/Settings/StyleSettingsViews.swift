@@ -30,7 +30,10 @@ public struct StyleSettingsView: View {
                             Task {
                                 isSwitchingUI = true
                                 defer { isSwitchingUI = false }
-                                _ = try? await client.setAppleVisualStyle(newValue)
+                                _ = try? await client.setAppleVisualStyle(
+                                    newValue,
+                                    preferNativeUI: newValue
+                                )
                                 if !newValue {
                                     onRequestSwitchToFlutter?()
                                 }
@@ -44,13 +47,27 @@ public struct StyleSettingsView: View {
                     Task {
                         isSwitchingUI = true
                         defer { isSwitchingUI = false }
-                        _ = try? await client.setAppleVisualStyle(false)
+                        _ = try? await client.setAppleVisualStyle(false, preferNativeUI: false)
                         onRequestSwitchToFlutter?()
                     }
                 } label: {
                     Label(l10n.t("switchToFlutterUI"), systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(isSwitchingUI)
+
+                #if os(iOS)
+                Button {
+                    Task {
+                        isSwitchingUI = true
+                        defer { isSwitchingUI = false }
+                        _ = try? await client.setAppleVisualStyle(true, preferNativeUI: false)
+                        onRequestSwitchToFlutter?()
+                    }
+                } label: {
+                    Label(l10n.t("switchToAppleFlutterUI"), systemImage: "sparkles.rectangle.stack")
+                }
+                .disabled(isSwitchingUI)
+                #endif
             } header: {
                 Text(l10n.t("styleAndAppearance"))
             }

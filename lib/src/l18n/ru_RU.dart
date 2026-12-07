@@ -386,6 +386,9 @@ class ru_RU {
       'themeColorFixedOnApple': 'Фиксированный акцентный цвет на macOS / iOS',
       'appleVisualStyle': 'Визуальный стиль Apple',
       'appleVisualStyleHint': 'Включить обновленный интерфейс в стиле Apple',
+      'switchToNativeAppleUI': 'Переключиться на нативный Apple UI (SwiftUI)',
+      'switchToNativeAppleUIHint':
+          'Использовать нативный интерфейс Liquid Glass для iOS 26+',
       'listStyle': 'Стиль списка галерей (Глобально)',
       'flat': 'Плоский',
       'flatWithoutTags': 'Плоский (Без тегов)',

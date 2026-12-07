@@ -183,6 +183,13 @@ final class AppleNativeShell: NSObject {
     channel?.invokeMethod("onTabSelected", arguments: index)
   }
 
+  func hideTabShell() {
+    lastShouldShowTabBar = false
+    tabHostView?.isHidden = true
+    tabHostView?.removeFromSuperview()
+    tabHostView = nil
+  }
+
   private func handleShowAlert(_ args: Any?, result: @escaping FlutterResult) {
     guard let dict = args as? [String: Any] else {
       result(nil)

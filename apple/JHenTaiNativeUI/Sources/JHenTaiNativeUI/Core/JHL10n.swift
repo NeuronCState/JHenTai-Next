@@ -379,6 +379,7 @@ public struct JHL10n: Sendable, Equatable {
         "themeDark": Entry(zhHans: "深色", zhHant: "深色", en: "Dark"),
         "appleVisualStyle": Entry(zhHans: "Apple 原生视觉风格 (SwiftUI)", zhHant: "Apple 原生視覺風格 (SwiftUI)", en: "Apple Visual Style (Native SwiftUI)"),
         "switchToFlutterUI": Entry(zhHans: "切换回 Flutter 界面", zhHant: "切換回 Flutter 介面", en: "Switch to Flutter UI"),
+        "switchToAppleFlutterUI": Entry(zhHans: "切换到 Apple Flutter 界面", zhHant: "切換到 Apple Flutter 介面", en: "Switch to Apple Flutter UI"),
         "duoTrailingBack": Entry(zhHans: "iPhone Duo 右侧返回按钮", zhHant: "iPhone Duo 右側返回按鈕", en: "Trailing Back Button on Duo Vertical Bar"),
         "pageListStyle": Entry(zhHans: "画廊列表样式", zhHant: "畫廊列表樣式", en: "Page List Style"),
         "defaultGalleryListMode": Entry(zhHans: "默认画廊列表模式", zhHant: "預設畫廊列表模式", en: "Default Gallery List Mode"),

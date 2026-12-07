@@ -361,6 +361,8 @@ class zh_TW {
       'themeColorFixedOnApple': 'macOS / iOS 使用固定強調色',
       'appleVisualStyle': 'Apple 視覺樣式',
       'appleVisualStyleHint': '啟用 Apple 風格的重新設計介面',
+      'switchToNativeAppleUI': '切換回 Apple 原生介面 (SwiftUI)',
+      'switchToNativeAppleUIHint': '使用 iOS 26+ 原生 Liquid Glass 介面',
       'listStyle': '畫廊列表樣式(全域)',
       'flat': '平坦',
       'flatWithoutTags': '平坦 - 無標籤',
