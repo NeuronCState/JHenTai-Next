@@ -278,12 +278,6 @@ final class NativeHostManager {
     window.delegate = silentWindowDelegate
   }
 
-  func reopenMainWindowIfNeeded() {
-    guard let window else { return }
-    window.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
-  }
-
   // MARK: - Privacy Blur & Deep Links
 
   private func installAppLifecycleObservers() {
