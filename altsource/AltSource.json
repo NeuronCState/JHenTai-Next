@@ -60,12 +60,12 @@
       },
       "versions": [
         {
-          "version": "1.2.1",
+          "version": "1.2.2",
           "buildVersion": "1",
-          "date": "2026-12-07T00:31:03Z",
-          "localizedDescription": "## 更新内容\n\n### iOS 26+ 样式切换与 Flutter 黑屏修复\n- **修复 iOS 26+ 切回 Flutter 或重启后黑屏**：通过 `UserDefaults` 持久化原生/Flutter 模式状态，切回 Flutter 后重启直接正常启动 Flutter 引擎而非先进入 `--native-ui` 无头模式；重构 `NativeHostManager.switchToFlutterUI` 与 `showFlutterUI` 的主线程调度与根节点切换逻辑，移除未出帧前的 `UIView.transition` 快照转场，并在 Dart 侧热重启挂载时跳过暗黑闪屏直达主界面，同时对着色器预热增加异常保护。\n- **新增「Apple Flutter」模式选项**：在 iOS 26+ 的 Apple 原生设置中新增「切换到 Apple Flutter 界面」（保留 Apple 视觉风格与 UIKit 底栏壳层，由 Flutter 渲染），并在 Flutter「样式与外观」设置中新增「切换回 Apple 原生界面 (SwiftUI)」入口；三种界面模式（Apple 原生 / Apple Flutter / 普通 Flutter）可自由切换且重启保留。\n\n### Apple 原生界面标题、评论与离线中文标签翻译\n- **标题与评论端侧自动翻译**：Dart 原生桥接新增 `ai.translateGalleryText` 接口与 `autoTranslateGalleryText` 状态，仅在启用 Apple 系统端侧翻译（`appleOnDevice`）且开启自动翻译时对原生画廊列表卡片、详情标题与评论正文自动翻译（第三方 API 与本地 GGUF 模型保持禁用）。\n- **离线中文标签**：在原生画廊列表与详情数据返回前自动填充离线中文标签译文与命名空间；开启标签翻译且离线词库未就绪时自动触发下载。\n\n### 画廊详情页交互、下载 / 归档与自动分页\n- **修复详情页按钮点击无反应**：约束 `EHNativeImage` 与缩略图命中区域、收紧标签流式布局边界、统一详情页弹窗管理并优化 Liquid Glass 按钮样式。\n- **下载与归档独立**：拆分画廊「下载」与「归档」功能按钮，完善 Dart 桥接登录态与 Archive Bot 校验及默认分组支持。\n- **下滑自动加载更多**：画廊列表、搜索瀑布流与详情缩略图改为滚动接近底部自动加载。\n\n### 阅读器对齐与轻量文字擦除检测器\n- **阅读器进度条与翻译目标 1:1 对齐**：连续滚动模式采用滚动几何跟踪实际主导页面，底部进度条草稿拖动并在释放后提交，确保页码指示、书签与翻译目标一致。\n- **新增 PP-OCRv6 det small 擦除检测器**：在「背景修复（MI-GAN）」中支持选用约 9.9 MB 的 `PP-OCRv6 det small`（与 `Comic Text Detector` 并存，支持独立下载或复用已安装的 `PP-OCRv6 small` 检测权重）。\n\n### 验证\n- `flutter test test/native_bridge_test.dart test/style_setting_auto_apple_test.dart`：36 tests 全部通过\n- `swift test --scratch-path /tmp/jhentai-native-build`（`apple/JHenTaiNativeUI`）：15 suites 共 72 tests 全部通过\n",
-          "downloadURL": "https://github.com/NeuronCState/JHenTai-Next/releases/download/v1.2.1/JHenTai-Next_1.2.1+1.ipa",
-          "size": 28157859
+          "date": "2026-12-08T00:54:35Z",
+          "localizedDescription": "## 更新内容\n\n### 三套 UI 界面风格统一选择器\n- **统一界面模式切换**：将「样式与外观」页整合为单一的三模式选择器，支持在 **默认 Flutter / Apple 风格 Flutter / SwiftUI 原生** 之间直接切换（非 iOS/macOS 26+ 设备仅显示前两项）。\n- **macOS 26+ 同步适配**：`NativeHostManager` 同步支持 `useNativeAppleUI` 与 `preferNativeAppleUI`，保障 macOS 26+ 三模式切换一致。\n\n### 左下角局域网共享指示灯与首次提示\n- **三色状态指示灯**：统一调整左下角及抽屉、个人中心中的局域网共享指示灯逻辑——**绿灯**（已连接设备）、**蓝灯**（已开启，等待连接）、**红灯**（已关闭），点击可直接打开局域网共享设置。\n- **未登录首次提示入口**：首次启动且未登录账号时，自动弹窗提示可与局域网设备配对共享登录态、图库、缓存与算力，并提供前往局域网共享的快捷按钮。\n\n### 桌面端主机静默模式\n- **服务器设置下进入静默模式**：桌面端启用「服务器模式」后，可在设置页直接进入「主机静默模式」；激活期间关闭窗口将退至后台继续运行（macOS 原生通过 `orderOut` 与程序坞点击唤起，Flutter 桌面端通过系统托盘常驻）。\n- **实时主机监控看板**：展示本地画廊数量（已下载 + 本地导入）、本地占用文件大小、本地缓存大小、已连接设备列表及各自累计传输流量（含发送/接收统计），并提供全量 AI 模型快捷下载按钮与实时进度。\n\n### 验证\n- `flutter test test/native_bridge_test.dart test/style_setting_auto_apple_test.dart`：38 tests 全部通过\n- `swift test --scratch-path /tmp/jhentai-native-build`（`apple/JHenTaiNativeUI`）：15 suites 共 73 tests 全部通过\n",
+          "downloadURL": "https://github.com/NeuronCState/JHenTai-Next/releases/download/v1.2.2/JHenTai-Next_1.2.2+1.ipa",
+          "size": 28211404
         }
       ]
     }
