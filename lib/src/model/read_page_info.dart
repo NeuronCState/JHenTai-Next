@@ -1,4 +1,5 @@
 import 'gallery_image.dart';
+import 'gallery_thumbnail.dart';
 
 import '../setting/read_setting.dart';
 
@@ -47,6 +48,9 @@ class ReadPageInfo {
   /// used for archive&local
   List<GalleryImage>? images;
 
+  final List<GalleryThumbnail> initialThumbnails;
+  final int? thumbnailsPerPage;
+
   /// used for initialize
   bool useSuperResolution;
 
@@ -67,6 +71,8 @@ class ReadPageInfo {
     this.isOriginal = false,
     required this.readProgressRecordStorageKey,
     this.images,
+    this.initialThumbnails = const [],
+    this.thumbnailsPerPage,
     required this.useSuperResolution,
     this.readDirection,
     this.adjacentGalleryFinder,

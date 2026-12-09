@@ -12,6 +12,7 @@ import '../routes/routes.dart';
 import '../setting/security_setting.dart';
 import '../setting/style_setting.dart';
 import '../service/log.dart';
+import '../service/windows_service.dart';
 import '../utils/route_util.dart';
 
 typedef DidChangePlatformBrightnessCallback = void Function();
@@ -157,7 +158,11 @@ class _AppManagerState extends State<AppManager> with WidgetsBindingObserver {
   void _onInactive() {
     log.debug('App is hidden');
 
-    if (securitySetting.enableAuthOnResume.isTrue) {
+    if (windowService.isSilentModeActive) {
+      return;
+    }
+
+    if (securitySetting.enableAuthOnResume.isTrue && !isRouteAtTop(Routes.lock)) {
       lastInactiveTime ??= DateTime.now();
     }
 
@@ -169,27 +174,41 @@ class _AppManagerState extends State<AppManager> with WidgetsBindingObserver {
   void _onResume() {
     log.debug('App is shown');
 
-    if (!inBlur) {
-      return;
-    }
-
-    if (securitySetting.enableBlur.isFalse) {
-      return;
-    }
-
-    if (securitySetting.enableAuthOnResume.isFalse) {
-      setState(() => inBlur = false);
-      return;
-    }
-
-    if ((securitySetting.enablePasswordAuth.isTrue || securitySetting.enableBiometricAuth.isTrue) &&
-        DateTime.now().difference(lastInactiveTime!).inSeconds >= 3) {
-      toRoute(Routes.lock);
-      Future.delayed(const Duration(milliseconds: 300), () => setState(() => inBlur = false));
+    if (windowService.isSilentModeActive) {
       lastInactiveTime = null;
-    } else {
-      setState(() => inBlur = false);
+      if (inBlur) {
+        setState(() => inBlur = false);
+      }
       return;
+    }
+
+    if (!inBlur && securitySetting.enableAuthOnResume.isFalse) {
+      return;
+    }
+
+    final DateTime? inactiveAt = lastInactiveTime;
+    lastInactiveTime = null;
+
+    if (securitySetting.enableAuthOnResume.isTrue &&
+        (securitySetting.enablePasswordAuth.isTrue ||
+            securitySetting.enableBiometricAuth.isTrue) &&
+        inactiveAt != null &&
+        DateTime.now().difference(inactiveAt).inSeconds >= 3) {
+      if (!isRouteAtTop(Routes.lock)) {
+        toRoute(Routes.lock);
+      }
+      if (inBlur) {
+        Future.delayed(const Duration(milliseconds: 300), () {
+          if (mounted) {
+            setState(() => inBlur = false);
+          }
+        });
+      }
+      return;
+    }
+
+    if (inBlur) {
+      setState(() => inBlur = false);
     }
   }
 

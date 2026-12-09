@@ -18,6 +18,12 @@ public struct GalleryListView: View {
     @State private var errorMessage: String?
     @State private var selectedRanklist: RanklistType = .allTime
     @State private var selectedFavCat: Int? = nil
+    @State private var lastLoadedFilterKey: String? = nil
+
+    private var filterKey: String {
+        "\(source.rawValue)-\(selectedRanklist.rawValue)-\(selectedFavCat.map(String.init) ?? "all")"
+    }
+
     private var listMode: NativeGalleryListMode {
         client.bootstrapState.galleryListMode(for: source)
     }
@@ -34,75 +40,79 @@ public struct GalleryListView: View {
 
     public var body: some View {
         let l10n = client.l10n
-        Group {
-            if isLoading && galleries.isEmpty {
-                ProgressView(l10n.t("loading"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let errorMessage, galleries.isEmpty {
-                ContentUnavailableView {
-                    Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(errorMessage)
-                } actions: {
-                    Button(l10n.t("retry")) {
-                        Task { await loadInitial(useCacheIfAvailable: false) }
+        VStack(spacing: 0) {
+            if source == .ranklist {
+                Picker(l10n.t("ranklist"), selection: $selectedRanklist) {
+                    ForEach(RanklistType.allCases) { type in
+                        Text(l10n.ranklistTitle(type)).tag(type)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
-            } else if galleries.isEmpty {
-                ContentUnavailableView {
-                    Label(l10n.t("noGalleries"), systemImage: source.systemImage)
-                } description: {
-                    Text(l10n.t("pullToRefresh"))
-                } actions: {
-                    Button(l10n.t("refresh")) {
-                        Task { await loadInitial(useCacheIfAvailable: false) }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+
+            if source == .favorite {
+                favoriteCategoryFilterBar(l10n: l10n)
+                    .padding(.bottom, 6)
+            }
+
+            Group {
+                if isLoading && galleries.isEmpty {
+                    ProgressView(l10n.t("loading"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorMessage, galleries.isEmpty {
+                    ContentUnavailableView {
+                        Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button(l10n.t("retry")) {
+                            Task { await loadInitial(useCacheIfAvailable: false) }
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
-                }
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        if source == .ranklist {
-                            Picker(l10n.t("ranklist"), selection: $selectedRanklist) {
-                                ForEach(RanklistType.allCases) { type in
-                                    Text(l10n.ranklistTitle(type)).tag(type)
-                                }
-                            }
-                            .pickerStyle(.segmented)
+                } else if galleries.isEmpty {
+                    ContentUnavailableView {
+                        Label(l10n.t("noGalleries"), systemImage: source.systemImage)
+                    } description: {
+                        Text(l10n.t("pullToRefresh"))
+                    } actions: {
+                        Button(l10n.t("refresh")) {
+                            Task { await loadInitial(useCacheIfAvailable: false) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            NativeGalleryCollection(
+                                galleries: galleries,
+                                mode: listMode,
+                                onOpen: { navModel.openGallery($0) },
+                                onAppear: { triggerLoadMoreIfNeeded(current: $0) }
+                            )
                             .padding(.horizontal, 16)
-                            .padding(.top, 8)
-                        }
+                            .padding(.vertical, 8)
 
-                        if source == .favorite {
-                            favoriteCategoryFilterBar(l10n: l10n)
-                        }
-
-                        NativeGalleryCollection(
-                            galleries: galleries,
-                            mode: listMode,
-                            onOpen: { navModel.openGallery($0) },
-                            onAppear: { triggerLoadMoreIfNeeded(current: $0) }
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-
-                        if isLoadingMore {
-                            ProgressView()
-                                .padding(.vertical, 16)
-                        } else if hasMore && !isLoading {
-                            Color.clear
-                                .frame(height: 1)
-                                .onAppear {
-                                    Task { await loadMore() }
-                                }
+                            if isLoadingMore {
+                                ProgressView()
+                                    .padding(.vertical, 16)
+                            } else if hasMore && !isLoading {
+                                Color.clear
+                                    .frame(height: 1)
+                                    .onAppear {
+                                        Task { await loadMore() }
+                                    }
+                            }
                         }
                     }
-                }
-                .refreshable {
-                    await loadInitial(useCacheIfAvailable: false)
+                    .refreshable {
+                        await loadInitial(useCacheIfAvailable: false)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle(l10n.sourceTitle(source))
         .toolbar {
@@ -163,8 +173,15 @@ public struct GalleryListView: View {
                 }
             }
         }
-        .task(id: "\(source.rawValue)-\(selectedRanklist.rawValue)-\(selectedFavCat.map(String.init) ?? "all")") {
-            await loadInitial()
+        .task(id: "\(filterKey)-\(source == .favorite ? client.favoriteRevision : 0)") {
+            if lastLoadedFilterKey != filterKey {
+                galleries = []
+                nextGid = nil
+                hasMore = false
+                errorMessage = nil
+                lastLoadedFilterKey = filterKey
+            }
+            await loadInitial(useCacheIfAvailable: source != .favorite)
         }
     }
 
@@ -228,14 +245,8 @@ public struct GalleryListView: View {
     }
 
     private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
-        guard let idx = galleries.firstIndex(where: { $0.gid == current.gid }),
-              NativePaginationTrigger.shouldAutoLoadMore(
-                  visibleIndex: idx,
-                  totalCount: galleries.count,
-                  hasMore: hasMore,
-                  isLoading: isLoading || isLoadingMore,
-                  threshold: 6
-              ) else {
+        guard hasMore, !isLoading, !isLoadingMore,
+              galleries.suffix(6).contains(where: { $0.id == current.id }) else {
             return
         }
 

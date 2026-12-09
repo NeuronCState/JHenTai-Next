@@ -47,7 +47,11 @@ mixin JHLifeCircleBeanWithConfigStorage {
   Future<void> initBean() async {
     try {
       await doInitBean();
+    } catch (e, stack) {
+      log.error('Init $runtimeType doInitBean failed', e, stack);
+    }
 
+    try {
       String? configString = await localConfigService.read(configKey: configEnum);
       if (configString != null) {
         applyBeanConfig(configString);

@@ -346,6 +346,9 @@ struct ReaderThumbnailSource: Equatable {
     let localPath: String?
     let spriteCropRect: CGRect?
     static let maxPixelSize = 220
+    static let detailPixelSize = 360
+
+    var isAvailable: Bool { localPath?.isEmpty == false || url?.isEmpty == false }
 
     init(loadedFilePath: String?, entry: ReaderThumbnailDTO?, fallback: ThumbnailDTO?) {
         localPath = loadedFilePath ?? entry?.localPath

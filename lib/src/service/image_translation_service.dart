@@ -10,6 +10,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart' hide Response;
+import 'package:intl/intl.dart' show Bidi;
 import 'package:path/path.dart';
 
 import '../model/image_translation.dart';
@@ -537,15 +538,13 @@ class ImageTranslationService extends GetxController
       // hash names the persistent cache entry as well.
       final String imageHash = await compute(_sha256Hex, sourceBytes);
       final String persistentKey = _persistentCacheKey(request, imageHash);
-      final ImageTranslationResult? cached = await _readPersistentResultForHash(
-        request,
-        imageHash,
-      );
+      final ImageTranslationResult? cached =
+          force ? null : await _readPersistentResultForHash(request, imageHash);
       if (_cancelRequested) {
         markCanceled(request.cacheKey);
         return null;
       }
-      if (!force && cached != null) {
+      if (cached != null) {
         _set(request.cacheKey, cached.copyWith(fromCache: true));
         return null;
       }
@@ -576,25 +575,37 @@ class ImageTranslationService extends GetxController
         }
       }
 
-      // Bubble detection is deliberately started before OCR.  OCR still runs
-      // on the complete page (the PP-OCRv6 adapter has no region-aware
-      // recognizer yet), while the resulting boxes are joined to OCR lines
-      // below.  This keeps the user-visible order deterministic and leaves a
-      // safe full-page OCR fallback when the optional model is unavailable.
       final bool useBubbleDetection =
           imageTranslationSetting.autoMergeText.value &&
           imageTranslationSetting.enableBubbleDetection.value;
-      final DetectionResult? bubbleDetection =
-          useBubbleDetection ? await _detectBubbleRegions(imagePath) : null;
-      if (_cancelRequested) {
-        markCanceled(request.cacheKey);
-        return null;
-      }
-      final _RecognizeResult recognized = await _recognize(
+      Future<_RecognizeResult> recognize() => _recognize(
         imagePath,
         sourceBytes: sourceBytes,
         sourceHash: imageHash,
       );
+      final DetectionResult? bubbleDetection;
+      final _RecognizeResult recognized;
+      if (useBubbleDetection && !(Platform.isAndroid || Platform.isIOS)) {
+        try {
+          (bubbleDetection, recognized) =
+              await (_detectBubbleRegions(imagePath), recognize()).wait;
+        } on ParallelWaitError<
+          (DetectionResult?, _RecognizeResult?),
+          (AsyncError?, AsyncError?)
+        > catch (error) {
+          final failure = error.errors.$2 ?? error.errors.$1!;
+          Error.throwWithStackTrace(failure.error, failure.stackTrace);
+        }
+      } else {
+        // The phone path keeps the two model activations sequential.
+        bubbleDetection =
+            useBubbleDetection ? await _detectBubbleRegions(imagePath) : null;
+        if (_cancelRequested) {
+          markCanceled(request.cacheKey);
+          return null;
+        }
+        recognized = await recognize();
+      }
       final List<RecognizedTextBlock> blocks = recognized.blocks;
       final bool mergeTextBlocks = imageTranslationSetting.autoMergeText.value;
       // Resolve the source dimensions before accepting detector rectangles so
@@ -842,10 +853,6 @@ class ImageTranslationService extends GetxController
         markCanceled(request.cacheKey);
         return;
       }
-      _setStage(ImageTranslationStage.masking);
-      await Future.delayed(const Duration(milliseconds: 80));
-      _setStage(ImageTranslationStage.embedding);
-      await Future.delayed(const Duration(milliseconds: 80));
       _set(
         request.cacheKey,
         ImageTranslationResult(
@@ -1579,144 +1586,153 @@ class ImageTranslationService extends GetxController
       throw const ImageTranslationException('IMAGE_SOURCE_UNAVAILABLE');
     }
     final ImageTranslationResult result = resultFor(request.cacheKey);
-    final List<String> translations =
-        const LineSplitter()
-            .convert(result.translatedText)
-            .map((line) => line.trim())
-            .where((line) => line.isNotEmpty)
-            .toList();
-    final List<RecognizedTextBlock> blocks =
-        result.blocks
-            .where((block) => block.width > 4 && block.height > 4)
-            .toList();
-    if (result.status != ImageTranslationStatus.success ||
-        translations.length != blocks.length) {
-      throw const ImageTranslationException('OVERLAY_NOT_READY');
-    }
-    final Uint8List source = Uint8List.fromList(
-      await File(imagePath).readAsBytes(),
-    );
-    final ui.Codec codec = await ui.instantiateImageCodec(source);
-    final ui.FrameInfo frame = await codec.getNextFrame();
-    final ui.PictureRecorder recorder = ui.PictureRecorder();
-    final Canvas canvas = Canvas(recorder)
-      ..drawImage(frame.image, Offset.zero, Paint());
-    // Render each detected speech bubble as one text layout. The old renderer
-    // painted every OCR line into its own narrow rect, which made a natural
-    // translation wrap into tiny, disconnected fragments. A merged rect lets
-    // TextPainter choose one readable size for the whole utterance.
-    final List<(Rect, String, double)> entries = <(Rect, String, double)>[];
-    final List<Rect> mergedBackgrounds = <Rect>[];
-    // Container indices are generated against the complete OCR list. If an
-    // old cache contains zero-sized blocks that are filtered above, discard
-    // the explicit container geometry for this export rather than applying a
-    // box to the wrong group; the OCR-group fallback remains safe.
-    final List<RecognizedTextContainer> containers =
-        blocks.length == result.blocks.length
-            ? result.containers
-            : const <RecognizedTextContainer>[];
-    final List<RecognizedTextGroup> groups = translationTextGroups(
-      blocks,
-      merge: result.mergeTextBlocks,
-      containers: containers,
-    );
-    for (int groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-      final RecognizedTextGroup group = groups[groupIndex];
-      Rect? merged;
-      final List<String> groupLines = <String>[];
-      for (final int index in group.blockIndices) {
-        groupLines.add(index < translations.length ? translations[index] : '');
-        if (merged == null) {
-          final RecognizedTextGroupRenderBounds? detected =
-              explicitRenderBoundsForRecognizedTextGroup(group, containers);
-          final RecognizedTextGroupRenderBounds bounds =
-              detected ?? renderBoundsForRecognizedTextGroup(group, blocks);
-          merged = Rect.fromLTRB(
-            bounds.left - 4,
-            bounds.top - 3,
-            bounds.right + 4,
-            bounds.bottom + 3,
-          );
-        }
-      }
-      if (merged != null) {
-        final Rect? safeRect = safeTranslationBackgroundRect(
-          merged,
-          Size(frame.image.width.toDouble(), frame.image.height.toDouble()),
-        );
-        if (safeRect == null) {
-          continue;
-        }
-        mergedBackgrounds.add(safeRect);
-        final String translation =
-            groupIndex < result.translatedGroups.length &&
-                    result.translatedGroups[groupIndex].trim().isNotEmpty
-                ? result.translatedGroups[groupIndex].trim()
-                : groupLines.join('\n');
-        final double resolved = fitTranslationFontSize(
-          translation,
-          math.max(1, safeRect.width - 8),
-          math.max(1, safeRect.height - 4),
-          TextDirection.ltr,
-        );
-        entries.add((safeRect, translation, resolved));
-      }
-    }
-    for (final Rect rect in mergedBackgrounds) {
-      paintTranslationBubbleBackground(
-        canvas,
-        rect,
-        color: imageTranslationSetting.translationBackgroundColor.value,
-        opacity: imageTranslationSetting.translationBackgroundOpacity.value,
-      );
-    }
-    for (final (Rect rect, String translation, double fontSize) in entries) {
-      paintTranslationBubbleText(
-        canvas,
-        rect,
-        translation,
-        TextDirection.ltr,
-        fontSize: fontSize,
-      );
-    }
-    final ui.Image image = await recorder.endRecording().toImage(
-      frame.image.width,
-      frame.image.height,
-    );
-    final int width = frame.image.width;
-    final int height = frame.image.height;
-    // ui.Image cannot cross isolate boundaries, so rasterization (drawImage +
-    // toImage, GPU-backed Canvas work) must stay on the UI isolate. The cheap
-    // raw-RGBA copy happens here as well; the expensive PNG compression runs
-    // on a background isolate so large exports don't jank the UI.
-    final ByteData? raw = await image.toByteData(
-      format: ui.ImageByteFormat.rawRgba,
-    );
-    frame.image.dispose();
-    image.dispose();
-    if (raw == null)
-      throw const ImageTranslationException('OVERLAY_ENCODE_FAILED');
-    final Uint8List pngBytes =
-        await compute<(Uint8List rgba, int width, int height), Uint8List>(
-          _encodePngOverlay,
-          (
-            raw.buffer.asUint8List(raw.offsetInBytes, raw.lengthInBytes),
-            width,
-            height,
-          ),
-        );
+    final Uint8List source = await File(imagePath).readAsBytes();
     final Directory directory = Directory(
       join(pathService.jhOcrModelDir.path, 'overlays'),
     );
-    await directory.create(recursive: true);
     final File output = File(
       join(
         directory.path,
         'translation_${sha256.convert(source).toString().substring(0, 16)}.png',
       ),
     );
-    await output.writeAsBytes(pngBytes, flush: true);
-    return output;
+    return _renderTranslation(source, result, output, embedded: false);
+  }
+
+  /// Renders translated bubbles directly onto an already repaired page.
+  /// The output key includes the repaired pixels, translated text and layout.
+  static Future<File> renderEmbeddedTranslation({
+    required String repairedPath,
+    required String repairedHash,
+    required ImageTranslationResult result,
+  }) async {
+    final sourceSize = Size(
+      (result.imageWidth ?? 0).toDouble(),
+      (result.imageHeight ?? 0).toDouble(),
+    );
+    final entries = translationBubbleEntries(result, sourceSize);
+    if (entries.isEmpty) {
+      throw const ImageTranslationException('OVERLAY_NOT_READY');
+    }
+    final fingerprint = sha256.convert(
+      utf8.encode(
+        jsonEncode([
+          'embedded-text-v1',
+          repairedHash,
+          sourceSize.width,
+          sourceSize.height,
+          for (final (rect, text) in entries)
+            [rect.left, rect.top, rect.right, rect.bottom, text],
+        ]),
+      ),
+    );
+    final output = File(
+      '${withoutExtension(repairedPath)}.embedded.$fingerprint.png',
+    );
+    if (await output.exists() && await output.length() > 0) {
+      return output;
+    }
+    return _renderTranslation(
+      await File(repairedPath).readAsBytes(),
+      result,
+      output,
+      embedded: true,
+      cachedEntries: entries,
+    );
+  }
+
+  static Future<File> _renderTranslation(
+    Uint8List source,
+    ImageTranslationResult result,
+    File output, {
+    required bool embedded,
+    List<(Rect, String)>? cachedEntries,
+  }) async {
+    if (result.status != ImageTranslationStatus.success) {
+      throw const ImageTranslationException('OVERLAY_NOT_READY');
+    }
+    final ui.Codec codec = await ui.instantiateImageCodec(source);
+    try {
+      final ui.Image background = (await codec.getNextFrame()).image;
+      try {
+        final size = Size(
+          background.width.toDouble(),
+          background.height.toDouble(),
+        );
+        final sourceSize = Size(
+          (result.imageWidth ?? background.width).toDouble(),
+          (result.imageHeight ?? background.height).toDouble(),
+        );
+        final entries =
+            cachedEntries ?? translationBubbleEntries(result, sourceSize);
+        if (entries.isEmpty || sourceSize.isEmpty) {
+          throw const ImageTranslationException('OVERLAY_NOT_READY');
+        }
+        final recorder = ui.PictureRecorder();
+        final canvas = Canvas(recorder)
+          ..drawImage(background, Offset.zero, Paint());
+        canvas.save();
+        canvas.scale(
+          size.width / sourceSize.width,
+          size.height / sourceSize.height,
+        );
+        if (!embedded) {
+          for (final (rect, _) in entries) {
+            paintTranslationBubbleBackground(canvas, rect);
+          }
+        }
+        for (final (rect, text) in entries) {
+          paintTranslationBubbleText(
+            canvas,
+            rect,
+            text,
+            Bidi.detectRtlDirectionality(text)
+                ? TextDirection.rtl
+                : TextDirection.ltr,
+            outlined: embedded,
+          );
+        }
+        canvas.restore();
+        final picture = recorder.endRecording();
+        try {
+          final raster = await picture.toImage(
+            background.width,
+            background.height,
+          );
+          try {
+            final raw = await raster.toByteData(
+              format: ui.ImageByteFormat.rawStraightRgba,
+            );
+            if (raw == null) {
+              throw const ImageTranslationException('OVERLAY_ENCODE_FAILED');
+            }
+            final png = await compute(_encodePngOverlay, (
+              raw.buffer.asUint8List(raw.offsetInBytes, raw.lengthInBytes),
+              raster.width,
+              raster.height,
+            ));
+            await output.parent.create(recursive: true);
+            final temporary = await output.parent.createTemp('.translation-');
+            try {
+              final file = File(join(temporary.path, 'page.png'));
+              await file.writeAsBytes(png);
+              await file.rename(output.path);
+            } finally {
+              await temporary.delete(recursive: true);
+            }
+            return output;
+          } finally {
+            raster.dispose();
+          }
+        } finally {
+          picture.dispose();
+        }
+      } finally {
+        background.dispose();
+      }
+    } finally {
+      codec.dispose();
+    }
   }
 
   /// PNG-encodes raw RGBA pixels on a background isolate (see [exportOverlay]).
@@ -1749,11 +1765,11 @@ class ImageTranslationService extends GetxController
     int dst = 0;
     for (int y = 0; y < height; y++) {
       scanlines[dst++] = 0;
-      for (int x = 0; x < stride; x++) {
-        scanlines[dst++] = rgba[src++];
-      }
+      scanlines.setRange(dst, dst + stride, rgba, src);
+      src += stride;
+      dst += stride;
     }
-    _addPngChunk(builder, 'IDAT', zlib.encode(scanlines));
+    _addPngChunk(builder, 'IDAT', ZLibCodec(level: 1).encode(scanlines));
     _addPngChunk(builder, 'IEND', const []);
     return builder.takeBytes();
   }
@@ -1771,14 +1787,18 @@ class ImageTranslationService extends GetxController
     builder.add(crc.buffer.asUint8List());
   }
 
+  static final List<int> _pngCrcTable = List<int>.generate(256, (index) {
+    int crc = index;
+    for (int bit = 0; bit < 8; bit++) {
+      crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+    }
+    return crc;
+  }, growable: false);
+
   static int _pngCrc32(List<int> data) {
-    const int polynomial = 0xEDB88320;
     int crc = 0xFFFFFFFF;
     for (final int byte in data) {
-      crc ^= byte;
-      for (int bit = 0; bit < 8; bit++) {
-        crc = (crc & 1) != 0 ? (crc >> 1) ^ polynomial : crc >> 1;
-      }
+      crc = (crc >> 8) ^ _pngCrcTable[(crc ^ byte) & 0xFF];
     }
     return crc ^ 0xFFFFFFFF;
   }
@@ -2111,6 +2131,54 @@ class ImageTranslationService extends GetxController
   }
 }
 
+/// Resolves complete translated bubbles in upright source-image coordinates.
+List<(Rect, String)> translationBubbleEntries(
+  ImageTranslationResult result,
+  Size sourceSize,
+) {
+  final groups = translationTextGroups(
+    result.blocks,
+    merge: result.mergeTextBlocks,
+    containers: result.containers,
+  );
+  final lines = result.translatedText.split('\n');
+  final entries = <(Rect, String)>[];
+  for (int i = 0; i < groups.length; i++) {
+    final group = groups[i];
+    final grouped =
+        i < result.translatedGroups.length
+            ? result.translatedGroups[i].trim()
+            : '';
+    final text =
+        grouped.isNotEmpty
+            ? grouped
+            : group.blockIndices
+                .where((index) => index < lines.length)
+                .map((index) => lines[index].trim())
+                .where((line) => line.isNotEmpty)
+                .join(' ');
+    if (text.isEmpty) {
+      continue;
+    }
+    final bounds =
+        explicitRenderBoundsForRecognizedTextGroup(group, result.containers) ??
+        renderBoundsForRecognizedTextGroup(group, result.blocks);
+    final rect = safeTranslationBackgroundRect(
+      Rect.fromLTRB(
+        bounds.left - 4,
+        bounds.top - 3,
+        bounds.right + 4,
+        bounds.bottom + 3,
+      ),
+      sourceSize,
+    );
+    if (rect != null) {
+      entries.add((rect, text));
+    }
+  }
+  return entries;
+}
+
 /// Paints the white rounded pill behind one translated bubble. Drawn for ALL
 /// bubbles before any text (see [paintTranslationBubbleText]) so a later
 /// bubble never covers an earlier line's wrapped text overflow. Shared by the
@@ -2175,12 +2243,24 @@ void paintTranslationBubbleText(
   String translation,
   TextDirection textDirection, {
   double? fontSize,
+  bool outlined = false,
 }) {
   final double maxWidth = math.max(1, rect.width - 4);
   final double maxHeight = rect.height;
   final double resolvedFontSize =
       fontSize ??
-      fitTranslationFontSize(translation, maxWidth, maxHeight, textDirection);
+      fitTranslationFontSize(
+        translation,
+        maxWidth,
+        maxHeight,
+        textDirection,
+        fontWeight: outlined ? FontWeight.w600 : FontWeight.normal,
+        minFont: outlined ? 1 : 8,
+        maxFont:
+            outlined
+                ? math.max(30, math.min(rect.height / 2, rect.width / 3))
+                : 30,
+      );
   final int maxLines = math.max(
     1,
     (maxHeight / (resolvedFontSize * 1.05)).floor(),
@@ -2192,17 +2272,31 @@ void paintTranslationBubbleText(
         color: Colors.black,
         fontSize: resolvedFontSize,
         height: 1.05,
+        fontWeight: outlined ? FontWeight.w600 : FontWeight.normal,
+        shadows:
+            outlined
+                ? [
+                  Shadow(
+                    color: Colors.white,
+                    blurRadius: resolvedFontSize * 0.15,
+                  ),
+                ]
+                : null,
       ),
     ),
     textAlign: TextAlign.center,
     textDirection: textDirection,
-    maxLines: maxLines,
-    ellipsis: '…',
+    maxLines: outlined ? null : maxLines,
+    ellipsis: outlined ? null : '…',
   )..layout(maxWidth: maxWidth);
+  canvas.save();
+  canvas.clipRect(rect);
   painter.paint(
     canvas,
     Offset(rect.left + 2, rect.center.dy - painter.height / 2),
   );
+  canvas.restore();
+  painter.dispose();
 }
 
 /// The largest font size (clamped 8-30) whose laid-out wrapped text still fits
@@ -2211,21 +2305,27 @@ double fitTranslationFontSize(
   String text,
   double maxWidth,
   double maxHeight,
-  TextDirection textDirection,
-) {
-  const double minFont = 8;
-  const double maxFont = 30;
+  TextDirection textDirection, {
+  double minFont = 8,
+  double maxFont = 30,
+  FontWeight fontWeight = FontWeight.normal,
+}) {
   double low = minFont;
   double high = maxFont;
   double best = minFont;
   while (low <= high) {
     final double mid = (low + high) / 2;
     final TextPainter probe = TextPainter(
-      text: TextSpan(text: text, style: TextStyle(fontSize: mid, height: 1.05)),
+      text: TextSpan(
+        text: text,
+        style: TextStyle(fontSize: mid, height: 1.05, fontWeight: fontWeight),
+      ),
       textAlign: TextAlign.center,
       textDirection: textDirection,
     )..layout(maxWidth: maxWidth);
-    if (probe.height <= maxHeight) {
+    final fits = probe.height <= maxHeight;
+    probe.dispose();
+    if (fits) {
       best = mid;
       low = mid + 0.5;
     } else {

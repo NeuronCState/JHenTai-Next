@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show Size;
 
 import 'package:flutter/services.dart';
 import 'package:jhentai/src/bridge/native_image_resolver.dart';
@@ -22,7 +23,6 @@ import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
-import 'package:jhentai/src/utils/image_text_grouping.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/model/read_action.dart';
 import 'package:jhentai/src/setting/keyboard_shortcut_setting.dart';
@@ -57,12 +57,17 @@ class NativeReaderSession {
 
   /// Online thumbnail href cache (pageIndex -> href).
   final Map<int, String> onlinePageHrefs = <int, String>{};
+  final onlineImages = <int, GalleryImage>{};
+  final onlineImageRequests =
+      <int, ({Future<GalleryImage> future, bool refresh})>{};
   final Map<int, String> lastReloadKeys = <int, String>{};
   final Map<int, GalleryThumbnail> thumbnails = {};
   final Map<int, String> loadedPagePaths = {};
   final Map<int, GalleryImage> transientLanImages = {};
   final Map<int, Future<GalleryImage?>> transientLanRequests = {};
   final Map<int, Future<void>> thumbnailRequests = {};
+  final pendingPrefetchPages = <int, bool>{};
+  final activePrefetchPages = <int>{};
   int thumbnailsPerPage = 40;
   final Set<int> loadedThumbnailPages = <int>{};
 
@@ -86,6 +91,7 @@ class NativeReaderSession {
 /// Manages headless Dart reader sessions backing the native SwiftUI Reader.
 class NativeReaderSessionManager {
   static const int _maxTransientLanPages = 32;
+  static const int _maxConcurrentPrefetches = 2;
   final NativeImageResolver _imageResolver;
   final LanSharingRuntime? _lanRuntime;
   LanSharingRuntime get _runtime => _lanRuntime ?? lanSharingRuntime;
@@ -383,6 +389,54 @@ class NativeReaderSessionManager {
             }
           }
         }
+        // The detail view already has page links for the previews it displayed.
+        final launchHrefs = args['pageHrefs'];
+        final launchPreviews = args['thumbnailPreviews'];
+        final galleryUri = Uri.tryParse(galleryUrl);
+        if (launchHrefs is Map &&
+            gid != null &&
+            (galleryUri?.host == 'e-hentai.org' ||
+                galleryUri?.host == 'exhentai.org')) {
+          for (final entry in launchHrefs.entries) {
+            final index =
+                entry.key is String ? int.tryParse(entry.key as String) : null;
+            final href = entry.value;
+            if (index == null ||
+                index < 0 ||
+                index >= totalPages ||
+                href is! String) {
+              continue;
+            }
+            final uri = Uri.tryParse(href);
+            if (uri == null ||
+                uri.scheme != 'https' ||
+                uri.host != galleryUri!.host ||
+                uri.hasPort ||
+                uri.userInfo.isNotEmpty ||
+                uri.pathSegments.length != 3 ||
+                uri.pathSegments.first != 's' ||
+                uri.pathSegments.last != '$gid-${index + 1}') {
+              continue;
+            }
+            initialHrefs.putIfAbsent(index, () => href);
+            if (launchPreviews is Map && !initialThumbnails.containsKey(index)) {
+              final preview = _readLaunchPreview(href, launchPreviews[entry.key]);
+              if (preview != null) {
+                initialThumbnails[index] = preview;
+              }
+            }
+          }
+        }
+        final launchPageSize = args['thumbnailsPerPage'];
+        if (!loadedFirstThumbPage &&
+            launchPageSize is int &&
+            launchPageSize > 0 &&
+            launchPageSize <= 400 &&
+            launchPageSize <= totalPages &&
+            Iterable<int>.generate(launchPageSize).every(initialThumbnails.containsKey)) {
+          thumbsPerPage = launchPageSize;
+          loadedFirstThumbPage = true;
+        }
         break;
     }
 
@@ -396,17 +450,14 @@ class NativeReaderSessionManager {
           : 'url:${galleryUrl ?? sessionId}',
     );
 
-    int lastReadIndex = initialIndex ?? 0;
-    if (initialIndex == null && gid != null) {
-      lastReadIndex = await _loadReadProgress(gid);
-    }
-    if (totalPages > 0) {
-      lastReadIndex = lastReadIndex.clamp(0, totalPages - 1);
-    } else {
-      lastReadIndex = 0;
-    }
-
-    final List<int> bookmarks = await _loadBookmarks(bookmarkKey);
+    final (progress, bookmarks, nativeReadPrefs) = await (
+      initialIndex == null && gid != null
+          ? _loadReadProgress(gid)
+          : Future.value(initialIndex ?? 0),
+      _loadBookmarks(bookmarkKey),
+      _nativeReadPrefsLoader?.call() ?? Future<Map<String, bool>?>.value(null),
+    ).wait;
+    final lastReadIndex = totalPages > 0 ? progress.clamp(0, totalPages - 1) : 0;
 
     final NativeReaderSession session = NativeReaderSession(
       sessionId: sessionId,
@@ -431,9 +482,6 @@ class NativeReaderSessionManager {
     session.thumbnails.addAll(initialThumbnails);
     _sessions[sessionId] = session;
 
-    final Map<String, bool>? nativeReadPrefs =
-        _nativeReadPrefsLoader != null ? await _nativeReadPrefsLoader() : null;
-
     return <String, dynamic>{
       'sessionId': session.sessionId,
       'source': session.source,
@@ -447,6 +495,34 @@ class NativeReaderSessionManager {
       'bookmarks': bookmarks,
       'readSettings': buildReadSettingsMap(nativeReadPrefs: nativeReadPrefs),
     };
+  }
+
+  GalleryThumbnail? _readLaunchPreview(String href, Object? preview) {
+    if (preview is! Map || preview['thumbUrl'] is! String) {
+      return null;
+    }
+    final uri = Uri.tryParse(preview['thumbUrl'] as String);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    final width = preview['thumbWidth'];
+    final height = preview['thumbHeight'];
+    final offset = preview['offset'];
+    final isLarge = preview['isLarge'] == true;
+    final validCrop = width is num && width.isFinite && width > 0 &&
+        height is num && height.isFinite && height > 0 &&
+        offset is num && offset.isFinite && offset >= 0;
+    if (!isLarge && !validCrop) {
+      return null;
+    }
+    return GalleryThumbnail(
+      href: href,
+      thumbUrl: uri.toString(),
+      isLarge: isLarge,
+      thumbWidth: width is num ? width.toDouble() : null,
+      thumbHeight: height is num ? height.toDouble() : null,
+      offSet: offset is num ? offset.toDouble() : null,
+    );
   }
 
   Future<Map<String, dynamic>> getPageImage(Map<String, dynamic> args) async {
@@ -537,76 +613,11 @@ class NativeReaderSessionManager {
 
     // Online fallback (or primary path for `source == 'online'`)
     if (resolvedPath == null) {
-      final String href = await _resolveOnlinePageHref(session, pageIndex);
-      final GalleryImage? hostImage =
-          session.source == 'online'
-              ? await _fetchOnlineLanImage(session, pageIndex, href)
-              : null;
-      if (!_isOpen(session)) {
-        throw PlatformException(code: 'SESSION_NOT_FOUND');
-      }
-      final hostPath = hostImage?.path;
-      if (hostPath != null) {
-        resolvedPath = hostPath;
-        width = hostImage?.width;
-        height = hostImage?.height;
-      } else {
-        const int maxAttempts = 3;
-        for (int attempt = 0; ; attempt++) {
-          if (!_isOpen(session)) {
-            throw PlatformException(code: 'SESSION_NOT_FOUND');
-          }
-          final bool attemptForceRefresh = forceRefresh || attempt > 0;
-          final bool isLastAttempt = attempt + 1 == maxAttempts;
-          final GalleryImage parsedImage;
-          final NativeImageResolveResult result;
-          try {
-            parsedImage = await _fetchOnlinePage(
-              href,
-              forceRefresh: attemptForceRefresh,
-              reloadKey:
-                  attemptForceRefresh ? session.lastReloadKeys[pageIndex] : null,
-            );
-            if (!_isOpen(session)) {
-              throw PlatformException(code: 'SESSION_NOT_FOUND');
-            }
-            final String? latestReloadKey = parsedImage.reloadKey?.trim();
-            if (latestReloadKey != null && latestReloadKey.isNotEmpty) {
-              session.lastReloadKeys[pageIndex] = latestReloadKey;
-            }
-
-            result = await _imageResolver.resolveImagePath(
-              url: parsedImage.url,
-              galleryId: session.gid,
-              pageIndex: pageIndex,
-              forceRefresh: attemptForceRefresh,
-            );
-          } catch (error) {
-            if (!_isOpen(session)) {
-              throw PlatformException(code: 'SESSION_NOT_FOUND');
-            }
-            if (isLastAttempt ||
-                (error is PlatformException &&
-                    (error.code == 'SESSION_NOT_FOUND' ||
-                        error.code == 'LAN_GALLERY_UNAVAILABLE'))) {
-              rethrow;
-            }
-            if (_retryDelay > Duration.zero) {
-              await Future<void>.delayed(_retryDelay * (attempt + 1));
-            }
-            continue;
-          }
-          if (!_isOpen(session)) {
-            throw PlatformException(code: 'SESSION_NOT_FOUND');
-          }
-          resolvedPath = result.filePath;
-          imageUrl = parsedImage.url;
-          width = parsedImage.width;
-          height = parsedImage.height;
-          await _runtime.recordImagePage(href, parsedImage);
-          break;
-        }
-      }
+      final image = await _resolveOnlineImage(session, pageIndex, forceRefresh);
+      resolvedPath = image.path!;
+      imageUrl = image.url.isEmpty ? null : image.url;
+      width = image.width;
+      height = image.height;
     }
 
     String finalPath = resolvedPath;
@@ -701,6 +712,7 @@ class NativeReaderSessionManager {
                 .detectAndRepair(
                   requestKey: request.cacheKey,
                   sourcePath: input,
+                  translation: tr,
                   force: forceRefresh,
                   isCancelled: () => repairTimedOut || !_isOpen(session),
                 )
@@ -727,6 +739,9 @@ class NativeReaderSessionManager {
                 await File(path).exists()) {
               translatedImagePath = path;
               translationImageEmbedded = repair.translatedImagePath != null;
+              if (repair.fallbackToOverlay) {
+                translationError = 'INPAINT_FALLBACK';
+              }
             } else {
               translationError = 'INPAINT_FALLBACK';
             }
@@ -770,6 +785,111 @@ class NativeReaderSessionManager {
       if (translatedImageWidth != null) 'imageWidth': translatedImageWidth,
       if (translatedImageHeight != null) 'imageHeight': translatedImageHeight,
     };
+  }
+
+  Future<GalleryImage> _resolveOnlineImage(
+    NativeReaderSession session,
+    int pageIndex,
+    bool forceRefresh,
+  ) async {
+    final pending = session.onlineImageRequests[pageIndex];
+    if (pending != null && (!forceRefresh || pending.refresh)) {
+      return pending.future;
+    }
+    final future = () async {
+      if (pending != null) {
+        // A refresh gets its own attempt, including after a failed prefetch.
+        try {
+          await pending.future;
+        } catch (_) {}
+      }
+      if (!_isOpen(session)) {
+        throw PlatformException(code: 'SESSION_NOT_FOUND');
+      }
+      final cached = session.onlineImages[pageIndex];
+      if (!forceRefresh &&
+          cached != null &&
+          await File(cached.path!).exists()) {
+        return cached;
+      }
+
+      final href = await _resolveOnlinePageHref(session, pageIndex);
+      final hostImage =
+          session.source == 'online'
+              ? await _fetchOnlineLanImage(session, pageIndex, href)
+              : null;
+      if (!_isOpen(session)) {
+        throw PlatformException(code: 'SESSION_NOT_FOUND');
+      }
+      if (hostImage?.path != null) {
+        return hostImage!.copyWith(url: '');
+      }
+
+      const int maxAttempts = 3;
+      for (int attempt = 0; ; attempt++) {
+        if (!_isOpen(session)) {
+          throw PlatformException(code: 'SESSION_NOT_FOUND');
+        }
+        final bool attemptForceRefresh = forceRefresh || attempt > 0;
+        final bool isLastAttempt = attempt + 1 == maxAttempts;
+        final GalleryImage parsedImage;
+        final NativeImageResolveResult result;
+        try {
+          parsedImage = await _fetchOnlinePage(
+            href,
+            forceRefresh: attemptForceRefresh,
+            reloadKey:
+                attemptForceRefresh ? session.lastReloadKeys[pageIndex] : null,
+          );
+          if (!_isOpen(session)) {
+            throw PlatformException(code: 'SESSION_NOT_FOUND');
+          }
+          final String? latestReloadKey = parsedImage.reloadKey?.trim();
+          if (latestReloadKey != null && latestReloadKey.isNotEmpty) {
+            session.lastReloadKeys[pageIndex] = latestReloadKey;
+          }
+
+          result = await _imageResolver.resolveImagePath(
+            url: parsedImage.url,
+            galleryId: session.gid,
+            pageIndex: pageIndex,
+            forceRefresh: attemptForceRefresh,
+          );
+        } catch (error) {
+          if (!_isOpen(session)) {
+            throw PlatformException(code: 'SESSION_NOT_FOUND');
+          }
+          if (isLastAttempt ||
+              (error is PlatformException &&
+                  (error.code == 'SESSION_NOT_FOUND' ||
+                      error.code == 'LAN_GALLERY_UNAVAILABLE'))) {
+            rethrow;
+          }
+          if (_retryDelay > Duration.zero) {
+            await Future<void>.delayed(_retryDelay * (attempt + 1));
+          }
+          continue;
+        }
+        if (!_isOpen(session)) {
+          throw PlatformException(code: 'SESSION_NOT_FOUND');
+        }
+        final image = parsedImage.copyWith(path: result.filePath);
+        session.onlineImages[pageIndex] = image;
+        unawaited(_runtime.recordImagePage(href, parsedImage));
+        return image;
+      }
+    }();
+    session.onlineImageRequests[pageIndex] = (
+      future: future,
+      refresh: forceRefresh,
+    );
+    try {
+      return await future;
+    } finally {
+      if (identical(session.onlineImageRequests[pageIndex]?.future, future)) {
+        session.onlineImageRequests.remove(pageIndex);
+      }
+    }
   }
 
   Future<GalleryImage?> _fetchOnlineLanImage(
@@ -858,8 +978,7 @@ class NativeReaderSessionManager {
     }
 
     final bool preferSuperRes = args['preferSuperResolution'] == true;
-    int scheduled = 0;
-
+    final requested = <int>{};
     for (final Object? raw in rawIndices) {
       if (raw is! num) {
         continue;
@@ -868,17 +987,38 @@ class NativeReaderSessionManager {
       if (idx < 0 || (session.totalPages > 0 && idx >= session.totalPages)) {
         continue;
       }
-      scheduled++;
-      unawaited(
-        getPageImage(<String, dynamic>{
-          'sessionId': session.sessionId,
-          'pageIndex': idx,
-          'preferSuperResolution': preferSuperRes,
-        }).catchError((Object _) => <String, dynamic>{}),
-      );
+      requested.add(idx);
     }
+    // Replace queued work after a jump. Active jobs finish in the same cache
+    // used by visible pages, which can join an already running download.
+    session.pendingPrefetchPages
+      ..clear()
+      ..addEntries([
+        for (final index in requested)
+          if (!session.activePrefetchPages.contains(index) &&
+              (preferSuperRes || !session.onlineImages.containsKey(index)))
+            MapEntry(index, preferSuperRes),
+      ]);
+    _drainPrefetchPages(session);
+    return <String, dynamic>{'scheduled': requested.length};
+  }
 
-    return <String, dynamic>{'scheduled': scheduled};
+  void _drainPrefetchPages(NativeReaderSession session) {
+    while (_isOpen(session) &&
+        session.activePrefetchPages.length < _maxConcurrentPrefetches &&
+        session.pendingPrefetchPages.isNotEmpty) {
+      final index = session.pendingPrefetchPages.keys.first;
+      final preferSuperRes = session.pendingPrefetchPages.remove(index)!;
+      session.activePrefetchPages.add(index);
+      unawaited(getPageImage({
+        'sessionId': session.sessionId,
+        'pageIndex': index,
+        'preferSuperResolution': preferSuperRes,
+      }).then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+        session.activePrefetchPages.remove(index);
+        _drainPrefetchPages(session);
+      }));
+    }
   }
 
   Future<Map<String, dynamic>> saveProgress(Map<String, dynamic> args) async {
@@ -1036,15 +1176,26 @@ class NativeReaderSessionManager {
     );
     final count = ((args['count'] as num?)?.toInt() ?? 40).clamp(1, 120);
     final end = (start + count).clamp(0, session.totalPages);
-    if (session.source == 'online' && start < end) {
+    if (session.source == 'online' &&
+        Iterable<int>.generate(end - start, (i) => start + i)
+            .any((index) => !session.thumbnails.containsKey(index))) {
       // Calibrate account thumbnail page size before requesting adjacent pages.
       await _fetchThumbPage(session, 0);
+      final lastPage = (end - 1) ~/ session.thumbnailsPerPage;
       for (
-        int page = start ~/ session.thumbnailsPerPage;
-        page <= (end - 1) ~/ session.thumbnailsPerPage;
-        page++
+        int firstPage = start ~/ session.thumbnailsPerPage;
+        firstPage <= lastPage;
+        firstPage += 4
       ) {
-        await _fetchThumbPage(session, page);
+        await Future.wait([
+          for (
+            int page = firstPage;
+            page <= lastPage && page < firstPage + 4;
+            page++
+          )
+            if (!session.loadedThumbnailPages.contains(page))
+              _fetchThumbPage(session, page),
+        ]);
       }
     }
     final thumbnails = <Map<String, dynamic>>[];
@@ -1163,11 +1314,10 @@ class NativeReaderSessionManager {
     final int initialThumbPage = pageIndex ~/ session.thumbnailsPerPage;
     await _fetchThumbPage(session, initialThumbPage);
 
-    // If the user's EH account uses a different thumbnails-per-page count
-    // (e.g. 20 instead of 40), `initialThumbPage` may have recalibrated
-    // `session.thumbnailsPerPage`; fetch the corrected page once.
-    if (!session.onlinePageHrefs.containsKey(pageIndex) &&
-        session.thumbnailsPerPage > 0) {
+    // A deep link can land on the wrong thumbnail page when the account
+    // uses a different grid size. Page zero tells us the actual grid size.
+    if (!session.onlinePageHrefs.containsKey(pageIndex)) {
+      await _fetchThumbPage(session, 0);
       final int correctedThumbPage = pageIndex ~/ session.thumbnailsPerPage;
       if (correctedThumbPage != initialThumbPage) {
         await _fetchThumbPage(session, correctedThumbPage);
@@ -1242,57 +1392,16 @@ class NativeReaderSessionManager {
     if (width <= 0 || height <= 0) {
       return [];
     }
-    final groups = translationTextGroups(
-      tr.blocks,
-      merge: tr.mergeTextBlocks,
-      containers: tr.containers,
-    );
-    final lines = tr.translatedText.split('\n');
     return [
-      for (int i = 0; i < groups.length; i++)
-        if (_normalizedBlock(tr, groups[i], i, lines, width, height)
-            case final block?)
-          block,
+      for (final (rect, text) in translationBubbleEntries(tr, Size(width, height)))
+        {
+          'x': rect.left / width,
+          'y': rect.top / height,
+          'width': rect.width / width,
+          'height': rect.height / height,
+          'text': text,
+        },
     ];
-  }
-
-  static Map<String, dynamic>? _normalizedBlock(
-    ImageTranslationResult tr,
-    RecognizedTextGroup group,
-    int index,
-    List<String> lines,
-    double width,
-    double height,
-  ) {
-    final bounds =
-        explicitRenderBoundsForRecognizedTextGroup(group, tr.containers) ??
-        renderBoundsForRecognizedTextGroup(group, tr.blocks);
-    final groupedText =
-        index < tr.translatedGroups.length
-            ? tr.translatedGroups[index].trim()
-            : '';
-    final text =
-        groupedText.isNotEmpty
-            ? groupedText
-            : group.blockIndices
-                .where((i) => i < lines.length)
-                .map((i) => lines[i].trim())
-                .where((line) => line.isNotEmpty)
-                .join(' ');
-    final left = ((bounds.left - 4) / width).clamp(0.0, 1.0);
-    final top = ((bounds.top - 3) / height).clamp(0.0, 1.0);
-    final right = ((bounds.right + 4) / width).clamp(0.0, 1.0);
-    final bottom = ((bounds.bottom + 3) / height).clamp(0.0, 1.0);
-    if (text.isEmpty || right <= left || bottom <= top) {
-      return null;
-    }
-    return {
-      'x': left,
-      'y': top,
-      'width': right - left,
-      'height': bottom - top,
-      'text': text,
-    };
   }
 
   String? _guessMimeType(String pathStr) {

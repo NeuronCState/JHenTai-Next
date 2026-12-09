@@ -4,6 +4,7 @@ import 'dart:io';
 
 // Retain compatibility with stable Flutter SDKs before the Material package split.
 // ignore: deprecated_member_use
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +17,7 @@ import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/detail_page_info.dart';
 import 'package:jhentai/src/model/image_translation.dart';
@@ -27,8 +29,10 @@ import 'package:jhentai/src/model/gallery_image.dart';
 import 'package:jhentai/src/model/gallery_tag.dart';
 import 'package:jhentai/src/model/gallery_thumbnail.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
+import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
+import 'package:jhentai/src/pages/read/read_page_state.dart';
 import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
@@ -41,6 +45,7 @@ import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
+import 'package:jhentai/src/setting/security_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
@@ -357,6 +362,72 @@ void main() {
       return (manager, args);
     }
 
+    test('foreground reads join the page prefetch and reuse its file', () async {
+      final started = Completer<void>();
+      final release = Completer<void>();
+      var pageRequests = 0;
+      var downloads = 0;
+      final (manager, args) = await openReader(
+        (_, _, _) async {
+          if (++pageRequests == 1) {
+            started.complete();
+          }
+          await release.future;
+          return GalleryImage(url: primary, width: 1280, height: 1800);
+        },
+        download: (_, path, _) async {
+          downloads++;
+          await File(path).writeAsBytes([1]);
+        },
+      );
+
+      await manager.prefetchPages({...args, 'pageIndices': [0]});
+      await started.future;
+      final foreground = manager.getPageImage(args);
+      release.complete();
+      final page = await foreground;
+      expect(await manager.getPageImage(args), page);
+      expect(page['width'], 1280);
+      expect((pageRequests, downloads), (1, 1));
+
+      await File(page['filePath'] as String).delete();
+      await manager.getPageImage(args);
+      expect((pageRequests, downloads), (2, 2));
+    });
+
+    test('a page href from gallery previews skips thumbnail discovery', () async {
+      final manager = NativeReaderSessionManager(
+        imageResolver: NativeImageResolver(
+          cacheDirectoryProvider: () async => cache,
+          downloadedImagePathLookup: (_, _) async => null,
+          downloadFn: (_, path, _) => File(path).writeAsBytes([1]),
+        ),
+        lanRuntime: LanSharingRuntime(
+          trustService: _OffloadTrust()..connected = false,
+        ),
+        bookmarkLoader: (_) async => [],
+        thumbnailPageLoader: (_, _) async => throw StateError('Already known'),
+        onlineImagePageLoader: (resolvedHref, _) async {
+          expect(resolvedHref, href);
+          return GalleryImage(url: primary);
+        },
+      );
+      final opened = await manager.openSession({
+        'source': 'online',
+        'galleryUrl': galleryUrl,
+        'gid': 123,
+        'title': 'Gallery',
+        'pageCount': 1,
+        'initialIndex': 0,
+        'pageHrefs': {'0': href},
+      });
+      final page = await manager.getPageImage({
+        'sessionId': opened['sessionId'],
+        'pageIndex': 0,
+      });
+      expect(page['imageUrl'], primary);
+    });
+
     test(
       'download failure switches nodes and saves the new reload key',
       () async {
@@ -619,6 +690,110 @@ void main() {
       manager.closeSession(<String, dynamic>{'sessionId': opened['sessionId']});
     },
   );
+
+  test('reader reuses launch thumbnails and loads only the missing detail page', () async {
+    final requests = <int>[];
+    final manager = NativeReaderSessionManager(
+      imageResolver: NativeImageResolver(),
+      bookmarkLoader: (_) async => [],
+      thumbnailPageLoader: (_, page) async {
+        requests.add(page);
+        return DetailPageInfo(
+          imageNoFrom: 2, imageNoTo: 2, imageCount: 3, currentPageNo: 2, pageCount: 2,
+          thumbnails: [GalleryThumbnail(
+            href: 'https://e-hentai.org/s/abcdef1234/12-3',
+            thumbUrl: 'https://ehgt.org/third.jpg', isLarge: true,
+          )],
+        );
+      },
+    );
+    final opened = await manager.openSession({
+      'source': 'online', 'gid': 12, 'title': 'Gallery', 'pageCount': 3,
+      'galleryUrl': 'https://e-hentai.org/g/12/abcdef1234/',
+      'initialIndex': 0, 'thumbnailsPerPage': 2,
+      'pageHrefs': {
+        '0': 'https://e-hentai.org/s/abcdef1234/12-1',
+        '1': 'https://e-hentai.org/s/abcdef1234/12-2',
+        '2': 'https://e-hentai.org/s/abcdef1234/999-3',
+      },
+      'thumbnailPreviews': {
+        '0': {'thumbUrl': 'https://ehgt.org/sprite.jpg', 'isLarge': false, 'thumbWidth': 100, 'thumbHeight': 150, 'offset': 0},
+        '1': {'thumbUrl': 'https://ehgt.org/sprite.jpg', 'isLarge': false, 'thumbWidth': 100, 'thumbHeight': 150, 'offset': 100},
+        '2': {'thumbUrl': 'https://ehgt.org/wrong.jpg', 'isLarge': true},
+      },
+    });
+    final args = {'sessionId': opened['sessionId'], 'startIndex': 0};
+    final seeded = (await manager.getThumbnails({...args, 'count': 2}))['thumbnails'] as List;
+    expect(requests, isEmpty);
+    expect(seeded.last['thumbnail']['offset'], 100.0);
+
+    final all = (await manager.getThumbnails({...args, 'count': 3}))['thumbnails'] as List;
+    expect(requests, [1]);
+    expect(all.last['thumbnail']['thumbUrl'], 'https://ehgt.org/third.jpg');
+    manager.closeSession(args);
+  });
+
+  test('reader starts Flutter online mode with the detail thumbnails', () {
+    final preview = GalleryThumbnail(
+      href: 'https://e-hentai.org/s/abcdef1234/12-1',
+      thumbUrl: 'https://ehgt.org/first.jpg',
+      isLarge: true,
+    );
+    final state = ReadPageState(ReadPageInfo(
+      mode: ReadMode.online,
+      galleryTitle: 'Gallery',
+      initialIndex: 0,
+      pageCount: 3,
+      readProgressRecordStorageKey: '12',
+      useSuperResolution: false,
+      initialThumbnails: [preview],
+      thumbnailsPerPage: 20,
+    ));
+    expect(state.thumbnails, [preview, null, null]);
+    expect(state.thumbnailsCountPerPage, 20);
+  });
+
+  test('reader prefetch limits concurrent work and replaces queued pages after a jump', () async {
+    final cache = await Directory.systemTemp.createTemp('jh-reader-prefetch');
+    addTearDown(() => cache.delete(recursive: true));
+    final requests = <int, Completer<GalleryImage>>{};
+    final fifthStarted = Completer<void>();
+    final manager = NativeReaderSessionManager(
+      bookmarkLoader: (_) async => [],
+      lanRuntime: LanSharingRuntime(imageCacheResolver: (_) async => null),
+      imageResolver: NativeImageResolver(
+        cacheDirectoryProvider: () async => cache,
+        downloadedImagePathLookup: (_, _) async => null,
+        downloadFn: (_, target, _) async { await File(target).writeAsBytes([1]); },
+      ),
+      onlineImagePageLoader: (href, _) {
+        final page = int.parse(href.split('-').last) - 1;
+        if (page == 5) fifthStarted.complete();
+        return (requests[page] = Completer<GalleryImage>()).future;
+      },
+    );
+    final opened = await manager.openSession({
+      'source': 'online', 'gid': 12, 'title': 'Gallery', 'pageCount': 10,
+      'galleryUrl': 'https://e-hentai.org/g/12/abcdef1234/', 'initialIndex': 0,
+      'pageHrefs': {for (var i = 0; i < 10; i++) '$i': 'https://e-hentai.org/s/abcdef1234/12-${i + 1}'},
+    });
+    final args = {'sessionId': opened['sessionId']};
+    addTearDown(() => manager.closeSession(args));
+    await manager.prefetchPages({...args, 'pageIndices': [1, 2, 3]});
+    await Future<void>.delayed(Duration.zero);
+    expect(requests.keys, [1, 2]);
+    final visible = manager.getPageImage({...args, 'pageIndex': 1});
+    await manager.prefetchPages({...args, 'pageIndices': [5]});
+    requests[1]!.complete(GalleryImage(url: 'https://ehgt.org/first.jpg'));
+    await visible;
+    await fifthStarted.future;
+    expect(requests.keys, [1, 2, 5]);
+    final remaining = [2, 5].map((page) => manager.getPageImage({...args, 'pageIndex': page})).toList();
+    for (final page in [2, 5]) {
+      requests[page]!.complete(GalleryImage(url: 'https://ehgt.org/$page.jpg'));
+    }
+    await Future.wait(remaining);
+  });
 
   group('NativeBridgeModels', () {
     test('theme mode and ranklist parsing round-trips cleanly', () {
@@ -1415,6 +1590,14 @@ void main() {
         expect(page['translatedImagePath'], repair.path);
         expect(page['translationImageEmbedded'], isFalse);
         expect((page['translatedBlocks'] as List).single['text'], 'Translated');
+        repair.embeddedPath =
+            (await File(p.join(tempDir.path, 'embedded.png'))
+                .writeAsString('embedded')).path;
+        final embedded = await manager.getPageImage(args);
+        expect(embedded['translatedImagePath'], repair.embeddedPath);
+        expect(embedded['translationImageEmbedded'], isTrue);
+        expect(repair.receivedTranslation, same(translation.result));
+        repair.embeddedPath = null;
         repair.path = null;
         final fallback = await manager.getPageImage(args);
         expect(fallback['translationError'], 'INPAINT_FALLBACK');
@@ -2265,6 +2448,29 @@ void main() {
     });
 
     test(
+      'EHRequest favorite mutations safely clear favorite cache when cacheManager is uninitialized',
+      () async {
+        final adapter = _FavRequestRecordingAdapter();
+        final request = EHRequest.withDio(Dio()..httpClientAdapter = adapter);
+
+        await request.requestAddFavorite<Response>(123, 'abcdefghij', 1, 'note');
+        expect(adapter.requests.last.queryParameters['act'], 'addfav');
+        expect(
+          Uri.splitQueryString(adapter.bodies.last),
+          containsPair('favcat', '1'),
+        );
+
+        await request.requestRemoveFavorite<Response>(123, 'abcdefghij');
+        expect(
+          Uri.splitQueryString(adapter.bodies.last),
+          containsPair('favcat', 'favdel'),
+        );
+
+        await request.removeFavoritePageCache();
+      },
+    );
+
+    test(
       'details.startArchiveDownload enforces AUTH_REQUIRED and ARCHIVE_BOT_NOT_READY',
       () async {
         final int? previousMemberId = userSetting.ipbMemberId.value;
@@ -2376,11 +2582,77 @@ void main() {
         );
       },
     );
+
+    test(
+      'bootstrapState exposes enableAuthOnResume and security section updates emit settings.changed',
+      () async {
+        final SecuritySetting previousSecurity = securitySetting;
+        final LogService previousLog = log;
+        log = _SilentAppearanceTestLog();
+        final _MemorySecuritySetting setting = _MemorySecuritySetting();
+        securitySetting = setting;
+
+        final List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
+        final NativeBridgeService service = NativeBridgeService(
+          methodChannel: const MethodChannel('jhentai/test_security_sync'),
+          customEventSink: (Map<String, dynamic> event) async {
+            events.add(event);
+          },
+        );
+        try {
+          expect(service.buildBootstrapState()['lockEnabled'], isFalse);
+          expect(service.buildBootstrapState()['enableAuthOnResume'], isFalse);
+          expect(service.buildBootstrapState()['enableBlur'], isFalse);
+
+          await service.dispatch(
+            NativeBridgeMethod.settingsUpdateDetailedSection,
+            <String, dynamic>{
+              'section': 'security',
+              'values': <String, dynamic>{
+                'enableBiometricAuth': true,
+                'enableAuthOnResume': true,
+              },
+            },
+          );
+
+          final Map<String, dynamic> bootstrap = service.buildBootstrapState();
+          expect(bootstrap['lockEnabled'], isTrue);
+          expect(bootstrap['enableAuthOnResume'], isTrue);
+
+          final List<Map<String, dynamic>> securityEvents = events
+              .where(
+                (e) =>
+                    e['type'] == NativeBridgeEvent.settingsChanged &&
+                    (e['payload'] as Map?)?['section'] == 'security',
+              )
+              .toList();
+          expect(securityEvents, isNotEmpty);
+          final Map<String, dynamic> lastPayload = Map<String, dynamic>.from(
+            securityEvents.last['payload'] as Map,
+          );
+          expect(lastPayload['lockEnabled'], isTrue);
+          expect(lastPayload['enableAuthOnResume'], isTrue);
+          expect(
+            (lastPayload['bootstrapState'] as Map)['enableAuthOnResume'],
+            isTrue,
+          );
+        } finally {
+          service.dispose();
+          securitySetting = previousSecurity;
+          log = previousLog;
+        }
+      },
+    );
   });
 }
 
 // Keep bridge persistence tests isolated from the user's on-disk configuration.
 class _MemoryStyleSetting extends StyleSetting {
+  @override
+  Future<int> saveBeanConfig() async => 1;
+}
+
+class _MemorySecuritySetting extends SecuritySetting {
   @override
   Future<int> saveBeanConfig() async => 1;
 }
@@ -2425,17 +2697,25 @@ class _FixtureTranslation extends ImageTranslationService {
 
 class _FixtureInpainting extends ImageInpaintingService {
   String? path;
+  String? embeddedPath;
+  ImageTranslationResult? receivedTranslation;
 
   @override
   Future<InpaintingResult> detectAndRepair({
     required String requestKey,
     required String sourcePath,
+    ImageTranslationResult? translation,
+    bool cacheOnly = false,
     bool force = false,
     bool Function()? isCancelled,
-  }) async => InpaintingResult(
-    status: path == null ? InpaintingStatus.failed : InpaintingStatus.success,
-    outputPath: path,
-  );
+  }) async {
+    receivedTranslation = translation;
+    return InpaintingResult(
+      status: path == null ? InpaintingStatus.failed : InpaintingStatus.success,
+      outputPath: path,
+      translatedImagePath: embeddedPath,
+    );
+  }
 }
 
 class _OffloadTestLog extends LogService {
@@ -2555,4 +2835,29 @@ class _OffloadReaderRuntime extends LanSharingRuntime {
     files.add(file);
     return GalleryImage(url: 'https://example.test/host.jpg', path: file.path);
   }
+}
+
+class _FavRequestRecordingAdapter implements HttpClientAdapter {
+  final List<RequestOptions> requests = <RequestOptions>[];
+  final List<String> bodies = <String>[];
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    requests.add(options);
+    if (requestStream != null) {
+      bodies.add(await Future.value(requestStream.toList()).then(
+        (chunks) => String.fromCharCodes(chunks.expand((chunk) => chunk)),
+      ));
+    } else {
+      bodies.add('');
+    }
+    return ResponseBody.fromString('ok', 200);
+  }
+
+  @override
+  void close({bool force = false}) {}
 }

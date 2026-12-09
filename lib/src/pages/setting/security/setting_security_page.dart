@@ -19,11 +19,13 @@ class SettingSecurityPage extends StatelessWidget {
           groups: [
             EHAppleSettingsGroup(
               children: [
-                if (GetPlatform.isMobile) _buildEnableBlurBackgroundApp(),
+                if (GetPlatform.isMobile || GetPlatform.isMacOS)
+                  _buildEnableBlurBackgroundApp(),
                 _buildEnablePasswordAuth(),
                 if (securitySetting.supportBiometricAuth)
                   _buildEnableBiometricAuth(),
-                if (GetPlatform.isMobile) _buildEnableAuthOnResume(),
+                if (GetPlatform.isMobile || GetPlatform.isMacOS)
+                  _buildEnableAuthOnResume(),
                 if (GetPlatform.isAndroid) _buildHideImagesInAlbum(),
               ],
             ),

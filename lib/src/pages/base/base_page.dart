@@ -223,7 +223,13 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState>
                   logic.handleLongPressCard(context, gallery, position: position),
               handleSecondaryTapCard: (gallery, position) =>
                   logic.handleSecondaryTapCard(context, gallery, position: position),
-              handleLoadMore: logic.loadMore,
+              handleLoadMore: () {
+                if (!logic.isClosed &&
+                    state.loadingState == LoadingState.idle &&
+                    state.refreshState != LoadingState.loading) {
+                  logic.loadMore();
+                }
+              },
             );
           },
         );

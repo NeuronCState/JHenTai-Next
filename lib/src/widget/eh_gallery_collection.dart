@@ -25,15 +25,28 @@ Widget EHGalleryCollection({
   CardContextMenuCallback? handleSecondaryTapCard,
   VoidCallback? handleLoadMore,
 }) {
+  bool loadMoreScheduled = false;
+  void scheduleLoadMore(int index, int remainingItems) {
+    if (handleLoadMore == null ||
+        loadingState != LoadingState.idle ||
+        loadMoreScheduled ||
+        index < galleries.length - remainingItems) {
+      return;
+    }
+    loadMoreScheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      loadMoreScheduled = false;
+      handleLoadMore();
+    });
+  }
+
   Widget _buildGalleryList() {
     /// use FlutterSliverList to [keepPosition] when insert items at top
     return FlutterSliverList(
       key: key,
       delegate: FlutterListViewDelegate(
         (_, int index) {
-          if (index == galleries.length - 1 && loadingState == LoadingState.idle && handleLoadMore != null) {
-            SchedulerBinding.instance.addPostFrameCallback((_) => handleLoadMore());
-          }
+          scheduleLoadMore(index, 3);
           return Container(
             decoration: listMode == ListMode.flat ||
                     listMode == ListMode.flatWithoutTags
@@ -94,9 +107,7 @@ Widget EHGalleryCollection({
               ),
         delegate: SliverChildBuilderDelegate(
           (BuildContext context, int index) {
-            if (index == galleries.length - 1 && loadingState == LoadingState.idle && handleLoadMore != null) {
-              SchedulerBinding.instance.addPostFrameCallback((_) => handleLoadMore());
-            }
+            scheduleLoadMore(index, 6);
 
             return EHGalleryWaterFlowCard(
               gallery: galleries[index],

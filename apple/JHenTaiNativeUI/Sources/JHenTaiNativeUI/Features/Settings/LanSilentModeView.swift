@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 
 #if os(macOS)
@@ -9,6 +10,7 @@ public struct LanSilentModeView: View {
     @State private var stats: LanHostDashboardStatsDTO?
     @State private var models: [AIModelItemDTO] = []
     @State private var isLoading = true
+    @State private var isAuthenticatingExit = false
 
     public init(client: JHenTaiBridgeClient, onExit: @escaping () -> Void) {
         self.client = client
@@ -41,14 +43,12 @@ public struct LanSilentModeView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        Task {
-                            _ = try? await client.setLanSilentMode(false)
-                            onExit()
-                        }
+                        Task { await handleExitTapped() }
                     } label: {
                         Label(l10n.t("lanExitSilentMode"), systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(isAuthenticatingExit)
                 }
             }
         }
@@ -61,6 +61,36 @@ public struct LanSilentModeView: View {
                 await refresh()
             }
         }
+    }
+
+    @MainActor
+    private func handleExitTapped() async {
+        guard !isAuthenticatingExit else { return }
+        if client.bootstrapState.lockEnabled {
+            isAuthenticatingExit = true
+            defer { isAuthenticatingExit = false }
+
+            let context = LAContext()
+            var authError: NSError?
+            let policy: LAPolicy = .deviceOwnerAuthentication
+            guard context.canEvaluatePolicy(policy, error: &authError) else {
+                client.showLocalToast(authError?.localizedDescription ?? client.t("appLocked"))
+                return
+            }
+            do {
+                let success = try await context.evaluatePolicy(
+                    policy,
+                    localizedReason: client.t("lanExitSilentMode")
+                )
+                guard success else { return }
+            } catch {
+                client.showLocalToast(error.localizedDescription)
+                return
+            }
+        }
+
+        _ = try? await client.setLanSilentMode(false)
+        onExit()
     }
 
     @ViewBuilder

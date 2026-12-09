@@ -26,6 +26,7 @@ public struct ReaderLaunchRequest: Sendable, Equatable, Hashable, Identifiable {
     /// Optional map of pageIndex -> `ThumbnailDTO` (preserving sprite crop rect metadata)
     /// for the reader's bottom thumbnail strip.
     public let thumbnails: [Int: ThumbnailDTO]
+    public let thumbnailsPerPage: Int?
 
     public init(
         source: ReaderSourceKind,
@@ -37,7 +38,8 @@ public struct ReaderLaunchRequest: Sendable, Equatable, Hashable, Identifiable {
         title: String,
         initialIndex: Int? = nil,
         pageCount: Int? = nil,
-        thumbnails: [Int: ThumbnailDTO] = [:]
+        thumbnails: [Int: ThumbnailDTO] = [:],
+        thumbnailsPerPage: Int? = nil
     ) {
         self.id = UUID()
         self.source = source
@@ -50,6 +52,7 @@ public struct ReaderLaunchRequest: Sendable, Equatable, Hashable, Identifiable {
         self.initialIndex = initialIndex
         self.pageCount = pageCount
         self.thumbnails = thumbnails
+        self.thumbnailsPerPage = thumbnailsPerPage
     }
 }
 

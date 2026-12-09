@@ -813,6 +813,12 @@ public struct JHL10n: Sendable, Equatable {
         "translationAPIKey": Entry(zhHans: "API 密钥", zhHant: "API 金鑰", en: "API key"),
         "translationClearAPIKey": Entry(zhHans: "移除已保存的 API 密钥", zhHant: "移除已儲存的 API 金鑰", en: "Remove saved API key"),
         "translationBatchDone": Entry(zhHans: "翻译完成", zhHant: "翻譯完成", en: "Translation complete"),
+        "checkUpdate": Entry(zhHans: "检查更新", zhHant: "檢查更新", en: "Check for Updates"),
+        "checkingUpdate": Entry(zhHans: "正在检查更新…", zhHant: "正在檢查更新…", en: "Checking for updates…"),
+        "alreadyLatestVersion": Entry(zhHans: "当前已是最新版本", zhHant: "目前已是最新版本", en: "Already up to date"),
+        "checkUpdateFailed": Entry(zhHans: "检查更新失败", zhHant: "檢查更新失敗", en: "Failed to check for updates"),
+        "openReleasesPage": Entry(zhHans: "前往下载页", zhHant: "前往下載頁", en: "Open Releases Page"),
+        "lockNow": Entry(zhHans: "立即锁定", zhHant: "立即鎖定", en: "Lock Now"),
     ]
 
     public func downloadStatus(_ raw: String) -> String {

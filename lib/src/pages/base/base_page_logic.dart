@@ -193,14 +193,14 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       return;
     }
 
+    // A page requested before the refresh may still be in flight.
+    invalidateGalleryRequests();
     state.galleries = galleries;
     state.totalCount = galleryPage.totalCount;
     state.prevGid = galleryPage.prevGid;
     state.nextGid = galleryPage.nextGid;
     state.favoriteSortOrder = galleryPage.favoriteSortOrder;
     state.galleryCollectionKey = Key(newUUID());
-
-    state.refreshState = LoadingState.idle;
 
     if (state.nextGid == null && state.prevGid == null && state.galleries.isEmpty) {
       state.loadingState = LoadingState.noData;
@@ -538,7 +538,7 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
       _cleanDuplicateGallery(galleries);
     }
 
-    await _translateGalleryTagsIfNeeded(galleries);
+    await tagTranslationService.translateGalleryTagsIfNeeded(galleries.map((gallery) => gallery.tags));
 
     List<Gallery> filteredGalleries = await _filterByBlockingRules(galleries);
 
@@ -553,7 +553,11 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
 
   /// deal with the first and last page
   void _cleanDuplicateGallery(List<Gallery> newGalleries) {
-    newGalleries.removeWhere((newGallery) => state.galleries.firstWhereOrNull((e) => e.galleryUrl == newGallery.galleryUrl) != null);
+    if (state.galleries.isEmpty || newGalleries.isEmpty) {
+      return;
+    }
+    final existingUrls = state.galleries.map((gallery) => gallery.galleryUrl.url).toSet();
+    newGalleries.removeWhere((gallery) => existingUrls.contains(gallery.galleryUrl.url));
   }
 
   Future<List<Gallery>> _filterByBlockingRules(List<Gallery> newGalleries) async {
@@ -568,12 +572,6 @@ abstract class BasePageLogic extends GetxController with Scroll2TopLogicMixin {
     } else {
       return newGalleries.sublist(0, 1).map((g) => g..blockedByLocalRules = true).toList();
     }
-  }
-
-  Future<void> _translateGalleryTagsIfNeeded(List<Gallery> galleries) async {
-    await Future.wait(galleries.map((gallery) {
-      return tagTranslationService.translateTagsIfNeeded(gallery.tags);
-    }).toList());
   }
 }
 

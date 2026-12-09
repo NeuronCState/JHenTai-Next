@@ -28,6 +28,21 @@ public extension JHenTaiBridgeClient {
         if let localPath = request.localPath { args["localPath"] = localPath }
         if let pageCount = request.pageCount { args["pageCount"] = pageCount }
 
+        if request.source == .online, !request.thumbnails.isEmpty {
+            args["pageHrefs"] = Dictionary(uniqueKeysWithValues: request.thumbnails.map {
+                (String($0.key), $0.value.href)
+            })
+            args["thumbnailPreviews"] = request.thumbnails.reduce(into: [String: [String: any Sendable]]()) { previews, entry in
+                let thumb = entry.value
+                var preview: [String: any Sendable] = ["thumbUrl": thumb.thumbUrl, "isLarge": thumb.isLarge]
+                if let width = thumb.thumbWidth { preview["thumbWidth"] = width }
+                if let height = thumb.thumbHeight { preview["thumbHeight"] = height }
+                if let offset = thumb.offset { preview["offset"] = offset }
+                previews[String(entry.key)] = preview
+            }
+            if let pageSize = request.thumbnailsPerPage { args["thumbnailsPerPage"] = pageSize }
+        }
+
         let box = try await transport.invoke(method: "reader.openSession", arguments: args)
         return try box.decode(ReaderSessionDTO.self)
     }

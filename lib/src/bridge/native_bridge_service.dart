@@ -31,6 +31,7 @@ import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/service/schedule_service.dart';
 import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
@@ -223,6 +224,18 @@ class NativeBridgeService {
           'bootstrapState': buildBootstrapState(),
         });
       }),
+      ever(securitySetting.enableBlur, (bool enabled) {
+        _emitSecuritySettingChanged('enableBlur', enabled);
+      }),
+      ever(securitySetting.enableBiometricAuth, (bool enabled) {
+        _emitSecuritySettingChanged('enableBiometricAuth', enabled);
+      }),
+      ever(securitySetting.enablePasswordAuth, (bool enabled) {
+        _emitSecuritySettingChanged('enablePasswordAuth', enabled);
+      }),
+      ever(securitySetting.enableAuthOnResume, (bool enabled) {
+        _emitSecuritySettingChanged('enableAuthOnResume', enabled);
+      }),
     ]);
 
     _downloadProgressTimer?.cancel();
@@ -257,6 +270,19 @@ class NativeBridgeService {
       LanDeviceTrustService.incomingPairingsChangedId,
       _emitPendingLanPairingRequests,
     );
+  }
+
+  void _emitSecuritySettingChanged(String key, Object? value) {
+    emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+      'section': 'security',
+      'key': key,
+      'value': value,
+      'lockEnabled': securitySetting.enablePasswordAuth.isTrue ||
+          securitySetting.enableBiometricAuth.isTrue,
+      'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
+      'enableBlur': securitySetting.enableBlur.value,
+      'bootstrapState': buildBootstrapState(),
+    });
   }
 
   void _emitLanAuthorizationChanged() {
@@ -417,6 +443,8 @@ class NativeBridgeService {
       'userName': userSetting.nickName.value ?? userSetting.userName.value,
       'lockEnabled': securitySetting.enablePasswordAuth.isTrue ||
           securitySetting.enableBiometricAuth.isTrue,
+      'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
+      'enableBlur': securitySetting.enableBlur.value,
       'isOS26Plus': StyleSetting.isAppleOS26Plus,
       'site': ehSetting.site.value,
       'listMode': styleSetting.listMode.value.name,
@@ -449,6 +477,8 @@ class NativeBridgeService {
         return _handleSetThemeMode(args);
       case NativeBridgeMethod.appGetLocalizedStrings:
         return _handleGetLocalizedStrings(args);
+      case NativeBridgeMethod.appCheckUpdate:
+        return _handleAppCheckUpdate(args);
       case NativeBridgeMethod.uiInvokeSnackAction:
         return _handleInvokeSnackAction(args);
 
@@ -565,7 +595,7 @@ class NativeBridgeService {
       case NativeBridgeMethod.settingsGetDetailedSection:
         return v3Handlers.handleSettingsGetDetailedSection(args);
       case NativeBridgeMethod.settingsUpdateDetailedSection:
-        return v3Handlers.handleSettingsUpdateDetailedSection(args);
+        return _handleSettingsUpdateDetailedSection(args);
 
       // Account & Auth (v3)
       case NativeBridgeMethod.accountGetStatus:
@@ -805,6 +835,22 @@ class NativeBridgeService {
     return <String, dynamic>{
       'locale': localeKey,
       'strings': strings,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleAppCheckUpdate(
+    Map<String, dynamic> args,
+  ) async {
+    final AppUpdateCheckResult result = await scheduleService.checkUpdate(
+      ignoreDismiss: args['ignoreDismiss'] != false,
+    );
+    return <String, dynamic>{
+      'ok': result.error == null,
+      'currentVersion': result.currentVersion,
+      'latestVersion': result.latestVersion,
+      'hasUpdate': result.hasUpdate,
+      'releasesUrl': result.releasesUrl,
+      'error': result.error,
     };
   }
 
@@ -1096,15 +1142,9 @@ class NativeBridgeService {
 
   Future<void> _translateGalleryListTagsIfNeeded(
     List<Gallery> galleries,
-  ) async {
-    if (!tagTranslationService.isReady || galleries.isEmpty) {
-      return;
-    }
-    await Future.wait(
-      galleries.map(
-        (Gallery gallery) =>
-            tagTranslationService.translateTagsIfNeeded(gallery.tags),
-      ),
+  ) {
+    return tagTranslationService.translateGalleryTagsIfNeeded(
+      galleries.map((gallery) => gallery.tags),
     );
   }
 
@@ -1903,7 +1943,43 @@ class NativeBridgeService {
     'style.listMode',
     'preference.locale',
     'eh.site',
+    'security.enableBlur',
+    'security.enableBiometricAuth',
+    'security.enablePasswordAuth',
+    'security.enableAuthOnResume',
   };
+
+  Future<Map<String, dynamic>> _handleSettingsUpdateDetailedSection(
+    Map<String, dynamic> args,
+  ) async {
+    final Map<String, Object?> previousSecurityValues = <String, Object?>{
+      'enableBlur': securitySetting.enableBlur.value,
+      'enableBiometricAuth': securitySetting.enableBiometricAuth.value,
+      'enablePasswordAuth': securitySetting.enablePasswordAuth.value,
+      'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
+    };
+    final Map<String, dynamic> result =
+        await v3Handlers.handleSettingsUpdateDetailedSection(args);
+    if (args['section']?.toString() == 'security') {
+      final List<String> updatedKeys =
+          (result['updatedKeys'] as List<dynamic>? ?? const <dynamic>[])
+              .map((dynamic e) => e.toString())
+              .toList();
+      final Map<String, dynamic> values = args['values'] is Map
+          ? Map<String, dynamic>.from(args['values'] as Map)
+          : const <String, dynamic>{};
+      for (final String key in updatedKeys) {
+        final bool workerAlreadyEmitted = _workers.isNotEmpty &&
+            previousSecurityValues.containsKey(key) &&
+            _readObservedSettingValue('security', key) !=
+                previousSecurityValues[key];
+        if (!workerAlreadyEmitted) {
+          _emitSecuritySettingChanged(key, values[key]);
+        }
+      }
+    }
+    return result;
+  }
 
   Future<Map<String, dynamic>> _handleSettingsUpdate(
     Map<String, dynamic> args,
@@ -1988,6 +2064,14 @@ class NativeBridgeService {
         return preferenceSetting.locale.value;
       case 'eh.site':
         return ehSetting.site.value;
+      case 'security.enableBlur':
+        return securitySetting.enableBlur.value;
+      case 'security.enableBiometricAuth':
+        return securitySetting.enableBiometricAuth.value;
+      case 'security.enablePasswordAuth':
+        return securitySetting.enablePasswordAuth.value;
+      case 'security.enableAuthOnResume':
+        return securitySetting.enableAuthOnResume.value;
       default:
         return null;
     }

@@ -418,6 +418,7 @@ abstract class BaseLayoutLogic extends GetxController
     await imageInpaintingService.detectAndRepair(
       requestKey: request.cacheKey,
       sourcePath: sourcePath,
+      translation: imageTranslationService.resultFor(request.cacheKey),
       force: force,
     );
     updateSafely([BaseLayoutLogic.pageId]);
@@ -445,6 +446,27 @@ abstract class BaseLayoutLogic extends GetxController
     readPageState.imageTranslationRequests[index] = request;
     await imageTranslationService.hydrateResult(request);
     updateSafely([BaseLayoutLogic.pageId]);
+    final mode = imageTranslationSetting.imageProcessingDisplayMode.value;
+    final translation = imageTranslationService.resultFor(request.cacheKey);
+    final repair = imageInpaintingService.resultFor(request.cacheKey);
+    if (mode == ImageProcessingDisplayMode.overlay ||
+        translation.status != ImageTranslationStatus.success ||
+        repair.status == InpaintingStatus.queued ||
+        repair.status == InpaintingStatus.running ||
+        repair.translatedImagePath != null) {
+      return;
+    }
+    imageInpaintingService.setDisplayMode(mode);
+    await imageInpaintingService.detectAndRepair(
+      requestKey: request.cacheKey,
+      sourcePath: request.imagePath!,
+      translation: translation,
+      cacheOnly: true,
+      isCancelled: () =>
+          isClosed ||
+          readPageState.imageTranslationRequests[index]?.cacheKey != request.cacheKey ||
+          !identical(imageTranslationService.resultFor(request.cacheKey), translation),
+    );
   }
 
   /// Builds a lightweight translation request. Online requests retain only the

@@ -44,6 +44,7 @@ public actor NativeImageLoader {
     private let retryDelayNanoseconds: UInt64
     private nonisolated let memoryCache = ImageMemoryCache()
     private var thumbnailWrites = 0
+    private var pendingThumbnailWrites = 0
     private var cacheEpoch = 0
     private let thumbnailDirectory: URL?
     private var sheetTasks: [String: Task<CGImage?, Never>] = [:]
@@ -161,10 +162,11 @@ public actor NativeImageLoader {
             // Dart already maintains the original-file disk cache. Persist only small
             // decoded/cropped derivatives here, keyed by source + crop + resolution.
             let isTransientLanPage = URL(fileURLWithPath: filePath).lastPathComponent.hasPrefix("lan-reader-")
-            let diskURL = maxPixelSize <= 220 && !isTransientLanPage
+            let shouldStoreDerivative = maxPixelSize <= 220 || (spriteCropRect != nil && maxPixelSize <= 360)
+            let diskURL = shouldStoreDerivative && !isTransientLanPage
                 ? self.thumbnailDiskURL(key: cacheKey, sourcePath: filePath) : nil
             if !forceRefresh, let diskURL, FileManager.default.fileExists(atPath: diskURL.path), let cached = await Task.detached(operation: {
-                Self.decodeImage(atPath: diskURL.path, maxPixelSize: maxPixelSize)
+                Self.decodeFullImage(atPath: diskURL.path)
             }).value {
                 decoded = cached
                 return decoded
@@ -200,10 +202,7 @@ public actor NativeImageLoader {
                 decoded = await Task.detached { Self.decodeImage(atPath: filePath, maxPixelSize: maxPixelSize) }.value
             }
             if let decoded, let diskURL, epoch == self.cacheEpoch {
-                let png = await Task.detached { Self.encodePNG(decoded) }.value
-                if let png, epoch == self.cacheEpoch {
-                    self.storeThumbnail(png, at: diskURL)
-                }
+                self.scheduleThumbnailWrite(decoded, to: diskURL, epoch: epoch)
             }
             return decoded
         }
@@ -296,6 +295,17 @@ public actor NativeImageLoader {
         guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(destination, image, nil)
         return CGImageDestinationFinalize(destination) ? data as Data : nil
+    }
+
+    private func scheduleThumbnailWrite(_ image: CGImage, to url: URL, epoch: Int) {
+        guard pendingThumbnailWrites < 4 else { return }
+        pendingThumbnailWrites += 1
+        Task(priority: .utility) {
+            defer { pendingThumbnailWrites -= 1 }
+            guard epoch == cacheEpoch else { return }
+            let png = await Task.detached(priority: .utility) { Self.encodePNG(image) }.value
+            if let png, epoch == cacheEpoch { storeThumbnail(png, at: url) }
+        }
     }
 
     private func storeThumbnail(_ png: Data, at url: URL) {

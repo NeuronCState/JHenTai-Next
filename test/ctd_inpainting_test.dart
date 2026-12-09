@@ -3,19 +3,24 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as image;
+import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/service/engine/engine.dart';
 import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/inference/ctd_model_evidence.dart';
 import 'package:jhentai/src/service/inference/ctd_onnx_inference_engine.dart';
 import 'package:jhentai/src/service/inference/migan_model_evidence.dart';
+import 'package:jhentai/src/service/inference/inpainting_inference_engine.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/service/inference/ppocr_det_inference_engine.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 
 class _FakeInpaintEngine implements InpaintEngine {
-  _FakeInpaintEngine({this.failure});
+  _FakeInpaintEngine({this.failure, this.outputBytes = const [1, 2, 3]});
 
   final String? failure;
+  final List<int> outputBytes;
+  List<PolygonMask> lastMasks = [];
   int calls = 0;
 
   @override
@@ -43,11 +48,8 @@ class _FakeInpaintEngine implements InpaintEngine {
           }
           context.cancellation.throwIfCancelled();
           await request.outputPathFile.parent.create(recursive: true);
-          await request.outputPathFile.writeAsBytes(<int>[
-            1,
-            2,
-            3,
-          ], flush: true);
+          lastMasks = request.polygonMasks;
+          await request.outputPathFile.writeAsBytes(outputBytes, flush: true);
           return request.outputPath;
         },
       );
@@ -99,6 +101,123 @@ PolygonMask _squareMask() => const PolygonMask(
 );
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('scanline masks clip off-page edges and union overlapping polygons', () {
+    const triangle = PolygonMask(
+      points: [
+        EnginePoint(x: -2, y: -2),
+        EnginePoint(x: 4, y: -2),
+        EnginePoint(x: 4, y: 4),
+      ],
+    );
+    final mask = rasterizeInpaintingMask(6, 6, [triangle, _squareMask()]);
+    expect(mask.sublist(0, 6), [0, 0, 0, 0, 255, 255]);
+    expect(mask.sublist(2 * 6, 3 * 6), [255, 0, 0, 0, 0, 255]);
+    expect(mask.sublist(5 * 6), everyElement(255));
+  });
+
+  test(
+    'embeds translated text and reuses the checked raster across readers',
+    () async {
+      final root = await Directory.systemTemp.createTemp('jh-embedded-test-');
+      addTearDown(() => root.delete(recursive: true));
+      final background = image.Image(width: 160, height: 120, numChannels: 4);
+      image.fill(background, color: image.ColorRgba8(238, 238, 238, 255));
+      final png = image.encodePng(background);
+      final source = await File('${root.path}/source.png').writeAsBytes(png);
+      const translatedMask = PolygonMask(
+        points: [
+          EnginePoint(x: 20, y: 25),
+          EnginePoint(x: 60, y: 25),
+          EnginePoint(x: 60, y: 35),
+          EnginePoint(x: 20, y: 35),
+        ],
+      );
+      const unrelatedMask = PolygonMask(
+        points: [
+          EnginePoint(x: 130, y: 100),
+          EnginePoint(x: 150, y: 100),
+          EnginePoint(x: 150, y: 110),
+          EnginePoint(x: 130, y: 110),
+        ],
+      );
+      final detector = _FakeDetectionEngine(
+        masks: [translatedMask, unrelatedMask],
+      );
+      final inpainter = _FakeInpaintEngine(outputBytes: png);
+      final registry = EngineRegistry(
+        detectionEngine: detector,
+        inpaintEngine: inpainter,
+      );
+      ImageInpaintingService open() =>
+          ImageInpaintingService(registry: registry)
+            ..setCacheDirectoryForTesting(Directory('${root.path}/cache'))
+            ..setDisplayMode(
+              ImageProcessingDisplayMode.repairedBackgroundEmbeddedText,
+            );
+      const translation = ImageTranslationResult(
+        status: ImageTranslationStatus.success,
+        imageWidth: 160,
+        imageHeight: 120,
+        translatedGroups: ['A full bubble'],
+        blocks: [
+          RecognizedTextBlock(
+            text: 'Original',
+            confidence: 1,
+            left: 14,
+            top: 19,
+            width: 85,
+            height: 38,
+          ),
+        ],
+      );
+      final service = open();
+      final first = await service.detectAndRepair(
+        requestKey: 'first',
+        sourcePath: source.path,
+        translation: translation,
+      );
+      expect(first.status, InpaintingStatus.success);
+      expect(first.translatedImagePath, isNotNull, reason: first.errorCode);
+      expect(inpainter.lastMasks, [translatedMask]);
+      expect(service.displayPathFor('first'), first.translatedImagePath);
+      expect(service.shouldDrawTranslationOverlay('first'), isFalse);
+      final raster =
+          image.decodePng(
+            await File(first.translatedImagePath!).readAsBytes(),
+          )!;
+      expect((raster.width, raster.height), (160, 120));
+      var changed = 0;
+      for (final pixel in raster) {
+        if (pixel.r != 238 || pixel.g != 238 || pixel.b != 238) {
+          changed++;
+          expect(pixel.x, inInclusiveRange(10, 102));
+          expect(pixel.y, inInclusiveRange(16, 59));
+        }
+      }
+      expect(changed, greaterThan(0));
+      expect(await source.readAsBytes(), png);
+
+      final restarted = open();
+      final cached = await restarted.detectAndRepair(
+        requestKey: 'second',
+        sourcePath: source.path,
+        translation: translation,
+        cacheOnly: true,
+      );
+      expect(cached.fromCache, isTrue);
+      expect(cached.translatedImagePath, first.translatedImagePath);
+      final edited = await restarted.detectAndRepair(
+        requestKey: 'edited',
+        sourcePath: source.path,
+        translation: translation.copyWith(translatedGroups: ['Edited words']),
+      );
+      expect(edited.translatedImagePath, isNot(cached.translatedImagePath));
+      expect((detector.calls, inpainter.calls), (1, 1));
+    },
+  );
+
   test(
     'CTD adapter preserves polygon masks and projects compatibility boxes',
     () async {
@@ -280,7 +399,7 @@ void main() {
         detectionEngine: _FakeDetectionEngine(),
         inpaintEngine: inpainter,
       ),
-    );
+    )..setCacheDirectoryForTesting(Directory('${root.path}/cache'));
 
     final InpaintingResult result = await service.detectAndRepair(
       requestKey: 'page-1',
@@ -425,7 +544,8 @@ void main() {
       final InpaintingDetectionEngine previous =
           imageTranslationSetting.inpaintingDetectionEngine.value;
       addTearDown(
-        () => imageTranslationSetting.inpaintingDetectionEngine.value = previous,
+        () =>
+            imageTranslationSetting.inpaintingDetectionEngine.value = previous,
       );
       imageTranslationSetting.inpaintingDetectionEngine.value =
           InpaintingDetectionEngine.ppocrV6DetSmall;

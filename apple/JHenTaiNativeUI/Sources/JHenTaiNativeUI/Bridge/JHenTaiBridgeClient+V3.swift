@@ -199,6 +199,7 @@ public extension JHenTaiBridgeClient {
 
     @discardableResult
     func setLanSilentMode(_ enabled: Bool) async throws -> LanSilentModeResponse {
+        isLanSilentModeActive = enabled
         let box = try await transport.invoke(
             method: "lan.setSilentMode",
             arguments: ["enabled": enabled]
@@ -527,5 +528,15 @@ public extension JHenTaiBridgeClient {
             arguments: ["name": name, "searchConfig": sanitized]
         )
         return try box.decode(SimpleOKResponse.self)
+    }
+
+    // MARK: - App Update Check
+
+    func checkAppUpdate(ignoreDismiss: Bool = true) async throws -> AppUpdateCheckResultDTO {
+        let box = try await transport.invoke(
+            method: "app.checkUpdate",
+            arguments: ["ignoreDismiss": ignoreDismiss]
+        )
+        return try box.decode(AppUpdateCheckResultDTO.self)
     }
 }

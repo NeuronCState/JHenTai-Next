@@ -22,6 +22,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public var isLanSilentModeActive: Bool = false
     @Published public private(set) var isGalleryTextAutoTranslateEnabled: Bool
     @Published public private(set) var galleryTextTranslations: [String: String] = [:]
+    @Published public private(set) var favoriteRevision: Int = 0
 
     private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
     private var eventTask: Task<Void, Never>?
@@ -80,9 +81,28 @@ public final class JHenTaiBridgeClient: ObservableObject {
         isLocked = false
     }
 
-    public func lockIfEnabled() {
-        if bootstrapState.lockEnabled && (bootstrapState.enableAuthOnResume ?? true) {
+    public func lockNow() {
+        if bootstrapState.lockEnabled {
             isLocked = true
+        }
+    }
+
+    public func lockIfEnabled() {
+        guard !isLanSilentModeActive else { return }
+        if bootstrapState.lockEnabled && (bootstrapState.enableAuthOnResume ?? false) {
+            isLocked = true
+        }
+    }
+
+    internal func applyLocalSecuritySettings(
+        lockEnabled: Bool? = nil,
+        enableAuthOnResume: Bool? = nil
+    ) {
+        if let lockEnabled {
+            bootstrapState.lockEnabled = lockEnabled
+        }
+        if let enableAuthOnResume {
+            bootstrapState.enableAuthOnResume = enableAuthOnResume
         }
     }
 
@@ -165,6 +185,15 @@ public final class JHenTaiBridgeClient: ObservableObject {
             }
             if changed.section == "lan" {
                 Task { [weak self] in await self?.refreshLanStatus() }
+            }
+            if changed.section == "security", changed.bootstrapState == nil {
+                if changed.key == "enableBiometricAuth" || changed.key == "enablePasswordAuth",
+                   let enabled = changed.value?.boolValue {
+                    bootstrapState.lockEnabled = enabled
+                } else if changed.key == "enableAuthOnResume",
+                          let enabled = changed.value?.boolValue {
+                    bootstrapState.enableAuthOnResume = enabled
+                }
             }
             if changed.section == "style",
                changed.key == "appleVisualStyle" || changed.key == "preferNativeAppleUI" {
@@ -467,7 +496,8 @@ public final class JHenTaiBridgeClient: ObservableObject {
         gid: Int,
         token: String,
         favIndex: Int? = nil,
-        note: String? = nil
+        note: String? = nil,
+        galleryUrl: String? = nil
     ) async throws -> FavoriteToggleResponse {
         var args: [String: any Sendable] = [
             "gid": gid,
@@ -475,8 +505,11 @@ public final class JHenTaiBridgeClient: ObservableObject {
         ]
         if let favIndex { args["favIndex"] = favIndex }
         if let note { args["note"] = note }
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
         let box = try await transport.invoke(method: "details.toggleFavorite", arguments: args)
-        return try box.decode(FavoriteToggleResponse.self, decoder: decoder)
+        let response = try box.decode(FavoriteToggleResponse.self, decoder: decoder)
+        favoriteRevision &+= 1
+        return response
     }
 
     // MARK: - Downloads RPCs

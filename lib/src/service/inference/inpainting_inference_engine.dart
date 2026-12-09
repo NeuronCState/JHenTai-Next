@@ -179,12 +179,8 @@ class MiganOnnxInpaintingInferenceEngine implements InpaintingInferenceEngine {
       if (values.length != pixels * 3) {
         throw StateError('MI-GAN output data/shape mismatch');
       }
-      final image.Image repaired = _fromNchw(
-        values,
-        source.width,
-        source.height,
-      );
-      final List<int> png = image.encodePng(repaired, level: 6);
+      final image.Image repaired = _restoreMaskedPixels(values, source, mask);
+      final List<int> png = image.encodePng(repaired, level: 1);
       token.throwIfCancelled();
       await _writeAtomically(outputPath, png, token);
       onProgress?.call(1);
@@ -214,24 +210,21 @@ class MiganOnnxInpaintingInferenceEngine implements InpaintingInferenceEngine {
     return result;
   }
 
-  image.Image _fromNchw(List<dynamic> values, int width, int height) {
-    final int plane = width * height;
-    final image.Image result = image.Image(
-      width: width,
-      height: height,
-      numChannels: 4,
-    );
-    for (int y = 0; y < height; y++) {
-      for (int x = 0; x < width; x++) {
-        final int index = y * width + x;
-        result.setPixelRgba(
-          x,
-          y,
-          _clamp(values[index]),
-          _clamp(values[plane + index]),
-          _clamp(values[plane * 2 + index]),
-          255,
-        );
+  image.Image _restoreMaskedPixels(
+    List<dynamic> values,
+    image.Image source,
+    Uint8List mask,
+  ) {
+    final int width = source.width;
+    final int plane = width * source.height;
+    final image.Image result = source.convert(numChannels: 4);
+    for (int index = 0; index < plane; index++) {
+      if (mask[index] == 0) {
+        final pixel = result.getPixel(index % width, index ~/ width);
+        pixel
+          ..r = _clamp(values[index])
+          ..g = _clamp(values[plane + index])
+          ..b = _clamp(values[plane * 2 + index]);
       }
     }
     return result;
@@ -242,48 +235,11 @@ class MiganOnnxInpaintingInferenceEngine implements InpaintingInferenceEngine {
     int height,
     List<PolygonMask> polygons,
   ) {
-    final Uint8List result = Uint8List.fromList(
-      List<int>.filled(width * height, 255),
-    );
-    bool painted = false;
-    for (final PolygonMask polygon in polygons) {
-      final int left = math.max(0, polygon.left.floor());
-      final int top = math.max(0, polygon.top.floor());
-      final int right = math.min(width - 1, polygon.right.ceil());
-      final int bottom = math.min(height - 1, polygon.bottom.ceil());
-      for (int y = top; y <= bottom; y++) {
-        for (int x = left; x <= right; x++) {
-          if (_contains(polygon.points, x + 0.5, y + 0.5)) {
-            result[y * width + x] = 0;
-            painted = true;
-          }
-        }
-      }
-    }
-    if (!painted) {
+    final result = rasterizeInpaintingMask(width, height, polygons);
+    if (!result.contains(0)) {
       throw StateError('polygon masks do not cover any source pixels');
     }
     return result;
-  }
-
-  bool _contains(List<EnginePoint> points, double x, double y) {
-    bool inside = false;
-    for (
-      int index = 0, previous = points.length - 1;
-      index < points.length;
-      previous = index++
-    ) {
-      final EnginePoint current = points[index];
-      final EnginePoint prior = points[previous];
-      final bool crosses = (current.y > y) != (prior.y > y);
-      if (crosses &&
-          x <
-              (prior.x - current.x) * (y - current.y) / (prior.y - current.y) +
-                  current.x) {
-        inside = !inside;
-      }
-    }
-    return inside;
   }
 
   Future<void> _writeAtomically(
@@ -292,22 +248,59 @@ class MiganOnnxInpaintingInferenceEngine implements InpaintingInferenceEngine {
     InferenceCancellationToken token,
   ) async {
     final File destination = File(outputPath);
-    final File temporary = File('$outputPath.migan.tmp');
     await destination.parent.create(recursive: true);
+    final temporary = await destination.parent.createTemp('.migan-');
     try {
-      await temporary.writeAsBytes(bytes, flush: true);
+      final staged = File('${temporary.path}/page.png');
+      await staged.writeAsBytes(bytes, flush: true);
       token.throwIfCancelled();
-      if (await destination.exists()) {
-        await destination.delete();
-      }
-      await temporary.rename(destination.path);
+      await staged.rename(destination.path);
     } finally {
-      if (await temporary.exists()) {
-        await temporary.delete();
-      }
+      await temporary.delete(recursive: true);
     }
   }
 
   int _clamp(Object value) =>
       (value is num ? value.toDouble() : 0).round().clamp(0, 255);
+}
+
+/// Scan-converts polygon interiors with the same even-odd, pixel-center rule
+/// as point-in-polygon rasterization. Overlapping masks are combined by union.
+Uint8List rasterizeInpaintingMask(
+  int width,
+  int height,
+  List<PolygonMask> polygons,
+) {
+  final result = Uint8List(width * height)..fillRange(0, width * height, 255);
+  final intersections = <double>[];
+  for (final polygon in polygons) {
+    final top = math.max(0, (polygon.top - 0.5).ceil());
+    final bottom = math.min(height, (polygon.bottom - 0.5).ceil());
+    final points = polygon.points;
+    for (int row = top; row < bottom; row++) {
+      final y = row + 0.5;
+      intersections.clear();
+      for (
+        int index = 0, previous = points.length - 1;
+        index < points.length;
+        previous = index++
+      ) {
+        final current = points[index];
+        final prior = points[previous];
+        if ((current.y > y) != (prior.y > y)) {
+          intersections.add(
+            (prior.x - current.x) * (y - current.y) / (prior.y - current.y) +
+                current.x,
+          );
+        }
+      }
+      intersections.sort();
+      for (int i = 0; i + 1 < intersections.length; i += 2) {
+        final start = (intersections[i] - 0.5).ceil().clamp(0, width);
+        final end = (intersections[i + 1] - 0.5).ceil().clamp(0, width);
+        result.fillRange(row * width + start, row * width + end, 0);
+      }
+    }
+  }
+  return result;
 }

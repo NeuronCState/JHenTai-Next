@@ -38,6 +38,24 @@ void main() {
       expect(logic.state.loadingState, LoadingState.idle);
     });
   }
+
+  test('a completed refresh discards the previous list pagination response', () async {
+    final logic = _TestSearchLogic();
+    logic.state.searchConfigInitCompleter.complete();
+    logic.state.nextGid = 'previous-cursor';
+
+    final previous = logic.loadMore();
+    final refresh = logic.handleRefresh();
+    expect(logic.requests.map((request) => request.cursor), ['previous-cursor', null]);
+
+    logic.requests.last.reply.complete(GalleryPageInfo(galleries: [], nextGid: 'fresh-cursor'));
+    await refresh;
+    logic.requests.first.reply.complete(GalleryPageInfo(galleries: [], nextGid: 'stale-cursor'));
+    await previous;
+
+    expect(logic.state.nextGid, 'fresh-cursor');
+    expect(logic.state.loadingState, LoadingState.idle);
+  });
 }
 
 class _TestSearchState extends BasePageState with SearchPageStateMixin {

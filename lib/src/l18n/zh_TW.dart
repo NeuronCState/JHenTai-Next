@@ -61,6 +61,12 @@ class zh_TW {
       'CurrentVersion': '目前版本',
       'check': '查看',
       'dismiss': '忽略',
+      'checkUpdate': '檢查更新',
+      'checkingUpdate': '正在檢查更新…',
+      'alreadyLatestVersion': '目前已是最新版本',
+      'checkUpdateFailed': '檢查更新失敗',
+      'openReleasesPage': '前往下載頁',
+      'lockNow': '立即鎖定',
 
       /// login page
       'login': '登入',

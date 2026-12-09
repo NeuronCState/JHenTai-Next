@@ -104,6 +104,12 @@ class ReadPageState with ScrollStatusListerState {
 
     if (readPageInfo.mode == ReadMode.online) {
       _images = List.generate(readPageInfo.pageCount, (_) => null);
+      final initial = readPageInfo.initialThumbnails.take(readPageInfo.pageCount);
+      thumbnails.setRange(0, initial.length, initial);
+      final pageSize = readPageInfo.thumbnailsPerPage;
+      if (pageSize != null && pageSize > 0) {
+        thumbnailsCountPerPage = pageSize;
+      }
     }
 
     if (readPageInfo.mode == ReadMode.downloaded) {

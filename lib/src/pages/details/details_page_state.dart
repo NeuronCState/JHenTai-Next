@@ -25,6 +25,7 @@ class DetailsPageState with Scroll2TopStateMixin {
   String? copyRighter;
 
   int nextPageIndexToLoadThumbnails = 1;
+  int? thumbnailsPerPage;
   LoadingState loadingState = LoadingState.idle;
   LoadingState loadingThumbnailsState = LoadingState.idle;
   LoadingState favoriteState = LoadingState.idle;

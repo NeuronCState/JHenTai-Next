@@ -549,7 +549,7 @@ public struct GalleryDetailView: View {
                         VStack(spacing: 4) {
                             EHNativeImage(
                                 url: thumb.thumbUrl,
-                                maxPixelSize: 360,
+                                maxPixelSize: ReaderThumbnailSource.detailPixelSize,
                                 spriteCropRect: spriteRect(for: thumb),
                                 contentMode: .fill
                             )
@@ -727,7 +727,8 @@ public struct GalleryDetailView: View {
                 title: detail?.rawTitle ?? gallery.title,
                 initialIndex: index,
                 pageCount: detail?.pageCount ?? gallery.pageCount,
-                thumbnails: thumbMap
+                thumbnails: thumbMap,
+                thumbnailsPerPage: detail?.thumbnails.count
             )
         )
     }
@@ -834,7 +835,8 @@ public struct GalleryDetailView: View {
             let response = try await client.toggleFavorite(
                 gid: gallery.gid,
                 token: gallery.token,
-                favIndex: favIndex
+                favIndex: favIndex,
+                galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl
             )
             isFavorite = response.isFavorite
             favoriteTagIndex = response.favoriteTagIndex

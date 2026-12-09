@@ -7,7 +7,6 @@ import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
-import 'package:jhentai/src/utils/image_text_grouping.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
@@ -405,72 +404,22 @@ class _ImageTranslationOverlayPainter extends CustomPainter {
     }
     final double scaleX = visibleImage.width / imageWidth;
     final double scaleY = visibleImage.height / imageHeight;
-    final List<String> translations =
-        result.translatedText.split('\n').map((line) => line.trim()).toList();
-
-    // Render each speech bubble as one text layout. Keeping each OCR line in a
-    // separate narrow box makes a natural translation fragment into tiny,
-    // disconnected labels; the merged rect gives the whole utterance one
-    // readable size and natural wrapping.
-    final List<(Rect, String, double)> entries = <(Rect, String, double)>[];
-    final List<Rect> mergedBackgrounds = <Rect>[];
-    final List<RecognizedTextGroup> groups = translationTextGroups(
-      result.blocks,
-      merge: result.mergeTextBlocks,
-      containers: result.containers,
-    );
-    for (int groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-      final RecognizedTextGroup group = groups[groupIndex];
-      Rect? merged;
-      final List<String> groupLines = <String>[];
-      for (final int index in group.blockIndices) {
-        final String translation =
-            index < translations.length ? translations[index] : '';
-        if (translation.trim().isEmpty) {
-          continue;
-        }
-        groupLines.add(translation);
-        // The group rectangle is the unit of layout. For a stable multi-line
-        // container this is expanded beyond the OCR glyph boxes; otherwise it
-        // remains the conservative OCR-group union.
-        if (merged == null) {
-          final RecognizedTextGroupRenderBounds? detected =
-              explicitRenderBoundsForRecognizedTextGroup(
-                group,
-                result.containers,
-              );
-          final RecognizedTextGroupRenderBounds bounds =
-              detected ??
-              renderBoundsForRecognizedTextGroup(group, result.blocks);
-          merged = Rect.fromLTRB(
-            visibleImage.left + bounds.left * scaleX - 4,
-            visibleImage.top + bounds.top * scaleY - 3,
-            visibleImage.left + bounds.right * scaleX + 4,
-            visibleImage.top + bounds.bottom * scaleY + 3,
-          );
-        }
-      }
-      if (merged != null) {
-        final Rect? safeRect = safeTranslationBackgroundRect(merged, size);
-        if (safeRect == null) {
-          continue;
-        }
-        mergedBackgrounds.add(safeRect);
-        final String translation =
-            groupIndex < result.translatedGroups.length &&
-                    result.translatedGroups[groupIndex].trim().isNotEmpty
-                ? result.translatedGroups[groupIndex].trim()
-                : groupLines.join('\n');
-        final double resolved = fitTranslationFontSize(
-          translation,
-          math.max(1, safeRect.width - 8),
-          math.max(1, safeRect.height - 4),
-          textDirection,
-        );
-        entries.add((safeRect, translation, resolved));
-      }
-    }
-    for (final Rect rect in mergedBackgrounds) {
+    final entries = [
+      for (final (rect, text) in translationBubbleEntries(
+        result,
+        Size(imageWidth.toDouble(), imageHeight.toDouble()),
+      ))
+        (
+          Rect.fromLTRB(
+            visibleImage.left + rect.left * scaleX,
+            visibleImage.top + rect.top * scaleY,
+            visibleImage.left + rect.right * scaleX,
+            visibleImage.top + rect.bottom * scaleY,
+          ),
+          text,
+        ),
+    ];
+    for (final (rect, _) in entries) {
       paintTranslationBubbleBackground(
         canvas,
         rect,
@@ -478,14 +427,8 @@ class _ImageTranslationOverlayPainter extends CustomPainter {
         opacity: backgroundOpacity,
       );
     }
-    for (final (Rect rect, String translation, double fontSize) in entries) {
-      paintTranslationBubbleText(
-        canvas,
-        rect,
-        translation,
-        textDirection,
-        fontSize: fontSize,
-      );
+    for (final (rect, text) in entries) {
+      paintTranslationBubbleText(canvas, rect, text, textDirection);
     }
   }
 

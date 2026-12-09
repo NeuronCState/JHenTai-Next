@@ -1,9 +1,11 @@
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/mixin/window_widget_mixin.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/security_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/string_uril.dart';
@@ -18,7 +20,9 @@ import 'package:window_manager/window_manager.dart';
 import '../config/ui_config.dart';
 
 class LockPage extends StatefulWidget {
-  const LockPage({Key? key}) : super(key: key);
+  final bool verifyOnly;
+
+  const LockPage({Key? key, this.verifyOnly = false}) : super(key: key);
 
   @override
   State<LockPage> createState() => _LockPageState();
@@ -26,6 +30,7 @@ class LockPage extends StatefulWidget {
 
 class _LockPageState extends State<LockPage> with WindowListener, WindowWidgetMixin {
   String hintText = 'localizedReason'.tr;
+  bool _isAuthenticating = false;
 
   TextEditingController controller = TextEditingController();
 
@@ -41,7 +46,7 @@ class _LockPageState extends State<LockPage> with WindowListener, WindowWidgetMi
   Widget build(BuildContext context) {
     return buildWindow(
       child: PopScope(
-        canPop: false,
+        canPop: widget.verifyOnly,
         child: Material(
           child: ColoredBox(
             color: UIConfig.backGroundColor(context),
@@ -99,6 +104,11 @@ class _LockPageState extends State<LockPage> with WindowListener, WindowWidgetMi
                 ),
                 if (securitySetting.enableBiometricAuth.isTrue)
                   EHAppleIconButton(onPressed: biometricAuth, icon: const Icon(Icons.fingerprint, size: 40)).marginOnly(top: 24),
+                if (widget.verifyOnly)
+                  TextButton(
+                    onPressed: () => Get.back(result: false),
+                    child: Text('cancel'.tr),
+                  ).marginOnly(top: 16),
               ],
             ),
           ),
@@ -108,40 +118,61 @@ class _LockPageState extends State<LockPage> with WindowListener, WindowWidgetMi
   }
 
   Future<void> biometricAuth() async {
-    bool success = await LocalAuthentication().authenticate(
-      /**
-       * @see [local_auth_windows example](https://github.com/flutter/packages/blob/main/packages/local_auth/local_auth_windows/example/lib/main.dart)
-       */
-      localizedReason: GetPlatform.isWindows ? 'localizedReason'.tr : ' ',
-      authMessages: [
-        AndroidAuthMessages(
-          signInTitle: 'localizedReason'.tr,
-          biometricHint: '',
-          cancelButton: 'cancel'.tr,
-        ),
-        IOSAuthMessages(
-          localizedFallbackTitle: 'localizedReason'.tr,
-          cancelButton: 'cancel'.tr,
-        ),
-        const WindowsAuthMessages(),
-      ],
-      options: AuthenticationOptions(
-        stickyAuth: true,
-        /**
-         * @see [local_auth_windows](https://github.com/flutter/packages/blob/733869c981a3d0c649d904febc486b47ddb5f672/packages/local_auth/local_auth_windows/lib/local_auth_windows.dart#L54)
-         */
-        biometricOnly: !GetPlatform.isWindows,
-      ),
-    );
-
-    if (!success) {
+    if (_isAuthenticating) {
       return;
     }
+    _isAuthenticating = true;
+    try {
+      bool success = await LocalAuthentication().authenticate(
+        /**
+         * @see [local_auth_windows example](https://github.com/flutter/packages/blob/main/packages/local_auth/local_auth_windows/example/lib/main.dart)
+         */
+        localizedReason: 'localizedReason'.tr,
+        authMessages: [
+          AndroidAuthMessages(
+            signInTitle: 'localizedReason'.tr,
+            biometricHint: '',
+            cancelButton: 'cancel'.tr,
+          ),
+          IOSAuthMessages(
+            localizedFallbackTitle: 'localizedReason'.tr,
+            cancelButton: 'cancel'.tr,
+          ),
+          const WindowsAuthMessages(),
+        ],
+        options: const AuthenticationOptions(
+          stickyAuth: true,
+          biometricOnly: false,
+        ),
+      );
 
-    unlock();
+      if (!success || !mounted) {
+        return;
+      }
+
+      unlock();
+    } on PlatformException catch (e) {
+      log.warning('Biometric auth failed: ${e.code} ${e.message}');
+      if (mounted) {
+        setState(() {
+          hintText = (e.message?.trim().isNotEmpty == true)
+              ? e.message!.trim()
+              : 'localizedReason'.tr;
+        });
+      }
+    } catch (e) {
+      log.warning('Biometric auth failed: $e');
+    } finally {
+      _isAuthenticating = false;
+    }
   }
 
   void unlock() {
+    if (widget.verifyOnly) {
+      Get.back(result: true);
+      return;
+    }
+
     /// on launch
     if (isEmptyOrNull(Get.routing.previous)) {
       offRoute(Routes.home);

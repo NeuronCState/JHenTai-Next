@@ -58,6 +58,11 @@ public struct SecuritySettingsView: View {
         self.client = client
     }
 
+    private var isAppLockEnabled: Bool {
+        (values["enableBiometricAuth"]?.boolValue ?? client.bootstrapState.lockEnabled) ||
+            (values["enablePasswordAuth"]?.boolValue ?? false)
+    }
+
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
@@ -72,14 +77,26 @@ public struct SecuritySettingsView: View {
                 )
                 Toggle(
                     l10n.t("authOnResume"),
-                    isOn: boolBinding(key: "enableAuthOnResume", defaultValue: false)
+                    isOn: boolBinding(key: "enableAuthOnResume", defaultValue: client.bootstrapState.enableAuthOnResume ?? false)
                 )
+                Button {
+                    client.lockNow()
+                } label: {
+                    Label(l10n.t("lockNow"), systemImage: "lock.fill")
+                }
+                .disabled(!isAppLockEnabled)
             }
         }
         .navigationTitle(l10n.t("securityAndLock"))
         .task {
             if let res = try? await client.getDetailedSettingsSection("security") {
                 values = res.values
+                let lockEnabled = (res.values["enableBiometricAuth"]?.boolValue ?? false) ||
+                    (res.values["enablePasswordAuth"]?.boolValue ?? false)
+                client.applyLocalSecuritySettings(
+                    lockEnabled: lockEnabled,
+                    enableAuthOnResume: res.values["enableAuthOnResume"]?.boolValue
+                )
             }
         }
     }
@@ -89,6 +106,15 @@ public struct SecuritySettingsView: View {
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
                 values[key] = .bool(next)
+                if key == "enableBiometricAuth" {
+                    let passwordEnabled = values["enablePasswordAuth"]?.boolValue ?? false
+                    client.applyLocalSecuritySettings(lockEnabled: next || passwordEnabled)
+                } else if key == "enableAuthOnResume" {
+                    client.applyLocalSecuritySettings(enableAuthOnResume: next)
+                    if next {
+                        values["enableBlur"] = .bool(true)
+                    }
+                }
                 Task {
                     _ = try? await client.updateDetailedSettingsSection("security", values: [key: .bool(next)])
                 }
@@ -262,6 +288,9 @@ public struct LogDetailView: View {
 public struct AboutSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var values: [String: JSONValue] = [:]
+    @State private var isCheckingUpdate = false
+    @State private var updateResult: AppUpdateCheckResultDTO?
+    @State private var updateErrorMessage: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -277,6 +306,45 @@ public struct AboutSettingsView: View {
                     l10n.t("liquidGlassStatus"),
                     value: client.bootstrapState.isOS26Plus ? l10n.t("active") : l10n.t("fallback")
                 )
+            }
+
+            Section {
+                Button {
+                    Task { await checkForUpdates() }
+                } label: {
+                    HStack {
+                        Label(
+                            isCheckingUpdate ? l10n.t("checkingUpdate") : l10n.t("checkUpdate"),
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                        Spacer()
+                        if isCheckingUpdate {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isCheckingUpdate)
+
+                if let updateErrorMessage {
+                    Text(updateErrorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if let result = updateResult {
+                    if result.hasUpdate, let latest = result.latestVersion {
+                        LabeledContent(
+                            l10n.t("availableUpdate"),
+                            value: "\(result.currentVersion) -> \(latest)"
+                        )
+                        if let url = URL(string: result.releasesUrl) {
+                            Link(destination: url) {
+                                Label(l10n.t("openReleasesPage"), systemImage: "arrow.up.right.square")
+                            }
+                        }
+                    } else {
+                        Label(l10n.t("alreadyLatestVersion"), systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
             }
 
             if !values.isEmpty {
@@ -301,6 +369,24 @@ public struct AboutSettingsView: View {
             if let res = try? await client.getDetailedSettingsSection("about") {
                 values = res.values
             }
+        }
+    }
+
+    @MainActor
+    private func checkForUpdates() async {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        updateErrorMessage = nil
+        defer { isCheckingUpdate = false }
+
+        do {
+            let result = try await client.checkAppUpdate(ignoreDismiss: true)
+            updateResult = result
+            if !result.ok {
+                updateErrorMessage = client.t("checkUpdateFailed")
+            }
+        } catch {
+            updateErrorMessage = client.t("checkUpdateFailed")
         }
     }
 }

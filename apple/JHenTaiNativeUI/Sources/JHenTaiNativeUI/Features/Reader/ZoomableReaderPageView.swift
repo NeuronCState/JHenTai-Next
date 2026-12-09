@@ -21,6 +21,7 @@ public enum ReaderPageFitMode: Equatable {
 /// continuous modes, long-press share/save, and tap-zone navigation without ever using raw `AsyncImage(url:)`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ZoomableReaderPageView: View {
+    static let decodePixelLimit = 2800
     public let pageIndex: Int
     public let pageState: ReaderPageLoadState
     public let mode: ReaderMode
@@ -31,6 +32,7 @@ public struct ZoomableReaderPageView: View {
     public let reverseTurnPageDirection: Bool
     public let fitMode: ReaderPageFitMode
     public let showTranslationOverlay: Bool
+    public let cachedPreview: CGImage?
     public let retryLabel: String
     public let aiProcessingLabel: String?
     public let shareLabel: String
@@ -71,6 +73,7 @@ public struct ZoomableReaderPageView: View {
         fitMode: ReaderPageFitMode? = nil,
         isVerticalFit: Bool = false,
         showTranslationOverlay: Bool = true,
+        cachedPreview: CGImage? = nil,
         retryLabel: String? = nil,
         aiProcessingLabel: String? = nil,
         shareLabel: String? = nil,
@@ -91,6 +94,7 @@ public struct ZoomableReaderPageView: View {
         self.reverseTurnPageDirection = reverseTurnPageDirection
         self.fitMode = fitMode ?? (isVerticalFit ? .verticalContinuous : .paged())
         self.showTranslationOverlay = showTranslationOverlay
+        self.cachedPreview = cachedPreview
         self.retryLabel = retryLabel ?? fallback.t("retry")
         self.aiProcessingLabel = aiProcessingLabel
         self.shareLabel = shareLabel ?? fallback.t("shareCurrentPage")
@@ -118,10 +122,10 @@ public struct ZoomableReaderPageView: View {
                 return
             }
             var path = dto.displayPath(showTranslation: showTranslationOverlay)
-            var decoded = await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: 2800)
+            var decoded = await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: Self.decodePixelLimit)
             if decoded == nil, !Task.isCancelled {
                 path = dto.filePath
-                decoded = await imageLoader.loadImage(url: dto.imageUrl, localPath: path, maxPixelSize: 2800)
+                decoded = await imageLoader.loadImage(url: dto.imageUrl, localPath: path, maxPixelSize: Self.decodePixelLimit)
             }
             if !Task.isCancelled {
                 cgImage = decoded
@@ -298,6 +302,17 @@ public struct ZoomableReaderPageView: View {
     // MARK: - Subviews
 
     private var loadingPlaceholder: some View {
+        ZStack {
+            if let cachedPreview {
+                Image(decorative: cachedPreview, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+            }
+            loadingStatus
+        }
+    }
+
+    private var loadingStatus: some View {
         VStack(spacing: 10) {
             if let aiProcessingLabel {
                 HStack(spacing: 8) {

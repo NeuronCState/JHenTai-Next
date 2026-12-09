@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 /// Public entry view hosted by `UIHostingController` (iOS) or `NSHostingController` (macOS).
 ///
@@ -95,6 +100,9 @@ public struct JHenTaiRootView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @AppStorage("jhentai.lanFirstRunUnauthPromptShown") private var hasShownUnauthLanPrompt = false
     @State private var wasBackgrounded = false
+    #if os(macOS)
+    @State private var macResignedAt: Date?
+    #endif
     @State private var isUnauthLanAlertPresented = false
     @State private var isQuickLanSheetPresented = false
 
@@ -159,13 +167,43 @@ public struct JHenTaiRootView: View {
         .animation(.easeInOut(duration: 0.20), value: client.isLocked)
         .animation(.easeInOut(duration: 0.20), value: navModel.activeReaderRequest?.id)
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
+            if newPhase == .background, !client.isLocked {
                 wasBackgrounded = true
             } else if newPhase == .active, wasBackgrounded {
                 wasBackgrounded = false
                 client.lockIfEnabled()
             }
         }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            if !client.isLocked {
+                wasBackgrounded = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if wasBackgrounded {
+                wasBackgrounded = false
+                if !client.isLocked {
+                    client.lockIfEnabled()
+                }
+            }
+        }
+        #elseif os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+            if !client.isLocked && macResignedAt == nil {
+                macResignedAt = Date()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            let resignedAt = macResignedAt
+            macResignedAt = nil
+            if !client.isLocked,
+               let resignedAt,
+               Date().timeIntervalSince(resignedAt) >= 3.0 {
+                client.lockIfEnabled()
+            }
+        }
+        #endif
         .sheet(isPresented: $navModel.isQuickSearchPresented) {
             QuickSearchSheet(client: client) { item in
                 navModel.isQuickSearchPresented = false

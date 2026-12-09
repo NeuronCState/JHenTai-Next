@@ -880,15 +880,8 @@ public struct SearchView: View {
     }
 
     private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
-        guard isShowingResults else { return }
-        guard let idx = results.firstIndex(where: { $0.gid == current.gid }),
-              NativePaginationTrigger.shouldAutoLoadMore(
-                  visibleIndex: idx,
-                  totalCount: results.count,
-                  hasMore: hasMore,
-                  isLoading: isSearching || isLoadingMore,
-                  threshold: 6
-              ) else {
+        guard isShowingResults, hasMore, !isSearching, !isLoadingMore,
+              results.suffix(6).contains(where: { $0.id == current.id }) else {
             return
         }
         Task { await loadMoreResults() }

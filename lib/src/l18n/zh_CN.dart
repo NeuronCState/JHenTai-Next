@@ -61,6 +61,12 @@ class zh_CN {
       'CurrentVersion': '当前版本',
       'check': '查看',
       'dismiss': '忽略',
+      'checkUpdate': '检查更新',
+      'checkingUpdate': '正在检查更新…',
+      'alreadyLatestVersion': '当前已是最新版本',
+      'checkUpdateFailed': '检查更新失败',
+      'openReleasesPage': '前往下载页',
+      'lockNow': '立即锁定',
 
       /// login page
       'login': '登录',

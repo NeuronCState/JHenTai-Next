@@ -679,6 +679,13 @@ abstract class BaseLayout extends StatelessWidget {
             hasSuccessfulTranslation
                 ? inpainting.displayPathFor(request.cacheKey)
                 : null;
+        final drawOverlay =
+            !hasSuccessfulTranslation ||
+            inpainting.shouldDrawTranslationOverlay(request.cacheKey);
+        final overlay = ReadPageImageTranslationOverlay(
+          request: request,
+          onRetry: () => logic.translateImage(index, context, force: true),
+        );
         return Stack(
           children: [
             child,
@@ -687,23 +694,15 @@ abstract class BaseLayout extends StatelessWidget {
                 child: IgnorePointer(
                   child: Image.file(
                     File(repairedPath),
-                    fit: BoxFit.fill,
+                    fit: BoxFit.contain,
                     gaplessPlayback: true,
                     filterQuality: FilterQuality.medium,
-                    errorBuilder:
-                        (context, error, stackTrace) => const SizedBox.shrink(),
+                    errorBuilder: (context, error, stackTrace) =>
+                        drawOverlay ? const SizedBox.shrink() : overlay,
                   ),
                 ),
               ),
-            if (!hasSuccessfulTranslation ||
-                inpainting.shouldDrawTranslationOverlay(request.cacheKey))
-              Positioned.fill(
-                child: ReadPageImageTranslationOverlay(
-                  request: request,
-                  onRetry:
-                      () => logic.translateImage(index, context, force: true),
-                ),
-              ),
+            if (drawOverlay) Positioned.fill(child: overlay),
           ],
         );
       },

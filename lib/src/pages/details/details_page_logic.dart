@@ -229,6 +229,7 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
     }
 
     state.galleryDetails = detailPageInfo.galleryDetails;
+    state.thumbnailsPerPage = detailPageInfo.galleryDetails.thumbnails.length;
     state.apikey = detailPageInfo.apikey;
     state.nextPageIndexToLoadThumbnails = 1;
     state.loadingThumbnailsState = LoadingState.idle;
@@ -1077,6 +1078,8 @@ class DetailsPageLogic extends GetxController with LoginRequiredMixin, Scroll2To
           initialIndex: forceIndex ?? await getReadIndexRecord(),
           readProgressRecordStorageKey: state.galleryUrl.gid.toString(),
           pageCount: state.galleryDetails?.pageCount ?? state.gallery?.pageCount ?? state.galleryMetadata!.pageCount,
+          initialThumbnails: List.of(state.galleryDetails?.thumbnails ?? const []),
+          thumbnailsPerPage: state.thumbnailsPerPage,
           useSuperResolution: false,
           readDirection: webtoonReadDirection,
         ),

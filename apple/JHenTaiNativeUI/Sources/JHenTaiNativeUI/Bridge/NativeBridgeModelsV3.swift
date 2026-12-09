@@ -440,3 +440,12 @@ public struct ResolvedImagePageURLDTO: Sendable, Equatable, Codable {
     public let galleryUrl: String
     public let pageIndex: Int?
 }
+
+public struct AppUpdateCheckResultDTO: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let currentVersion: String
+    public let latestVersion: String?
+    public let hasUpdate: Bool
+    public let releasesUrl: String
+    public let error: String?
+}

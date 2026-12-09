@@ -1393,5 +1393,137 @@ struct QAP0P1AuditFixTests {
         #expect(captured[4].0 == "details.fetchComments" && captured[4].1 == true)
         #expect(captured[5].0 == "details.fetchComments" && captured[5].1 == false)
         #expect(JHL10n(locale: "zh_CN").t("refresh") == "刷新")
+        #expect(JHL10n(locale: "zh_CN").t("checkUpdate") == "检查更新")
+        #expect(JHL10n(locale: "zh_CN").t("lockNow") == "立即锁定")
+    }
+
+    @Test
+    @MainActor
+    func securitySettingsSyncLockIfEnabledAndCheckAppUpdate() async throws {
+        let transport = MockBridgeTransport()
+        transport.register(method: "app.checkUpdate") { args in
+            #expect((args?["ignoreDismiss"] as? Bool) == true)
+            return [
+                "ok": true,
+                "currentVersion": "v1.2.2",
+                "latestVersion": "v1.2.3",
+                "hasUpdate": true,
+                "releasesUrl": "https://github.com/NeuronCState/JHenTai-Next/releases",
+            ]
+        }
+
+        let client = JHenTaiBridgeClient(
+            transport: transport,
+            initialBootstrap: NativeBootstrapState(
+                ready: true,
+                lockEnabled: false,
+                enableAuthOnResume: false
+            )
+        )
+
+        client.lockNow()
+        #expect(!client.isLocked)
+
+        client.applyLocalSecuritySettings(lockEnabled: true, enableAuthOnResume: false)
+        client.lockIfEnabled()
+        #expect(!client.isLocked)
+
+        client.applyLocalSecuritySettings(enableAuthOnResume: true)
+        client.handle(event: .lanSilentModeChanged(true))
+        client.lockIfEnabled()
+        #expect(!client.isLocked)
+
+        client.handle(event: .lanSilentModeChanged(false))
+        client.lockIfEnabled()
+        #expect(client.isLocked)
+
+        client.unlock()
+        #expect(!client.isLocked)
+
+        client.lockNow()
+        #expect(client.isLocked)
+        client.unlock()
+
+        let updatedBootstrap = NativeBootstrapState(
+            ready: true,
+            lockEnabled: true,
+            enableAuthOnResume: false
+        )
+        client.handle(
+            event: .settingsChanged(
+                SettingsChangedEvent(
+                    section: "security",
+                    key: "enableAuthOnResume",
+                    value: .bool(false),
+                    bootstrapState: updatedBootstrap
+                )
+            )
+        )
+        client.lockIfEnabled()
+        #expect(!client.isLocked)
+
+        let updateResult = try await client.checkAppUpdate()
+        #expect(updateResult.ok)
+        #expect(updateResult.hasUpdate)
+        #expect(updateResult.currentVersion == "v1.2.2")
+        #expect(updateResult.latestVersion == "v1.2.3")
+    }
+
+    @Test
+    @MainActor
+    func toggleFavoriteForwardsGalleryUrlAndIncrementsFavoriteRevisionOnSuccess() async throws {
+        let transport = MockBridgeTransport()
+        let lock = NSLock()
+        nonisolated(unsafe) var shouldFail = false
+        nonisolated(unsafe) var capturedArgs: [String: Any] = [:]
+
+        transport.register(method: "details.toggleFavorite") { args in
+            let fail = lock.withLock {
+                capturedArgs = args ?? [:]
+                return shouldFail
+            }
+            if fail {
+                throw NSError(domain: "TestFavorite", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "favorite toggle failed",
+                ])
+            }
+            let favIndex = args?["favIndex"] as? Int
+            return [
+                "gid": 123456,
+                "isFavorite": favIndex != nil,
+                "favoriteTagIndex": favIndex as Any,
+                "favoriteTagName": favIndex.map { "Favorite \($0)" } as Any,
+            ]
+        }
+
+        let client = JHenTaiBridgeClient(transport: transport)
+        #expect(client.favoriteRevision == 0)
+
+        let added = try await client.toggleFavorite(
+            gid: 123456,
+            token: "abcdef1234",
+            favIndex: 1,
+            note: "note-1",
+            galleryUrl: "https://e-hentai.org/g/123456/abcdef1234/"
+        )
+        #expect(added.isFavorite)
+        #expect(added.favoriteTagIndex == 1)
+        #expect(client.favoriteRevision == 1)
+        let argsOnAdd = lock.withLock { capturedArgs }
+        #expect((argsOnAdd["galleryUrl"] as? String) == "https://e-hentai.org/g/123456/abcdef1234/")
+        #expect((argsOnAdd["favIndex"] as? Int) == 1)
+
+        lock.withLock { shouldFail = true }
+        do {
+            _ = try await client.toggleFavorite(
+                gid: 123456,
+                token: "abcdef1234",
+                favIndex: nil,
+                galleryUrl: "https://e-hentai.org/g/123456/abcdef1234/"
+            )
+            Issue.record("Expected toggleFavorite failure to throw")
+        } catch {
+            #expect(client.favoriteRevision == 1)
+        }
     }
 }

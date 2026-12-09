@@ -157,6 +157,7 @@ class TagTranslationService with JHLifeCircleBeanErrorCatch implements JHLifeCir
     });
 
     /// the `tag` table was replaced, so stale in-memory lookups must go
+    _translationGeneration++;
     _translationCache.clear();
 
     timeStamp.value = newTimeStamp;
@@ -170,22 +171,55 @@ class TagTranslationService with JHLifeCircleBeanErrorCatch implements JHLifeCir
   }
 
   /// won't translate keys
-  Future<void> translateTagsIfNeeded(LinkedHashMap<String, List<GalleryTag>> tags) async {
+  Future<void> translateTagsIfNeeded(LinkedHashMap<String, List<GalleryTag>> tags) =>
+      translateGalleryTagsIfNeeded([tags]);
+
+  Future<void> translateGalleryTagsIfNeeded(Iterable<Map<String, List<GalleryTag>>> galleries) async {
     if (!isReady) {
       return;
     }
 
-    List<Future> futures = [];
-
-    tags.forEach((namespace, tags) {
-      for (GalleryTag tag in tags) {
-        futures.add(
-          getTagTranslation(namespace, tag.tagData.key).then((TagData? value) => tag.tagData = value ?? tag.tagData),
-        );
+    final unresolved = <({String namespace, String key}), List<GalleryTag>>{};
+    for (final tags in galleries) {
+      for (final entry in tags.entries) {
+        for (final tag in entry.value) {
+          final key = (namespace: entry.key, key: tag.tagData.key);
+          if (_translationCache.containsKey(key)) {
+            tag.tagData = _touchTranslation(key) ?? tag.tagData;
+          } else {
+            (unresolved[key] ??= []).add(tag);
+          }
+        }
       }
-    });
+    }
 
-    await Future.wait(futures);
+    final generation = _translationGeneration;
+    final keys = unresolved.keys.toList();
+    // Each group can bind one namespace plus its keys. With 400 entries the
+    // query stays below SQLite's historical 999-variable limit.
+    const batchSize = 400;
+    for (var start = 0; start < keys.length; start += batchSize) {
+      final end = start + batchSize < keys.length ? start + batchSize : keys.length;
+      final batch = keys.getRange(start, end);
+      final keysByNamespace = <String, List<String>>{};
+      for (final key in batch) {
+        (keysByNamespace[key.namespace] ??= []).add(key.key);
+      }
+      final rows = await TagDao.selectTagsByNamespaceAndKeys(keysByNamespace);
+      if (generation != _translationGeneration) {
+        return;
+      }
+      final translations = {for (final row in rows) (namespace: row.namespace, key: row.key): row};
+      for (final key in batch) {
+        final translation = translations[key];
+        _rememberTranslation(key, translation);
+        if (translation != null) {
+          for (final tag in unresolved[key]!) {
+            tag.tagData = translation;
+          }
+        }
+      }
+    }
   }
 
   Future<List<TagData>> translateTagDatasIfNeeded(List<TagData> tags) async {
@@ -202,28 +236,37 @@ class TagTranslationService with JHLifeCircleBeanErrorCatch implements JHLifeCir
   /// a fresh EhTagTranslation database is applied in [fetchDataFromGithub], so
   /// the cache only needs invalidating there. Without it, every gallery list
   /// page issues hundreds of point SELECTs (one per tag) against the DB.
-  final LinkedHashMap<String, TagData?> _translationCache = LinkedHashMap();
+  final _translationCache = <({String namespace, String key}), TagData?>{};
+  int _translationGeneration = 0;
 
   static const int _translationCacheCapacity = 10000;
 
   Future<TagData?> getTagTranslation(String namespace, String key) async {
-    // NUL can never appear in a tag namespace/key, so it is a safe separator.
-    final String cacheKey = '$namespace\u0000$key';
-    final TagData? cached = _translationCache[cacheKey];
-    if (cached != null || _translationCache.containsKey(cacheKey)) {
-      // re-insert to keep the entry hot in the LRU eviction order
-      _translationCache.remove(cacheKey);
-      _translationCache[cacheKey] = cached;
-      return cached;
+    final cacheKey = (namespace: namespace, key: key);
+    if (_translationCache.containsKey(cacheKey)) {
+      return _touchTranslation(cacheKey);
     }
 
-    List<TagData> list = await TagDao.selectTagByNamespaceAndKey(namespace, key);
-    TagData? value = list.isNotEmpty ? list.first : null;
-    _translationCache[cacheKey] = value;
+    final generation = _translationGeneration;
+    final list = await TagDao.selectTagByNamespaceAndKey(namespace, key);
+    final value = list.firstOrNull;
+    if (generation == _translationGeneration) {
+      _rememberTranslation(cacheKey, value);
+    }
+    return value;
+  }
+
+  TagData? _touchTranslation(({String namespace, String key}) key) {
+    final translation = _translationCache.remove(key);
+    _translationCache[key] = translation;
+    return translation;
+  }
+
+  void _rememberTranslation(({String namespace, String key}) key, TagData? value) {
+    _translationCache[key] = value;
     if (_translationCache.length > _translationCacheCapacity) {
       _translationCache.remove(_translationCache.keys.first);
     }
-    return value;
   }
 
   Future<List<TagAutoCompletionMatch>> searchTags(String searchText, {int? limit}) async {

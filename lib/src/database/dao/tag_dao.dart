@@ -6,6 +6,14 @@ class TagDao {
     return (appDb.select(appDb.tag)..where((tag) => tag.namespace.equals(namespace) & tag.key.equals(key))).get();
   }
 
+  static Future<List<TagData>> selectTagsByNamespaceAndKeys(Map<String, List<String>> keysByNamespace) {
+    return (appDb.select(appDb.tag)
+          ..where((tag) => Expression.or(keysByNamespace.entries.map(
+                (entry) => tag.namespace.equals(entry.key) & tag.key.isIn(entry.value),
+              ))))
+        .get();
+  }
+
   static Future<List<TagData>> selectTagsByKey(String key) {
     return (appDb.select(appDb.tag)..where((tag) => tag.key.equals(key))).get();
   }

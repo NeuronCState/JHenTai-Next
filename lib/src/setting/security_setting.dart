@@ -54,16 +54,29 @@ class SecuritySetting with JHLifeCircleBeanWithConfigStorage implements JHLifeCi
 
   @override
   Future<void> doInitBean() async {
-    if (GetPlatform.isMobile) {
-      List<BiometricType> types = await LocalAuthentication().getAvailableBiometrics();
-      supportBiometricAuth = types.isNotEmpty;
+    final LocalAuthentication auth = LocalAuthentication();
+    if (GetPlatform.isMobile || GetPlatform.isMacOS) {
+      try {
+        final bool canCheck = await auth.canCheckBiometrics;
+        final bool supported = await auth.isDeviceSupported();
+        final List<BiometricType> types = await auth.getAvailableBiometrics();
+        supportBiometricAuth = types.isNotEmpty || (canCheck && supported);
+      } catch (e) {
+        log.debug('Failed to query biometrics: $e');
+        supportBiometricAuth = false;
+      }
       log.debug('Init SecuritySetting.supportBiometricAuth: $supportBiometricAuth');
     } else if (GetPlatform.isWindows) {
-      List<BiometricType> types = await LocalAuthentication().getAvailableBiometrics();
-      /**
-       * @see [local_auth_windows](https://github.com/flutter/packages/blob/733869c981a3d0c649d904febc486b47ddb5f672/packages/local_auth/local_auth_windows/lib/local_auth_windows.dart#L54)
-       */
-      supportBiometricAuth = types.any((t) => t == BiometricType.strong);
+      try {
+        List<BiometricType> types = await auth.getAvailableBiometrics();
+        /**
+         * @see [local_auth_windows](https://github.com/flutter/packages/blob/733869c981a3d0c649d904febc486b47ddb5f672/packages/local_auth/local_auth_windows/lib/local_auth_windows.dart#L54)
+         */
+        supportBiometricAuth = types.any((t) => t == BiometricType.strong);
+      } catch (e) {
+        log.debug('Failed to query Windows biometrics: $e');
+        supportBiometricAuth = false;
+      }
       log.debug('Init SecuritySetting.supportBiometricAuth: $supportBiometricAuth');
     }
   }

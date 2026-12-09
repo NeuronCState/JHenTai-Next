@@ -394,8 +394,13 @@ final class NativeHostManager {
   private func handleBridgeEvent(type: String, payload: [String: Any]) {
     switch type {
     case "engine.ready":
-      if let lockEnabled = payload["lockEnabled"] as? Bool, lockEnabled {
-        authOnResumeEnabled = true
+      if let enableAuthOnResume = payload["enableAuthOnResume"] as? Bool {
+        authOnResumeEnabled = enableAuthOnResume
+      } else {
+        authOnResumeEnabled = false
+      }
+      if let enableBlur = payload["enableBlur"] as? Bool {
+        privacyBlurEnabled = enableBlur
       }
       refreshSecurityFlags()
       if let useNative = Self.resolveUseNativeUI(from: payload) {
@@ -419,8 +424,13 @@ final class NativeHostManager {
           switchToNativeUI()
         }
       } else if section == "security" {
-        if key == "enableBlur", let enabled = payload["value"] as? Bool {
+        if let enableBlur = payload["enableBlur"] as? Bool {
+          privacyBlurEnabled = enableBlur
+        } else if key == "enableBlur", let enabled = payload["value"] as? Bool {
           privacyBlurEnabled = enabled
+        }
+        if let enableAuthOnResume = payload["enableAuthOnResume"] as? Bool {
+          authOnResumeEnabled = enableAuthOnResume
         } else if key == "enableAuthOnResume", let enabled = payload["value"] as? Bool {
           authOnResumeEnabled = enabled
         }

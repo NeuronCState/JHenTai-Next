@@ -44,6 +44,7 @@ class NativeBridgeMethod {
   static const String appSetAppleVisualStyle = 'app.setAppleVisualStyle';
   static const String appSetThemeMode = 'app.setThemeMode';
   static const String appGetLocalizedStrings = 'app.getLocalizedStrings';
+  static const String appCheckUpdate = 'app.checkUpdate';
   static const String uiInvokeSnackAction = 'ui.invokeSnackAction';
 
   // Images

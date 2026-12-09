@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
+import 'package:jhentai/src/pages/lock_page.dart';
 import 'package:jhentai/src/service/windows_service.dart';
+import 'package:jhentai/src/setting/security_setting.dart';
 import 'package:jhentai/src/utils/byte_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_app_bar.dart';
@@ -20,7 +22,12 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
   Map<String, dynamic>? _stats;
   List<Map<String, dynamic>> _models = const <Map<String, dynamic>>[];
   bool _loading = true;
+  bool _authenticatingExit = false;
   Timer? _refreshTimer;
+
+  bool get _requiresAuthToExit =>
+      securitySetting.enablePasswordAuth.isTrue ||
+      securitySetting.enableBiometricAuth.isTrue;
 
   @override
   void initState() {
@@ -85,6 +92,22 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
   }
 
   Future<void> _exitSilentMode() async {
+    if (_authenticatingExit) {
+      return;
+    }
+    if (_requiresAuthToExit) {
+      _authenticatingExit = true;
+      try {
+        final bool? verified = await Get.to<bool>(
+          () => const LockPage(verifyOnly: true),
+        );
+        if (verified != true) {
+          return;
+        }
+      } finally {
+        _authenticatingExit = false;
+      }
+    }
     await windowService.setSilentModeActive(false);
     if (mounted) {
       Get.back();
@@ -112,10 +135,18 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
             .map((e) => Map<String, dynamic>.from(e))
             .toList();
 
-    return Scaffold(
-      appBar: EHAppBar(
-        centerTitle: true,
-        title: Text('lanSilentMode'.tr),
+    return PopScope(
+      canPop: !_requiresAuthToExit,
+      onPopInvokedWithResult: (bool didPop, Object? _) {
+        if (!didPop) {
+          unawaited(_exitSilentMode());
+        }
+      },
+      child: Scaffold(
+        appBar: EHAppBar(
+          automaticallyImplyLeading: false,
+          centerTitle: true,
+          title: Text('lanSilentMode'.tr),
         actions: [
           IconButton(
             tooltip: 'refresh'.tr,
@@ -285,6 +316,7 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
                 ),
               ],
             ),
+      ),
     );
   }
 }

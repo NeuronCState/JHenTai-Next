@@ -42,6 +42,22 @@ import 'path_service.dart';
 
 ScheduleService scheduleService = ScheduleService();
 
+class AppUpdateCheckResult {
+  final String currentVersion;
+  final String? latestVersion;
+  final bool hasUpdate;
+  final String releasesUrl;
+  final String? error;
+
+  const AppUpdateCheckResult({
+    required this.currentVersion,
+    this.latestVersion,
+    required this.hasUpdate,
+    required this.releasesUrl,
+    this.error,
+  });
+}
+
 class ScheduleService
     with JHLifeCircleBeanErrorCatch
     implements JHLifeCircleBean {
@@ -69,13 +85,11 @@ class ScheduleService
     }
   }
 
-  Future<void> _checkUpdate() async {
-    if (advancedSetting.enableCheckUpdate.isFalse) {
-      return;
-    }
+  Future<AppUpdateCheckResult> checkUpdate({bool ignoreDismiss = false}) async {
+    final PackageInfo packageInfo = await PackageInfo.fromPlatform();
+    final String currentVersion = 'v${packageInfo.version}'.trim();
 
     String latestVersion;
-
     try {
       latestVersion =
           (await retry(
@@ -86,27 +100,61 @@ class ScheduleService
             maxAttempts: 3,
             delayFactor: const Duration(milliseconds: 500),
           )).trim();
-    } on Exception catch (_) {
-      log.info('check update failed');
-      return;
+    } catch (e) {
+      log.info('check update failed: $e');
+      return AppUpdateCheckResult(
+        currentVersion: currentVersion,
+        hasUpdate: false,
+        releasesUrl: JHConsts.releasesUrl,
+        error: e.toString(),
+      );
     }
 
-    String? dismissVersion = await localConfigService.read(
-      configKey: ConfigEnum.dismissVersion,
-    );
-    if (dismissVersion == latestVersion) {
-      return;
+    if (!ignoreDismiss) {
+      final String? dismissVersion = await localConfigService.read(
+        configKey: ConfigEnum.dismissVersion,
+      );
+      if (dismissVersion == latestVersion) {
+        return AppUpdateCheckResult(
+          currentVersion: currentVersion,
+          latestVersion: latestVersion,
+          hasUpdate: false,
+          releasesUrl: JHConsts.releasesUrl,
+        );
+      }
     }
 
-    PackageInfo packageInfo = await PackageInfo.fromPlatform();
-    String currentVersion = 'v${packageInfo.version}'.trim();
     log.info(
       'Latest version:[$latestVersion], current version: [$currentVersion], current build: [${packageInfo.buildNumber}]',
     );
 
-    if (compareVersion('$currentVersion+${packageInfo.buildNumber}', latestVersion) >= 0) {
+    final bool hasUpdate =
+        compareVersion(
+          '$currentVersion+${packageInfo.buildNumber}',
+          latestVersion,
+        ) <
+        0;
+
+    return AppUpdateCheckResult(
+      currentVersion: currentVersion,
+      latestVersion: latestVersion,
+      hasUpdate: hasUpdate,
+      releasesUrl: JHConsts.releasesUrl,
+    );
+  }
+
+  Future<void> _checkUpdate() async {
+    if (advancedSetting.enableCheckUpdate.isFalse) {
       return;
     }
+
+    final AppUpdateCheckResult result = await checkUpdate(ignoreDismiss: false);
+    if (!result.hasUpdate || result.latestVersion == null) {
+      return;
+    }
+
+    final String currentVersion = result.currentVersion;
+    final String latestVersion = result.latestVersion!;
 
     if (nativeBridgeService.isNativeMode || Get.context == null) {
       snack('newVersionAvailable'.tr, '$currentVersion -> $latestVersion', isShort: false);

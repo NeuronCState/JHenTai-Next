@@ -36,6 +36,7 @@ public struct ReaderView: View {
     @State private var thumbnails: [Int: ReaderThumbnailDTO] = [:]
     @State private var loadedThumbnailRanges: Set<Int> = []
     @State private var loadingThumbnailRanges: Set<Int> = []
+    @State private var pageWarmingTask: Task<Void, Never>?
     @State private var thumbnailWarmingTask: Task<Void, Never>?
     @State private var jumpSerial = 0
     @State private var pendingVerticalJump: Int?
@@ -385,6 +386,8 @@ public struct ReaderView: View {
         .onDisappear {
             stopAutoTurn()
             verticalJumpTask?.cancel()
+            pageWarmingTask?.cancel()
+            pageWarmingTask = nil
             thumbnailWarmingTask?.cancel()
             thumbnailWarmingTask = nil
             loadedThumbnailRanges.removeAll()
@@ -692,6 +695,14 @@ public struct ReaderView: View {
 
     private func pageSurface(for index: Int, fitMode: ReaderPageFitMode, handleTapLocally: Bool = true) -> some View {
         let tapHandler: ((ReaderTapZone) -> Void)? = handleTapLocally ? { zone in handleTapZone(zone) } : nil
+        let source = thumbnailSource(for: index, includePageImage: false)
+        let preview = source.isAvailable ? imageLoader?.cachedImage(
+            url: source.url, localPath: source.localPath,
+            maxPixelSize: ReaderThumbnailSource.detailPixelSize, spriteCropRect: source.spriteCropRect
+        ) ?? imageLoader?.cachedImage(
+            url: source.url, localPath: source.localPath,
+            maxPixelSize: ReaderThumbnailSource.maxPixelSize, spriteCropRect: source.spriteCropRect
+        ) : nil
         return ZoomableReaderPageView(
             pageIndex: index,
             pageState: pageStates[index] ?? .idle,
@@ -707,6 +718,7 @@ public struct ReaderView: View {
             reverseTurnPageDirection: reverseTurnPageDirection,
             fitMode: fitMode,
             showTranslationOverlay: showTranslationOverlay,
+            cachedPreview: preview,
             retryLabel: client.t("retry"),
             aiProcessingLabel: activeAIProcessingLabel,
             shareLabel: client.t("shareCurrentPage"),
@@ -1106,15 +1118,25 @@ public struct ReaderView: View {
         .presentationDetents([.medium, .large])
     }
 
-    private func thumbnailSource(for index: Int) -> ReaderThumbnailSource {
-        ReaderThumbnailSource(loadedFilePath: pageStates[index]?.loadedFilePath,
+    private func thumbnailSource(for index: Int, includePageImage: Bool = true) -> ReaderThumbnailSource {
+        ReaderThumbnailSource(loadedFilePath: includePageImage ? pageStates[index]?.loadedFilePath : nil,
                               entry: thumbnails[index], fallback: request.thumbnails[index])
     }
 
     private func readerThumbnail(_ index: Int) -> some View {
         let source = thumbnailSource(for: index)
+        let size = thumbnailPixelSize(for: source)
         return EHNativeImage(url: source.url, localPath: source.localPath,
-                             maxPixelSize: ReaderThumbnailSource.maxPixelSize, spriteCropRect: source.spriteCropRect)
+                             maxPixelSize: size, spriteCropRect: source.spriteCropRect)
+    }
+
+    private func thumbnailPixelSize(for source: ReaderThumbnailSource) -> Int {
+        if source.url != nil, imageLoader?.cachedImage(
+            url: source.url, maxPixelSize: ReaderThumbnailSource.detailPixelSize, spriteCropRect: source.spriteCropRect
+        ) != nil {
+            return ReaderThumbnailSource.detailPixelSize
+        }
+        return ReaderThumbnailSource.maxPixelSize
     }
 
     private var bookmarkListSheet: some View {
@@ -1275,7 +1297,8 @@ public struct ReaderView: View {
     }
 
     private func prefetchThumbnails(around index: Int) async {
-        guard !Task.isCancelled, let sessionID = session?.sessionId else { return }
+        guard !Task.isCancelled, let sessionID = session?.sessionId,
+              !thumbnailSource(for: index).isAvailable else { return }
         let bucket = max(0, index / 40 * 40)
         guard !loadedThumbnailRanges.contains(bucket), !loadingThumbnailRanges.contains(bucket) else { return }
         loadingThumbnailRanges.insert(bucket)
@@ -1301,13 +1324,13 @@ public struct ReaderView: View {
                 let index = page + offset
                 guard !Task.isCancelled, session?.sessionId == sessionID else { return }
                 guard index >= 0, index < totalPages, warmed.insert(index).inserted else { continue }
-                if thumbnailSource(for: index).localPath == nil {
+                if !thumbnailSource(for: index).isAvailable {
                     await prefetchThumbnails(around: index)
                 }
                 guard !Task.isCancelled, session?.sessionId == sessionID else { return }
                 let source = thumbnailSource(for: index)
                 _ = await imageLoader.loadImage(url: source.url, localPath: source.localPath,
-                    maxPixelSize: ReaderThumbnailSource.maxPixelSize, spriteCropRect: source.spriteCropRect)
+                    maxPixelSize: thumbnailPixelSize(for: source), spriteCropRect: source.spriteCropRect)
             }
         }
     }
@@ -1364,9 +1387,11 @@ public struct ReaderView: View {
 
             await loadVisibleAndPrefetch(for: currentPage)
             guard !Task.isCancelled, session?.sessionId == opened.sessionId else { return }
-            let warmPages = [currentPage] + sortedBookmarkPages
+            let selectedPage = currentPage
+            let savedPages = sortedBookmarkPages.filter { $0 != selectedPage }
             thumbnailWarmingTask = Task(priority: .utility) {
-                await warmThumbnails(around: warmPages, sessionID: opened.sessionId)
+                await warmThumbnails(around: [selectedPage], sessionID: opened.sessionId)
+                await warmThumbnails(around: savedPages, sessionID: opened.sessionId)
             }
         } catch {
             guard !Task.isCancelled else { return }
@@ -1387,9 +1412,11 @@ public struct ReaderView: View {
     }
 
     private func onPageChanged(to page: Int) {
+        pageWarmingTask?.cancel()
         guard let sessionId = session?.sessionId else { return }
         Task {
             await loadVisibleAndPrefetch(for: page)
+            guard session?.sessionId == sessionId, page == currentPage else { return }
             _ = try? await client.saveReaderProgress(sessionId: sessionId, pageIndex: page)
         }
     }
@@ -1409,18 +1436,48 @@ public struct ReaderView: View {
             }
         }
 
-        for idx in visible {
-            await loadPage(idx)
+        let upcoming = ReaderBookmarkNavigation.forwardPrefetchPages(
+            after: visible.max() ?? page, totalPages: totalPages
+        )
+        async let prefetch: Void = prefetchOnlinePages(upcoming, for: page, sessionID: sessionId)
+
+        if visible.count == 2 {
+            async let first = loadPage(visible[0])
+            async let second = loadPage(visible[1])
+            _ = await (first, second)
+        } else {
+            await loadPage(page)
         }
 
-        let upcoming = ReaderBookmarkNavigation.forwardPrefetchPages(after: page, totalPages: totalPages)
-        if !upcoming.isEmpty {
-            _ = try? await client.prefetchReaderPages(
-                sessionId: sessionId,
-                pageIndices: upcoming,
-                preferSuperResolution: preferSuperResolution
-            )
+        await prefetch
+        guard !Task.isCancelled, session?.sessionId == sessionId, currentPage == page else { return }
+        pageWarmingTask?.cancel()
+        let useSuperResolution = preferSuperResolution
+        pageWarmingTask = Task(priority: .utility) {
+            // Warm in reading order and keep only one speculative decode in flight.
+            for idx in upcoming {
+                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                let dto: ReaderPageImageDTO
+                if case .loaded(let loaded) = pageStates[idx] {
+                    dto = loaded
+                } else {
+                    guard let fetched = try? await client.getReaderPageImage(
+                        sessionId: sessionId, pageIndex: idx, preferSuperResolution: useSuperResolution
+                    ) else { continue }
+                    dto = fetched
+                }
+                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                _ = await imageLoader?.loadImage(
+                    url: nil, localPath: dto.filePath, maxPixelSize: ZoomableReaderPageView.decodePixelLimit
+                )
+            }
         }
+    }
+
+    private func prefetchOnlinePages(_ indices: [Int], for page: Int, sessionID: String) async {
+        guard !Task.isCancelled, session?.sessionId == sessionID, session?.source == "online",
+              page == currentPage, !indices.isEmpty else { return }
+        _ = try? await client.prefetchReaderPages(sessionId: sessionID, pageIndices: indices)
     }
 
     @discardableResult

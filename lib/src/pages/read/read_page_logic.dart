@@ -355,9 +355,18 @@ class ReadPageLogic extends GetxController
       return;
     }
 
-    state.thumbnails = List.of(cached.thumbnails);
     state.images = List.of(cached.images);
-    state.thumbnailsCountPerPage = cached.thumbnailsCountPerPage;
+    for (var index = 0; index < state.thumbnails.length; index++) {
+      final seed = state.thumbnails[index];
+      final old = cached.thumbnails[index];
+      state.thumbnails[index] = seed ?? old;
+      if (seed != null && seed.href != old?.href) {
+        state.images[index] = null;
+      }
+    }
+    if ((state.readPageInfo.thumbnailsPerPage ?? 0) <= 0) {
+      state.thumbnailsCountPerPage = cached.thumbnailsCountPerPage;
+    }
     log.debug('Restore read page session cache for $galleryUrl');
   }
 

@@ -62,6 +62,12 @@ class en_US {
       'CurrentVersion': 'Current Ver',
       'check': 'Check',
       'dismiss': 'Dismiss',
+      'checkUpdate': 'Check for Updates',
+      'checkingUpdate': 'Checking for updates…',
+      'alreadyLatestVersion': 'Already up to date',
+      'checkUpdateFailed': 'Failed to check for updates',
+      'openReleasesPage': 'Open Releases Page',
+      'lockNow': 'Lock Now',
 
       /// login page
       'login': 'Login',

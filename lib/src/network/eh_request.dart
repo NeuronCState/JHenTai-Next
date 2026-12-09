@@ -27,6 +27,7 @@ import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/utils/cookie_util.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
 import 'package:jhentai/src/utils/proxy_util.dart';
 import 'package:jhentai/src/utils/string_uril.dart';
@@ -51,6 +52,7 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   late final SystemProxyMonitor systemProxyMonitor;
   final ValueNotifier<int> networkRouteGeneration = ValueNotifier<int>(0);
   Timer? _routePoll;
+  final _pendingGalleryPages = <({Uri uri, String? cookies, int route}), Future<Response>>{};
 
   /// Snapshot of the static host->IP table ([NetworkSetting.host2IPs]).
   /// `networkSetting.allIPs` rebuilds a Set on every access; the underlying
@@ -308,6 +310,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }
 
   Future<void> removeCacheByUrl(String url) {
+    _pendingGalleryPages.removeWhere((request, _) => request.uri.toString() == url);
     return _cacheManager.removeCacheByUrl(url);
   }
 
@@ -326,10 +329,44 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }
 
   Future<void> removeCacheByUrlPrefix(String url) {
+    _pendingGalleryPages.removeWhere((request, _) => request.uri.toString().startsWith(url));
     return _cacheManager.removeCacheByUrlPrefix(url);
   }
 
+  /// Invalidates cached `/favorites.php*` pages across both EH/EX hosts and
+  /// their domain-fronting IP variants.
+  Future<void> removeFavoritePageCache() async {
+    const List<String> favoriteUrls = <String>[
+      'https://e-hentai.org/favorites.php',
+      'https://exhentai.org/favorites.php',
+    ];
+    final List<Future<void>> futures = <Future<void>>[];
+    for (final String url in favoriteUrls) {
+      final Uri uri = Uri.parse(url);
+      final List<String> prefixes = <String>[
+        url,
+        ...?NetworkSetting.host2IPs[uri.host]?.map(
+          (String ip) => uri.replace(host: ip).toString(),
+        ),
+      ];
+      for (final String prefix in prefixes) {
+        _pendingGalleryPages.removeWhere(
+          (request, _) => request.uri.toString().startsWith(prefix),
+        );
+        try {
+          futures.add(_cacheManager.removeCacheByUrlPrefix(prefix));
+        } catch (_) {
+          // `_cacheManager` is late-initialized and omitted in `EHRequest.withDio`.
+        }
+      }
+    }
+    if (futures.isNotEmpty) {
+      await Future.wait(futures);
+    }
+  }
+
   Future<void> removeAllCache() {
+    _pendingGalleryPages.clear();
     return _cacheManager.removeAllCache();
   }
 
@@ -464,7 +501,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     bool useCacheIfAvailable = true,
     required HtmlParser<T> parser,
   }) async {
-    Response response = await _getWithErrorHandler(
+    Response response = await _getGalleryHtml(
       url ?? searchConfig!.toPath(),
       queryParameters: {
         if (prevGid != null) 'prev': prevGid,
@@ -472,7 +509,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         if (seek != null) 'seek': DateFormat('yyyy-MM-dd').format(seek),
         ...?searchConfig?.toQueryParameters(),
       },
-      options: useCacheIfAvailable ? CacheOptions.cacheOptions.toOptions() : CacheOptions.noCacheOptions.toOptions(),
+      useCacheIfAvailable: useCacheIfAvailable,
     );
     return _parseResponse(response, parser);
   }
@@ -488,7 +525,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     bool alreadyProbed = false,
     required HtmlParser<T> parser,
   }) async {
-    Response response = await _getWithErrorHandler(
+    Response response = await _getGalleryHtml(
       galleryUrl,
       queryParameters: {
         'p': thumbnailsPageIndex,
@@ -497,12 +534,57 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         'hc': preferenceSetting.showAllComments.isTrue ? 1 : 0,
       },
       cancelToken: cancelToken,
+      useCacheIfAvailable: useCacheIfAvailable,
+      alreadyProbed: alreadyProbed,
+    );
+    return _parseResponse(response, parser);
+  }
+
+  Future<Response> _getGalleryHtml(
+    String url, {
+    required Map<String, dynamic> queryParameters,
+    required bool useCacheIfAvailable,
+    CancelToken? cancelToken,
+    bool alreadyProbed = false,
+  }) async {
+    Future<Response> fetch() => _getWithErrorHandler(
+      url,
+      queryParameters: queryParameters,
+      cancelToken: cancelToken,
       options: _cacheOptions(
         useCacheIfAvailable ? CacheOptions.cacheOptions : CacheOptions.noCacheOptions,
         alreadyProbed: alreadyProbed,
       ),
     );
-    return _parseResponse(response, parser);
+
+    final cookieManager = _dio.interceptors.whereType<EHCookieManager>().firstOrNull;
+    final key = (
+      uri: Options().compose(_dio.options, url, queryParameters: queryParameters).uri,
+      cookies: cookieManager == null ? null : CookieUtil.parse2String(cookieManager.cookies),
+      route: networkRouteGeneration.value,
+    );
+    if (!useCacheIfAvailable) {
+      _pendingGalleryPages.remove(key);
+      return fetch();
+    }
+    // A caller with a cancellation token owns its underlying request. Share
+    // the HTML for other callers and parse separately so no mutable models leak.
+    if (cancelToken != null) {
+      return fetch();
+    }
+    final pending = _pendingGalleryPages[key];
+    if (pending != null) {
+      return pending;
+    }
+    final request = fetch();
+    _pendingGalleryPages[key] = request;
+    try {
+      return await request;
+    } finally {
+      if (identical(_pendingGalleryPages[key], request)) {
+        _pendingGalleryPages.remove(key);
+      }
+    }
   }
 
   Future<T> requestGalleryMetadata<T>({
@@ -607,6 +689,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
       },
     );
 
+    await removeFavoritePageCache();
     return _parseResponse(response, parser);
   }
 
@@ -628,6 +711,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         'update': 1,
       },
     );
+    await removeFavoritePageCache();
     return _parseResponse(response, parser);
   }
 
@@ -648,6 +732,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         'update': 1,
       },
     );
+    await removeFavoritePageCache();
     return _parseResponse(response, parser);
   }
 
@@ -1165,7 +1250,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }
 
   Exception _convertExceptionIfGalleryDeleted(DioException e) {
-    if (e.response?.statusCode == 404 && networkSetting.allHostAndIPs.contains(e.requestOptions.uri.host)) {
+    if (e.response?.statusCode == 404 && cachedAllHostAndIPs.contains(e.requestOptions.uri.host)) {
       String? errMessage = EHSpiderParser.a404Page2GalleryDeletedHint(e.response!.headers, e.response!.data);
       if (!isEmptyOrNull(errMessage)) {
         return EHSiteException(
@@ -1175,7 +1260,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         );
       }
     }
-    if (e.response?.statusCode == 403 && networkSetting.allHostAndIPs.contains(e.requestOptions.uri.host)) {
+    if (e.response?.statusCode == 403 && cachedAllHostAndIPs.contains(e.requestOptions.uri.host)) {
       return EHSiteException(
         type: EHSiteExceptionType.cloudflare,
         message: 'cloudflare403'.tr,
@@ -1187,7 +1272,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }
 
   void _emitEHExceptionIfFailed(Response response) {
-    if (!networkSetting.allHostAndIPs.contains(response.requestOptions.uri.host)) {
+    if (!cachedAllHostAndIPs.contains(response.requestOptions.uri.host)) {
       return;
     }
 
