@@ -1,12 +1,110 @@
 import SwiftUI
 
+/// Applies a settings change immediately, then restores the previous value if that write fails.
+///
+/// Each call site gets its own generation (`#fileID` + `#line`). A newer edit invalidates
+/// an older failure, so a late error cannot roll the control back over a newer value.
+@MainActor
+enum SettingsWrite {
+    private static var generations: [String: Int] = [:]
+
+    static func commit(
+        id: String = #fileID + "#" + String(#line),
+        client: JHenTaiBridgeClient,
+        apply: @MainActor () -> Void,
+        restore: @escaping @MainActor () -> Void,
+        save: @escaping @MainActor () async throws -> Void
+    ) {
+        let generation = nextGeneration(stored: generations[id] ?? 0)
+        generations[id] = generation
+        apply()
+        Task { @MainActor in
+            do {
+                try await save()
+            } catch {
+                guard shouldRollBack(latest: generations[id] ?? generation, attempt: generation) else { return }
+                restore()
+                client.showLocalToast(error.localizedDescription)
+            }
+        }
+    }
+
+    static func nextGeneration(stored: Int) -> Int {
+        stored &+ 1
+    }
+
+    static func shouldRollBack(latest: Int, attempt: Int) -> Bool {
+        latest == attempt
+    }
+}
+
+/// Dart `LocalBlockTargetEnum` / `LocalBlockAttributeEnum` / `LocalBlockPatternEnum` wire names.
+/// Pattern lists are exactly `LocalBlockPatternEnum.attributes`.
+enum BlockRuleCatalog {
+    struct Attribute: Equatable, Sendable {
+        let name: String
+        let target: String
+    }
+
+    static let targets = ["gallery", "comment"]
+
+    static let attributes: [Attribute] = [
+        Attribute(name: "title", target: "gallery"),
+        Attribute(name: "tag", target: "gallery"),
+        Attribute(name: "uploader", target: "gallery"),
+        Attribute(name: "gid", target: "gallery"),
+        Attribute(name: "userName", target: "comment"),
+        Attribute(name: "userId", target: "comment"),
+        Attribute(name: "score", target: "comment"),
+        Attribute(name: "content", target: "comment"),
+    ]
+
+    /// Enum `.name` → attribute names allowed by that pattern. Order matches Dart declaration order.
+    static let patternAttributes: [String: Set<String>] = [
+        "equal": ["tag", "uploader", "userName", "userId", "gid"],
+        "gt": ["score"],
+        "gte": ["score"],
+        "st": ["score"],
+        "ste": ["score"],
+        "like": ["title", "tag", "uploader", "userName", "content"],
+        "notContain": ["title", "tag", "uploader", "userName"],
+        "regex": ["title", "tag", "uploader", "userName", "content"],
+    ]
+
+    static let patternOrder = ["equal", "gt", "gte", "st", "ste", "like", "notContain", "regex"]
+
+    static func attributes(forTarget target: String) -> [String] {
+        attributes.filter { $0.target == target }.map(\.name)
+    }
+
+    static func patterns(forAttribute attribute: String) -> [String] {
+        patternOrder.filter { patternAttributes[$0]?.contains(attribute) == true }
+    }
+
+    static func isAllowed(target: String, attribute: String, pattern: String) -> Bool {
+        guard attributes.contains(where: { $0.name == attribute && $0.target == target }) else { return false }
+        return patternAttributes[pattern]?.contains(attribute) == true
+    }
+
+    static func normalized(target: String, attribute: String, pattern: String) -> (target: String, attribute: String, pattern: String) {
+        let resolvedTarget = targets.contains(target) ? target : targets[0]
+        let attrs = attributes(forTarget: resolvedTarget)
+        let resolvedAttribute = attrs.contains(attribute) ? attribute : (attrs.first ?? "title")
+        let patterns = patterns(forAttribute: resolvedAttribute)
+        let resolvedPattern = patterns.contains(pattern) ? pattern : (patterns.first ?? "like")
+        return (resolvedTarget, resolvedAttribute, resolvedPattern)
+    }
+}
+
 /// Preference Settings page + Language selector + Local Blocking Rules management.
 @available(iOS 26.0, macOS 26.0, *)
 public struct PreferenceSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var values: [String: JSONValue] = [:]
     @State private var selectedLocale: String = "zh_CN"
+    @State private var suppressLocaleSave = false
     @State private var isLoading = true
+    @State private var loadError: String?
 
     private let supportedLocales: [(code: String, label: String)] = [
         ("zh_CN", "简体中文"),
@@ -23,17 +121,33 @@ public struct PreferenceSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadPreference() } }
+                }
+            }
             Section(l10n.t("language")) {
                 Picker(l10n.t("language"), selection: $selectedLocale) {
                     ForEach(supportedLocales, id: \.code) { item in
                         Text(item.label).tag(item.code)
                     }
                 }
-                .onChange(of: selectedLocale) { _, nextLocale in
+                .onChange(of: selectedLocale) { previousLocale, nextLocale in
+                    if suppressLocaleSave {
+                        suppressLocaleSave = false
+                        return
+                    }
                     guard nextLocale != client.bootstrapState.locale else { return }
                     Task {
-                        _ = try? await client.updateSetting(section: "preference", key: "locale", value: nextLocale)
-                        _ = try? await client.getLocalizedStrings()
+                        do {
+                            _ = try await client.updateSetting(section: "preference", key: "locale", value: nextLocale)
+                            _ = try await client.getLocalizedStrings()
+                        } catch {
+                            suppressLocaleSave = true
+                            selectedLocale = previousLocale
+                            client.showLocalToast(error.localizedDescription)
+                        }
                     }
                 }
             }
@@ -48,16 +162,28 @@ public struct PreferenceSettingsView: View {
         }
         .navigationTitle(l10n.t("preferenceAndBlocking"))
         .onAppear {
-            selectedLocale = client.bootstrapState.locale.isEmpty ? "zh_CN" : client.bootstrapState.locale
-        }
-        .task {
-            defer { isLoading = false }
-            if let res = try? await client.getDetailedSettingsSection("preference") {
-                values = res.values
-                if let loc = res.values["locale"]?.stringValue, !loc.isEmpty {
-                    selectedLocale = loc
-                }
+            let current = client.bootstrapState.locale.isEmpty ? "zh_CN" : client.bootstrapState.locale
+            if selectedLocale != current {
+                suppressLocaleSave = true
+                selectedLocale = current
             }
+        }
+        .task { await loadPreference() }
+    }
+
+    private func loadPreference() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let res = try await client.getDetailedSettingsSection("preference")
+            values = res.values
+            loadError = nil
+            if let loc = res.values["locale"]?.stringValue, !loc.isEmpty, loc != selectedLocale {
+                suppressLocaleSave = true
+                selectedLocale = loc
+            }
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 }
@@ -68,6 +194,7 @@ public struct BlockingRulesView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var groups: [BlockingRuleGroupDTO] = []
     @State private var isLoading = true
+    @State private var errorMessage: String?
     @State private var isAddSheetPresented = false
 
     public init(client: JHenTaiBridgeClient) {
@@ -79,6 +206,15 @@ public struct BlockingRulesView: View {
         Group {
             if isLoading && groups.isEmpty {
                 ProgressView(l10n.t("loading"))
+            } else if let errorMessage, groups.isEmpty {
+                ContentUnavailableView {
+                    Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button(l10n.t("retry")) { Task { await load() } }
+                        .buttonStyle(.borderedProminent)
+                }
             } else if groups.isEmpty {
                 ContentUnavailableView(
                     l10n.t("noBlockingRules"),
@@ -109,7 +245,11 @@ public struct BlockingRulesView: View {
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
                                 Task {
-                                    _ = try? await client.deleteBlockingRule(groupId: group.groupId)
+                                    do {
+                                        _ = try await client.deleteBlockingRule(groupId: group.groupId)
+                                    } catch {
+                                        client.showLocalToast(error.localizedDescription)
+                                    }
                                     await load()
                                 }
                             } label: {
@@ -131,7 +271,7 @@ public struct BlockingRulesView: View {
                 }
             }
         }
-        .sheet(isPresented: $isAddSheetPresented) {
+        .sheet(isPresented: $isAddSheetPresented.gated(by: client.isLocked)) {
             ConfigureBlockingRuleSheet(client: client) {
                 isAddSheetPresented = false
                 Task { await load() }
@@ -144,8 +284,13 @@ public struct BlockingRulesView: View {
 
     private func load() async {
         isLoading = true
+        errorMessage = nil
         defer { isLoading = false }
-        groups = (try? await client.getBlockingRules()) ?? []
+        do {
+            groups = try await client.getBlockingRules()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }
 
@@ -161,6 +306,7 @@ public struct ConfigureBlockingRuleSheet: View {
     @State private var pattern: String = "like"
     @State private var expression: String = ""
     @State private var isSaving = false
+    @State private var errorMessage: String?
 
     public init(client: JHenTaiBridgeClient, onSaved: @escaping () -> Void) {
         self.client = client
@@ -172,26 +318,41 @@ public struct ConfigureBlockingRuleSheet: View {
         NavigationStack {
             JHSettingsForm {
                 Picker(l10n.t("target"), selection: $target) {
-                    Text(l10n.t("gallery")).tag("gallery")
-                    Text(l10n.t("comment")).tag("comment")
+                    ForEach(BlockRuleCatalog.targets, id: \.self) { name in
+                        Text(l10n.t(name)).tag(name)
+                    }
+                }
+                .onChange(of: target) { _, newValue in
+                    let next = BlockRuleCatalog.normalized(target: newValue, attribute: attribute, pattern: pattern)
+                    attribute = next.attribute
+                    pattern = next.pattern
                 }
 
                 Picker(l10n.t("attribute"), selection: $attribute) {
-                    Text(l10n.t("title")).tag("title")
-                    Text(l10n.t("uploader")).tag("uploader")
-                    Text(l10n.t("tag")).tag("tag")
-                    Text(l10n.t("category")).tag("category")
-                    Text(l10n.t("commentText")).tag("commentText")
+                    ForEach(BlockRuleCatalog.attributes(forTarget: target), id: \.self) { name in
+                        Text(l10n.t(name)).tag(name)
+                    }
+                }
+                .onChange(of: attribute) { _, newValue in
+                    let next = BlockRuleCatalog.normalized(target: target, attribute: newValue, pattern: pattern)
+                    if pattern != next.pattern {
+                        pattern = next.pattern
+                    }
                 }
 
                 Picker(l10n.t("matchPattern"), selection: $pattern) {
-                    Text(l10n.t("patternContains")).tag("like")
-                    Text(l10n.t("patternNotContains")).tag("notLike")
-                    Text(l10n.t("patternExact")).tag("equal")
-                    Text(l10n.t("patternRegex")).tag("regex")
+                    ForEach(BlockRuleCatalog.patterns(forAttribute: attribute), id: \.self) { name in
+                        Text(patternLabel(name, l10n: l10n)).tag(name)
+                    }
                 }
 
                 TextField(l10n.t("expression"), text: $expression)
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
             }
             .navigationTitle(l10n.t("newBlockingRule"))
             .toolbar {
@@ -202,7 +363,11 @@ public struct ConfigureBlockingRuleSheet: View {
                     Button(l10n.t("save")) {
                         Task { await save() }
                     }
-                    .disabled(expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving)
+                    .disabled(
+                        expression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || isSaving
+                            || !BlockRuleCatalog.isAllowed(target: target, attribute: attribute, pattern: pattern)
+                    )
                 }
             }
         }
@@ -210,20 +375,44 @@ public struct ConfigureBlockingRuleSheet: View {
         .presentationDetents([.medium])
     }
 
+    private func patternLabel(_ name: String, l10n: JHL10n) -> String {
+        switch name {
+        case "gt": return ">"
+        case "gte": return ">="
+        case "st": return "<"
+        case "ste": return "<="
+        case "equal": return l10n.t("patternExact")
+        case "like": return l10n.t("patternContains")
+        case "notContain": return l10n.t("patternNotContains")
+        case "regex": return l10n.t("patternRegex")
+        default: return name
+        }
+    }
+
     private func save() async {
         isSaving = true
+        errorMessage = nil
         defer { isSaving = false }
+        let selection = BlockRuleCatalog.normalized(target: target, attribute: attribute, pattern: pattern)
+        guard BlockRuleCatalog.isAllowed(target: selection.target, attribute: selection.attribute, pattern: selection.pattern) else {
+            errorMessage = client.t("unableToLoad")
+            return
+        }
         do {
             let res = try await client.addBlockingRule(
-                target: target,
-                attribute: attribute,
-                pattern: pattern,
+                target: selection.target,
+                attribute: selection.attribute,
+                pattern: selection.pattern,
                 expression: expression.trimmingCharacters(in: .whitespacesAndNewlines)
             )
             if res.ok {
                 onSaved()
+            } else {
+                errorMessage = client.t("unableToLoad")
+                client.showLocalToast(errorMessage ?? "")
             }
         } catch {
+            errorMessage = error.localizedDescription
             client.showLocalToast(error.localizedDescription)
         }
     }

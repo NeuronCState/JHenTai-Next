@@ -7,6 +7,7 @@ public struct DownloadSettingsView: View {
     @State private var values: [String: JSONValue] = [:]
     @State private var isLoading = true
     @State private var savePathError = false
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -15,6 +16,12 @@ public struct DownloadSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadDownload() } }
+                }
+            }
             Section(l10n.t("download")) {
                 #if os(macOS)
                 Button {
@@ -73,7 +80,7 @@ public struct DownloadSettingsView: View {
             }
         }
         .navigationTitle(l10n.t("downloadAndArchiveBot"))
-        .alert(l10n.t("invalidPath"), isPresented: $savePathError) {
+        .alert(l10n.t("invalidPath"), isPresented: $savePathError.gated(by: client.isLocked)) {
             Button(l10n.t("ok"), role: .cancel) {}
         }
         .overlay {
@@ -81,11 +88,17 @@ public struct DownloadSettingsView: View {
                 ProgressView()
             }
         }
-        .task {
-            defer { isLoading = false }
-            if let res = try? await client.getDetailedSettingsSection("download") {
-                values = res.values
-            }
+        .task { await loadDownload() }
+    }
+
+    private func loadDownload() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            values = try await client.getDetailedSettingsSection("download").values
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
@@ -93,10 +106,13 @@ public struct DownloadSettingsView: View {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
-                values[key] = .bool(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("download", values: [key: .bool(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .bool(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("download", values: [key: .bool(next)]) }
+                )
             }
         )
     }
@@ -105,10 +121,13 @@ public struct DownloadSettingsView: View {
         Binding(
             get: { values[key]?.intValue ?? defaultValue },
             set: { next in
-                values[key] = .int(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("download", values: [key: .int(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .int(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("download", values: [key: .int(next)]) }
+                )
             }
         )
     }
@@ -122,6 +141,7 @@ public struct ExtraScanPathsView: View {
     @State private var paths: [String] = []
     @State private var newPath: String = ""
     @State private var isLoading = true
+    @State private var errorMessage: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -143,6 +163,12 @@ public struct ExtraScanPathsView: View {
             Section("\(l10n.t("configuredPaths")) (\(paths.count))") {
                 if isLoading && paths.isEmpty {
                     ProgressView()
+                } else if let errorMessage, paths.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                        Button(l10n.t("retry")) { Task { await load() } }
+                    }
                 } else if paths.isEmpty {
                     Text(l10n.t("noExtraScanPaths"))
                         .foregroundStyle(.secondary)
@@ -163,23 +189,40 @@ public struct ExtraScanPathsView: View {
         }
         .navigationTitle(l10n.t("extraScanPaths"))
         .task {
-            defer { isLoading = false }
-            paths = (try? await client.getExtraScanPaths()) ?? []
+            await load()
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            paths = try await client.getExtraScanPaths()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
     private func addPath() async {
         let trimmed = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if let updated = try? await client.addExtraScanPath(trimmed) {
-            paths = updated
+        do {
+            paths = try await client.addExtraScanPath(trimmed)
             newPath = ""
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            client.showLocalToast(error.localizedDescription)
         }
     }
 
     private func removePath(_ path: String) async {
-        if let updated = try? await client.removeExtraScanPath(path) {
-            paths = updated
+        do {
+            paths = try await client.removeExtraScanPath(path)
+        } catch {
+            errorMessage = error.localizedDescription
+            client.showLocalToast(error.localizedDescription)
         }
     }
 }
@@ -198,6 +241,7 @@ public struct ArchiveBotSettingsView: View {
     @State private var supportsCheckIn: Bool = false
     @State private var isSaving: Bool = false
     @State private var isCheckingIn: Bool = false
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -206,6 +250,12 @@ public struct ArchiveBotSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await load() } }
+                }
+            }
             Section(l10n.t("configuration")) {
                 Picker(l10n.t("botType"), selection: $botType) {
                     Text("EhArBot").tag("ehArBot")
@@ -224,6 +274,15 @@ public struct ArchiveBotSettingsView: View {
                     if isSaving { ProgressView() } else { Text(l10n.t("saveConfiguration")) }
                 }
                 .disabled(isSaving)
+
+                if hasApiKey {
+                    Button(role: .destructive) {
+                        Task { await save(clearApiKey: true) }
+                    } label: {
+                        Label(l10n.t("clearSavedApiKey"), systemImage: "key.slash")
+                    }
+                    .disabled(isSaving)
+                }
 
                 if supportsCheckIn {
                     Button {
@@ -246,26 +305,38 @@ public struct ArchiveBotSettingsView: View {
     }
 
     private func load() async {
-        if let status = try? await client.getArchiveBotStatus() {
+        do {
+            let status = try await client.getArchiveBotStatus()
             botType = status.botType
             apiAddress = status.apiAddress ?? ""
             hasApiKey = status.hasApiKey
             isReady = status.isReady
             useProxyServer = status.useProxyServer
             supportsCheckIn = status.supportsCheckIn
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
-    private func save() async {
+    private func save(clearApiKey: Bool = false) async {
         isSaving = true
         defer { isSaving = false }
+        let address = apiAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let res = try await client.saveArchiveBotConfig(
-                botType: botType,
-                apiAddress: apiAddress.isEmpty ? nil : apiAddress,
-                apiKey: apiKey.isEmpty ? nil : apiKey,
-                useProxyServer: useProxyServer
+            var args = ClearedCredentialFields.archiveBot(
+                apiAddress: address,
+                apiKey: key,
+                clearApiKey: clearApiKey
             )
+            args["botType"] = botType
+            args["useProxyServer"] = useProxyServer
+            let box = try await client.transport.invoke(method: "archiveBot.saveConfig", arguments: args)
+            let res = try box.decode(ArchiveBotSaveResponse.self)
+            guard res.ok else {
+                throw NativeBridgeError.remoteError(code: "SAVE_FAILED", message: client.t("unableToLoad"))
+            }
             isReady = res.isReady
             apiKey = ""
             await load()

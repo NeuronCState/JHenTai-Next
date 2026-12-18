@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -63,6 +64,7 @@ import 'package:jhentai/src/setting/site_setting.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/setting/super_resolution_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
+import 'package:jhentai/src/utils/color_util.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
 import 'package:jhentai/src/utils/jh_response_parser.dart';
 import 'package:jhentai/src/utils/locale_util.dart';
@@ -461,22 +463,48 @@ class NativeBridgeV3Handlers {
         tagSetNo: tagSetNo,
         parser: EHSpiderParser.myTagsPage2TagSetNamesAndTagSetsAndApikey,
       );
+      WatchedTag? existing;
+      for (final WatchedTag tag in parsed.tags) {
+        if (tag.tagId == tagId) {
+          existing = tag;
+          break;
+        }
+      }
+      final ({int weight, bool watched, bool hidden, String? tagColor}) resolved =
+          resolveWatchedTagUpdate(args, existing);
       await ehRequest.requestUpdateWatchedTag(
         apiuid: apiuid,
         apikey: parsed.apikey,
         tagId: tagId,
-        tagColor: args['tagColor']?.toString(),
-        tagWeight: (args['weight'] as num?)?.toInt() ?? 10,
-        watch: args['watched'] == true,
-        hidden: args['hidden'] == true,
+        tagColor: resolved.tagColor,
+        tagWeight: resolved.weight,
+        watch: resolved.watched,
+        hidden: resolved.hidden,
       );
       return <String, dynamic>{'ok': true};
     }
 
+    final bool colorProvided = args.containsKey('color');
+    final bool enableProvided = args.containsKey('enable');
+    String? color = colorProvided ? args['color']?.toString() : null;
+    bool enable = enableProvided ? args['enable'] != false : true;
+    if (!colorProvided || !enableProvided) {
+      final parsed = await ehRequest.requestMyTagsPage(
+        tagSetNo: tagSetNo,
+        parser: EHSpiderParser.myTagsPage2TagSetNamesAndTagSetsAndApikey,
+      );
+      final ({bool enable, String? color}) resolved = resolveTagSetUpdate(
+        args: args,
+        existingEnable: parsed.tagSetEnable,
+        existingColor: parsed.tagSetBackgroundColor,
+      );
+      color = resolved.color;
+      enable = resolved.enable;
+    }
     await ehRequest.requestUpdateTagSet(
       tagSetNo: tagSetNo,
-      enable: args['enable'] != false,
-      color: args['color']?.toString(),
+      enable: enable,
+      color: color,
     );
     return <String, dynamic>{'ok': true};
   }
@@ -548,21 +576,38 @@ class NativeBridgeV3Handlers {
             ? args['groupId'].toString()
             : 'group_${DateTime.now().microsecondsSinceEpoch}';
 
-    final LocalBlockTargetEnum target = _parseEnumByName(
+    final LocalBlockTargetEnum target = _parseBlockRuleEnum(
       LocalBlockTargetEnum.values,
-      args['target']?.toString(),
+      args['target'],
       LocalBlockTargetEnum.gallery,
+      'target',
     );
-    final LocalBlockAttributeEnum attribute = _parseEnumByName(
+    final LocalBlockAttributeEnum attribute = _parseBlockRuleEnum(
       LocalBlockAttributeEnum.values,
-      args['attribute']?.toString(),
+      args['attribute'],
       LocalBlockAttributeEnum.title,
+      'attribute',
     );
-    final LocalBlockPatternEnum pattern = _parseEnumByName(
+    final LocalBlockPatternEnum pattern = _parseBlockRuleEnum(
       LocalBlockPatternEnum.values,
-      args['pattern']?.toString(),
+      args['pattern'],
       LocalBlockPatternEnum.like,
+      'pattern',
     );
+    if (attribute.target != target) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message:
+            'blocking.addRule attribute ${attribute.name} is not valid for target ${target.name}',
+      );
+    }
+    if (!pattern.attributes.contains(attribute)) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message:
+            'blocking.addRule pattern ${pattern.name} is not valid for attribute ${attribute.name}',
+      );
+    }
 
     final ({bool success, String? msg}) result = await localBlockRuleService
         .upsertBlockRule(
@@ -600,12 +645,47 @@ class NativeBridgeV3Handlers {
     return <String, dynamic>{'ok': res.success};
   }
 
-  Map<String, dynamic> handleBlockingToggleRule(Map<String, dynamic> args) {
-    throw PlatformException(
-      code: 'UNSUPPORTED',
-      message:
-          'Local blocking rules are always active when persisted; delete a rule group to disable it',
-    );
+  Future<Map<String, dynamic>> handleBlockingToggleRule(
+    Map<String, dynamic> args,
+  ) async {
+    final String groupId = args['groupId']?.toString() ?? '';
+    if (groupId.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'blocking.toggleRule requires groupId',
+      );
+    }
+    final bool enabled = args['enabled'] == true;
+    try {
+      final bool exists = await localBlockRuleService.existsGroup(groupId);
+      if (!exists) {
+        throw PlatformException(
+          code: 'NOT_FOUND',
+          message: 'Blocking rule group not found: $groupId',
+        );
+      }
+      if (!enabled) {
+        // Stored rules have no disabled flag. Deleting the group here made
+        // "turn off" destroy every rule in the group.
+        throw PlatformException(
+          code: 'UNSUPPORTED',
+          message:
+              'Local blocking rules stay active while stored. Delete the group to remove it.',
+        );
+      }
+      return <String, dynamic>{
+        'ok': true,
+        'groupId': groupId,
+        'enabled': true,
+      };
+    } on PlatformException {
+      rethrow;
+    } catch (error) {
+      throw PlatformException(
+        code: 'NOT_FOUND',
+        message: 'Blocking rule group not found: $groupId ($error)',
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -630,10 +710,13 @@ class NativeBridgeV3Handlers {
   Future<Map<String, dynamic>> handleNetworkSaveProxyConfig(
     Map<String, dynamic> args,
   ) async {
-    if (args.containsKey('proxyType') ||
+    final bool touchesProxy = args.containsKey('proxyType') ||
         args.containsKey('proxyAddress') ||
         args.containsKey('proxyUsername') ||
-        args.containsKey('proxyPassword')) {
+        args.containsKey('proxyPassword') ||
+        args['clearProxyUsername'] == true ||
+        args['clearProxyPassword'] == true;
+    if (touchesProxy) {
       final JProxyType type = _parseEnumByName(
         JProxyType.values,
         args['proxyType']?.toString(),
@@ -641,13 +724,21 @@ class NativeBridgeV3Handlers {
       );
       await networkSetting.saveProxy(
         type,
-        args['proxyAddress']?.toString() ?? networkSetting.proxyAddress.value,
-        args.containsKey('proxyUsername')
-            ? args['proxyUsername']?.toString()
-            : networkSetting.proxyUsername.value,
-        args.containsKey('proxyPassword')
-            ? args['proxyPassword']?.toString()
-            : networkSetting.proxyPassword.value,
+        args.containsKey('proxyAddress')
+            ? args['proxyAddress']?.toString() ?? ''
+            : networkSetting.proxyAddress.value,
+        resolveBridgeCredential(
+          args: args,
+          valueKey: 'proxyUsername',
+          clearKey: 'clearProxyUsername',
+          current: networkSetting.proxyUsername.value,
+        ),
+        resolveBridgeCredential(
+          args: args,
+          valueKey: 'proxyPassword',
+          clearKey: 'clearProxyPassword',
+          current: networkSetting.proxyPassword.value,
+        ),
       );
     }
     if (args['enableDomainFronting'] is bool) {
@@ -1038,9 +1129,6 @@ class NativeBridgeV3Handlers {
     } catch (_) {
       // Safe no-op in headless unit tests without an active desktop window.
     }
-    _emit(NativeBridgeEvent.lanSilentModeChanged, <String, dynamic>{
-      'enabled': enabled,
-    });
     return <String, dynamic>{'ok': true, 'enabled': enabled};
   }
 
@@ -1493,14 +1581,18 @@ class NativeBridgeV3Handlers {
       args['botType']?.toString(),
       archiveBotSetting.botType.value,
     );
-    final String? address =
-        args.containsKey('apiAddress')
-            ? args['apiAddress']?.toString()
-            : archiveBotSetting.apiAddress.value;
-    final String? apiKey =
-        args.containsKey('apiKey')
-            ? args['apiKey']?.toString()
-            : archiveBotSetting.apiKey.value;
+    final String? address = resolveBridgeCredential(
+      args: args,
+      valueKey: 'apiAddress',
+      clearKey: 'clearApiAddress',
+      current: archiveBotSetting.apiAddress.value,
+    );
+    final String? apiKey = resolveBridgeCredential(
+      args: args,
+      valueKey: 'apiKey',
+      clearKey: 'clearApiKey',
+      current: archiveBotSetting.apiKey.value,
+    );
 
     await archiveBotSetting.saveConfig(
       type: type,
@@ -2186,6 +2278,7 @@ class NativeBridgeV3Handlers {
           'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
           'hideImagesInAlbum': securitySetting.hideImagesInAlbum.value,
           'supportBiometricAuth': securitySetting.supportBiometricAuth,
+          'encryptedPassword': securitySetting.encryptedPassword.value,
         };
         break;
       case 'advanced':
@@ -2612,6 +2705,23 @@ class NativeBridgeV3Handlers {
         break;
 
       case 'security':
+        if (values['password'] is String &&
+            (values['password'] as String).isNotEmpty &&
+            (values['password'] as String).length != 4) {
+          throw PlatformException(
+            code: 'INVALID_ARGS',
+            message: 'App PIN must be 4 characters',
+          );
+        }
+        if (values['enablePasswordAuth'] == true &&
+            (securitySetting.encryptedPassword.value?.isEmpty ?? true) &&
+            !(values['password'] is String &&
+                (values['password'] as String).length == 4)) {
+          throw PlatformException(
+            code: 'INVALID_ARGS',
+            message: 'Cannot enable password auth without setting a password',
+          );
+        }
         if (values['enableBlur'] is bool) {
           await securitySetting.saveEnableBlur(values['enableBlur'] as bool);
           updatedKeys.add('enableBlur');
@@ -2635,10 +2745,15 @@ class NativeBridgeV3Handlers {
           updatedKeys.add('enableAuthOnResume');
         }
         if (values['password'] is String &&
-            (values['password'] as String).isNotEmpty) {
+            (values['password'] as String).length == 4) {
           await securitySetting.savePassword(values['password'] as String);
           updatedKeys.add('password');
         }
+        break;
+
+      case 'network':
+        await handleNetworkSaveProxyConfig(values);
+        updatedKeys.addAll(values.keys);
         break;
 
       case 'advanced':
@@ -2748,6 +2863,31 @@ class NativeBridgeV3Handlers {
     return <String, dynamic>{};
   }
 
+  T _parseBlockRuleEnum<T extends Enum>(
+    List<T> values,
+    Object? raw,
+    T fallback,
+    String field,
+  ) {
+    if (raw == null) {
+      return fallback;
+    }
+    final String text = raw.toString();
+    if (text.isEmpty) {
+      return fallback;
+    }
+    final String lower = text.toLowerCase();
+    for (final T value in values) {
+      if (value.name.toLowerCase() == lower) {
+        return value;
+      }
+    }
+    throw PlatformException(
+      code: 'INVALID_ARGS',
+      message: 'Unknown blocking rule $field "$text"',
+    );
+  }
+
   T _parseEnumByName<T extends Enum>(List<T> values, String? raw, T fallback) {
     if (raw == null || raw.isEmpty) {
       return fallback;
@@ -2760,6 +2900,62 @@ class NativeBridgeV3Handlers {
     }
     return fallback;
   }
+}
+
+/// A true [clearKey] writes an empty credential. A present empty string also
+/// clears. A missing value key with no clear marker leaves [current] unchanged.
+String? resolveBridgeCredential({
+  required Map<String, dynamic> args,
+  required String valueKey,
+  required String clearKey,
+  required String? current,
+}) {
+  if (args[clearKey] == true) {
+    return '';
+  }
+  if (!args.containsKey(valueKey)) {
+    return current;
+  }
+  final Object? raw = args[valueKey];
+  if (raw == null) {
+    return '';
+  }
+  return raw.toString();
+}
+
+({int weight, bool watched, bool hidden, String? tagColor}) resolveWatchedTagUpdate(
+  Map<String, dynamic> args,
+  WatchedTag? existing,
+) {
+  final bool hasColor =
+      args.containsKey('tagColor') || args.containsKey('color');
+  return (
+    weight: args.containsKey('weight')
+        ? (args['weight'] as num?)?.toInt() ?? existing?.weight ?? 10
+        : existing?.weight ?? 10,
+    watched: args.containsKey('watched')
+        ? args['watched'] == true
+        : existing?.watched ?? false,
+    hidden: args.containsKey('hidden')
+        ? args['hidden'] == true
+        : existing?.hidden ?? false,
+    tagColor: hasColor
+        ? (args['tagColor'] ?? args['color'])?.toString()
+        : color2aRGBString(existing?.backgroundColor),
+  );
+}
+
+({bool enable, String? color}) resolveTagSetUpdate({
+  required Map<String, dynamic> args,
+  required bool existingEnable,
+  required Color? existingColor,
+}) {
+  return (
+    enable: args.containsKey('enable') ? args['enable'] != false : existingEnable,
+    color: args.containsKey('color')
+        ? args['color']?.toString()
+        : color2aRGBString(existingColor),
+  );
 }
 
 int _computeDirectorySizeBytes(String dirPath) {

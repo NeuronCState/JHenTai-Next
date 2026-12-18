@@ -20,13 +20,18 @@ public struct PerformanceSettingsView: View {
                     isOn: Binding(
                         get: { values["enableCoverDecodeOptimization"]?.boolValue ?? true },
                         set: { next in
-                            values["enableCoverDecodeOptimization"] = .bool(next)
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection(
-                                    "performance",
-                                    values: ["enableCoverDecodeOptimization": .bool(next)]
-                                )
-                            }
+                            let previous = values["enableCoverDecodeOptimization"]
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { values["enableCoverDecodeOptimization"] = .bool(next) },
+                                restore: { values["enableCoverDecodeOptimization"] = previous },
+                                save: {
+                                    _ = try await client.updateDetailedSettingsSection(
+                                        "performance",
+                                        values: ["enableCoverDecodeOptimization": .bool(next)]
+                                    )
+                                }
+                            )
                         }
                     )
                 )
@@ -53,24 +58,51 @@ public struct PerformanceSettingsView: View {
 public struct SecuritySettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var values: [String: JSONValue] = [:]
+    @State private var isPasswordSetupPresented = false
+    @State private var isPasswordSetupEnabling = false
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
     }
 
     private var isAppLockEnabled: Bool {
-        (values["enableBiometricAuth"]?.boolValue ?? client.bootstrapState.lockEnabled) ||
+        (values["enableBiometricAuth"]?.boolValue ?? false) ||
             (values["enablePasswordAuth"]?.boolValue ?? false)
+    }
+
+    private var supportsBiometricAuth: Bool {
+        values["supportBiometricAuth"]?.boolValue ?? client.bootstrapState.supportBiometricAuth ?? false
     }
 
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadSecurity() } }
+                }
+            }
             Section(l10n.t("appLockAndPrivacy")) {
                 Toggle(
-                    l10n.t("requireBiometric"),
-                    isOn: boolBinding(key: "enableBiometricAuth", defaultValue: client.bootstrapState.lockEnabled)
+                    l10n.t("enablePasswordAuth"),
+                    isOn: boolBinding(key: "enablePasswordAuth", defaultValue: false)
                 )
+                if !(values["encryptedPassword"]?.stringValue ?? "").isEmpty {
+                    Button {
+                        isPasswordSetupEnabling = false
+                        isPasswordSetupPresented = true
+                    } label: {
+                        Label(l10n.t("changeAppPassword"), systemImage: "key")
+                    }
+                }
+                if supportsBiometricAuth {
+                    Toggle(
+                        l10n.t("requireBiometric"),
+                        isOn: boolBinding(key: "enableBiometricAuth", defaultValue: false)
+                    )
+                }
                 Toggle(
                     l10n.t("blurInBackground"),
                     isOn: boolBinding(key: "enableBlur", defaultValue: false)
@@ -88,16 +120,57 @@ public struct SecuritySettingsView: View {
             }
         }
         .navigationTitle(l10n.t("securityAndLock"))
-        .task {
-            if let res = try? await client.getDetailedSettingsSection("security") {
-                values = res.values
-                let lockEnabled = (res.values["enableBiometricAuth"]?.boolValue ?? false) ||
-                    (res.values["enablePasswordAuth"]?.boolValue ?? false)
-                client.applyLocalSecuritySettings(
-                    lockEnabled: lockEnabled,
-                    enableAuthOnResume: res.values["enableAuthOnResume"]?.boolValue
+        .task { await loadSecurity() }
+        .sheet(isPresented: $isPasswordSetupPresented.gated(by: client.isLocked)) {
+            AppPasswordSetupSheet(
+                client: client,
+                alsoEnablePasswordAuth: isPasswordSetupEnabling
+            ) { hash in
+                if isPasswordSetupEnabling {
+                    values["enablePasswordAuth"] = .bool(true)
+                }
+                values["encryptedPassword"] = .string(hash)
+                let passwordEnabled = values["enablePasswordAuth"]?.boolValue ?? false
+                let policy = AppLockPolicy(
+                    enablePasswordAuth: passwordEnabled,
+                    enableBiometricAuth: values["enableBiometricAuth"]?.boolValue ?? false,
+                    supportBiometricAuth: values["supportBiometricAuth"]?.boolValue ?? false,
+                    encryptedPassword: hash
                 )
+                client.applyLocalSecuritySettings(
+                    lockEnabled: policy.lockEnabled,
+                    enablePasswordAuth: passwordEnabled,
+                    encryptedPassword: hash
+                )
+                isPasswordSetupPresented = false
             }
+            .interactiveDismissDisabled(true)
+        }
+    }
+
+    private func loadSecurity() async {
+        do {
+            let res = try await client.getDetailedSettingsSection("security")
+            values = res.values
+            loadError = nil
+            let passwordEnabled = res.values["enablePasswordAuth"]?.boolValue ?? false
+            let biometricEnabled = res.values["enableBiometricAuth"]?.boolValue ?? false
+            let policy = AppLockPolicy(
+                enablePasswordAuth: passwordEnabled,
+                enableBiometricAuth: biometricEnabled,
+                supportBiometricAuth: res.values["supportBiometricAuth"]?.boolValue ?? false,
+                encryptedPassword: res.values["encryptedPassword"]?.stringValue ?? ""
+            )
+            client.applyLocalSecuritySettings(
+                lockEnabled: policy.lockEnabled,
+                enableAuthOnResume: res.values["enableAuthOnResume"]?.boolValue,
+                enablePasswordAuth: passwordEnabled,
+                enableBiometricAuth: biometricEnabled,
+                supportBiometricAuth: res.values["supportBiometricAuth"]?.boolValue,
+                encryptedPassword: res.values["encryptedPassword"]?.stringValue
+            )
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
@@ -105,10 +178,35 @@ public struct SecuritySettingsView: View {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
+                if key == "enablePasswordAuth", next,
+                   (values["encryptedPassword"]?.stringValue ?? "").isEmpty {
+                    // Flutter prompts for and stores the PIN before enabling the
+                    // switch. Without a hash the lock screen has no unlock method.
+                    isPasswordSetupEnabling = true
+                    isPasswordSetupPresented = true
+                    return
+                }
+                let previousValues = values
+                let previousLock = client.bootstrapState.lockEnabled
+                let previousResume = client.bootstrapState.enableAuthOnResume
+                let previousPassword = client.bootstrapState.enablePasswordAuth
+                let previousBiometric = client.bootstrapState.enableBiometricAuth
                 values[key] = .bool(next)
-                if key == "enableBiometricAuth" {
+                if key == "enablePasswordAuth" || key == "enableBiometricAuth" {
                     let passwordEnabled = values["enablePasswordAuth"]?.boolValue ?? false
-                    client.applyLocalSecuritySettings(lockEnabled: next || passwordEnabled)
+                    let biometricEnabled = values["enableBiometricAuth"]?.boolValue ?? false
+                    let policy = AppLockPolicy(
+                        enablePasswordAuth: passwordEnabled,
+                        enableBiometricAuth: biometricEnabled,
+                        supportBiometricAuth: values["supportBiometricAuth"]?.boolValue
+                            ?? client.bootstrapState.supportBiometricAuth ?? false,
+                        encryptedPassword: values["encryptedPassword"]?.stringValue ?? ""
+                    )
+                    client.applyLocalSecuritySettings(
+                        lockEnabled: policy.lockEnabled,
+                        enablePasswordAuth: passwordEnabled,
+                        enableBiometricAuth: biometricEnabled
+                    )
                 } else if key == "enableAuthOnResume" {
                     client.applyLocalSecuritySettings(enableAuthOnResume: next)
                     if next {
@@ -116,7 +214,21 @@ public struct SecuritySettingsView: View {
                     }
                 }
                 Task {
-                    _ = try? await client.updateDetailedSettingsSection("security", values: [key: .bool(next)])
+                    do {
+                        _ = try await client.updateDetailedSettingsSection("security", values: [key: .bool(next)])
+                        if key == "enableAuthOnResume", next {
+                            _ = try await client.updateDetailedSettingsSection("security", values: ["enableBlur": .bool(true)])
+                        }
+                    } catch {
+                        values = previousValues
+                        client.applyLocalSecuritySettings(
+                            lockEnabled: previousLock,
+                            enableAuthOnResume: previousResume,
+                            enablePasswordAuth: previousPassword,
+                            enableBiometricAuth: previousBiometric
+                        )
+                        client.showLocalToast(client.t("saveFailed"))
+                    }
                 }
             }
         )
@@ -150,8 +262,16 @@ public struct AdvancedSettingsView: View {
                     isOn: Binding(
                         get: { values["enableLogging"]?.boolValue ?? true },
                         set: { next in
+                            let previous = values["enableLogging"]
                             values["enableLogging"] = .bool(next)
-                            Task { _ = try? await client.updateDetailedSettingsSection("advanced", values: ["enableLogging": .bool(next)]) }
+                            Task {
+                                do {
+                                    _ = try await client.updateDetailedSettingsSection("advanced", values: ["enableLogging": .bool(next)])
+                                } catch {
+                                    values["enableLogging"] = previous
+                                    client.showLocalToast(client.t("saveFailed"))
+                                }
+                            }
                         }
                     )
                 )
@@ -172,6 +292,7 @@ public struct LogListView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var files: [LogFileDTO] = []
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -182,6 +303,16 @@ public struct LogListView: View {
         Group {
             if isLoading && files.isEmpty {
                 ProgressView(l10n.t("loading"))
+            } else if loadError != nil && files.isEmpty {
+                ContentUnavailableView {
+                    Label(l10n.t("retry"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError ?? "")
+                } actions: {
+                    Button(l10n.t("retry")) {
+                        Task { await load() }
+                    }
+                }
             } else if files.isEmpty {
                 ContentUnavailableView(
                     l10n.t("noLogFiles"),
@@ -214,9 +345,12 @@ public struct LogListView: View {
             ToolbarItem(placement: .automatic) {
                 Button(role: .destructive) {
                     Task {
-                        if let res = try? await client.clearAllLogs() {
+                        do {
+                            let res = try await client.clearAllLogs()
                             client.showLocalToast("\(l10n.t("clearAll")): \(res.deletedCount)")
                             await load()
+                        } catch {
+                            client.showLocalToast(error.localizedDescription)
                         }
                     }
                 } label: {
@@ -231,7 +365,13 @@ public struct LogListView: View {
     private func load() async {
         isLoading = true
         defer { isLoading = false }
-        files = (try? await client.listLogFiles()) ?? []
+        do {
+            files = try await client.listLogFiles()
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
+            files = []
+        }
     }
 }
 
@@ -243,6 +383,7 @@ public struct LogDetailView: View {
     @State private var content: String = ""
     @State private var truncated: Bool = false
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient, file: LogFileDTO) {
         self.client = client
@@ -254,6 +395,15 @@ public struct LogDetailView: View {
         Group {
             if isLoading {
                 ProgressView(l10n.t("loading"))
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button(l10n.t("retry")) { Task { await load() } }
+                        .buttonStyle(.borderedProminent)
+                }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
@@ -273,11 +423,20 @@ public struct LogDetailView: View {
         }
         .navigationTitle(file.name)
         .task {
-            defer { isLoading = false }
-            if let res = try? await client.readLogFile(path: file.path) {
-                content = res.content
-                truncated = res.truncated
-            }
+            await load()
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        loadError = nil
+        defer { isLoading = false }
+        do {
+            let res = try await client.readLogFile(path: file.path)
+            content = res.content
+            truncated = res.truncated
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 }

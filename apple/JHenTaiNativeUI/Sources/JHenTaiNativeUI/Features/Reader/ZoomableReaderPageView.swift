@@ -37,6 +37,8 @@ public struct ZoomableReaderPageView: View {
     public let aiProcessingLabel: String?
     public let shareLabel: String
     public let saveLabel: String
+    public let recognizesTaps: Bool
+    public let imageLoadFailedLabel: String
     public let onRetry: () -> Void
     public let onTapZone: ((ReaderTapZone) -> Void)?
     public let onSaveImage: ((String) -> Void)?
@@ -44,6 +46,8 @@ public struct ZoomableReaderPageView: View {
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var cgImage: CGImage?
     @State private var decodedPath: String?
+    @State private var decodeFailed = false
+    @State private var decodeAttempt = 0
     @Binding private var transform: ReaderPageTransform
     @GestureState private var magnification: CGFloat = 1
     @GestureState private var dragTranslation: CGSize = .zero
@@ -78,6 +82,8 @@ public struct ZoomableReaderPageView: View {
         aiProcessingLabel: String? = nil,
         shareLabel: String? = nil,
         saveLabel: String? = nil,
+        recognizesTaps: Bool = true,
+        imageLoadFailedLabel: String? = nil,
         onRetry: @escaping () -> Void,
         onTapZone: ((ReaderTapZone) -> Void)? = nil,
         onSaveImage: ((String) -> Void)? = nil
@@ -99,6 +105,8 @@ public struct ZoomableReaderPageView: View {
         self.aiProcessingLabel = aiProcessingLabel
         self.shareLabel = shareLabel ?? fallback.t("shareCurrentPage")
         self.saveLabel = saveLabel ?? fallback.t("saveImageToPhotos")
+        self.recognizesTaps = recognizesTaps
+        self.imageLoadFailedLabel = imageLoadFailedLabel ?? fallback.t("statusFailed")
         self.onRetry = onRetry
         self.onTapZone = onTapZone
         self.onSaveImage = onSaveImage
@@ -116,20 +124,31 @@ public struct ZoomableReaderPageView: View {
             }
         }
         .task(id: decodeKey) {
+            decodeFailed = false
             guard case .loaded(let dto) = pageState, let imageLoader else {
                 cgImage = nil
                 decodedPath = nil
                 return
             }
             var path = dto.displayPath(showTranslation: showTranslationOverlay)
-            var decoded = await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: Self.decodePixelLimit)
+            let fallbackURL = dto.imageUrl
+            if path.isEmpty, fallbackURL?.isEmpty != false {
+                cgImage = nil
+                decodedPath = nil
+                decodeFailed = true
+                return
+            }
+            var decoded = path.isEmpty
+                ? nil
+                : await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: Self.decodePixelLimit)
             if decoded == nil, !Task.isCancelled {
                 path = dto.filePath
-                decoded = await imageLoader.loadImage(url: dto.imageUrl, localPath: path, maxPixelSize: Self.decodePixelLimit)
+                decoded = await imageLoader.loadImage(url: fallbackURL, localPath: path, maxPixelSize: Self.decodePixelLimit)
             }
             if !Task.isCancelled {
                 cgImage = decoded
                 decodedPath = decoded == nil ? nil : path
+                decodeFailed = decoded == nil
             }
         }
     }
@@ -149,7 +168,9 @@ public struct ZoomableReaderPageView: View {
                     errorPlaceholder(message: message)
 
                 case .loaded(let dto):
-                    if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
+                    if decodeFailed {
+                        errorPlaceholder(message: imageLoadFailedLabel)
+                    } else if let cgImage, showsDecodedImage(for: dto) {
                         let fittedRect = Self.aspectFitRect(
                             imageSize: CGSize(width: cgImage.width, height: cgImage.height),
                             in: proxy.size,
@@ -169,7 +190,7 @@ public struct ZoomableReaderPageView: View {
                         .scaleEffect(scale)
                         .offset(offset(in: proxy.size, translation: dragTranslation))
                         .gesture(magnifyGesture)
-                        .simultaneousGesture(scale > 1.01 ? dragGesture(in: proxy.size) : nil)
+                        .highPriorityGesture(scale > 1.01 ? dragGesture(in: proxy.size) : nil)
                         .overlay(alignment: .bottomTrailing) {
                             aiStatusBadges(for: dto)
                         }
@@ -183,22 +204,16 @@ public struct ZoomableReaderPageView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .contentShape(Rectangle())
-            .onTapGesture(count: 2, perform: toggleDoubleTapZoom)
-            .gesture(
-                SpatialTapGesture(count: 1)
-                    .onEnded { value in
-                        guard let onTapZone else { return }
-                        let width = max(1, proxy.size.width)
-                        let zone = ReaderTapZone.resolve(
-                            normalizedX: value.location.x / width,
-                            mode: mode,
-                            enableTappingToTurnPage: enableTappingToTurnPage,
-                            reverseTurnPageDirection: reverseTurnPageDirection
-                        )
-                        onTapZone(zone)
-                    },
-                including: onTapZone != nil ? .all : .subviews
-            )
+            .modifier(pageTapModifier(single: { location in
+                guard let onTapZone else { return }
+                let zone = ReaderTapZone.resolve(
+                    normalizedX: location.x / max(1, proxy.size.width),
+                    mode: mode,
+                    enableTappingToTurnPage: enableTappingToTurnPage,
+                    reverseTurnPageDirection: reverseTurnPageDirection
+                )
+                onTapZone(zone)
+            }))
         }
     }
 
@@ -220,7 +235,11 @@ public struct ZoomableReaderPageView: View {
                     .frame(minHeight: 280)
 
             case .loaded(let dto):
-                if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
+                if decodeFailed {
+                    errorPlaceholder(message: imageLoadFailedLabel)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 280)
+                } else if let cgImage, showsDecodedImage(for: dto) {
                     let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
                     GeometryReader { proxy in
                         continuousImage(cgImage, dto: dto, size: proxy.size)
@@ -234,10 +253,7 @@ public struct ZoomableReaderPageView: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture(count: 2, perform: toggleDoubleTapZoom)
-        .onTapGesture {
-            onTapZone?(.toggleHUD)
-        }
+        .modifier(pageTapModifier { _ in onTapZone?(.toggleHUD) })
     }
 
     // MARK: - Horizontal Continuous Surface (Viewport Height + Natural Aspect Width)
@@ -257,7 +273,10 @@ public struct ZoomableReaderPageView: View {
                     .frame(width: max(220, safeHeight * 0.71), height: safeHeight)
 
             case .loaded(let dto):
-                if let cgImage, decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath) {
+                if decodeFailed {
+                    errorPlaceholder(message: imageLoadFailedLabel)
+                        .frame(width: max(220, safeHeight * 0.71), height: safeHeight)
+                } else if let cgImage, showsDecodedImage(for: dto) {
                     let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
                     let targetWidth = max(1, safeHeight * ratio)
                     continuousImage(cgImage, dto: dto, size: CGSize(width: targetWidth, height: safeHeight))
@@ -269,10 +288,7 @@ public struct ZoomableReaderPageView: View {
         }
         .frame(height: safeHeight)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2, perform: toggleDoubleTapZoom)
-        .onTapGesture {
-            onTapZone?(.toggleHUD)
-        }
+        .modifier(pageTapModifier { _ in onTapZone?(.toggleHUD) })
     }
 
     private func continuousImage(_ image: CGImage, dto: ReaderPageImageDTO, size: CGSize) -> some View {
@@ -346,7 +362,7 @@ public struct ZoomableReaderPageView: View {
                 .foregroundStyle(readerForeground.opacity(0.8))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 260)
-            Button(retryLabel, action: onRetry)
+            Button(retryLabel, action: retryCurrentPage)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
         }
@@ -450,8 +466,32 @@ public struct ZoomableReaderPageView: View {
     }
 
     private var decodeKey: String {
-        if case .loaded(let dto) = pageState { return dto.displayPath(showTranslation: showTranslationOverlay) }
-        return "none-\(pageIndex)"
+        let base: String
+        if case .loaded(let dto) = pageState {
+            base = dto.displayPath(showTranslation: showTranslationOverlay)
+        } else {
+            base = "none-\(pageIndex)"
+        }
+        return "\(base)#\(decodeAttempt)"
+    }
+
+    private func showsDecodedImage(for dto: ReaderPageImageDTO) -> Bool {
+        decodedPath == dto.filePath || (showTranslationOverlay && decodedPath == dto.translatedImagePath)
+    }
+
+    private func retryCurrentPage() {
+        decodeFailed = false
+        decodeAttempt += 1
+        onRetry()
+    }
+
+    private func pageTapModifier(single: @escaping (CGPoint) -> Void) -> ExclusiveTapModifier {
+        ExclusiveTapModifier(
+            enabled: recognizesTaps,
+            doubleTapEnabled: doubleTapZoomEnabled,
+            onDoubleTap: { _ in toggleDoubleTapZoom() },
+            onSingleTap: single
+        )
     }
 
     private func toggleDoubleTapZoom() {
@@ -478,6 +518,34 @@ public struct ZoomableReaderPageView: View {
         DragGesture()
             .updating($dragTranslation) { value, state, _ in state = value.translation }
             .onEnded { value in transform.offset = offset(in: size, translation: value.translation) }
+    }
+}
+
+/// Single and double tap share one gesture so a double tap does not also fire the single tap.
+struct ExclusiveTapModifier: ViewModifier {
+    let enabled: Bool
+    let doubleTapEnabled: Bool
+    let onDoubleTap: (CGPoint) -> Void
+    let onSingleTap: (CGPoint) -> Void
+
+    func body(content: Content) -> some View {
+        if !enabled {
+            content
+        } else if doubleTapEnabled {
+            content.gesture(
+                SpatialTapGesture(count: 2)
+                    .onEnded { value in onDoubleTap(value.location) }
+                    .exclusively(before: SpatialTapGesture(count: 1).onEnded { value in
+                        onSingleTap(value.location)
+                    })
+            )
+        } else {
+            content.gesture(
+                SpatialTapGesture(count: 1).onEnded { value in
+                    onSingleTap(value.location)
+                }
+            )
+        }
     }
 }
 

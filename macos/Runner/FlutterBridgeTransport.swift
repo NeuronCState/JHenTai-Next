@@ -46,24 +46,19 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
       DispatchQueue.main.async {
         channel.invokeMethod(method, arguments: argsBox.value) { result in
           if let error = result as? FlutterError {
-            var userInfo: [String: Any] = [
-              NSLocalizedDescriptionKey: error.message ?? "Flutter bridge error (\(error.code))",
-              "flutterErrorCode": error.code,
-            ]
-            if let details = error.details {
-              userInfo["flutterErrorDetails"] = details
-            }
             continuation.resume(
-              throwing: NSError(domain: "JHenTaiBridge", code: -1, userInfo: userInfo)
+              throwing: NativeBridgeError.remoteError(
+                code: error.code,
+                message: error.message ?? "Flutter bridge error (\(error.code))"
+              )
             )
             return
           }
           if let obj = result as? NSObject, obj == FlutterMethodNotImplemented {
             continuation.resume(
-              throwing: NSError(
-                domain: "JHenTaiBridge",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Method not implemented: \(method)"]
+              throwing: NativeBridgeError.remoteError(
+                code: "NOT_IMPLEMENTED",
+                message: "Method not implemented: \(method)"
               )
             )
             return
@@ -94,6 +89,13 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
         self.lock.unlock()
       }
     }
+  }
+
+  /// Drops host events buffered for a future SwiftUI subscriber.
+  func clearPendingLocalEvents() {
+    lock.lock()
+    pendingLocalEvents.removeAll()
+    lock.unlock()
   }
 
   /// Emits a host-originated event (such as `app.openUrl`) into the native

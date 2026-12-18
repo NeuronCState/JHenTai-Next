@@ -21,6 +21,12 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
     public var favoriteTagNames: [String]?
     public var enableAuthOnResume: Bool?
     public var autoTranslateGalleryText: Bool?
+    public var enablePasswordAuth: Bool?
+    public var enableBiometricAuth: Bool?
+    public var supportBiometricAuth: Bool?
+    /// Existing MD5 hex of the app PIN. Never log this value.
+    public var encryptedPassword: String?
+    public var silentModeActive: Bool?
 
     public var effectiveUseNativeAppleUI: Bool {
         useNativeAppleUI ?? appleVisualStyle
@@ -44,7 +50,12 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         pageListMode: [String: String]? = nil,
         favoriteTagNames: [String]? = nil,
         enableAuthOnResume: Bool? = nil,
-        autoTranslateGalleryText: Bool? = nil
+        autoTranslateGalleryText: Bool? = nil,
+        enablePasswordAuth: Bool? = nil,
+        enableBiometricAuth: Bool? = nil,
+        supportBiometricAuth: Bool? = nil,
+        encryptedPassword: String? = nil,
+        silentModeActive: Bool? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.ready = ready
@@ -64,6 +75,20 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         self.favoriteTagNames = favoriteTagNames
         self.enableAuthOnResume = enableAuthOnResume
         self.autoTranslateGalleryText = autoTranslateGalleryText
+        self.enablePasswordAuth = enablePasswordAuth
+        self.enableBiometricAuth = enableBiometricAuth
+        self.supportBiometricAuth = supportBiometricAuth
+        self.encryptedPassword = encryptedPassword
+        self.silentModeActive = silentModeActive
+    }
+
+    public var appLockPolicy: AppLockPolicy {
+        AppLockPolicy(
+            enablePasswordAuth: enablePasswordAuth ?? false,
+            enableBiometricAuth: enableBiometricAuth ?? false,
+            supportBiometricAuth: supportBiometricAuth ?? false,
+            encryptedPassword: encryptedPassword ?? ""
+        )
     }
 }
 

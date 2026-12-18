@@ -16,6 +16,7 @@ public struct UserProfileSheetView: View {
     @State private var isWebLoginPresented = false
     @State private var isCookieImportPresented = false
     @State private var rawCookieInput = ""
+    @State private var sheetError: String?
 
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
         self.client = client
@@ -61,20 +62,20 @@ public struct UserProfileSheetView: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         #if os(iOS)
-        .sheet(item: $client.incomingPairingRequest) { request in
+        .sheet(item: $client.incomingPairingRequest.gated(by: client.isLocked)) { request in
             LanSyncOptionsSheet(client: client, request: request) { _ in
                 client.incomingPairingRequest = nil
                 Task { await reload() }
             }
         }
         #endif
-        .sheet(isPresented: $isWebLoginPresented) {
+        .sheet(isPresented: $isWebLoginPresented.gated(by: client.isLocked)) {
             NativeWebLoginSheet(client: client) {
                 isWebLoginPresented = false
                 Task { await reload() }
             }
         }
-        .sheet(isPresented: $isCookieImportPresented) {
+        .sheet(isPresented: $isCookieImportPresented.gated(by: client.isLocked)) {
             cookieImportSheet
         }
         .task {
@@ -105,6 +106,16 @@ public struct UserProfileSheetView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
+                }
+
+                if let sheetError {
+                    Text(sheetError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                    Button(client.t("retry")) { Task { await reload() } }
+                        .buttonStyle(.bordered)
                 }
 
                 VStack(spacing: 12) {
@@ -217,6 +228,15 @@ public struct UserProfileSheetView: View {
 
     private var loggedInBody: some View {
         JHSettingsForm {
+            if let sheetError {
+                Section {
+                    Text(sheetError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    Button(client.t("retry")) { Task { await reload() } }
+                        .buttonStyle(.bordered)
+                }
+            }
             Section {
                 HStack(spacing: 14) {
                     Circle()
@@ -252,7 +272,13 @@ public struct UserProfileSheetView: View {
                         get: { activeSite },
                         set: { newSite in
                             Task {
-                                _ = try? await client.updateSetting(section: "eh", key: "site", value: newSite)
+                                do {
+                                    _ = try await client.updateSetting(section: "eh", key: "site", value: newSite)
+                                    sheetError = nil
+                                } catch {
+                                    sheetError = error.localizedDescription
+                                    client.showLocalToast(error.localizedDescription)
+                                }
                                 await reload()
                             }
                         }
@@ -382,6 +408,13 @@ public struct UserProfileSheetView: View {
         let l10n = client.l10n
         return NavigationStack {
             JHSettingsForm {
+                if let sheetError {
+                    Section {
+                        Text(sheetError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
                 Section(l10n.t("pasteCookieHeader")) {
                     TextEditor(text: $rawCookieInput)
                         .frame(minHeight: 120)
@@ -410,7 +443,12 @@ public struct UserProfileSheetView: View {
     private func reload() async {
         isLoading = true
         defer { isLoading = false }
-        status = try? await client.getAccountStatus()
+        do {
+            status = try await client.getAccountStatus()
+            sheetError = nil
+        } catch {
+            sheetError = error.localizedDescription
+        }
         await client.refreshLanStatus()
         lanStatus = client.cachedLanStatus
     }
@@ -440,6 +478,7 @@ public struct UserProfileSheetView: View {
             lanStatus = client.cachedLanStatus
             client.showLocalToast("\(client.t("lanSyncNow")): \(res.syncedCount)")
         } catch {
+            sheetError = error.localizedDescription
             client.showLocalToast(error.localizedDescription)
         }
     }
@@ -452,7 +491,9 @@ public struct UserProfileSheetView: View {
             client.showLocalToast(client.t("signedOut"))
             await reload()
         } catch {
-            client.showLocalToast("\(client.t("logoutFailed")): \(error.localizedDescription)")
+            let message = "\(client.t("logoutFailed")): \(error.localizedDescription)"
+            sheetError = message
+            client.showLocalToast(message)
         }
     }
 
@@ -461,7 +502,8 @@ public struct UserProfileSheetView: View {
         defer { isWorking = false }
         let parsed = AccountSettingsView.parseCookieHeader(rawCookieInput)
         guard !parsed.isEmpty else {
-            client.showLocalToast(client.t("invalidCookiePairs"))
+            sheetError = client.t("invalidCookiePairs")
+            client.showLocalToast(sheetError ?? "")
             return
         }
         do {
@@ -469,13 +511,17 @@ public struct UserProfileSheetView: View {
             if res.ok {
                 isCookieImportPresented = false
                 rawCookieInput = ""
+                sheetError = nil
                 client.showLocalToast("\(client.t("signedInAs")) \(res.userName ?? client.t("memberFallback"))")
                 await reload()
             } else {
-                client.showLocalToast(client.t("cookieLoginRejected"))
+                sheetError = client.t("cookieLoginRejected")
+                client.showLocalToast(sheetError ?? "")
             }
         } catch {
-            client.showLocalToast("\(client.t("importFailed")): \(error.localizedDescription)")
+            let message = "\(client.t("importFailed")): \(error.localizedDescription)"
+            sheetError = message
+            client.showLocalToast(message)
         }
     }
 }

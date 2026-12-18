@@ -11,6 +11,10 @@ public struct LanSilentModeView: View {
     @State private var models: [AIModelItemDTO] = []
     @State private var isLoading = true
     @State private var isAuthenticatingExit = false
+    @State private var isExitPinPresented = false
+    @State private var exitPin = ""
+    @State private var exitPinError: String?
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient, onExit: @escaping () -> Void) {
         self.client = client
@@ -22,6 +26,14 @@ public struct LanSilentModeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if let loadError {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(loadError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                            Button(l10n.t("retry")) { Task { await refresh() } }
+                        }
+                    }
                     statusBanner(l10n: l10n)
                     statsGrid(l10n: l10n)
                     connectedDevicesSection(l10n: l10n)
@@ -33,6 +45,18 @@ public struct LanSilentModeView: View {
             }
             .background(Color(nsColor: .windowBackgroundColor))
             .navigationTitle(l10n.t("lanSilentMode"))
+            .alert(l10n.t("lanExitSilentMode"), isPresented: $isExitPinPresented) {
+                SecureField(l10n.t("password"), text: $exitPin)
+                Button(l10n.t("cancel"), role: .cancel) {
+                    exitPin = ""
+                    exitPinError = nil
+                }
+                Button(l10n.t("unlock")) {
+                    Task { await confirmExitPin() }
+                }
+            } message: {
+                Text(exitPinError ?? l10n.t("setPasswordHint"))
+            }
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Button {
@@ -53,7 +77,11 @@ public struct LanSilentModeView: View {
             }
         }
         .task {
-            _ = try? await client.setLanSilentMode(true)
+            do {
+                _ = try await client.setLanSilentMode(true)
+            } catch {
+                client.showLocalToast(error.localizedDescription)
+            }
             await refresh()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -66,31 +94,77 @@ public struct LanSilentModeView: View {
     @MainActor
     private func handleExitTapped() async {
         guard !isAuthenticatingExit else { return }
-        if client.bootstrapState.lockEnabled {
-            isAuthenticatingExit = true
-            defer { isAuthenticatingExit = false }
-
-            let context = LAContext()
-            var authError: NSError?
-            let policy: LAPolicy = .deviceOwnerAuthentication
-            guard context.canEvaluatePolicy(policy, error: &authError) else {
-                client.showLocalToast(authError?.localizedDescription ?? client.t("appLocked"))
-                return
-            }
-            do {
-                let success = try await context.evaluatePolicy(
-                    policy,
-                    localizedReason: client.t("lanExitSilentMode")
-                )
-                guard success else { return }
-            } catch {
-                client.showLocalToast(error.localizedDescription)
-                return
-            }
+        let policy = client.bootstrapState.appLockPolicy
+        guard policy.lockEnabled else {
+            await leaveSilentMode()
+            return
         }
+        if policy.offersPassword {
+            // An app PIN must not fall through to the device passcode.
+            if policy.offersBiometric {
+                let unlocked = await evaluateBiometric(hasAppPassword: true)
+                if unlocked {
+                    await leaveSilentMode()
+                    return
+                }
+            }
+            exitPin = ""
+            exitPinError = nil
+            isExitPinPresented = true
+            return
+        }
+        isAuthenticatingExit = true
+        defer { isAuthenticatingExit = false }
+        let unlocked = await evaluateBiometric(hasAppPassword: false)
+        guard unlocked else { return }
+        await leaveSilentMode()
+    }
 
-        _ = try? await client.setLanSilentMode(false)
-        onExit()
+    @MainActor
+    private func confirmExitPin() async {
+        let policy = client.bootstrapState.appLockPolicy
+        guard AppLockPin.unlocks(pin: exitPin, encryptedPassword: policy.encryptedPassword) else {
+            exitPinError = client.t("passwordNotMatchHint")
+            exitPin = ""
+            isExitPinPresented = true
+            return
+        }
+        exitPin = ""
+        exitPinError = nil
+        await leaveSilentMode()
+    }
+
+    @MainActor
+    private func evaluateBiometric(hasAppPassword: Bool) async -> Bool {
+        guard let policy = AppLockPresentation.authenticationPolicy(
+            enableBiometricAuth: true,
+            hasAppPassword: hasAppPassword
+        ) else { return false }
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(policy, error: &authError) else {
+            if hasAppPassword { return false }
+            client.showLocalToast(authError?.localizedDescription ?? client.t("appLocked"))
+            return false
+        }
+        do {
+            return try await context.evaluatePolicy(policy, localizedReason: client.t("lanExitSilentMode"))
+        } catch {
+            if !hasAppPassword {
+                client.showLocalToast(error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    @MainActor
+    private func leaveSilentMode() async {
+        do {
+            _ = try await client.setLanSilentMode(false)
+            onExit()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
     }
 
     @ViewBuilder
@@ -220,31 +294,42 @@ public struct LanSilentModeView: View {
             } else {
                 VStack(spacing: 8) {
                     ForEach(models) { model in
-                        let liveProgress = client.aiModelProgress["\(model.area):\(model.id)"]
-                        let progress = liveProgress?.progress ?? model.progress
-                        let downloading = model.isDownloading || (liveProgress != nil && progress < 1.0)
+                        let live = client.aiModelProgress["\(model.area):\(model.id)"]
+                        let isInstalled = (live?.status == "installed") || (live == nil && model.isInstalled)
+                        let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
+                        let isFailed = live?.status == "failed"
+                        let progress = live?.progress ?? model.progress
                         HStack(spacing: 12) {
-                            Image(systemName: model.isInstalled ? "checkmark.circle.fill" : "arrow.down.circle")
-                                .foregroundStyle(model.isInstalled ? .green : .secondary)
+                            Image(systemName: isInstalled ? "checkmark.circle.fill" : (isFailed ? "exclamationmark.circle" : "arrow.down.circle"))
+                                .foregroundStyle(isInstalled ? .green : (isFailed ? .red : .secondary))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(model.name)
                                     .font(.subheadline.weight(.medium))
                                 Text([model.area, model.sizeLabel].compactMap { $0 }.joined(separator: " · "))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                if isFailed, let err = live?.error, !err.isEmpty {
+                                    Text(err)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                }
                             }
                             Spacer()
-                            if model.isInstalled {
+                            if isInstalled {
                                 Text(l10n.t("lanModelInstalled"))
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.green)
-                            } else if downloading {
+                            } else if isDownloading {
                                 ProgressView(value: min(1.0, max(0.0, progress)))
                                     .frame(width: 90)
                             } else {
-                                Button(l10n.t("download")) {
+                                Button(l10n.t(isFailed ? "retry" : "download")) {
                                     Task {
-                                        _ = try? await client.downloadAIModel(id: model.id, area: model.area)
+                                        do {
+                                            _ = try await client.downloadAIModel(id: model.id, area: model.area)
+                                        } catch {
+                                            client.showLocalToast(error.localizedDescription)
+                                        }
                                         await refresh()
                                     }
                                 }
@@ -262,11 +347,15 @@ public struct LanSilentModeView: View {
 
     private func refresh() async {
         defer { isLoading = false }
-        async let loadedStats = try? client.getLanHostDashboardStats()
-        async let loadedModels = try? client.listAIModels()
-        let (s, m) = await (loadedStats, loadedModels)
-        if let s { stats = s }
-        if let m { models = m }
+        do {
+            async let loadedStats = client.getLanHostDashboardStats()
+            async let loadedModels = client.listAIModels()
+            stats = try await loadedStats
+            models = try await loadedModels
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
+        }
     }
 
     private func formatBytes(_ bytes: Int) -> String {

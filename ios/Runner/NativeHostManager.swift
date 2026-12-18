@@ -37,12 +37,18 @@ final class NativeHostManager {
 
   private var deepLinkContinuation: AsyncStream<String>.Continuation?
   private var pendingDeepLinkURLs: [String] = []
+  private var flutterDeepLinkChannel: FlutterMethodChannel?
+  private var pendingFlutterDeepLinks: [String] = []
 
   var shouldShowPrivacyBlur: Bool {
     isNativeUIMode && (privacyBlurEnabled || authOnResumeEnabled)
   }
 
+  /// OS 26 gate: major >= 26, same threshold as StyleSetting.isAppleOS26Plus.
   static var supportsNativeUI: Bool {
+    guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 else {
+      return false
+    }
     if #available(iOS 26.0, *) {
       return true
     }
@@ -97,6 +103,7 @@ final class NativeHostManager {
     self.transport = bridgeTransport
 
     registerPluginsOnce()
+    registerFlutterDeepLinkChannel()
   }
 
   func attach(window: UIWindow) {
@@ -273,6 +280,8 @@ final class NativeHostManager {
   }
 
   private func showFlutterUI(in window: UIWindow, animated: Bool) {
+    transport?.clearPendingLocalEvents()
+    pendingDeepLinkURLs.removeAll()
     let fvc = flutterViewController ?? FlutterViewController(
       engine: engine,
       nibName: nil,
@@ -331,6 +340,10 @@ final class NativeHostManager {
   }
 
   func handleIncomingURL(_ url: URL) {
+    guard isNativeUIMode else {
+      forwardDeepLinkToFlutter(url)
+      return
+    }
     let urlString = url.absoluteString
     if let continuation = deepLinkContinuation {
       continuation.yield(urlString)
@@ -341,6 +354,57 @@ final class NativeHostManager {
       pendingDeepLinkURLs.append(urlString)
     }
     transport?.emitLocalEvent(type: "app.openUrl", payload: ["url": urlString])
+  }
+
+  /// In Flutter UI mode there is no SwiftUI event subscriber. Forward URLs to
+  /// the Dart-side Flutter deep-link handler instead of buffering them for a
+  /// future SwiftUI view (which would replay them as stale links).
+  private func enqueueFlutterDeepLink(_ urlString: String) {
+    guard !pendingFlutterDeepLinks.contains(urlString) else { return }
+    if pendingFlutterDeepLinks.count >= 8 {
+      pendingFlutterDeepLinks.removeFirst()
+    }
+    pendingFlutterDeepLinks.append(urlString)
+  }
+
+  /// Queue only while Dart has no handler. Once the channel exists, deliver
+  /// once via `openUrl` and queue only if that delivery was not handled.
+  /// Queuing and invoking together replayed the same cold-start URL.
+  private func forwardDeepLinkToFlutter(_ url: URL) {
+    let urlString = url.absoluteString
+    guard let channel = flutterDeepLinkChannel else {
+      enqueueFlutterDeepLink(urlString)
+      return
+    }
+    channel.invokeMethod("openUrl", arguments: urlString) { [weak self] result in
+      let handled = (result as? Bool) ?? (result as? NSNumber)?.boolValue ?? false
+      guard !handled else { return }
+      Task { @MainActor [weak self] in
+        self?.enqueueFlutterDeepLink(urlString)
+      }
+    }
+  }
+
+  /// Dart pulls URLs queued before its handler was installed (for example an
+  /// iOS cold-start URL) after it has registered the Flutter deep-link handler.
+  private func registerFlutterDeepLinkChannel() {
+    guard flutterDeepLinkChannel == nil else { return }
+    let channel = FlutterMethodChannel(
+      name: "jhentai/flutter_deep_link",
+      binaryMessenger: engine.binaryMessenger
+    )
+    channel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "takePendingDeepLinks" {
+        Task { @MainActor [weak self] in
+          let pending = self?.pendingFlutterDeepLinks ?? []
+          self?.pendingFlutterDeepLinks.removeAll()
+          result(pending)
+        }
+        return
+      }
+      result(FlutterMethodNotImplemented)
+    }
+    flutterDeepLinkChannel = channel
   }
 
   func makeDeepLinkStream() -> AsyncStream<String> {

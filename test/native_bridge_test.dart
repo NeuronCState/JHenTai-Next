@@ -42,7 +42,12 @@ import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
+import 'package:jhentai/src/model/tag_set.dart';
+import 'package:jhentai/src/utils/color_util.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
+import 'package:jhentai/src/service/path_service.dart';
+import 'package:jhentai/src/service/windows_service.dart';
+import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/security_setting.dart';
@@ -55,6 +60,16 @@ import 'package:path/path.dart' as p;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    try {
+      pathService.tempDir.path;
+    } on Error {
+      pathService.tempDir = await Directory.systemTemp.createTemp(
+        'jh_bridge_test_',
+      );
+    }
+  });
 
   group('LAN host offload', () {
     late Directory cache;
@@ -2117,7 +2132,7 @@ void main() {
               isA<PlatformException>().having(
                 (e) => e.code,
                 'code',
-                'UNSUPPORTED',
+                'NOT_FOUND',
               ),
             ),
           );
@@ -2590,6 +2605,7 @@ void main() {
         final LogService previousLog = log;
         log = _SilentAppearanceTestLog();
         final _MemorySecuritySetting setting = _MemorySecuritySetting();
+        setting.supportBiometricAuth = true;
         securitySetting = setting;
 
         final List<Map<String, dynamic>> events = <Map<String, dynamic>>[];
@@ -2643,6 +2659,230 @@ void main() {
         }
       },
     );
+  });
+
+  group('host bridge bugfixes', () {
+    test('network section save persists timeouts and clear-credential markers', () async {
+      try {
+        pathService.tempDir.path;
+      } on Error {
+        pathService.tempDir = await Directory.systemTemp.createTemp(
+          'jh_bridge_net_',
+        );
+      }
+
+      expect(
+        resolveBridgeCredential(
+          args: <String, dynamic>{'clearProxyUsername': true},
+          valueKey: 'proxyUsername',
+          clearKey: 'clearProxyUsername',
+          current: 'old-user',
+        ),
+        '',
+      );
+      expect(
+        resolveBridgeCredential(
+          args: <String, dynamic>{'proxyPassword': ''},
+          valueKey: 'proxyPassword',
+          clearKey: 'clearProxyPassword',
+          current: 'secret',
+        ),
+        '',
+      );
+      expect(
+        resolveBridgeCredential(
+          args: const <String, dynamic>{},
+          valueKey: 'proxyUsername',
+          clearKey: 'clearProxyUsername',
+          current: 'keep-me',
+        ),
+        'keep-me',
+      );
+      expect(
+        resolveBridgeCredential(
+          args: <String, dynamic>{'clearApiKey': true},
+          valueKey: 'apiKey',
+          clearKey: 'clearApiKey',
+          current: 'bot-key',
+        ),
+        '',
+      );
+
+      final int previousConnect = networkSetting.connectTimeout.value;
+      final int previousReceive = networkSetting.receiveTimeout.value;
+      final String? previousUser = networkSetting.proxyUsername.value;
+      addTearDown(() {
+        networkSetting.connectTimeout.value = previousConnect;
+        networkSetting.receiveTimeout.value = previousReceive;
+        networkSetting.proxyUsername.value = previousUser;
+      });
+
+      final NativeBridgeService service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_network_section'),
+        customEventSink: (_) async {},
+      );
+      final Map<String, dynamic> saved = await service.dispatch(
+        NativeBridgeMethod.settingsUpdateDetailedSection,
+        <String, dynamic>{
+          'section': 'network',
+          'values': <String, dynamic>{
+            'connectTimeout': 4321,
+            'receiveTimeout': 8765,
+            'clearProxyUsername': true,
+          },
+        },
+      );
+      expect(saved['ok'], isTrue);
+      expect(networkSetting.connectTimeout.value, 4321);
+      expect(networkSetting.receiveTimeout.value, 8765);
+      expect(networkSetting.proxyUsername.value, '');
+      service.dispose();
+    });
+
+    test('block-rule invalid enum returns INVALID_ARGS and toggleRule requires a group', () async {
+      final NativeBridgeService service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_block_enum'),
+        customEventSink: (_) async {},
+      );
+      await expectLater(
+        () => service.dispatch(
+          NativeBridgeMethod.blockingAddRule,
+          <String, dynamic>{
+            'expression': 'sample',
+            'target': 'notLike',
+            'attribute': 'title',
+            'pattern': 'like',
+          },
+        ),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'INVALID_ARGS'),
+        ),
+      );
+      // Individually valid enum names still must agree across target/attribute/pattern.
+      await expectLater(
+        () => service.dispatch(
+          NativeBridgeMethod.blockingAddRule,
+          <String, dynamic>{
+            'expression': 'sample',
+            'target': 'gallery',
+            'attribute': 'userName',
+            'pattern': 'equal',
+          },
+        ),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'INVALID_ARGS'),
+        ),
+      );
+      await expectLater(
+        () => service.dispatch(
+          NativeBridgeMethod.blockingToggleRule,
+          const <String, dynamic>{},
+        ),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'INVALID_ARGS'),
+        ),
+      );
+      service.dispose();
+    });
+
+    test('tag-set merge defaults omitted weight hidden and color', () {
+      const Color color = Color(0xFFAABBCC);
+      final WatchedTag existing = WatchedTag(
+        tagId: 7,
+        tagData: const TagData(namespace: 'artist', key: 'tester'),
+        watched: true,
+        hidden: true,
+        backgroundColor: color,
+        weight: 42,
+      );
+      final resolved = resolveWatchedTagUpdate(
+        <String, dynamic>{'watched': false},
+        existing,
+      );
+      expect(resolved.watched, isFalse);
+      expect(resolved.hidden, isTrue);
+      expect(resolved.weight, 42);
+      expect(resolved.tagColor, color2aRGBString(color));
+
+      final tagSet = resolveTagSetUpdate(
+        args: <String, dynamic>{'enable': false},
+        existingEnable: true,
+        existingColor: color,
+      );
+      expect(tagSet.enable, isFalse);
+      expect(tagSet.color, color2aRGBString(color));
+    });
+
+    test('silent mode bootstrap flag follows the flutter window service', () async {
+      final bool previous = windowService.isSilentModeActive;
+      addTearDown(() async {
+        await windowService.setSilentModeActive(previous);
+      });
+      await windowService.setSilentModeActive(true);
+      final NativeBridgeService service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_silent_flag'),
+        customEventSink: (_) async {},
+      );
+      expect(service.buildBootstrapState()['silentModeActive'], isTrue);
+      expect(service.buildBootstrapState()['residentTray'], isTrue);
+      await windowService.setSilentModeActive(false);
+      expect(service.buildBootstrapState()['silentModeActive'], isFalse);
+      service.dispose();
+    });
+
+    test('enabling password auth requires a password hash', () async {
+      final SecuritySetting previousSecurity = securitySetting;
+      final LogService previousLog = log;
+      log = _SilentAppearanceTestLog();
+      final _MemorySecuritySetting setting = _MemorySecuritySetting();
+      securitySetting = setting;
+      final NativeBridgeService service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_password_lock'),
+        customEventSink: (_) async {},
+      );
+      try {
+        await expectLater(
+          () => service.dispatch(
+            NativeBridgeMethod.settingsUpdateDetailedSection,
+            <String, dynamic>{
+              'section': 'security',
+              'values': <String, dynamic>{'enablePasswordAuth': true},
+            },
+          ),
+          throwsA(
+            isA<PlatformException>().having((e) => e.code, 'code', 'INVALID_ARGS'),
+          ),
+        );
+        expect(setting.enablePasswordAuth.value, isFalse);
+
+        await service.dispatch(
+          NativeBridgeMethod.settingsUpdateDetailedSection,
+          <String, dynamic>{
+            'section': 'security',
+            'values': <String, dynamic>{
+              'password': '1234',
+              'enablePasswordAuth': true,
+            },
+          },
+        );
+        expect(setting.enablePasswordAuth.value, isTrue);
+        expect(setting.encryptedPassword.value, isNotEmpty);
+        expect(service.buildBootstrapState()['lockEnabled'], isTrue);
+
+        await service.dispatch(
+          NativeBridgeMethod.settingsUpdateDetailedSection,
+          <String, dynamic>{
+            'section': 'security',
+            'values': <String, dynamic>{'enablePasswordAuth': false},
+          },
+        );
+        expect(service.buildBootstrapState()['lockEnabled'], isFalse);
+      } finally {
+        service.dispose();
+        securitySetting = previousSecurity;
+        log = previousLog;
+      }
+    });
   });
 }
 

@@ -6,6 +6,7 @@ public struct EHSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var values: [String: JSONValue] = [:]
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -14,16 +15,25 @@ public struct EHSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadEH() } }
+                }
+            }
             Section(l10n.t("ehAndTagSets")) {
                 Picker(
                     l10n.t("activeSite"),
                     selection: Binding(
                         get: { values["site"]?.stringValue ?? client.bootstrapState.site },
                         set: { next in
-                            values["site"] = .string(next)
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection("eh", values: ["site": .string(next)])
-                            }
+                            let previous = values["site"]
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { values["site"] = .string(next) },
+                                restore: { values["site"] = previous },
+                                save: { try await client.updateDetailedSettingsSection("eh", values: ["site": .string(next)]) }
+                            )
                         }
                     )
                 ) {
@@ -46,16 +56,22 @@ public struct EHSettingsView: View {
                 )
                 Toggle(
                     l10n.t("enableTagTranslation"),
-                    isOn: boolBinding("enableTagTranslation", defaultValue: true)
+                    isOn: boolBinding("enableTagTranslation", defaultValue: false)
                 )
             }
         }
         .navigationTitle(l10n.t("ehSettings"))
-        .task {
-            defer { isLoading = false }
-            if let res = try? await client.getDetailedSettingsSection("eh") {
-                values = res.values
-            }
+        .task { await loadEH() }
+    }
+
+    private func loadEH() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            values = try await client.getDetailedSettingsSection("eh").values
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
@@ -63,10 +79,13 @@ public struct EHSettingsView: View {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
-                values[key] = .bool(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("eh", values: [key: .bool(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .bool(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("eh", values: [key: .bool(next)]) }
+                )
             }
         )
     }
@@ -115,7 +134,11 @@ public struct TagSetsView: View {
                                     get: { data.enabled },
                                     set: { next in
                                         Task {
-                                            _ = try? await client.updateTagSet(tagSetNo: tagSetNo, enable: next)
+                                            do {
+                                                _ = try await client.updateTagSet(tagSetNo: tagSetNo, enable: next)
+                                            } catch {
+                                                client.showLocalToast(error.localizedDescription)
+                                            }
                                             await load()
                                         }
                                     }
@@ -153,11 +176,15 @@ public struct TagSetsView: View {
                                     Spacer()
                                     Button {
                                         Task {
-                                            _ = try? await client.updateTagSet(
-                                                tagSetNo: tagSetNo,
-                                                tagId: tag.tagId,
-                                                watched: !tag.watched
-                                            )
+                                            do {
+                                                _ = try await client.updateTagSet(
+                                                    tagSetNo: tagSetNo,
+                                                    tagId: tag.tagId,
+                                                    watched: !tag.watched
+                                                )
+                                            } catch {
+                                                client.showLocalToast(error.localizedDescription)
+                                            }
                                             await load()
                                         }
                                     } label: {
@@ -168,10 +195,14 @@ public struct TagSetsView: View {
                                 .swipeActions(edge: .trailing) {
                                     Button(role: .destructive) {
                                         Task {
-                                            _ = try? await client.deleteTagSetEntry(
-                                                tagSetNo: tagSetNo,
-                                                watchedTagId: tag.tagId
-                                            )
+                                            do {
+                                                _ = try await client.deleteTagSetEntry(
+                                                    tagSetNo: tagSetNo,
+                                                    watchedTagId: tag.tagId
+                                                )
+                                            } catch {
+                                                client.showLocalToast(error.localizedDescription)
+                                            }
                                             await load()
                                         }
                                     } label: {

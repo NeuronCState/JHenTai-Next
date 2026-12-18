@@ -11,35 +11,28 @@ public struct ToastSnackOverlayView: View {
     }
 
     public var body: some View {
-        ZStack {
-            if let snack = client.activeSnack {
-                VStack {
+        // The clear background fills the shell overlay without becoming a hit target.
+        // Snack and toast controls are overlaid on top of it, so taps outside them pass through.
+        Color.clear
+            .allowsHitTesting(false)
+            .overlay(alignment: .top) {
+                if let snack = client.activeSnack {
                     snackBanner(snack)
                         .padding(.top, 12)
                         .padding(.horizontal, 16)
                         .transition(.move(edge: .top).combined(with: .opacity))
-                    Spacer()
                 }
             }
-
-            if let toast = client.activeToast {
-                VStack {
-                    if !toast.isCenter {
-                        Spacer()
-                    }
+            .overlay(alignment: client.activeToast?.isCenter == true ? .center : .bottom) {
+                if let toast = client.activeToast {
                     toastPill(toast)
                         .padding(.horizontal, 20)
                         .padding(.bottom, toast.isCenter ? 0 : 28)
                         .transition(.scale(scale: 0.94).combined(with: .opacity))
-                    if toast.isCenter {
-                        Spacer()
-                    }
                 }
             }
-        }
-        .animation(.spring(duration: 0.28), value: client.activeToast?.id)
-        .animation(.spring(duration: 0.30), value: client.activeSnack?.id)
-        .allowsHitTesting(client.activeSnack != nil)
+            .animation(.spring(duration: 0.28), value: client.activeToast?.id)
+            .animation(.spring(duration: 0.30), value: client.activeSnack?.id)
     }
 
     private func toastPill(_ toast: ToastEvent) -> some View {
@@ -50,6 +43,7 @@ public struct ToastSnackOverlayView: View {
             .padding(.vertical, 10)
             .jhGlassCapsule()
             .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+            .contentShape(Capsule())
             .onTapGesture {
                 client.dismissToast()
             }
@@ -75,10 +69,7 @@ public struct ToastSnackOverlayView: View {
 
             if snack.hasAction, let actionId = snack.actionId {
                 Button(client.t("open")) {
-                    Task {
-                        _ = try? await client.invokeSnackAction(actionId: actionId)
-                        client.dismissSnack()
-                    }
+                    Task { await runSnackAction(actionId) }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -98,5 +89,18 @@ public struct ToastSnackOverlayView: View {
         .frame(maxWidth: 460)
         .jhGlassCard(cornerRadius: 18, interactive: true)
         .shadow(color: .black.opacity(0.14), radius: 16, y: 6)
+    }
+
+    private func runSnackAction(_ actionId: String) async {
+        do {
+            let invoked = try await client.invokeSnackAction(actionId: actionId)
+            guard invoked else {
+                client.showLocalToast(client.t("unableToLoad"))
+                return
+            }
+            client.dismissSnack()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
     }
 }

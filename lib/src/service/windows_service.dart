@@ -7,11 +7,20 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/bridge/native_bridge_models.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/model/gallery_image_page_url.dart';
+import 'package:jhentai/src/model/gallery_url.dart';
+import 'package:jhentai/src/pages/details/details_page_logic.dart';
+import 'package:jhentai/src/pages/gallery_image/gallery_image_page_logic.dart';
+import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
+import 'package:jhentai/src/setting/user_setting.dart';
+import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/screen_size_util.dart';
+import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:macos_window_utils/macos_window_utils.dart';
 import 'package:path/path.dart' as path;
 import 'package:throttling/throttling.dart';
@@ -43,6 +52,10 @@ class WindowService
   bool _quitting = false;
 
   bool get isSilentModeActive => _silentModeActive;
+
+  static const MethodChannel _flutterDeepLinkChannel =
+      MethodChannel('jhentai/flutter_deep_link');
+  bool _flutterDeepLinkChannelInitialized = false;
 
   double windowWidth = 1280;
   double windowHeight = 720;
@@ -156,9 +169,11 @@ class WindowService
 
   @override
   Future<void> doAfterBeanReady() async {
+    _ensureFlutterDeepLinkChannel();
     WidgetsBinding.instance.addObserver(this);
     ever(styleSetting.themeMode, (_) => unawaited(_syncMacOSAppearance()));
     ever(advancedSetting.lanStayResident, (enabled) async {
+      _emitLanStayResidentChanged(enabled);
       await _applyResidentMode(enabled || _silentModeActive);
     });
     if (advancedSetting.lanStayResident.value || _silentModeActive) {
@@ -168,7 +183,139 @@ class WindowService
 
   Future<void> setSilentModeActive(bool active) async {
     _silentModeActive = active;
+    nativeBridgeService.emitEvent(
+      NativeBridgeEvent.lanSilentModeChanged,
+      <String, dynamic>{'enabled': active},
+    );
     await _applyResidentMode(advancedSetting.lanStayResident.value || _silentModeActive);
+  }
+
+  /// Keeps the macOS host's `isResidentModeActive` in sync when Flutter changes
+  /// the stay-resident setting after launch. `residentTray` in bootstrap also
+  /// includes silent mode, so send the pure `lanStayResident` value explicitly.
+  void _emitLanStayResidentChanged(bool enabled) {
+    nativeBridgeService.emitEvent(
+      NativeBridgeEvent.settingsChanged,
+      <String, dynamic>{
+        'section': 'advanced',
+        'key': 'lanStayResident',
+        'value': enabled,
+        'lanStayResident': enabled,
+        'residentTray': enabled || _silentModeActive,
+      },
+    );
+  }
+
+  void _ensureFlutterDeepLinkChannel() {
+    if (_flutterDeepLinkChannelInitialized) {
+      return;
+    }
+    _flutterDeepLinkChannelInitialized = true;
+    _flutterDeepLinkChannel.setMethodCallHandler(_handleFlutterDeepLinkCall);
+    unawaited(_drainPendingFlutterDeepLinks());
+  }
+
+  Future<dynamic> _handleFlutterDeepLinkCall(MethodCall call) async {
+    if (call.method == 'openUrl') {
+      final Object? raw = call.arguments;
+      if (raw is String && raw.trim().isNotEmpty) {
+        _scheduleFlutterDeepLink(raw.trim());
+        return true;
+      }
+      return false;
+    }
+    return null;
+  }
+
+  /// The host queues URLs that arrive before the Dart handler is installed
+  /// (e.g. an iOS cold-start URL) and hands them over when Dart signals ready.
+  Future<void> _drainPendingFlutterDeepLinks() async {
+    try {
+      final List<dynamic>? pending = await _flutterDeepLinkChannel
+          .invokeListMethod<dynamic>('takePendingDeepLinks');
+      if (pending == null) {
+        return;
+      }
+      for (final Object? raw in pending) {
+        if (raw is String && raw.trim().isNotEmpty) {
+          _scheduleFlutterDeepLink(raw.trim());
+        }
+      }
+    } on MissingPluginException {
+      // Non-Apple hosts/tests have no Flutter deep-link channel.
+    } catch (error, stack) {
+      log.warning('Failed to read pending Flutter deep links', error, true);
+      log.trace(stack);
+    }
+  }
+
+  void _scheduleFlutterDeepLink(String rawUrl) {
+    // Cold-start URLs can arrive before Navigator/first frame is ready.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _openFlutterDeepLink(rawUrl);
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  void _openFlutterDeepLink(String rawUrl) {
+    // A deep link must never push a route above the Flutter lock screen.
+    if (isRouteAtTop(Routes.lock)) {
+      log.info('Ignoring Flutter deep link while app lock is on top');
+      return;
+    }
+
+    final GalleryUrl? galleryUrl = GalleryUrl.tryParse(rawUrl);
+    if (galleryUrl != null) {
+      if (!galleryUrl.isEH && !userSetting.hasLoggedIn()) {
+        toast('needLoginToOperate'.tr);
+        return;
+      }
+      toRoute(
+        Routes.details,
+        arguments: DetailsPageArgument(galleryUrl: galleryUrl),
+        offAllBefore: false,
+        preventDuplicates: false,
+      );
+      return;
+    }
+
+    final GalleryImagePageUrl? pageUrl = GalleryImagePageUrl.tryParse(rawUrl);
+    if (pageUrl != null) {
+      toRoute(
+        Routes.imagePage,
+        arguments: GalleryImagePageArgument(galleryImagePageUrl: pageUrl),
+        offAllBefore: false,
+      );
+      return;
+    }
+
+    toast('Invalid jump link', isShort: false);
+  }
+
+  Future<void> saveReportedGeometry({
+    double? width,
+    double? height,
+    bool? maximized,
+    bool? fullScreen,
+  }) async {
+    if (width != null && height != null && width >= 480 && height >= 320) {
+      windowWidth = width;
+      windowHeight = height;
+      await localConfigService.write(
+        configKey: ConfigEnum.windowWidth,
+        value: width.toString(),
+      );
+      await localConfigService.write(
+        configKey: ConfigEnum.windowHeight,
+        value: height.toString(),
+      );
+    }
+    if (maximized != null) {
+      await saveMaximizeWindow(maximized);
+    }
+    if (fullScreen != null) {
+      await saveFullScreen(fullScreen);
+    }
   }
 
   @override
@@ -372,7 +519,17 @@ class WindowService
   }
 
   void handleWindowResized() {
+    if (nativeBridgeService.isNativeMode) {
+      // The SwiftUI host reports the real NSWindow frame via app.saveWindowGeometry.
+      return;
+    }
     windowResizedDebouncing.debounce(() {
+      // In SwiftUI mode the host reports the real NSWindow frame through
+      // app.saveWindowGeometry. Flutter's Get.width/Get.height may be stale
+      // (the Flutter view is detached) and must not overwrite that.
+      if (nativeBridgeService.isNativeMode) {
+        return;
+      }
       windowWidth = fullScreenWidth;
       windowHeight = screenHeight;
 

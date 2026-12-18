@@ -22,10 +22,18 @@ final class NativeHostManager {
   private var isShutDown = false
   private(set) var isNativeUIMode = false
   private(set) var isSilentModeActive = false
+  private(set) var isResidentModeActive = false
+
+  var preventsTerminationOnWindowClose: Bool {
+    isSilentModeActive || isResidentModeActive
+  }
 
   private weak var window: NSWindow?
   private var windowUtilsViewController: MacOSWindowUtilsViewController?
   private let silentWindowDelegate = SilentCloseWindowDelegate()
+  private let trayController = ResidentTrayController()
+  private var statusItem: NSStatusItem?
+  private var didRestoreWindowGeometry = false
   private var requestedNativeMode: Bool?
   private var isSwitchingMode = false
   private var proxyChannel: FlutterMethodChannel?
@@ -40,21 +48,43 @@ final class NativeHostManager {
 
   private var deepLinkContinuation: AsyncStream<String>.Continuation?
   private var pendingDeepLinkURLs: [String] = []
+  private var flutterDeepLinkChannel: FlutterMethodChannel?
+  private var pendingFlutterDeepLinks: [String] = []
+  private var geometryNoteTask: Task<Void, Never>?
 
   var shouldShowPrivacyBlur: Bool {
     isNativeUIMode && !isSilentModeActive && (privacyBlurEnabled || authOnResumeEnabled)
   }
 
+  /// OS 26 gate: major >= 26, same threshold as StyleSetting.isAppleOS26Plus.
   static var supportsNativeUI: Bool {
+    guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 else {
+      return false
+    }
     if #available(macOS 26.0, *) {
       return true
     }
     return false
   }
 
+  private static let useNativeUIDefaultsKey = "jhentai.macos.useNativeAppleUI"
+  private static var persistedUseNativeUI: Bool {
+    get {
+      // Unset means the user has not chosen SwiftUI. Defaulting to true made
+      // the first Flutter launch after an upgrade flash the native shell.
+      if UserDefaults.standard.object(forKey: useNativeUIDefaultsKey) == nil {
+        return false
+      }
+      return UserDefaults.standard.bool(forKey: useNativeUIDefaultsKey)
+    }
+    set {
+      UserDefaults.standard.set(newValue, forKey: useNativeUIDefaultsKey)
+    }
+  }
+
   private init() {
     let project = FlutterDartProject()
-    if Self.supportsNativeUI {
+    if Self.supportsNativeUI && Self.persistedUseNativeUI {
       project.dartEntrypointArguments = [NativeBridgeChannels.nativeUILaunchArg]
     }
     self.engine = FlutterEngine(
@@ -68,7 +98,7 @@ final class NativeHostManager {
     guard !isEngineStarted else { return }
     isEngineStarted = true
 
-    isNativeUIMode = Self.supportsNativeUI
+    isNativeUIMode = Self.supportsNativeUI && Self.persistedUseNativeUI
 
     engine.run(withEntrypoint: nil)
 
@@ -80,6 +110,7 @@ final class NativeHostManager {
 
     registerPluginsOnce()
     installAppLifecycleObservers()
+    registerFlutterDeepLinkChannel()
     captureLaunchGalleryArgument()
   }
 
@@ -96,6 +127,7 @@ final class NativeHostManager {
 
   private func requestMode(native: Bool) {
     guard !isShutDown, !native || Self.supportsNativeUI else { return }
+    Self.persistedUseNativeUI = native
     requestedNativeMode = native
     scheduleModeSwitch()
   }
@@ -120,6 +152,7 @@ final class NativeHostManager {
     }
 
     isNativeUIMode = native
+    Self.persistedUseNativeUI = native
     if native, #available(macOS 26.0, *) {
       showNativeSwiftUI(in: window)
     } else {
@@ -159,6 +192,11 @@ final class NativeHostManager {
     lifecycleObservers.removeAll()
     engine.viewController = nil
     windowUtilsViewController = nil
+    geometryNoteTask?.cancel()
+    geometryNoteTask = nil
+    flutterDeepLinkChannel?.setMethodCallHandler(nil)
+    flutterDeepLinkChannel = nil
+    pendingFlutterDeepLinks.removeAll()
     singleImageSaveDirectory.stopAccessing()
     engine.shutDownEngine()
   }
@@ -199,7 +237,7 @@ final class NativeHostManager {
     window.ignoresMouseEvents = false
     window.setFrame(windowFrame, display: true)
     window.invalidateShadow()
-    window.delegate = silentWindowDelegate
+    installWindowDelegate(on: window)
   }
 
   func reopenMainWindowIfNeeded() {
@@ -250,6 +288,8 @@ final class NativeHostManager {
   }
 
   private func showFlutterUI(in window: NSWindow) {
+    transport?.clearPendingLocalEvents()
+    pendingDeepLinkURLs.removeAll()
     let windowFrame = window.frame
 
     window.toolbar = nil
@@ -275,7 +315,14 @@ final class NativeHostManager {
     window.backgroundColor = .clear
     window.setFrame(windowFrame, display: true)
     window.invalidateShadow()
-    window.delegate = silentWindowDelegate
+    installWindowDelegate(on: window)
+    // Hand the window back to window_manager while Flutter owns the window.
+    // A later SwiftUI switch captures it again via installWindowDelegate.
+    if let forwarded = silentWindowDelegate.forwardedDelegate {
+      window.delegate = forwarded
+      silentWindowDelegate.forwardedDelegate = nil
+    }
+    updateHostTray()
   }
 
   // MARK: - Privacy Blur & Deep Links
@@ -304,6 +351,10 @@ final class NativeHostManager {
   }
 
   private func captureLaunchGalleryArgument() {
+    // Flutter desktop consumes -g/--gallery itself via launchArguments
+    // (home_page.dart _initLaunchArguments). Do not route it twice through
+    // the Flutter deep-link channel in Flutter UI mode.
+    guard isNativeUIMode else { return }
     let args = CommandLine.arguments
     guard let idx = args.firstIndex(of: "-g"), idx + 1 < args.count else { return }
     let raw = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -330,6 +381,10 @@ final class NativeHostManager {
   }
 
   func handleIncomingURL(_ url: URL) {
+    guard isNativeUIMode else {
+      forwardDeepLinkToFlutter(url)
+      return
+    }
     let urlString = url.absoluteString
     if let continuation = deepLinkContinuation {
       continuation.yield(urlString)
@@ -340,6 +395,59 @@ final class NativeHostManager {
       pendingDeepLinkURLs.append(urlString)
     }
     transport?.emitLocalEvent(type: "app.openUrl", payload: ["url": urlString])
+  }
+
+  /// Flutter UI mode has no SwiftUI `JHenTaiBridgeClient` subscriber. Forward
+  /// URL deliveries to the Dart-side Flutter deep-link handler instead of
+  /// buffering them in the SwiftUI event channel (where they would be replayed
+  /// as stale links on some later SwiftUI switch).
+  private func enqueueFlutterDeepLink(_ urlString: String) {
+    guard !pendingFlutterDeepLinks.contains(urlString) else { return }
+    if pendingFlutterDeepLinks.count >= 8 {
+      pendingFlutterDeepLinks.removeFirst()
+    }
+    pendingFlutterDeepLinks.append(urlString)
+  }
+
+  /// Queue only while Dart has no handler. Once the channel exists, deliver
+  /// once via `openUrl` and queue only if that delivery was not handled.
+  /// Queuing and invoking together replayed the same cold-start URL.
+  private func forwardDeepLinkToFlutter(_ url: URL) {
+    let urlString = url.absoluteString
+    guard let channel = flutterDeepLinkChannel else {
+      enqueueFlutterDeepLink(urlString)
+      return
+    }
+    channel.invokeMethod("openUrl", arguments: urlString) { [weak self] result in
+      let handled = (result as? Bool) ?? (result as? NSNumber)?.boolValue ?? false
+      guard !handled else { return }
+      Task { @MainActor [weak self] in
+        self?.enqueueFlutterDeepLink(urlString)
+      }
+    }
+  }
+
+  /// Dart calls `takePendingDeepLinks` once its method-call handler is ready;
+  /// this returns host-queued URLs (for example an iOS cold-start URL) without
+  /// ever exposing them to the SwiftUI event stream.
+  private func registerFlutterDeepLinkChannel() {
+    guard flutterDeepLinkChannel == nil else { return }
+    let channel = FlutterMethodChannel(
+      name: "jhentai/flutter_deep_link",
+      binaryMessenger: engine.binaryMessenger
+    )
+    channel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "takePendingDeepLinks" {
+        Task { @MainActor [weak self] in
+          let pending = self?.pendingFlutterDeepLinks ?? []
+          self?.pendingFlutterDeepLinks.removeAll()
+          result(pending)
+        }
+        return
+      }
+      result(FlutterMethodNotImplemented)
+    }
+    flutterDeepLinkChannel = channel
   }
 
   private func refreshSecurityFlags() {
@@ -386,13 +494,19 @@ final class NativeHostManager {
         privacyBlurEnabled = enableBlur
       }
       refreshSecurityFlags()
+      applyBootstrapChrome(from: payload)
       if let useNative = Self.resolveUseNativeUI(from: payload) {
+        Self.persistedUseNativeUI = useNative
         requestMode(native: useNative)
       }
     case "settings.changed":
       let section = payload["section"] as? String
       let key = payload["key"] as? String
-      if section == "style",
+      if section == "advanced", key == "lanStayResident",
+         let resident = (payload["lanStayResident"] as? Bool) ?? (payload["value"] as? Bool) {
+        isResidentModeActive = resident
+        updateHostTray()
+      } else if section == "style",
          key == "appleVisualStyle" || key == "preferNativeAppleUI",
          let useNative = Self.resolveUseNativeUI(from: payload) {
         requestMode(native: useNative)
@@ -411,6 +525,7 @@ final class NativeHostManager {
     case "lan.silentModeChanged":
       if let enabled = payload["enabled"] as? Bool {
         isSilentModeActive = enabled
+        updateHostTray()
       }
     default:
       break
@@ -513,13 +628,216 @@ final class NativeHostManager {
   }
 }
 
+extension NativeHostManager {
+  fileprivate func installWindowDelegate(on window: NSWindow) {
+    let current = window.delegate
+    if let current, current !== silentWindowDelegate {
+      silentWindowDelegate.forwardedDelegate = current
+    }
+    if window.delegate !== silentWindowDelegate {
+      window.delegate = silentWindowDelegate
+    }
+  }
+
+  /// Saves native window geometry after a short quiet period. `windowDidResize`
+  /// fires continuously during live resize and also fires after a green-button
+  /// zoom, which is the only signal that captures maximize state.
+  fileprivate func scheduleNativeWindowGeometryNote() {
+    geometryNoteTask?.cancel()
+    geometryNoteTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 350_000_000)
+      guard !Task.isCancelled else { return }
+      self?.noteNativeWindowGeometry()
+    }
+  }
+
+  fileprivate func updateHostTray() {
+    let showHostTray = isNativeUIMode
+      && preventsTerminationOnWindowClose
+      && silentWindowDelegate.forwardedDelegate == nil
+    if showHostTray {
+      guard statusItem == nil else { return }
+      let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+      item.button?.image = NSImage(
+        systemSymbolName: "books.vertical",
+        accessibilityDescription: "JHenTai-Next"
+      )
+      let menu = NSMenu()
+      let showItem = NSMenuItem(
+        title: "Show",
+        action: #selector(ResidentTrayController.showWindow(_:)),
+        keyEquivalent: ""
+      )
+      showItem.target = trayController
+      let quitItem = NSMenuItem(
+        title: "Quit",
+        action: #selector(ResidentTrayController.quit(_:)),
+        keyEquivalent: "q"
+      )
+      quitItem.target = trayController
+      menu.addItem(showItem)
+      menu.addItem(.separator())
+      menu.addItem(quitItem)
+      item.menu = menu
+      statusItem = item
+    } else if let statusItem {
+      NSStatusBar.system.removeStatusItem(statusItem)
+      self.statusItem = nil
+    }
+  }
+
+  fileprivate func applyBootstrapChrome(from payload: [String: Any]) {
+    if let silent = payload["silentModeActive"] as? Bool {
+      isSilentModeActive = silent
+    }
+    if let resident = payload["residentTray"] as? Bool {
+      isResidentModeActive = resident
+    }
+    updateHostTray()
+    restoreWindowGeometryIfNeeded(from: payload)
+  }
+
+  fileprivate func restoreWindowGeometryIfNeeded(from payload: [String: Any]) {
+    guard isNativeUIMode, !didRestoreWindowGeometry, let window else { return }
+    didRestoreWindowGeometry = true
+    if payload["windowFullScreen"] as? Bool == true {
+      if !window.styleMask.contains(.fullScreen) {
+        window.toggleFullScreen(nil)
+      }
+      return
+    }
+    if payload["windowMaximized"] as? Bool == true {
+      if !window.isZoomed {
+        window.zoom(nil)
+      }
+      return
+    }
+    guard let width = Self.cgFloatValue(payload["windowWidth"]),
+          let height = Self.cgFloatValue(payload["windowHeight"]),
+          width >= 480, height >= 320 else { return }
+    var frame = window.frame
+    let dx = width - frame.size.width
+    let dy = height - frame.size.height
+    frame.size.width = width
+    frame.size.height = height
+    frame.origin.x -= dx / 2
+    frame.origin.y -= dy / 2
+    window.setFrame(frame, display: true)
+  }
+
+  fileprivate func noteNativeWindowGeometry() {
+    guard isNativeUIMode, let window, let transport else { return }
+    let frame = window.frame
+    let maximized = window.isZoomed
+    let fullScreen = window.styleMask.contains(.fullScreen)
+    Task {
+      _ = try? await transport.invoke(
+        method: "app.saveWindowGeometry",
+        arguments: [
+          "width": Double(frame.size.width),
+          "height": Double(frame.size.height),
+          "maximized": maximized,
+          "fullScreen": fullScreen,
+        ]
+      )
+    }
+  }
+
+  fileprivate static func cgFloatValue(_ value: Any?) -> CGFloat? {
+    if let number = value as? NSNumber {
+      return CGFloat(number.doubleValue)
+    }
+    return nil
+  }
+}
+
+@MainActor
+private final class ResidentTrayController: NSObject {
+  @objc func showWindow(_ sender: Any?) {
+    NativeHostManager.shared.reopenMainWindowIfNeeded()
+  }
+
+  @objc func quit(_ sender: Any?) {
+    NSApp.terminate(nil)
+  }
+}
+
 @MainActor
 private final class SilentCloseWindowDelegate: NSObject, NSWindowDelegate {
+  weak var forwardedDelegate: NSWindowDelegate?
+
   func windowShouldClose(_ sender: NSWindow) -> Bool {
-    if NativeHostManager.shared.isSilentModeActive {
+    if NativeHostManager.shared.preventsTerminationOnWindowClose {
       sender.orderOut(nil)
       return false
     }
+    if let forwarded = forwardedDelegate, forwarded.responds(to: #selector(windowShouldClose(_:))) {
+      return forwarded.windowShouldClose?(sender) ?? true
+    }
     return true
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    forwardedDelegate?.windowWillClose?(notification)
+  }
+
+  func windowDidResize(_ notification: Notification) {
+    forwardedDelegate?.windowDidResize?(notification)
+    NativeHostManager.shared.scheduleNativeWindowGeometryNote()
+  }
+
+  func windowDidEndLiveResize(_ notification: Notification) {
+    forwardedDelegate?.windowDidEndLiveResize?(notification)
+    NativeHostManager.shared.noteNativeWindowGeometry()
+  }
+
+  func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+    NativeHostManager.shared.scheduleNativeWindowGeometryNote()
+    if let forwarded = forwardedDelegate, forwarded.responds(to: #selector(windowShouldZoom(_:toFrame:))) {
+      return forwarded.windowShouldZoom?(window, toFrame: newFrame) ?? true
+    }
+    return true
+  }
+
+  func windowWillMove(_ notification: Notification) {
+    forwardedDelegate?.windowWillMove?(notification)
+  }
+
+  func windowDidMove(_ notification: Notification) {
+    forwardedDelegate?.windowDidMove?(notification)
+  }
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    forwardedDelegate?.windowDidBecomeKey?(notification)
+  }
+
+  func windowDidResignKey(_ notification: Notification) {
+    forwardedDelegate?.windowDidResignKey?(notification)
+  }
+
+  func windowDidBecomeMain(_ notification: Notification) {
+    forwardedDelegate?.windowDidBecomeMain?(notification)
+  }
+
+  func windowDidResignMain(_ notification: Notification) {
+    forwardedDelegate?.windowDidResignMain?(notification)
+  }
+
+  func windowDidMiniaturize(_ notification: Notification) {
+    forwardedDelegate?.windowDidMiniaturize?(notification)
+  }
+
+  func windowDidDeminiaturize(_ notification: Notification) {
+    forwardedDelegate?.windowDidDeminiaturize?(notification)
+  }
+
+  func windowDidEnterFullScreen(_ notification: Notification) {
+    forwardedDelegate?.windowDidEnterFullScreen?(notification)
+    NativeHostManager.shared.noteNativeWindowGeometry()
+  }
+
+  func windowDidExitFullScreen(_ notification: Notification) {
+    forwardedDelegate?.windowDidExitFullScreen?(notification)
+    NativeHostManager.shared.noteNativeWindowGeometry()
   }
 }

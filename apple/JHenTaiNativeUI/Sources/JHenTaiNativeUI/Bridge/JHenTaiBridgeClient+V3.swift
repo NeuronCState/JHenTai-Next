@@ -130,6 +130,8 @@ public extension JHenTaiBridgeClient {
         proxyAddress: String? = nil,
         proxyUsername: String? = nil,
         proxyPassword: String? = nil,
+        clearProxyUsername: Bool? = nil,
+        clearProxyPassword: Bool? = nil,
         enableDomainFronting: Bool? = nil,
         connectTimeout: Int? = nil,
         receiveTimeout: Int? = nil,
@@ -141,6 +143,8 @@ public extension JHenTaiBridgeClient {
         if let proxyAddress { args["proxyAddress"] = proxyAddress }
         if let proxyUsername { args["proxyUsername"] = proxyUsername }
         if let proxyPassword { args["proxyPassword"] = proxyPassword }
+        if clearProxyUsername == true { args["clearProxyUsername"] = true }
+        if clearProxyPassword == true { args["clearProxyPassword"] = true }
         if let enableDomainFronting { args["enableDomainFronting"] = enableDomainFronting }
         if let connectTimeout { args["connectTimeout"] = connectTimeout }
         if let receiveTimeout { args["receiveTimeout"] = receiveTimeout }
@@ -199,14 +203,20 @@ public extension JHenTaiBridgeClient {
 
     @discardableResult
     func setLanSilentMode(_ enabled: Bool) async throws -> LanSilentModeResponse {
+        let previous = isLanSilentModeActive
         isLanSilentModeActive = enabled
-        let box = try await transport.invoke(
-            method: "lan.setSilentMode",
-            arguments: ["enabled": enabled]
-        )
-        let response = try box.decode(LanSilentModeResponse.self)
-        isLanSilentModeActive = response.enabled
-        return response
+        do {
+            let box = try await transport.invoke(
+                method: "lan.setSilentMode",
+                arguments: ["enabled": enabled]
+            )
+            let response = try box.decode(LanSilentModeResponse.self)
+            isLanSilentModeActive = response.enabled
+            return response
+        } catch {
+            isLanSilentModeActive = previous
+            throw error
+        }
     }
 
     @discardableResult
@@ -356,12 +366,16 @@ public extension JHenTaiBridgeClient {
         botType: String? = nil,
         apiAddress: String? = nil,
         apiKey: String? = nil,
+        clearApiAddress: Bool? = nil,
+        clearApiKey: Bool? = nil,
         useProxyServer: Bool? = nil
     ) async throws -> ArchiveBotSaveResponse {
         var args: [String: any Sendable] = [:]
         if let botType { args["botType"] = botType }
         if let apiAddress { args["apiAddress"] = apiAddress }
         if let apiKey { args["apiKey"] = apiKey }
+        if clearApiAddress == true { args["clearApiAddress"] = true }
+        if clearApiKey == true { args["clearApiKey"] = true }
         if let useProxyServer { args["useProxyServer"] = useProxyServer }
         let box = try await transport.invoke(method: "archiveBot.saveConfig", arguments: args)
         return try box.decode(ArchiveBotSaveResponse.self)

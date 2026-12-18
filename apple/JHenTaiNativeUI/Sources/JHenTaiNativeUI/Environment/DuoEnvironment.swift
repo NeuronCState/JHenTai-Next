@@ -100,14 +100,15 @@ public struct DuoLayoutMetrics: Sendable, Equatable {
         safeAreaTrailing: CGFloat,
         isCompactHorizontalSizeClass: Bool,
         isMacOS: Bool = false,
-        isPhoneIdiom: Bool = false
+        isPhoneIdiom: Bool = true
     ) -> DuoLayoutMetrics {
         let eps: CGFloat = 0.5
         let hasTop = safeAreaTop > eps
         let hasLeading = safeAreaLeading > eps
         let hasTrailing = safeAreaTrailing > eps
 
-        let isDuoVerticalBar = !isMacOS && !hasTop && (hasLeading != hasTrailing)
+        // Asymmetric insets only mean iPhone Duo on the phone idiom. iPad must stay a regular split.
+        let isDuoVerticalBar = !isMacOS && isPhoneIdiom && !hasTop && (hasLeading != hasTrailing)
         let barSide: DuoBarSide
         if isDuoVerticalBar {
             barSide = hasLeading ? .leading : .trailing
@@ -158,6 +159,25 @@ public struct DuoLayoutMetrics: Sendable, Equatable {
         )
     }
 
+    /// Uses the view's own window insets only when the geometry proxy reports none.
+    /// An arbitrary key window is never consulted.
+    public static func resolveSafeArea(
+        proxyTop: CGFloat,
+        proxyBottom: CGFloat,
+        proxyLeading: CGFloat,
+        proxyTrailing: CGFloat,
+        hostTop: CGFloat?,
+        hostBottom: CGFloat?,
+        hostLeading: CGFloat?,
+        hostTrailing: CGFloat?
+    ) -> (top: CGFloat, bottom: CGFloat, leading: CGFloat, trailing: CGFloat) {
+        let proxyIsZero = proxyTop == 0 && proxyBottom == 0 && proxyLeading == 0 && proxyTrailing == 0
+        if proxyIsZero, let hostTop, let hostBottom, let hostLeading, let hostTrailing {
+            return (hostTop, hostBottom, hostLeading, hostTrailing)
+        }
+        return (proxyTop, proxyBottom, proxyLeading, proxyTrailing)
+    }
+
     /// True when ergonomic right-side back button placement is advantageous
     /// (e.g., iPhone Duo vertical-bar layout where thumb reaches the trailing edge).
     public var supportsErgonomicTrailingBack: Bool {
@@ -188,6 +208,9 @@ public extension EnvironmentValues {
 public struct DuoEnvironmentProvider<Content: View>: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var metrics: DuoLayoutMetrics
+    #if canImport(UIKit) && !os(macOS)
+    @State private var hostSafeArea: UIEdgeInsets?
+    #endif
     private let content: Content
 
     public init(@ViewBuilder content: () -> Content) {
@@ -226,6 +249,16 @@ public struct DuoEnvironmentProvider<Content: View>: View {
                             updateMetrics(for: proxy)
                         }
                         #endif
+                        #if canImport(UIKit) && !os(macOS)
+                        .background {
+                            HostWindowSafeAreaProbe { insets in
+                                if insets != hostSafeArea {
+                                    hostSafeArea = insets
+                                    updateMetrics(for: proxy)
+                                }
+                            }
+                        }
+                        #endif
                 }
             }
     }
@@ -242,20 +275,22 @@ public struct DuoEnvironmentProvider<Content: View>: View {
             isMacOS: true
         )
         #else
-        // Prefer proxy safeAreaInsets; cross-check key window safeAreaInsets on iOS
-        // when GeometryReader sits inside an ignoresSafeArea container.
-        var top = proxy.safeAreaInsets.top
-        var bottom = proxy.safeAreaInsets.bottom
-        var leading = proxy.safeAreaInsets.leading
-        var trailing = proxy.safeAreaInsets.trailing
-
-        if top == 0 && bottom == 0 && leading == 0 && trailing == 0,
-           let windowInsets = Self.activeWindowSafeAreaInsets() {
-            top = windowInsets.top
-            bottom = windowInsets.bottom
-            leading = windowInsets.left
-            trailing = windowInsets.right
-        }
+        // Prefer proxy safeAreaInsets. When the reader sits inside ignoresSafeArea,
+        // fall back to the window that actually hosts this view.
+        let resolved = DuoLayoutMetrics.resolveSafeArea(
+            proxyTop: proxy.safeAreaInsets.top,
+            proxyBottom: proxy.safeAreaInsets.bottom,
+            proxyLeading: proxy.safeAreaInsets.leading,
+            proxyTrailing: proxy.safeAreaInsets.trailing,
+            hostTop: hostSafeArea?.top,
+            hostBottom: hostSafeArea?.bottom,
+            hostLeading: hostSafeArea?.left,
+            hostTrailing: hostSafeArea?.right
+        )
+        let top = resolved.top
+        let bottom = resolved.bottom
+        let leading = resolved.leading
+        let trailing = resolved.trailing
 
         return DuoLayoutMetrics.evaluate(
             viewportSize: proxy.size,
@@ -277,14 +312,33 @@ public struct DuoEnvironmentProvider<Content: View>: View {
         }
     }
 
-    #if canImport(UIKit)
-    @MainActor
-    private static func activeWindowSafeAreaInsets() -> UIEdgeInsets? {
-        let scenes = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-        let keyWindow = activeScene?.windows.first { $0.isKeyWindow } ?? activeScene?.windows.first
-        return keyWindow?.safeAreaInsets
+    #if canImport(UIKit) && !os(macOS)
+    private struct HostWindowSafeAreaProbe: UIViewRepresentable {
+        var onResolve: (UIEdgeInsets?) -> Void
+
+        func makeUIView(context: Context) -> ProbeView {
+            let view = ProbeView()
+            view.isUserInteractionEnabled = false
+            view.backgroundColor = .clear
+            view.onResolve = onResolve
+            return view
+        }
+
+        func updateUIView(_ uiView: ProbeView, context: Context) {
+            uiView.onResolve = onResolve
+            uiView.report()
+        }
+
+        final class ProbeView: UIView {
+            var onResolve: ((UIEdgeInsets?) -> Void)?
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                report()
+            }
+            func report() {
+                onResolve?(window?.safeAreaInsets)
+            }
+        }
     }
     #endif
 }

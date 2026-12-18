@@ -612,7 +612,7 @@ struct ReaderDownloadsRegressionTests {
         #expect(imageLoader.contains(".clipped()\n            .contentShape(Rectangle())"))
 
         let detailView = try String(contentsOf: sources.appendingPathComponent("Views/GalleryDetailView.swift"), encoding: .utf8)
-        #expect(detailView.contains(".sheet(item: $activeSheet)"))
+        #expect(detailView.contains(".sheet(item: $activeSheet.gated(by: client.isLocked))"))
         #expect(!detailView.contains(".confirmationDialog("))
         #expect(detailView.contains(#".accessibilityLabel(client.t("download"))"#))
         #expect(detailView.contains(#".accessibilityLabel(client.t("archive"))"#))

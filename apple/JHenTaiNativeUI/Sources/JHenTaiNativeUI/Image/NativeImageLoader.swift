@@ -12,6 +12,24 @@ import AppKit
 public typealias PlatformImage = NSImage
 #endif
 
+/// Observable cache epoch. `EHNativeImage` includes this in its load identity so a
+/// cleared cache cannot keep showing the previous `@State` image.
+public final class NativeImageCacheGeneration: ObservableObject, @unchecked Sendable {
+    public private(set) var value: Int = 0
+
+    public func bump() {
+        if Thread.isMainThread {
+            objectWillChange.send()
+            value &+= 1
+        } else {
+            DispatchQueue.main.async { [self] in
+                self.objectWillChange.send()
+                self.value &+= 1
+            }
+        }
+    }
+}
+
 /// Wrapper box around `CGImage` for `NSCache` storage.
 private final class CachedCGImage: NSObject {
     let cgImage: CGImage
@@ -50,6 +68,8 @@ public actor NativeImageLoader {
     private var sheetTasks: [String: Task<CGImage?, Never>] = [:]
     private let spriteSheets = NSCache<NSString, CachedCGImage>()
     private var resolvedPaths: [String: String] = [:]
+    /// Bumped by `clearCache` so `EHNativeImage` drops a stale `@State` image.
+    public nonisolated let cacheGeneration = NativeImageCacheGeneration()
     private var resolving: [String: (task: Task<String?, Never>, forceRefresh: Bool)] = [:]
     private var inFlight: [String: (task: Task<CGImage?, Never>, forceRefresh: Bool)] = [:]
 
@@ -87,6 +107,7 @@ public actor NativeImageLoader {
         memoryCache.thumbnails.removeAllObjects()
         spriteSheets.removeAllObjects()
         resolvedPaths.removeAll()
+        cacheGeneration.bump()
         if let thumbnailDirectory { try? FileManager.default.removeItem(at: thumbnailDirectory) }
     }
 
@@ -277,7 +298,12 @@ public actor NativeImageLoader {
         guard epoch == cacheEpoch else { return nil }
         if resolving[key]?.forceRefresh == forceRefresh {
             resolving[key] = nil
-            if let path { resolvedPaths[key] = path }
+            if let path {
+                if resolvedPaths.count >= 512 {
+                    resolvedPaths.removeAll(keepingCapacity: false)
+                }
+                resolvedPaths[key] = path
+            }
         }
         return path
     }
@@ -395,16 +421,6 @@ public struct EHNativeImage: View {
     public let contentMode: ContentMode
 
     @Environment(\.nativeImageLoader) private var imageLoader
-    @Environment(\.locale) private var locale
-    @State private var result: (request: RequestID, image: CGImage?)?
-    @State private var loadingRequest: RequestID?
-    @State private var retryNonce: Int = 0
-
-    private struct RequestID: Equatable {
-        let loader: ObjectIdentifier?
-        let key: String
-        let retryNonce: Int
-    }
 
     public init(
         url: String?,
@@ -425,12 +441,56 @@ public struct EHNativeImage: View {
     }
 
     public var body: some View {
+        if let imageLoader {
+            EHNativeImageContent(
+                url: url,
+                localPath: localPath,
+                galleryId: galleryId,
+                pageIndex: pageIndex,
+                maxPixelSize: maxPixelSize,
+                spriteCropRect: spriteCropRect,
+                contentMode: contentMode,
+                imageLoader: imageLoader,
+                cacheGeneration: imageLoader.cacheGeneration
+            )
+        } else {
+            Image(systemName: "photo")
+                .foregroundStyle(.tertiary)
+        }
+    }
+}
+
+private struct EHNativeImageContent: View {
+    let url: String?
+    let localPath: String?
+    let galleryId: Int?
+    let pageIndex: Int?
+    let maxPixelSize: Int
+    let spriteCropRect: CGRect?
+    let contentMode: ContentMode
+    let imageLoader: NativeImageLoader
+    @ObservedObject var cacheGeneration: NativeImageCacheGeneration
+
+    @Environment(\.locale) private var locale
+    @State private var result: (request: RequestID, image: CGImage?)?
+    @State private var loadingRequest: RequestID?
+    @State private var retryNonce: Int = 0
+
+    private struct RequestID: Equatable {
+        let loader: ObjectIdentifier
+        let key: String
+        let retryNonce: Int
+        let cacheGeneration: Int
+    }
+
+    var body: some View {
         let request = RequestID(
-            loader: imageLoader.map(ObjectIdentifier.init),
+            loader: ObjectIdentifier(imageLoader),
             key: NativeImageLoader.imageKey(url: url, localPath: localPath, galleryId: galleryId,
                                             pageIndex: pageIndex, maxPixelSize: maxPixelSize,
                                             spriteCropRect: spriteCropRect),
-            retryNonce: retryNonce
+            retryNonce: retryNonce,
+            cacheGeneration: cacheGeneration.value
         )
         let cached = cachedImage
         let displayed = cached ?? (result?.request == request ? result?.image : nil)
@@ -468,7 +528,7 @@ public struct EHNativeImage: View {
             .clipped()
             .contentShape(Rectangle())
             .task(id: request) {
-                guard let imageLoader, !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }
                 if request.retryNonce == 0, let cached = cachedImage {
                     result = (request, cached)
                     loadingRequest = nil
@@ -491,8 +551,8 @@ public struct EHNativeImage: View {
     }
 
     private var cachedImage: CGImage? {
-        imageLoader?.cachedImage(url: url, localPath: localPath, galleryId: galleryId,
-                                 pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect)
+        imageLoader.cachedImage(url: url, localPath: localPath, galleryId: galleryId,
+                                pageIndex: pageIndex, maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect)
     }
 }
 

@@ -1,5 +1,36 @@
 import SwiftUI
 
+/// Dart `ModelType` wire mapping. Persisted value is `ModelType.values` index
+/// (`ESRGAN` = 0, `ESRGAN_ANIME` = 1, `CUGAN` = 2), not the picker row order.
+enum SuperResolutionModelType: String, CaseIterable, Sendable {
+    case ESRGAN
+    case ESRGAN_ANIME
+    case CUGAN
+
+    var persistedIndex: Int {
+        switch self {
+        case .ESRGAN: 0
+        case .ESRGAN_ANIME: 1
+        case .CUGAN: 2
+        }
+    }
+
+    static func fromPersistedIndex(_ index: Int) -> SuperResolutionModelType {
+        allCases.first { $0.persistedIndex == index } ?? .CUGAN
+    }
+
+    var title: String {
+        switch self {
+        case .ESRGAN: "Real-ESRGAN"
+        case .ESRGAN_ANIME: "Real-ESRGAN Anime"
+        case .CUGAN: "Real-CUGAN"
+        }
+    }
+
+    /// Dart `SuperResolutionEngine.ncnnVulkan` is the persisted default.
+    static let defaultEngine = "ncnnVulkan"
+}
+
 /// Progressive-disclosure Inference Backend settings mirroring Flutter's `setting_inference_page.dart`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct InferenceSettingsView: View {
@@ -7,6 +38,7 @@ public struct InferenceSettingsView: View {
     @State private var status: AIStatusDTO = .empty
     @State private var models: [AIModelItemDTO] = []
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -19,6 +51,12 @@ public struct InferenceSettingsView: View {
         let srInstalled = models.contains { $0.area == "superResolution" && $0.isInstalled }
 
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadStatus() } }
+                }
+            }
             // Section 1 — Run Mode
             Section(l10n.t("runMode")) {
                 Picker(
@@ -100,12 +138,17 @@ public struct InferenceSettingsView: View {
                 ProgressView(l10n.t("loading"))
             }
         }
-        .task {
-            defer { isLoading = false }
-            if let loaded = try? await client.getAIStatus() {
-                status = loaded
-            }
-            models = (try? await client.listAIModels()) ?? []
+        .task { await loadStatus() }
+    }
+
+    private func loadStatus() async {
+        defer { isLoading = false }
+        do {
+            status = try await client.getAIStatus()
+            models = try await client.listAIModels()
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
@@ -113,8 +156,13 @@ public struct InferenceSettingsView: View {
         Binding(
             get: { status.inference[key]?.stringValue ?? defaultValue },
             set: { next in
-                status.inference[key] = .string(next)
-                Task { _ = try? await client.updateAIConfig(area: "inference", values: [key: .string(next)]) }
+                let previous = status.inference[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { status.inference[key] = .string(next) },
+                    restore: { status.inference[key] = previous },
+                    save: { try await client.updateAIConfig(area: "inference", values: [key: .string(next)]) }
+                )
             }
         )
     }
@@ -123,8 +171,13 @@ public struct InferenceSettingsView: View {
         Binding(
             get: { status.inference[key]?.boolValue ?? defaultValue },
             set: { next in
-                status.inference[key] = .bool(next)
-                Task { _ = try? await client.updateAIConfig(area: "inference", values: [key: .bool(next)]) }
+                let previous = status.inference[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { status.inference[key] = .bool(next) },
+                    restore: { status.inference[key] = previous },
+                    save: { try await client.updateAIConfig(area: "inference", values: [key: .bool(next)]) }
+                )
             }
         )
     }
@@ -145,6 +198,7 @@ public struct ImageTranslationSettingsView: View {
     @State private var apiKey: String = ""
     @State private var isSavingAPI: Bool = false
     @State private var configSaveTask: Task<Void, Never>?
+    @State private var modelsLoadError: String?
 
     public init(client: JHenTaiBridgeClient, values: Binding<[String: JSONValue]>) {
         self.client = client
@@ -307,7 +361,12 @@ public struct ImageTranslationSettingsView: View {
                     )
                 } else if translatorEngine == "localGguf" {
                     let localModels = models.filter { $0.area == "translation" }
-                    if localModels.isEmpty {
+                    if let modelsLoadError, localModels.isEmpty {
+                        Text(modelsLoadError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                        Button(l10n.t("retry")) { Task { await reloadModels() } }
+                    } else if localModels.isEmpty {
                         Text(l10n.t("noModelsAvailable"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -389,7 +448,12 @@ public struct ImageTranslationSettingsView: View {
     }
 
     private func reloadModels() async {
-        models = (try? await client.listAIModels()) ?? []
+        do {
+            models = try await client.listAIModels()
+            modelsLoadError = nil
+        } catch {
+            modelsLoadError = error.localizedDescription
+        }
     }
 
     private func stringBinding(_ key: String, defaultValue: String) -> Binding<String> {
@@ -413,6 +477,9 @@ public struct ImageTranslationSettingsView: View {
     static let contextBatchSizes: [(name: String, count: Int)] = [("one", 1), ("two", 2), ("four", 4), ("eight", 8)]
 
     private func saveSetting(_ key: String, value: JSONValue) {
+        let previousValue = values[key]
+        let previousMerge = values["autoMergeText"]
+        let previousBatch = values["contextBatchSize"]
         values[key] = value
         if key == "enableBubbleDetection", value.boolValue == true { values["autoMergeText"] = .bool(true) }
         if key == "translatorEngine", value.stringValue == "appleOnDevice" { values["contextBatchSize"] = .string("one") }
@@ -428,9 +495,10 @@ public struct ImageTranslationSettingsView: View {
                     !enabled || key == "targetLanguage" || key == "appleLiveTextLanguage"
                 client.updateAutoTranslateGalleryTextEnabled(enabled, clearCache: shouldClearCache)
             } catch {
-                if values[key] == value,
-                   let status = try? await client.getAIStatus(), values[key] == value {
-                    values[key] = status.imageTranslation[key]
+                if values[key] == value {
+                    values[key] = previousValue
+                    values["autoMergeText"] = previousMerge
+                    values["contextBatchSize"] = previousBatch
                 }
                 client.showLocalToast(client.t("translationSettingsSaveFailed"))
             }
@@ -480,7 +548,10 @@ public struct SuperResolutionSettingsView: View {
 
     public var body: some View {
         let l10n = client.l10n
-        let currentEngine = values["engine"]?.stringValue ?? "onnx"
+        let currentEngine = values["engine"]?.stringValue ?? SuperResolutionModelType.defaultEngine
+        let selectedModel = SuperResolutionModelType.fromPersistedIndex(
+            values["model"]?.intValue ?? SuperResolutionModelType.CUGAN.persistedIndex
+        )
 
         JHSettingsForm {
             Section(l10n.t("engineAndModel")) {
@@ -489,38 +560,52 @@ public struct SuperResolutionSettingsView: View {
                     selection: Binding(
                         get: { currentEngine },
                         set: { next in
-                            values["engine"] = .string(next)
-                            Task { _ = try? await client.updateAIConfig(area: "superResolution", values: ["engine": .string(next)]) }
+                            let previous = values["engine"]
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { values["engine"] = .string(next) },
+                                restore: { values["engine"] = previous },
+                                save: { try await client.updateAIConfig(area: "superResolution", values: ["engine": .string(next)]) }
+                            )
                         }
                     )
                 ) {
-                    Text(l10n.t("superResEngineOnnx")).tag("onnx")
-                    #if os(macOS)
                     Text(l10n.t("superResEngineVulkan")).tag("ncnnVulkan")
-                    #endif
+                    Text(l10n.t("superResEngineOnnx")).tag("onnx")
                 }
 
                 if currentEngine == "onnx" {
                     let srModels = models.filter { $0.area == "superResolution" }
                     ForEach(srModels) { model in
                         AIModelInlineRow(client: client, model: model) {
-                            models = (try? await client.listAIModels()) ?? []
+                            await reloadModels()
                         }
                     }
                 } else {
                     Picker(
                         l10n.t("superResModel"),
                         selection: Binding(
-                            get: { values["model"]?.intValue ?? 0 },
+                            get: { selectedModel.rawValue },
                             set: { next in
-                                values["model"] = .int(next)
-                                Task { _ = try? await client.updateAIConfig(area: "superResolution", values: ["model": .int(next)]) }
+                                let resolved = SuperResolutionModelType(rawValue: next) ?? .CUGAN
+                                let previous = values["model"]
+                                SettingsWrite.commit(
+                                    client: client,
+                                    apply: { values["model"] = .int(resolved.persistedIndex) },
+                                    restore: { values["model"] = previous },
+                                    save: {
+                                        try await client.updateAIConfig(
+                                            area: "superResolution",
+                                            values: ["model": .int(resolved.persistedIndex)]
+                                        )
+                                    }
+                                )
                             }
                         )
                     ) {
-                        Text("Real-CUGAN").tag(0)
-                        Text("Real-ESRGAN").tag(1)
-                        Text("Real-ESRGAN Anime").tag(2)
+                        ForEach(SuperResolutionModelType.allCases, id: \.rawValue) { model in
+                            Text(model.title).tag(model.rawValue)
+                        }
                     }
 
                     Stepper(
@@ -528,8 +613,13 @@ public struct SuperResolutionSettingsView: View {
                         value: Binding(
                             get: { values["gpuId"]?.intValue ?? 0 },
                             set: { next in
-                                values["gpuId"] = .int(next)
-                                Task { _ = try? await client.updateAIConfig(area: "superResolution", values: ["gpuId": .int(next)]) }
+                                let previous = values["gpuId"]
+                                SettingsWrite.commit(
+                                    client: client,
+                                    apply: { values["gpuId"] = .int(next) },
+                                    restore: { values["gpuId"] = previous },
+                                    save: { try await client.updateAIConfig(area: "superResolution", values: ["gpuId": .int(next)]) }
+                                )
                             }
                         ),
                         in: 0...8
@@ -539,7 +629,15 @@ public struct SuperResolutionSettingsView: View {
         }
         .navigationTitle(l10n.t("superResolution"))
         .task {
-            models = (try? await client.listAIModels()) ?? []
+            await reloadModels()
+        }
+    }
+
+    private func reloadModels() async {
+        do {
+            models = try await client.listAIModels()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
         }
     }
 }
@@ -590,7 +688,11 @@ public struct AIModelInlineRow: View {
                 } else if isInstalled {
                     Button(l10n.t("modelDeleteAction"), role: .destructive) {
                         Task {
-                            _ = try? await client.deleteAIModel(id: model.id, area: model.area)
+                            do {
+                                _ = try await client.deleteAIModel(id: model.id, area: model.area)
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
                             await onMutated()
                         }
                     }
@@ -599,7 +701,11 @@ public struct AIModelInlineRow: View {
                 } else {
                     Button(l10n.t("modelDownloadAction")) {
                         Task {
-                            _ = try? await client.downloadAIModel(id: model.id, area: model.area)
+                            do {
+                                _ = try await client.downloadAIModel(id: model.id, area: model.area)
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
                             await onMutated()
                         }
                     }

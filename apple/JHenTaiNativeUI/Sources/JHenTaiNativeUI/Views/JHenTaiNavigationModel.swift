@@ -82,6 +82,135 @@ public enum CompactRootTab: String, CaseIterable, Identifiable, Hashable, Sendab
     public var id: String { rawValue }
 }
 
+/// Lightweight favorite/rating overlay keyed by gid.
+/// List rows are value types, so cells consult this instead of waiting for a full reload.
+public struct GalleryStatusOverlay: Sendable, Equatable {
+    public var isFavorite: Bool?
+    public var rating: Double?
+    public var hasRated: Bool?
+    public var favoriteCount: Int?
+    public var replacesFavoriteTag = false
+    public var favoriteTagIndex: Int?
+    public var favoriteTagName: String?
+    /// Monotonic write revision used to avoid clearing an overlay that was updated
+    /// after a list request started.
+    public var revision = 0
+
+    public init() {}
+}
+
+/// Pushes a gallery, or pops back to an existing gid instead of stacking a duplicate.
+public enum GalleryStackPolicy {
+    public static func pushing(_ gallery: GalleryDTO, onto path: [GalleryDTO]) -> [GalleryDTO] {
+        if let index = path.lastIndex(where: { $0.gid == gallery.gid }) {
+            return Array(path.prefix(through: index))
+        }
+        var copy = path
+        copy.append(gallery)
+        return copy
+    }
+}
+
+extension GalleryDTO {
+    func applying(_ overlay: GalleryStatusOverlay?) -> GalleryDTO {
+        guard let overlay else { return self }
+        return GalleryDTO(
+            gid: gid,
+            token: token,
+            galleryUrl: galleryUrl,
+            title: title,
+            category: category,
+            coverUrl: coverUrl,
+            coverWidth: coverWidth,
+            coverHeight: coverHeight,
+            coverPath: coverPath,
+            pageCount: pageCount,
+            rating: overlay.rating ?? rating,
+            hasRated: overlay.hasRated ?? hasRated,
+            isFavorite: overlay.isFavorite ?? isFavorite,
+            favoriteTagIndex: overlay.replacesFavoriteTag ? overlay.favoriteTagIndex : favoriteTagIndex,
+            favoriteTagName: overlay.replacesFavoriteTag ? overlay.favoriteTagName : favoriteTagName,
+            language: language,
+            uploader: uploader,
+            publishTime: publishTime,
+            isExpunged: isExpunged,
+            tags: tags,
+            sourceDeviceId: sourceDeviceId
+        )
+    }
+}
+
+/// Search tab session. SearchView is removed from the hierarchy when the tab swaps to
+/// `Color.clear`, so this reference type keeps the query, filters, tags, and cursors.
+@MainActor
+public final class SearchSession: ObservableObject {
+    @Published public var queryText = ""
+    @Published public var isShowingResults = false
+    @Published public var results: [GalleryDTO] = []
+    @Published public var totalCount: Int?
+    @Published public var nextGid: String?
+    @Published public var hasMore = false
+    @Published public var isSearching = false
+    @Published public var isLoadingMore = false
+    @Published public var errorMessage: String?
+    @Published public var loadMoreError: String?
+    @Published public var activeResultsQuery: [String: JSONValue] = [:]
+    @Published public var filter = SearchFilterState()
+    @Published public var useSearchFilters = true
+    @Published public var selectedTags: [SavedSearchTag] = []
+    @Published public var tagSuggestions: [TagSuggestionItem] = []
+
+    var requestGeneration = SearchRequestGeneration()
+    var loadMoreGeneration = SearchRequestGeneration()
+    var suggestionGeneration = SearchRequestGeneration()
+    var suggestionTask: Task<Void, Never>?
+
+    public init() {}
+
+    /// Keeps `selectedTags` and `filter.tags` in sync. `selectedTags` is the live UI
+    /// state; `filter.tags` feeds `hasActiveFilters` and Quick Search save/apply.
+    public func setSelectedTags(_ tags: [SavedSearchTag]) {
+        if selectedTags != tags { selectedTags = tags }
+        if filter.tags != tags { filter.tags = tags }
+    }
+
+    public func toggleSelectedTag(_ tag: SavedSearchTag) {
+        var tags = selectedTags
+        if let index = tags.firstIndex(where: { $0.id == tag.id }) {
+            tags.remove(at: index)
+        } else {
+            tags.append(tag)
+        }
+        setSelectedTags(tags)
+    }
+}
+
+/// Forwards favorite/rating updates to every live navigation model.
+/// Detail views are not given the model by the shell, so they broadcast here.
+@MainActor
+public enum GalleryStatusBroadcast {
+    private final class Box {
+        weak var model: JHenTaiNavigationModel?
+        init(_ model: JHenTaiNavigationModel) { self.model = model }
+    }
+
+    private static var boxes: [Box] = []
+
+    public static func register(_ model: JHenTaiNavigationModel) {
+        boxes.removeAll { $0.model == nil }
+        if !boxes.contains(where: { $0.model === model }) {
+            boxes.append(Box(model))
+        }
+    }
+
+    public static func apply(gid: Int, _ mutate: (inout GalleryStatusOverlay) -> Void) {
+        boxes.removeAll { $0.model == nil }
+        for box in boxes {
+            box.model?.updateGalleryStatus(gid: gid, mutate)
+        }
+    }
+}
+
 /// Shared navigation state held above the adaptive TabView / NavigationSplitView shell
 /// so folding or unfolding an iPhone Duo preserves the active destination, pushed detail stack,
 /// and search query without resetting.
@@ -105,8 +234,42 @@ public final class JHenTaiNavigationModel: ObservableObject {
     @Published public var isUserProfileSheetPresented: Bool = false
     @Published public var isLanSilentModePresented: Bool = false
     @Published public var activeReaderRequest: ReaderLaunchRequest?
+    @Published public var galleryStatusOverlays: [Int: GalleryStatusOverlay] = [:]
+    /// Monotonic revision bumped by every `updateGalleryStatus`. Views snapshot this
+    /// before a network load so a stale response cannot clear a newer local update.
+    public private(set) var galleryStatusRevision: Int = 0
+    public let searchSession = SearchSession()
 
     public init() {}
+
+    public func updateGalleryStatus(gid: Int, _ mutate: (inout GalleryStatusOverlay) -> Void) {
+        var current = galleryStatusOverlays[gid] ?? GalleryStatusOverlay()
+        mutate(&current)
+        galleryStatusRevision &+= 1
+        current.revision = galleryStatusRevision
+        var next = galleryStatusOverlays
+        next[gid] = current
+        galleryStatusOverlays = next
+    }
+
+    /// Removes overlays for `gids` after fresh server data has been applied. When
+    /// `revision` is given, overlays written after that snapshot are preserved so a
+    /// slow list response cannot undo a newer favorite/rating action.
+    public func clearGalleryStatusOverlays(for gids: [Int], notNewerThan revision: Int? = nil) {
+        var next = galleryStatusOverlays
+        var changed = false
+        for gid in gids {
+            guard let overlay = next[gid] else { continue }
+            if let revision, overlay.revision > revision { continue }
+            next.removeValue(forKey: gid)
+            changed = true
+        }
+        if changed { galleryStatusOverlays = next }
+    }
+
+    public func displayGallery(_ gallery: GalleryDTO) -> GalleryDTO {
+        gallery.applying(galleryStatusOverlays[gallery.gid])
+    }
 
     /// Computed accessor for the currently active tab's navigation path.
     public var detailPath: [GalleryDTO] {
@@ -183,9 +346,8 @@ public final class JHenTaiNavigationModel: ObservableObject {
     }
 
     public func openGallery(_ gallery: GalleryDTO) {
-        if detailPath.last?.gid != gallery.gid {
-            detailPath.append(gallery)
-        }
+        GalleryStatusBroadcast.register(self)
+        detailPath = GalleryStackPolicy.pushing(gallery, onto: detailPath)
     }
 
     public func popGallery() {

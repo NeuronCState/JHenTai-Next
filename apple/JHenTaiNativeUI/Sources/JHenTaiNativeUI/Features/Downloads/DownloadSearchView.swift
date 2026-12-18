@@ -11,6 +11,8 @@ public struct DownloadSearchView: View {
     @State private var selectedKind: String = "all"
     @State private var results: DownloadSearchResponse = .empty
     @State private var isSearching: Bool = false
+    @State private var searchError: String?
+    @State private var searchGeneration = SearchRequestGeneration()
     @State private var searchTask: Task<Void, Never>?
 
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
@@ -32,7 +34,7 @@ public struct DownloadSearchView: View {
             .padding(.vertical, 8)
 
             Group {
-                if isSearching && results.isEmpty {
+                if isSearching && results.isEmpty && searchError == nil {
                     ProgressView(l10n.t("searching"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -41,6 +43,15 @@ public struct DownloadSearchView: View {
                         systemImage: "magnifyingglass",
                         description: Text(l10n.t("searchDownloadsHint"))
                     )
+                } else if let searchError, results.isEmpty {
+                    ContentUnavailableView {
+                        Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(searchError)
+                    } actions: {
+                        Button(l10n.t("retry")) { scheduleSearch() }
+                            .buttonStyle(.borderedProminent)
+                    }
                 } else if results.isEmpty {
                     ContentUnavailableView.search(text: query)
                 } else {
@@ -155,18 +166,31 @@ public struct DownloadSearchView: View {
 
     private func scheduleSearch() {
         searchTask?.cancel()
+        let generation = searchGeneration.begin()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             results = .empty
+            searchError = nil
+            isSearching = false
             return
         }
+        results = .empty
+        searchError = nil
+        isSearching = true
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, searchGeneration.accepts(generation) else { return }
             isSearching = true
-            defer { isSearching = false }
-            if let response = try? await client.searchDownloads(query: trimmed, kind: selectedKind) {
+            do {
+                let response = try await client.searchDownloads(query: trimmed, kind: selectedKind)
+                guard !Task.isCancelled, searchGeneration.accepts(generation) else { return }
                 results = response
+                searchError = nil
+                isSearching = false
+            } catch {
+                guard !Task.isCancelled, searchGeneration.accepts(generation) else { return }
+                searchError = error.localizedDescription
+                isSearching = false
             }
         }
     }

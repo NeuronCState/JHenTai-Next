@@ -158,6 +158,18 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
     }
   }
 
+  /// Applies the current locale after SwiftUI hands the tree back to Flutter.
+  void reapplyLocale() {
+    if (Get.context != null) {
+      try {
+        Get.updateLocale(locale.value);
+      } catch (error, stack) {
+        log.warning('reapplyLocale failed', error, true);
+        log.trace(stack);
+      }
+    }
+  }
+
   Future<void> saveDefaultTab(TabBarIconNameEnum defaultTab) async {
     log.debug('saveDefaultTab:$defaultTab');
     this.defaultTab.value = defaultTab;

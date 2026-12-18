@@ -23,6 +23,8 @@ import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/model/read_action.dart';
 import 'package:jhentai/src/setting/keyboard_shortcut_setting.dart';
@@ -451,9 +453,9 @@ class NativeReaderSessionManager {
     );
 
     final (progress, bookmarks, nativeReadPrefs) = await (
-      initialIndex == null && gid != null
-          ? _loadReadProgress(gid)
-          : Future.value(initialIndex ?? 0),
+      initialIndex == null
+          ? _loadStoredReadIndex(progressKey)
+          : Future.value(initialIndex),
       _loadBookmarks(bookmarkKey),
       _nativeReadPrefsLoader?.call() ?? Future<Map<String, bool>?>.value(null),
     ).wait;
@@ -1354,6 +1356,22 @@ class NativeReaderSessionManager {
           !forceRefresh && (reloadKey == null || reloadKey.isEmpty),
       parser: EHSpiderParser.imagePage2GalleryImage,
     );
+  }
+
+  Future<int> _loadStoredReadIndex(String recordKey) async {
+    final int? gid = int.tryParse(recordKey);
+    if (gid != null && gid.toString() == recordKey) {
+      return _loadReadProgress(gid);
+    }
+    try {
+      final String? stored = await localConfigService.read(
+        configKey: ConfigEnum.readIndexRecord,
+        subConfigKey: recordKey,
+      );
+      return int.tryParse(stored ?? '') ?? 0;
+    } catch (_) {
+      return 0;
+    }
   }
 
   Future<int> _loadReadProgress(int gid) async {

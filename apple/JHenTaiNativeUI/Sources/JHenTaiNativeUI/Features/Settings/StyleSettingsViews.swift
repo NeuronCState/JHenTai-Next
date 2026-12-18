@@ -8,6 +8,7 @@ public struct StyleSettingsView: View {
 
     @AppStorage(JHAccentColorPreset.storageKey) private var accentColorKey: String = JHAccentColorPreset.system.rawValue
     @State private var selectedTheme: String = "system"
+    @State private var suppressThemeSave = false
     @State private var isSwitchingUI = false
 
     public init(
@@ -47,8 +48,20 @@ public struct StyleSettingsView: View {
                     Text(l10n.t("themeDark")).tag("dark")
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: selectedTheme) { _, newMode in
-                    Task { _ = try? await client.setThemeMode(newMode) }
+                .onChange(of: selectedTheme) { previousMode, newMode in
+                    if suppressThemeSave {
+                        suppressThemeSave = false
+                        return
+                    }
+                    Task {
+                        do {
+                            _ = try await client.setThemeMode(newMode)
+                        } catch {
+                            suppressThemeSave = true
+                            selectedTheme = previousMode
+                            client.showLocalToast(error.localizedDescription)
+                        }
+                    }
                 }
 
                 NavigationLink {
@@ -100,7 +113,11 @@ public struct StyleSettingsView: View {
         }
         .navigationTitle(l10n.t("styleAndAppearance"))
         .onAppear {
-            selectedTheme = client.bootstrapState.themeMode
+            let current = client.bootstrapState.themeMode.isEmpty ? "system" : client.bootstrapState.themeMode
+            if selectedTheme != current {
+                suppressThemeSave = true
+                selectedTheme = current
+            }
         }
     }
 
@@ -116,15 +133,19 @@ public struct StyleSettingsView: View {
         Task {
             isSwitchingUI = true
             defer { isSwitchingUI = false }
-            switch mode {
-            case "defaultFlutter":
-                _ = try? await client.setAppleVisualStyle(false, preferNativeUI: false)
-                onRequestSwitchToFlutter?()
-            case "appleFlutter":
-                _ = try? await client.setAppleVisualStyle(true, preferNativeUI: false)
-                onRequestSwitchToFlutter?()
-            default:
-                _ = try? await client.setAppleVisualStyle(true, preferNativeUI: true)
+            do {
+                switch mode {
+                case "defaultFlutter":
+                    _ = try await client.setAppleVisualStyle(false, preferNativeUI: false)
+                    onRequestSwitchToFlutter?()
+                case "appleFlutter":
+                    _ = try await client.setAppleVisualStyle(true, preferNativeUI: false)
+                    onRequestSwitchToFlutter?()
+                default:
+                    _ = try await client.setAppleVisualStyle(true, preferNativeUI: true)
+                }
+            } catch {
+                client.showLocalToast(error.localizedDescription)
             }
         }
     }

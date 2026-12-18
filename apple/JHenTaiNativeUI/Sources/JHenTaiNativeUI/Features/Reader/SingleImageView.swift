@@ -13,9 +13,15 @@ public struct SingleImageView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.nativeImageLoader) private var imageLoader
     @Environment(\.duoLayoutMetrics) private var duo
+    @Environment(\.nativeBridgeClient) private var bridgeClient
+
+    /// Use the app's selected language (not just the system locale) for error text.
+    private var l10n: JHL10n { bridgeClient?.l10n ?? JHL10n() }
 
     @State private var cgImage: CGImage?
     @State private var resolvedURL: URL?
+    @State private var loadFailed = false
+    @State private var loadAttempt = 0
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
@@ -49,7 +55,9 @@ public struct SingleImageView: View {
                             .gesture(
                                 MagnifyGesture()
                                     .onChanged { value in
-                                        scale = min(5.0, max(1.0, lastScale * value.magnification))
+                                        let next = min(5.0, max(1.0, lastScale * value.magnification))
+                                        scale = next
+                                        offset = clampedOffset(offset, in: proxy.size, scale: next)
                                     }
                                     .onEnded { _ in
                                         if scale < 1.05 {
@@ -58,6 +66,10 @@ public struct SingleImageView: View {
                                                 offset = .zero
                                                 lastOffset = .zero
                                             }
+                                        } else {
+                                            let clamped = clampedOffset(offset, in: proxy.size, scale: scale)
+                                            offset = clamped
+                                            lastOffset = clamped
                                         }
                                         lastScale = scale
                                     }
@@ -66,12 +78,19 @@ public struct SingleImageView: View {
                                 scale > 1.05
                                     ? DragGesture()
                                         .onChanged { value in
-                                            offset = CGSize(
-                                                width: lastOffset.width + value.translation.width,
-                                                height: lastOffset.height + value.translation.height
+                                            offset = clampedOffset(
+                                                CGSize(
+                                                    width: lastOffset.width + value.translation.width,
+                                                    height: lastOffset.height + value.translation.height
+                                                ),
+                                                in: proxy.size,
+                                                scale: scale
                                             )
                                         }
-                                        .onEnded { _ in lastOffset = offset }
+                                        .onEnded { _ in
+                                            lastOffset = clampedOffset(offset, in: proxy.size, scale: scale)
+                                            offset = lastOffset
+                                        }
                                     : nil
                             )
                             .onTapGesture(count: 2) {
@@ -87,6 +106,20 @@ public struct SingleImageView: View {
                                     }
                                 }
                             }
+                    } else if loadFailed {
+                        VStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            Text(l10n.t("statusFailed"))
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.8))
+                            Button(l10n.t("retry")) {
+                                loadAttempt += 1
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
                     } else {
                         ProgressView()
                             .tint(.white)
@@ -134,18 +167,31 @@ public struct SingleImageView: View {
                 Spacer()
             }
         }
-        .task {
+        .task(id: loadAttempt) {
+            loadFailed = false
+            cgImage = nil
             if let localPath, FileManager.default.fileExists(atPath: localPath) {
                 resolvedURL = URL(fileURLWithPath: localPath)
             }
-            if let imageLoader {
-                cgImage = await imageLoader.loadImage(
-                    url: url,
-                    localPath: localPath,
-                    galleryId: galleryId,
-                    maxPixelSize: 2800
-                )
+            let decoded = await imageLoader?.loadImage(
+                url: url,
+                localPath: localPath,
+                galleryId: galleryId,
+                maxPixelSize: 2800
+            )
+            if !Task.isCancelled {
+                cgImage = decoded
+                loadFailed = decoded == nil
             }
         }
+    }
+
+    private func clampedOffset(_ proposed: CGSize, in size: CGSize, scale: CGFloat) -> CGSize {
+        let maxX = max(0, size.width * (scale - 1) / 2)
+        let maxY = max(0, size.height * (scale - 1) / 2)
+        return CGSize(
+            width: min(maxX, max(-maxX, proposed.width)),
+            height: min(maxY, max(-maxY, proposed.height))
+        )
     }
 }

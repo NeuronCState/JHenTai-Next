@@ -83,6 +83,76 @@ public struct JHenTaiNativeEntryView: View {
     }
 }
 
+private enum RootSheet: Identifiable, Equatable {
+    case quickSearch
+    case userProfile
+    case quickLan
+    case pairing(LanPairingRequestDTO)
+    case deepLink(String)
+
+    var id: String {
+        switch self {
+        case .quickSearch: return "quickSearch"
+        case .userProfile: return "userProfile"
+        case .quickLan: return "quickLan"
+        case .pairing(let request): return "pairing:\(request.requestId)"
+        case .deepLink(let url): return "deepLink:\(url)"
+        }
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct PairingAlertModifier: ViewModifier {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let presentedSheet: RootSheet?
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content.alert(
+            client.t("lanPairingRequestTitle"),
+            isPresented: Binding(
+                get: {
+                    AppLockPresentation.shouldPresentSheet(
+                        isLocked: client.isLocked,
+                        sourcePresented: presentedSheet == nil && client.incomingPairingRequest != nil
+                    )
+                },
+                set: { presented in
+                    if !presented, !client.isLocked, presentedSheet == nil {
+                        client.incomingPairingRequest = nil
+                    }
+                }
+            ),
+            presenting: client.incomingPairingRequest
+        ) { req in
+            Button(client.t("lanAllow")) {
+                Task {
+                    _ = try? await client.respondLanPairingRequest(
+                        requestId: req.requestId,
+                        approve: true,
+                        permissions: req.permissions
+                    )
+                    client.incomingPairingRequest = nil
+                }
+            }
+            Button(client.t("lanDecline"), role: .destructive) {
+                Task {
+                    _ = try? await client.respondLanPairingRequest(
+                        requestId: req.requestId,
+                        approve: false
+                    )
+                    client.incomingPairingRequest = nil
+                }
+            }
+        } message: { req in
+            Text("\(req.deviceName) (\(req.host)) \(client.t("lanPairingRequestMessage"))")
+        }
+        #else
+        content
+        #endif
+    }
+}
+
 /// Adaptive root shell for iOS 26+, iPhone Duo, iPadOS 26+, and macOS 26+.
 ///
 /// - Compact iPhone portrait / folded Duo: native Liquid Glass `TabView`.
@@ -99,12 +169,15 @@ public struct JHenTaiRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
     @AppStorage("jhentai.lanFirstRunUnauthPromptShown") private var hasShownUnauthLanPrompt = false
-    @State private var wasBackgrounded = false
+    #if os(iOS)
+    @State private var inactiveSince: Date?
+    #endif
     #if os(macOS)
     @State private var macResignedAt: Date?
     #endif
     @State private var isUnauthLanAlertPresented = false
     @State private var isQuickLanSheetPresented = false
+    @State private var presentedSheet: RootSheet?
 
     public init(
         client: JHenTaiBridgeClient,
@@ -117,6 +190,68 @@ public struct JHenTaiRootView: View {
     }
 
     public var body: some View {
+        shell
+        .onChange(of: sheetSignature) { _, _ in
+            reconcileSheets()
+        }
+        .onChange(of: client.isLocked) { _, locked in
+            if locked {
+                navModel.isQuickSearchPresented = false
+                navModel.isUserProfileSheetPresented = false
+                isQuickLanSheetPresented = false
+                isUnauthLanAlertPresented = false
+                presentedSheet = nil
+            } else {
+                reconcileSheets()
+            }
+        }
+        .sheet(item: presentedSheetBinding, content: rootSheet)
+        #if os(iOS)
+        .fullScreenCover(isPresented: lockCoverPresented) {
+            AppLockOverlayView(
+                l10n: client.l10n,
+                policy: client.bootstrapState.appLockPolicy,
+                refreshPolicy: { await client.refreshAppLockPolicy() },
+                onUnlocked: { client.unlock() }
+            )
+            .interactiveDismissDisabled(true)
+        }
+        #endif
+        .onChange(of: client.isEngineReady) { _, ready in
+            if ready && !client.bootstrapState.hasLoggedIn && !hasShownUnauthLanPrompt {
+                hasShownUnauthLanPrompt = true
+                isUnauthLanAlertPresented = true
+            }
+        }
+        .onAppear {
+            if client.isEngineReady && !client.bootstrapState.hasLoggedIn && !hasShownUnauthLanPrompt {
+                hasShownUnauthLanPrompt = true
+                isUnauthLanAlertPresented = true
+            }
+        }
+        .alert(
+            client.t("lanUnauthPromptTitle"),
+            isPresented: $isUnauthLanAlertPresented.gated(by: client.isLocked)
+        ) {
+            Button(client.t("lanQuickEntry")) {
+                isQuickLanSheetPresented = true
+            }
+            Button(client.t("signIn")) {
+                navModel.openUserProfileSheet()
+            }
+            Button(client.t("later"), role: .cancel) {}
+        } message: {
+            Text(client.t("lanUnauthPromptMessage"))
+        }
+        .onChange(of: navModel.isCompactDrawerOpen) { _, isOpen in
+            if isOpen {
+                Task { await client.refreshLanStatus() }
+            }
+        }
+        .modifier(PairingAlertModifier(client: client, presentedSheet: presentedSheet))
+    }
+
+    private var shell: some View {
         ZStack {
             if !client.isEngineReady {
                 engineBootPlaceholder
@@ -155,38 +290,40 @@ public struct JHenTaiRootView: View {
             }
             #endif
 
+            #if os(macOS)
             if client.isLocked {
-                AppLockOverlayView(l10n: client.l10n) {
-                    client.unlock()
-                }
+                AppLockOverlayView(
+                    l10n: client.l10n,
+                    policy: client.bootstrapState.appLockPolicy,
+                    refreshPolicy: { await client.refreshAppLockPolicy() },
+                    onUnlocked: { client.unlock() }
+                )
                 .zIndex(70)
                 .transition(.opacity)
             }
+            #endif
         }
         .animation(.easeInOut(duration: 0.22), value: client.isEngineReady)
         .animation(.easeInOut(duration: 0.20), value: client.isLocked)
         .animation(.easeInOut(duration: 0.20), value: navModel.activeReaderRequest?.id)
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background, !client.isLocked {
-                wasBackgrounded = true
-            } else if newPhase == .active, wasBackgrounded {
-                wasBackgrounded = false
-                client.lockIfEnabled()
-            }
+            #if os(iOS)
+            noteScenePhase(newPhase)
+            #endif
         }
         #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if inactiveSince == nil, !client.isLocked {
+                inactiveSince = Date()
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-            if !client.isLocked {
-                wasBackgrounded = true
+            if inactiveSince == nil, !client.isLocked {
+                inactiveSince = Date()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            if wasBackgrounded {
-                wasBackgrounded = false
-                if !client.isLocked {
-                    client.lockIfEnabled()
-                }
-            }
+            lockIfInactiveLongEnough()
         }
         #elseif os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
@@ -204,19 +341,113 @@ public struct JHenTaiRootView: View {
             }
         }
         #endif
-        .sheet(isPresented: $navModel.isQuickSearchPresented) {
+    }
+
+    private var presentedSheetBinding: Binding<RootSheet?> {
+        Binding(
+            get: {
+                guard AppLockPresentation.shouldPresentSheet(
+                    isLocked: client.isLocked,
+                    sourcePresented: presentedSheet != nil
+                ) else { return nil }
+                return presentedSheet
+            },
+            set: { newValue in
+                if newValue == nil, let current = presentedSheet, !client.isLocked {
+                    clearSheetSource(current)
+                }
+                presentedSheet = client.isLocked ? nil : newValue
+            }
+        )
+    }
+
+    private var lockCoverPresented: Binding<Bool> {
+        Binding(get: { client.isLocked }, set: { _ in })
+    }
+
+    #if os(iOS)
+    private func noteScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .inactive, .background:
+            if inactiveSince == nil, !client.isLocked {
+                inactiveSince = Date()
+            }
+        case .active:
+            lockIfInactiveLongEnough()
+        @unknown default:
+            break
+        }
+    }
+
+    private func lockIfInactiveLongEnough() {
+        let started = inactiveSince
+        inactiveSince = nil
+        if let started, Date().timeIntervalSince(started) >= 3.0, !client.isLocked {
+            client.lockIfEnabled()
+        }
+    }
+    #endif
+
+    private var sheetSources: [RootSheet] {
+        var items: [RootSheet] = []
+        if navModel.isQuickSearchPresented { items.append(.quickSearch) }
+        if navModel.isUserProfileSheetPresented { items.append(.userProfile) }
+        if isQuickLanSheetPresented { items.append(.quickLan) }
+        #if os(iOS)
+        if let request = client.incomingPairingRequest {
+            items.append(.pairing(request))
+        }
+        #endif
+        if let url = client.pendingDeepLinkURL {
+            items.append(.deepLink(url))
+        }
+        return items
+    }
+
+    private var sheetSignature: String {
+        let ids = sheetSources.map(\.id).joined(separator: "|")
+        return client.isLocked ? "\(ids)#locked" : ids
+    }
+
+    private func reconcileSheets() {
+        guard AppLockPresentation.shouldPresentSheet(isLocked: client.isLocked, sourcePresented: true) else {
+            presentedSheet = nil
+            return
+        }
+        if let current = presentedSheet, sheetSources.contains(where: { $0.id == current.id }) {
+            return
+        }
+        presentedSheet = sheetSources.first
+    }
+
+    private func clearSheetSource(_ sheet: RootSheet) {
+        switch sheet {
+        case .quickSearch:
+            navModel.isQuickSearchPresented = false
+        case .userProfile:
+            navModel.isUserProfileSheetPresented = false
+        case .quickLan:
+            isQuickLanSheetPresented = false
+            Task { await client.refreshLanStatus() }
+        case .pairing:
+            client.incomingPairingRequest = nil
+        case .deepLink:
+            client.pendingDeepLinkURL = nil
+        }
+    }
+
+    @ViewBuilder
+    private func rootSheet(_ sheet: RootSheet) -> some View {
+        switch sheet {
+        case .quickSearch:
             QuickSearchSheet(client: client) { item in
                 navModel.isQuickSearchPresented = false
                 let keyword = item.searchConfig["keyword"]?.stringValue ?? ""
                 navModel.navigateToSearch(keyword: keyword, searchConfig: item.searchConfig)
             }
-        }
-        .sheet(isPresented: $navModel.isUserProfileSheetPresented) {
+        case .userProfile:
             UserProfileSheetView(client: client, navModel: navModel)
-        }
-        .sheet(isPresented: $isQuickLanSheetPresented, onDismiss: {
-            Task { await client.refreshLanStatus() }
-        }) {
+        case .quickLan:
             NavigationStack {
                 LanSharingSettingsView(client: client, navModel: navModel)
                     .toolbar {
@@ -227,101 +458,25 @@ public struct JHenTaiRootView: View {
                         }
                     }
             }
-        }
-        .onChange(of: client.isEngineReady) { _, ready in
-            if ready && !client.bootstrapState.hasLoggedIn && !hasShownUnauthLanPrompt {
-                hasShownUnauthLanPrompt = true
-                isUnauthLanAlertPresented = true
-            }
-        }
-        .onAppear {
-            if client.isEngineReady && !client.bootstrapState.hasLoggedIn && !hasShownUnauthLanPrompt {
-                hasShownUnauthLanPrompt = true
-                isUnauthLanAlertPresented = true
-            }
-        }
-        .alert(
-            client.t("lanUnauthPromptTitle"),
-            isPresented: $isUnauthLanAlertPresented
-        ) {
-            Button(client.t("lanQuickEntry")) {
-                isQuickLanSheetPresented = true
-            }
-            Button(client.t("signIn")) {
-                navModel.openUserProfileSheet()
-            }
-            Button(client.t("later"), role: .cancel) {}
-        } message: {
-            Text(client.t("lanUnauthPromptMessage"))
-        }
-        .onChange(of: navModel.isCompactDrawerOpen) { _, isOpen in
-            if isOpen {
-                Task { await client.refreshLanStatus() }
-            }
-        }
-        #if os(iOS)
-        .sheet(item: Binding(
-            get: { navModel.isUserProfileSheetPresented ? nil : client.incomingPairingRequest },
-            set: { client.incomingPairingRequest = $0 }
-        )) { request in
+        case .pairing(let request):
             LanSyncOptionsSheet(client: client, request: request) { _ in
                 client.incomingPairingRequest = nil
                 Task { await client.refreshLanStatus() }
             }
-        }
-        #else
-        .alert(
-            client.t("lanPairingRequestTitle"),
-            isPresented: Binding(
-                get: { client.incomingPairingRequest != nil },
-                set: { if !$0 { client.incomingPairingRequest = nil } }
-            ),
-            presenting: client.incomingPairingRequest
-        ) { req in
-            Button(client.t("lanAllow")) {
-                Task {
-                    _ = try? await client.respondLanPairingRequest(
-                        requestId: req.requestId,
-                        approve: true,
-                        permissions: req.permissions
-                    )
-                    client.incomingPairingRequest = nil
+        case .deepLink(let url):
+            GalleryImageDeepLinkView(
+                client: client,
+                url: url,
+                onOpenGallery: { gallery in
+                    navModel.openGallery(gallery)
+                },
+                onOpenReader: { request in
+                    navModel.openReader(request)
+                },
+                onDismiss: {
+                    client.pendingDeepLinkURL = nil
                 }
-            }
-            Button(client.t("lanDecline"), role: .destructive) {
-                Task {
-                    _ = try? await client.respondLanPairingRequest(
-                        requestId: req.requestId,
-                        approve: false
-                    )
-                    client.incomingPairingRequest = nil
-                }
-            }
-        } message: { req in
-            Text("\(req.deviceName) (\(req.host)) \(client.t("lanPairingRequestMessage"))")
-        }
-        #endif
-        .sheet(
-            isPresented: Binding(
-                get: { client.pendingDeepLinkURL != nil },
-                set: { if !$0 { client.pendingDeepLinkURL = nil } }
             )
-        ) {
-            if let url = client.pendingDeepLinkURL {
-                GalleryImageDeepLinkView(
-                    client: client,
-                    url: url,
-                    onOpenGallery: { gallery in
-                        navModel.openGallery(gallery)
-                    },
-                    onOpenReader: { request in
-                        navModel.openReader(request)
-                    },
-                    onDismiss: {
-                        client.pendingDeepLinkURL = nil
-                    }
-                )
-            }
         }
     }
 

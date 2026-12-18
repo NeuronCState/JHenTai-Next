@@ -141,6 +141,167 @@ public enum ReaderSpreadLayout {
         }
         return max(0, min(spreads.count - 1, pageIndex / 2))
     }
+
+    /// Double-page progress, bookmarks, and the title all use the spread's lead
+    /// (lowest page index). Jumping to either page of a pair lands on that lead.
+    public static func normalizedLeadPage(
+        pageIndex: Int,
+        totalPages: Int,
+        displayFirstPageAlone: Bool,
+        isRTL: Bool
+    ) -> Int {
+        guard totalPages > 0 else { return 0 }
+        let clamped = max(0, min(totalPages - 1, pageIndex))
+        let spreads = computeSpreads(
+            totalPages: totalPages,
+            displayFirstPageAlone: displayFirstPageAlone,
+            isRTL: isRTL
+        )
+        let index = spreadIndex(forPage: clamped, in: spreads)
+        return spreads[index].min() ?? clamped
+    }
+}
+
+/// Blocks paging when any visible page is zoomed past the resting scale.
+public enum ReaderPageTurnGuard {
+    public static let zoomedScale: CGFloat = 1.05
+
+    public static func shouldBlockPageTurn(visibleScales: [CGFloat]) -> Bool {
+        visibleScales.contains { $0 > zoomedScale }
+    }
+}
+
+/// Hit-tests a spread from a pointer x in the canvas that lays those pages out.
+public enum ReaderSpreadHitTesting {
+    /// `placesFirstItemOnRight` is true when the HStack's layout direction puts
+    /// `hstackOrder[0]` on the trailing (right) edge.
+    public static func leftToRightPages(hstackOrder: [Int], placesFirstItemOnRight: Bool) -> [Int] {
+        placesFirstItemOnRight ? Array(hstackOrder.reversed()) : hstackOrder
+    }
+
+    /// Visual left-to-right page order for a paged spread surface.
+    ///
+    /// On iOS every paged spread is wrapped in
+    /// `.environment(\.layoutDirection, .leftToRight)` (both the `TabView` page and the
+    /// manual-swipe branch), so the HStack order is already the visual order. On macOS the
+    /// HStack follows the ambient layout direction.
+    public static func visualPages(
+        hstackOrder: [Int],
+        forcedLeftToRight: Bool,
+        ambientIsRightToLeft: Bool
+    ) -> [Int] {
+        if forcedLeftToRight { return hstackOrder }
+        return ambientIsRightToLeft ? Array(hstackOrder.reversed()) : hstackOrder
+    }
+
+    public static func pageIndex(x: CGFloat, width: CGFloat, pagesLeftToRight: [Int]) -> Int? {
+        guard !pagesLeftToRight.isEmpty, width > 0, x.isFinite else { return nil }
+        if pagesLeftToRight.count == 1 { return pagesLeftToRight[0] }
+        let fraction = min(max(0, x / width), 0.999)
+        let slot = min(pagesLeftToRight.count - 1, Int(fraction * CGFloat(pagesLeftToRight.count)))
+        return pagesLeftToRight[slot]
+    }
+}
+
+/// Whether `loadPage` may reuse an already-loaded page without requesting it again.
+public enum ReaderPageLoadPolicy {
+    /// `retranslate` is a deliberate re-request after the image-translation
+    /// configuration changed, so an existing translation must not short-circuit it.
+    public static func shouldReuseLoaded(
+        fileExists: Bool,
+        isTranslated: Bool,
+        isSuperResolved: Bool,
+        forceRefresh: Bool,
+        useTranslation: Bool,
+        useSuperRes: Bool,
+        retranslate: Bool = false
+    ) -> Bool {
+        guard !forceRefresh, !retranslate, fileExists else { return false }
+        return (!useTranslation || isTranslated) && (!useSuperRes || isSuperResolved)
+    }
+}
+
+/// Auto-turn advance decision: the last spread may contain two pages (or the last
+/// page may already be the lead of a two-page spread), so a raw `currentPage + 1`
+/// check would keep looping forever without moving.
+public enum ReaderAutoTurnAdvance {
+    public static func hasForwardTarget(
+        pageIndex: Int,
+        totalPages: Int,
+        mode: ReaderMode,
+        displayFirstPageAlone: Bool
+    ) -> Bool {
+        guard totalPages > 1 else { return false }
+        if mode.isDoublePage {
+            let spreads = ReaderSpreadLayout.computeSpreads(
+                totalPages: totalPages,
+                displayFirstPageAlone: displayFirstPageAlone,
+                isRTL: mode.isRTL
+            )
+            guard !spreads.isEmpty else { return false }
+            let index = ReaderSpreadLayout.spreadIndex(forPage: pageIndex, in: spreads)
+            return index < spreads.count - 1
+        }
+        return pageIndex + 1 < totalPages
+    }
+}
+
+/// Decides which read-setting writes are real user edits versus display normalization.
+public enum ReaderReadSettingWriteback {
+    public static func isFitWidthDirection(_ readDirection: String) -> Bool {
+        readDirection.lowercased().contains("fitwidth")
+    }
+
+    /// FitWidth directions have no native round-trip. Persisting the single-page
+    /// mode they display as would overwrite the stored FitWidth value.
+    public static func shouldPersistReadDirection(stored: String?, candidate: String) -> Bool {
+        guard let stored, isFitWidthDirection(stored) else { return true }
+        let downgraded = ReaderMode.from(readDirection: stored).dartReadDirection
+        if candidate == downgraded, candidate != stored { return false }
+        return true
+    }
+
+    /// A stepper clamped to `displayMin` must not be written back when the stored
+    /// interval was below that minimum (Flutter allows 0.5s).
+    public static func shouldPersistAutoModeInterval(
+        stored: Double?,
+        candidate: Double,
+        displayMin: Double = 1.0,
+        displayMax: Double = 15.0
+    ) -> Bool {
+        guard let stored else { return true }
+        let displayed = min(displayMax, max(displayMin, stored))
+        if abs(candidate - displayed) < 0.001, abs(stored - displayed) > 0.001 {
+            return false
+        }
+        return true
+    }
+}
+
+/// Keeps translation metadata when a super-resolution refetch returns an untranslated DTO.
+public enum ReaderPageTranslationMerge {
+    public static func merged(_ incoming: ReaderPageImageDTO, preserving existing: ReaderPageImageDTO?) -> ReaderPageImageDTO {
+        guard let existing, existing.isTranslated, !incoming.isTranslated else { return incoming }
+        return ReaderPageImageDTO(
+            pageIndex: incoming.pageIndex,
+            filePath: incoming.filePath,
+            width: incoming.width,
+            height: incoming.height,
+            imageWidth: incoming.imageWidth,
+            imageHeight: incoming.imageHeight,
+            imageUrl: incoming.imageUrl,
+            isSuperResolved: incoming.isSuperResolved,
+            isTranslated: true,
+            source: incoming.source,
+            mimeType: incoming.mimeType,
+            translatedBlocks: existing.translatedBlocks,
+            // Keep the new failure (if any) so the caller can toast it and report
+            // failure instead of showing a stale translation as a success.
+            translationError: incoming.translationError ?? existing.translationError,
+            translatedImagePath: existing.translatedImagePath,
+            translationImageEmbedded: existing.translationImageEmbedded
+        )
+    }
 }
 
 /// Tap-zone action resolved from a normalized horizontal tap position (`0.0 ... 1.0`).
@@ -229,7 +390,8 @@ public enum ReaderVisiblePageResolver {
         isVertical: Bool,
         isAtStart: Bool = false,
         isAtEnd: Bool = false,
-        viewportOrigin: CGFloat = 0
+        viewportOrigin: CGFloat = 0,
+        totalPages: Int? = nil
     ) -> Int? {
         let length = max(1, viewportLength)
         let start = viewportOrigin
@@ -246,6 +408,18 @@ public enum ReaderVisiblePageResolver {
         }
 
         guard !overlapping.isEmpty else { return nil }
+
+        // Flutter `continuousListReadIndex`: a short final page that is fully on
+        // screen is the read position even when a taller previous page still
+        // covers the midpoint and the scroll view has not reached the absolute end.
+        if let totalPages, totalPages > 0, let lastRect = frames[totalPages - 1] {
+            let minEdge = isVertical ? lastRect.minY : lastRect.minX
+            let maxEdge = isVertical ? lastRect.maxY : lastRect.maxX
+            let tolerance: CGFloat = 1
+            if minEdge >= start - tolerance, maxEdge <= end + tolerance {
+                return totalPages - 1
+            }
+        }
 
         if isAtStart, let first = overlapping.min(by: { $0.page < $1.page }) {
             return first.page

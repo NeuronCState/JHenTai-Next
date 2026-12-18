@@ -1,13 +1,78 @@
 import SwiftUI
 
+/// Flutter smart-cache size dropdown: 0 (unlimited), 512MB, 1GB, 2GB, 5GB, 10GB.
+enum SmartCacheSizeOptions {
+    static let megabytes = [0, 512, 1024, 2048, 5120, 10240]
+
+    static func label(megabytes value: Int, unlimited: String) -> String {
+        switch value {
+        case 0: return unlimited
+        case 512: return "512MB"
+        case 1024: return "1GB"
+        case 2048: return "2GB"
+        case 5120: return "5GB"
+        case 10240: return "10GB"
+        default: return "\(value) MB"
+        }
+    }
+
+    static func options(including current: Int) -> [Int] {
+        guard !megabytes.contains(current) else { return megabytes }
+        return (megabytes + [current]).sorted()
+    }
+}
+
+/// Secret fields are never prefilled, so an empty value means "leave unchanged".
+/// Clearing a stored secret is an explicit user action (`clearPassword`).
+enum ClearedCredentialFields {
+    static func proxy(
+        username: String,
+        password: String,
+        clearPassword: Bool = false
+    ) -> [String: any Sendable] {
+        var args: [String: any Sendable] = [:]
+        args["proxyUsername"] = username
+        if username.isEmpty {
+            args["clearProxyUsername"] = true
+        }
+        if clearPassword {
+            args["proxyPassword"] = ""
+            args["clearProxyPassword"] = true
+        } else if !password.isEmpty {
+            args["proxyPassword"] = password
+        }
+        return args
+    }
+
+    static func archiveBot(
+        apiAddress: String,
+        apiKey: String,
+        clearApiKey: Bool = false
+    ) -> [String: any Sendable] {
+        var args: [String: any Sendable] = [:]
+        args["apiAddress"] = apiAddress
+        if apiAddress.isEmpty {
+            args["clearApiAddress"] = true
+        }
+        if clearApiKey {
+            args["apiKey"] = ""
+            args["clearApiKey"] = true
+        } else if !apiKey.isEmpty {
+            args["apiKey"] = apiKey
+        }
+        return args
+    }
+}
+
 /// Network Settings hub + Proxy & LAN Sharing subpages.
 @available(iOS 26.0, macOS 26.0, *)
 public struct NetworkSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @ObservedObject var navModel: JHenTaiNavigationModel
 
-    @State private var config = NetworkProxyConfigDTO()
+    @State private var config = NetworkProxyConfigDTO(smartCacheMaxSizeMB: 0)
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
         self.client = client
@@ -17,6 +82,12 @@ public struct NetworkSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadProxy() } }
+                }
+            }
             Section(l10n.t("connectivity")) {
                 NavigationLink {
                     ProxySettingsView(client: client, config: $config)
@@ -43,8 +114,13 @@ public struct NetworkSettingsView: View {
                     isOn: Binding(
                         get: { config.enableDomainFronting },
                         set: { next in
-                            config.enableDomainFronting = next
-                            Task { _ = try? await client.saveProxyConfig(enableDomainFronting: next) }
+                            let previous = config.enableDomainFronting
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { config.enableDomainFronting = next },
+                                restore: { config.enableDomainFronting = previous },
+                                save: { try await client.saveProxyConfig(enableDomainFronting: next) }
+                            )
                         }
                     )
                 )
@@ -54,24 +130,36 @@ public struct NetworkSettingsView: View {
                     isOn: Binding(
                         get: { config.enableSmartCache },
                         set: { next in
-                            config.enableSmartCache = next
-                            Task { _ = try? await client.saveProxyConfig(enableSmartCache: next) }
+                            let previous = config.enableSmartCache
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { config.enableSmartCache = next },
+                                restore: { config.enableSmartCache = previous },
+                                save: { try await client.saveProxyConfig(enableSmartCache: next) }
+                            )
                         }
                     )
                 )
 
-                Stepper(
-                    "\(l10n.t("smartCacheMax")): \(config.smartCacheMaxSizeMB) MB",
-                    value: Binding(
+                Picker(
+                    l10n.t("smartCacheMax"),
+                    selection: Binding(
                         get: { config.smartCacheMaxSizeMB },
                         set: { next in
-                            config.smartCacheMaxSizeMB = next
-                            Task { _ = try? await client.saveProxyConfig(smartCacheMaxSizeMB: next) }
+                            let previous = config.smartCacheMaxSizeMB
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { config.smartCacheMaxSizeMB = next },
+                                restore: { config.smartCacheMaxSizeMB = previous },
+                                save: { try await client.saveProxyConfig(smartCacheMaxSizeMB: next) }
+                            )
                         }
-                    ),
-                    in: 64...8192,
-                    step: 64
-                )
+                    )
+                ) {
+                    ForEach(SmartCacheSizeOptions.options(including: config.smartCacheMaxSizeMB), id: \.self) { size in
+                        Text(SmartCacheSizeOptions.label(megabytes: size, unlimited: l10n.t("unlimited"))).tag(size)
+                    }
+                }
             }
 
             Section(l10n.t("timeouts")) {
@@ -80,13 +168,13 @@ public struct NetworkSettingsView: View {
                     value: Binding(
                         get: { config.connectTimeout },
                         set: { next in
-                            config.connectTimeout = next
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection(
-                                    "network",
-                                    values: ["connectTimeout": .int(next)]
-                                )
-                            }
+                            let previous = config.connectTimeout
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { config.connectTimeout = next },
+                                restore: { config.connectTimeout = previous },
+                                save: { try await client.saveProxyConfig(connectTimeout: next) }
+                            )
                         }
                     ),
                     in: 1000...60000,
@@ -97,13 +185,13 @@ public struct NetworkSettingsView: View {
                     value: Binding(
                         get: { config.receiveTimeout },
                         set: { next in
-                            config.receiveTimeout = next
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection(
-                                    "network",
-                                    values: ["receiveTimeout": .int(next)]
-                                )
-                            }
+                            let previous = config.receiveTimeout
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { config.receiveTimeout = next },
+                                restore: { config.receiveTimeout = previous },
+                                save: { try await client.saveProxyConfig(receiveTimeout: next) }
+                            )
                         }
                     ),
                     in: 1000...60000,
@@ -117,11 +205,17 @@ public struct NetworkSettingsView: View {
                 ProgressView()
             }
         }
-        .task {
-            defer { isLoading = false }
-            if let loaded = try? await client.getProxyConfig() {
-                config = loaded
-            }
+        .task { await loadProxy() }
+    }
+
+    private func loadProxy() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            config = try await client.getProxyConfig()
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 }
@@ -169,6 +263,15 @@ public struct ProxySettingsView: View {
                     }
                 }
                 .disabled(isSaving)
+
+                if config.hasProxyPassword {
+                    Button(role: .destructive) {
+                        Task { await save(clearPassword: true) }
+                    } label: {
+                        Label(l10n.t("clearSavedPassword"), systemImage: "key.slash")
+                    }
+                    .disabled(isSaving)
+                }
             }
         }
         .navigationTitle(l10n.t("proxy"))
@@ -177,16 +280,33 @@ public struct ProxySettingsView: View {
         }
     }
 
-    private func save() async {
+    private func save(clearPassword: Bool = false) async {
         isSaving = true
         defer { isSaving = false }
         do {
-            _ = try await client.saveProxyConfig(
-                proxyType: config.proxyType,
-                proxyAddress: config.proxyAddress,
-                proxyUsername: username.isEmpty ? nil : username,
-                proxyPassword: password.isEmpty ? nil : password
+            var args = ClearedCredentialFields.proxy(
+                username: username,
+                password: password,
+                clearPassword: clearPassword
             )
+            args["proxyType"] = config.proxyType
+            args["proxyAddress"] = config.proxyAddress
+            let box = try await client.transport.invoke(method: "network.saveProxyConfig", arguments: args)
+            let response = try box.decode(SimpleOKResponse.self)
+            guard response.ok else {
+                throw NativeBridgeError.remoteError(code: "SAVE_FAILED", message: client.t("unableToLoad"))
+            }
+            config.proxyUsername = username.isEmpty ? nil : username
+            if clearPassword {
+                config.hasProxyPassword = false
+            } else if !password.isEmpty {
+                config.hasProxyPassword = true
+            }
+            if let loaded = try? await client.getProxyConfig() {
+                config = loaded
+            }
+            username = config.proxyUsername ?? ""
+            password = ""
             client.showLocalToast(client.t("save"))
         } catch {
             client.showLocalToast(error.localizedDescription)
@@ -228,7 +348,11 @@ public struct LanSharingSettingsView: View {
                             get: { status.enabled },
                             set: { next in
                                 Task {
-                                    _ = try? await client.setLanEnabled(next)
+                                    do {
+                                        _ = try await client.setLanEnabled(next)
+                                    } catch {
+                                        client.showLocalToast(error.localizedDescription)
+                                    }
                                     await load()
                                 }
                             }
@@ -247,8 +371,12 @@ public struct LanSharingSettingsView: View {
                     if status.enabled, (status.hostRoleEnabled ?? true) {
                         Button {
                             Task {
-                                _ = try? await client.setLanSilentMode(true)
-                                navModel.isLanSilentModePresented = true
+                                do {
+                                    _ = try await client.setLanSilentMode(true)
+                                    navModel.isLanSilentModePresented = true
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
                             }
                         } label: {
                             Label(l10n.t("lanEnterSilentMode"), systemImage: "moon.stars")
@@ -426,11 +554,15 @@ public struct LanSharingSettingsView: View {
                                     client.incomingPairingRequest = req
                                     #else
                                     Task {
-                                        _ = try? await client.respondLanPairingRequest(
-                                            requestId: req.requestId,
-                                            approve: true,
-                                            permissions: req.permissions
-                                        )
+                                        do {
+                                            _ = try await client.respondLanPairingRequest(
+                                                requestId: req.requestId,
+                                                approve: true,
+                                                permissions: req.permissions
+                                            )
+                                        } catch {
+                                            client.showLocalToast(error.localizedDescription)
+                                        }
                                         await load()
                                     }
                                     #endif
@@ -440,10 +572,14 @@ public struct LanSharingSettingsView: View {
 
                                 Button(l10n.t("lanDecline"), role: .destructive) {
                                     Task {
-                                        _ = try? await client.respondLanPairingRequest(
-                                            requestId: req.requestId,
-                                            approve: false
-                                        )
+                                        do {
+                                            _ = try await client.respondLanPairingRequest(
+                                                requestId: req.requestId,
+                                                approve: false
+                                            )
+                                        } catch {
+                                            client.showLocalToast(error.localizedDescription)
+                                        }
                                         await load()
                                     }
                                 }
@@ -525,7 +661,11 @@ public struct LanSharingSettingsView: View {
                                 Spacer()
                                 Button(l10n.t("revoke"), role: .destructive) {
                                     Task {
-                                        _ = try? await client.revokeLanPeer(deviceId: device.deviceId)
+                                        do {
+                                            _ = try await client.revokeLanPeer(deviceId: device.deviceId)
+                                        } catch {
+                                            client.showLocalToast(error.localizedDescription)
+                                        }
                                         await load()
                                     }
                                 }
@@ -540,7 +680,7 @@ public struct LanSharingSettingsView: View {
             }
         }
         .navigationTitle(l10n.t("lanHandoffAndSharing"))
-        .sheet(item: $peerToTrust) { peer in
+        .sheet(item: $peerToTrust.gated(by: client.isLocked)) { peer in
             #if os(iOS)
             LanSyncOptionsSheet(
                 client: client, peer: peer,
@@ -603,19 +743,25 @@ public struct LanSharingSettingsView: View {
         shareApplicationHistory: Bool? = nil,
         shareApplicationSettings: Bool? = nil
     ) async {
-        if let res = try? await client.updateLanConfig(
-            hostRoleEnabled: hostRoleEnabled,
-            shareDownloads: shareDownloads,
-            shareImageCache: shareImageCache,
-            shareTranslationResults: shareTranslationResults,
-            shareTranslationCompute: shareTranslationCompute,
-            shareOcrCompute: shareOcrCompute,
-            shareLoginState: shareLoginState,
-            shareApplicationHistory: shareApplicationHistory,
-            shareApplicationSettings: shareApplicationSettings
-        ), let updated = res.status {
-            status = updated
-        } else {
+        do {
+            let res = try await client.updateLanConfig(
+                hostRoleEnabled: hostRoleEnabled,
+                shareDownloads: shareDownloads,
+                shareImageCache: shareImageCache,
+                shareTranslationResults: shareTranslationResults,
+                shareTranslationCompute: shareTranslationCompute,
+                shareOcrCompute: shareOcrCompute,
+                shareLoginState: shareLoginState,
+                shareApplicationHistory: shareApplicationHistory,
+                shareApplicationSettings: shareApplicationSettings
+            )
+            if let updated = res.status {
+                status = updated
+            } else {
+                await load()
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
             await load()
         }
     }

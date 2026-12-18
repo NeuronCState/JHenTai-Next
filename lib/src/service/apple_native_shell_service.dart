@@ -120,6 +120,16 @@ class AppleNativeShellService {
     });
   }
 
+  /// Pushes the tab shell even when the cached flags have not changed.
+  void forceSync() {
+    if (!isSupportedPlatform) {
+      return;
+    }
+    ensureInitialized();
+    _syncScheduled = false;
+    unawaited(_pushSync());
+  }
+
   Future<void> _pushSync() async {
     if (!isSupportedPlatform) {
       return;

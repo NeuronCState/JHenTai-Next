@@ -48,7 +48,7 @@ public struct ReaderView: View {
     @State private var pageTransforms: [Int: ReaderPageTransform] = [:]
 
     @State private var baseMode: ReaderMode = .horizontalLTR
-    @State private var smartAutoSpread: Bool = true
+    @AppStorage("jhentai.reader.smartAutoSpread") private var smartAutoSpread: Bool = true
     @State private var displayFirstPageAlone: Bool = true
     @State private var keepScreenAwake: Bool = true
     @State private var volumeKeyPaging: Bool = false
@@ -70,6 +70,7 @@ public struct ReaderView: View {
     @State private var reverseTurnPageDirection: Bool = false
     @State private var enableKeyboardNavigation: Bool = true
     @State private var preferSuperResolution: Bool = false
+    /// True only while a page or batch translation request is in flight.
     @State private var preferTranslation: Bool = false
     @State private var showTranslationOverlay: Bool = true
     @State private var translatingPages: Set<Int> = []
@@ -77,6 +78,16 @@ public struct ReaderView: View {
     @State private var batchTranslateTask: Task<Void, Never>? = nil
     @AppStorage("jhentai.reader.translateBatchCount") private var translateBatchCount: Int = 3
     @State private var hasLoadedSessionSettings: Bool = false
+    /// Stays true across the load assignment and the onChange that assignment schedules.
+    @State private var suppressReadSettingPersistence = false
+    @State private var sessionReadDirection: String?
+    @State private var sessionAutoModeInterval: Double?
+    @State private var pageLoadGeneration: [Int: UUID] = [:]
+    @State private var translationBatchID = UUID()
+    @State private var continuousScrollArmed = false
+    @State private var continuousVisibleRevision = 0
+    @State private var sessionLifetime = ReaderSessionLifetime()
+    @State private var volumeKeyContext = ReaderVolumeKeyContext()
 
     @State private var isHUDVisible: Bool = true
     @State private var showThumbnailStrip: Bool = false
@@ -122,11 +133,27 @@ public struct ReaderView: View {
 
     private var currentVisibleActionPages: [Int] {
         guard totalPages > 0 else { return [] }
+        let continuous = activeMode == .vertical || activeMode.isHorizontalContinuous
+        let viewportLength: CGFloat = {
+            guard continuous, let snapshot = scrollTracker.geometry else { return 0 }
+            return max(0, activeMode == .vertical ? snapshot.containerSize.height : snapshot.containerSize.width)
+        }()
+        // Reading the revision ties toolbar actions to frame updates, which do not
+        // replace the scroll tracker reference.
+        _ = continuousVisibleRevision
         return ReaderVisiblePageResolver.visiblePages(
             currentPage: currentPage,
             mode: activeMode,
             totalPages: totalPages,
-            displayFirstPageAlone: displayFirstPageAlone
+            displayFirstPageAlone: displayFirstPageAlone,
+            continuousFrames: continuous ? scrollTracker.frames : [:],
+            viewportLength: viewportLength
+        )
+    }
+
+    private var visiblePageZoomed: Bool {
+        ReaderPageTurnGuard.shouldBlockPageTurn(
+            visibleScales: currentVisibleActionPages.map { pageTransforms[$0]?.scale ?? 1 }
         )
     }
 
@@ -174,7 +201,7 @@ public struct ReaderView: View {
                             .multilineTextAlignment(.center)
                         HStack(spacing: 12) {
                             Button(client.t("retry")) {
-                                Task { await openSession() }
+                                startOpenSession()
                             }
                             .buttonStyle(.borderedProminent)
                             Button(client.t("close"), action: closeAndDismiss)
@@ -190,17 +217,21 @@ public struct ReaderView: View {
                             ReaderInputMonitor(
                                 reloadBindings: reloadImageBindings,
                                 keyboardFocused: keyboardFocused && enableKeyboardNavigation,
-                                reload: {
-                                    let page = currentPage
-                                    Task { await loadPage(page, forceRefresh: true) }
+                                reload: { location, viewSize, overReader in
+                                    let pages = pointerTargetPages(location: location, viewSize: viewSize, overReader: overReader)
+                                    for page in pages {
+                                        Task { await loadPage(page, forceRefresh: true) }
+                                    }
                                 },
-                                zoom: { factor in
-                                    let page = currentPage
-                                    let transform = pageTransforms[page] ?? ReaderPageTransform()
-                                    let scale = min(5, max(1, transform.scale * factor))
-                                    pageTransforms[page] = scale <= 1.01
-                                        ? ReaderPageTransform()
-                                        : ReaderPageTransform(scale: scale, offset: transform.offset)
+                                zoom: { factor, location, viewSize in
+                                    let pages = pointerTargetPages(location: location, viewSize: viewSize, overReader: true)
+                                    for page in pages {
+                                        let transform = pageTransforms[page] ?? ReaderPageTransform()
+                                        let scale = min(5, max(1, transform.scale * factor))
+                                        pageTransforms[page] = scale <= 1.01
+                                            ? ReaderPageTransform()
+                                            : ReaderPageTransform(scale: scale, offset: transform.offset)
+                                    }
                                 }
                             )
                         }
@@ -345,19 +376,19 @@ public struct ReaderView: View {
         #endif
         .sheet(
             isPresented: Binding(
-                get: { ocrResultText != nil },
+                get: { !client.isLocked && ocrResultText != nil },
                 set: { if !$0 { ocrResultText = nil } }
             )
         ) {
             ocrSheet
         }
-        .sheet(isPresented: $isBookmarkListPresented) {
+        .sheet(isPresented: $isBookmarkListPresented.gated(by: client.isLocked)) {
             bookmarkListSheet
         }
         .task(id: showThumbnailStrip) {
             if showThumbnailStrip { await prefetchThumbnails(around: currentPage) }
         }
-        .sheet(isPresented: $isAITranslationSettingsPresented) {
+        .sheet(isPresented: $isAITranslationSettingsPresented.gated(by: client.isLocked)) {
             NavigationStack {
                 ImageTranslationSettingsView(client: client, values: $aiTranslationConfig)
                     .toolbar {
@@ -383,7 +414,17 @@ public struct ReaderView: View {
             #endif
             await openSession()
         }
+        .onAppear {
+            volumeKeyContext.duo = duo
+        }
+        .onChange(of: duo) { _, metrics in
+            volumeKeyContext.duo = metrics
+            guard hasLoadedSessionSettings, !suppressReadSettingPersistence else { return }
+            normalizeCurrentPageIfNeeded()
+        }
         .onDisappear {
+            sessionLifetime.viewAlive = false
+            sessionLifetime.openTask?.cancel()
             stopAutoTurn()
             verticalJumpTask?.cancel()
             pageWarmingTask?.cancel()
@@ -397,6 +438,7 @@ public struct ReaderView: View {
             batchTranslateTask = nil
             translatingPages = []
             translateBatchProgress = nil
+            preferTranslation = false
             applyKeepAwake(false)
             hostHooks?.setVolumeKeyPagingEnabled?(false, nil)
             if let sessionId = session?.sessionId {
@@ -409,13 +451,22 @@ public struct ReaderView: View {
         .onReceive(client.$lastSettingsChange) { change in
             guard change?.section == "ai", change?.key == "imageTranslation" else { return }
             translationRevision += 1
-            for (index, state) in pageStates {
-                if case .loaded(let dto) = state, dto.isTranslated {
-                    pageStates[index] = .loaded(dto.originalImage)
-                }
-            }
+            retranslateAfterImageSettingsChange()
         }
         .onChange(of: currentPage) { _, newPage in
+            if activeMode.isDoublePage {
+                let lead = ReaderSpreadLayout.normalizedLeadPage(
+                    pageIndex: newPage,
+                    totalPages: totalPages,
+                    displayFirstPageAlone: displayFirstPageAlone,
+                    isRTL: activeMode.isRTL
+                )
+                if lead != newPage {
+                    currentPage = lead
+                    return
+                }
+            }
+            prunePageTransforms()
             if !isScrubbingSlider {
                 sliderValue = Double(newPage)
             }
@@ -435,10 +486,26 @@ public struct ReaderView: View {
                 armContinuousJump(to: currentPage)
                 lastGeometryResolvedPage = currentPage
                 jumpSerial += 1
+                // Switching horizontalContinuousLTR ↔ horizontalContinuousRTL stays in
+                // the same canvas branch, so `onAppear` (the other place that arms
+                // this flag) never runs again.
+                continuousScrollArmed = true
+            } else {
+                continuousScrollArmed = false
+            }
+            if !suppressReadSettingPersistence {
+                normalizeCurrentPageIfNeeded(mode: resolvedMode)
             }
             persistReadSetting("readDirection", value: .string(newMode.dartReadDirection))
         }
+        .onChange(of: smartAutoSpread) { _, _ in
+            guard !suppressReadSettingPersistence else { return }
+            normalizeCurrentPageIfNeeded()
+        }
         .onChange(of: displayFirstPageAlone) { _, enabled in
+            if !suppressReadSettingPersistence {
+                normalizeCurrentPageIfNeeded()
+            }
             persistReadSetting("displayFirstPageAlone", value: .bool(enabled))
         }
         .onChange(of: keepScreenAwake) { _, enabled in
@@ -510,11 +577,17 @@ public struct ReaderView: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
+            .scrollDisabled(visiblePageZoomed)
             .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
             .id("\(activeMode.rawValue)-\(totalPages)-\(displayFirstPageAlone)")
         } else {
             spreadSurface(pages)
                 .id(spreadIndex)
+                // Match the TabView branch: the spread's HStack (and its page
+                // hit-testing) is always laid out left-to-right, independent of the
+                // ambient layout direction. RTL reading is expressed by the spread
+                // array order, not by flipping the stack.
+                .environment(\.layoutDirection, .leftToRight)
                 .simultaneousGesture(horizontalSwipeGesture)
         }
         #else
@@ -533,22 +606,30 @@ public struct ReaderView: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture(count: 1) { location in
-                let zone = ReaderTapZone.resolve(
-                    normalizedX: location.x / max(1, proxy.size.width),
-                    mode: activeMode,
-                    enableTappingToTurnPage: enableTappingToTurnPage,
-                    reverseTurnPageDirection: reverseTurnPageDirection
-                )
-                handleTapZone(zone)
-            }
+            .modifier(ExclusiveTapModifier(
+                enabled: true,
+                doubleTapEnabled: doubleTapZoomEnabled,
+                onDoubleTap: { location in
+                    guard let page = pageAt(location, in: proxy.size, pages: pages) else { return }
+                    toggleSpreadZoom(page)
+                },
+                onSingleTap: { location in
+                    let zone = ReaderTapZone.resolve(
+                        normalizedX: location.x / max(1, proxy.size.width),
+                        mode: activeMode,
+                        enableTappingToTurnPage: enableTappingToTurnPage,
+                        reverseTurnPageDirection: reverseTurnPageDirection
+                    )
+                    handleTapZone(zone)
+                }
+            ))
         }
     }
 
     private var horizontalSwipeGesture: some Gesture {
         DragGesture(minimumDistance: 48)
             .onEnded { value in
-                guard (pageTransforms[currentPage]?.scale ?? 1) <= 1.05,
+                guard !visiblePageZoomed,
                       abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
                 if value.translation.width < -50 {
                     handleStep(activeMode.isRTL ? -1 : 1)
@@ -570,12 +651,14 @@ public struct ReaderView: View {
                             } action: { frame in
                                 scrollTracker.frames[index] = frame
                                 reconcileContinuousCurrentPage()
+                                publishContinuousVisiblePages()
                             }
                             .onAppear {
                                 Task { await loadPage(index) }
                             }
                             .onDisappear {
                                 scrollTracker.frames.removeValue(forKey: index)
+                                publishContinuousVisiblePages()
                             }
                     }
                 }
@@ -590,15 +673,19 @@ public struct ReaderView: View {
                 )
             } action: { _, snapshot in
                 scrollTracker.geometry = snapshot
+                guard continuousScrollArmed else { return }
                 reconcileContinuousCurrentPage()
+                publishContinuousVisiblePages()
             }
             .scrollEdgeEffectHidden(true, for: [.top, .bottom])
             .onAppear {
+                continuousScrollArmed = false
                 if currentPage > 0 {
                     armContinuousJump(to: currentPage)
                 }
                 lastGeometryResolvedPage = currentPage
                 proxy.scrollTo(currentPage, anchor: .top)
+                continuousScrollArmed = true
             }
             .task(id: session?.sessionId) {
                 await Task.yield()
@@ -640,12 +727,14 @@ public struct ReaderView: View {
                             } action: { frame in
                                 scrollTracker.frames[index] = frame
                                 reconcileContinuousCurrentPage()
+                                publishContinuousVisiblePages()
                             }
                             .onAppear {
                                 Task { await loadPage(index) }
                             }
                             .onDisappear {
                                 scrollTracker.frames.removeValue(forKey: index)
+                                publishContinuousVisiblePages()
                             }
                         }
                     }
@@ -660,16 +749,20 @@ public struct ReaderView: View {
                     )
                 } action: { _, snapshot in
                     scrollTracker.geometry = snapshot
+                    guard continuousScrollArmed else { return }
                     reconcileContinuousCurrentPage()
+                    publishContinuousVisiblePages()
                 }
                 .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
                 .scrollEdgeEffectHidden(true, for: [.leading, .trailing, .top, .bottom])
                 .onAppear {
+                    continuousScrollArmed = false
                     if currentPage > 0 {
                         armContinuousJump(to: currentPage)
                     }
                     lastGeometryResolvedPage = currentPage
                     proxy.scrollTo(currentPage, anchor: .center)
+                    continuousScrollArmed = true
                 }
                 .task(id: session?.sessionId) {
                     await Task.yield()
@@ -723,6 +816,8 @@ public struct ReaderView: View {
             aiProcessingLabel: activeAIProcessingLabel,
             shareLabel: client.t("shareCurrentPage"),
             saveLabel: client.t("saveImageToPhotos"),
+            recognizesTaps: handleTapLocally,
+            imageLoadFailedLabel: client.t("statusFailed"),
             onRetry: {
                 Task { await loadPage(index, forceRefresh: true) }
             },
@@ -920,7 +1015,7 @@ public struct ReaderView: View {
                         .frame(width: controlWidth, height: controlWidth)
                 }
                 .buttonStyle(.plain)
-                .popover(isPresented: $isSettingsPopoverPresented) {
+                .popover(isPresented: $isSettingsPopoverPresented.gated(by: client.isLocked)) {
                     readerSettingsPopover
                 }
             }
@@ -1201,7 +1296,8 @@ public struct ReaderView: View {
     }
 
     private func jumpToPage(_ index: Int) {
-        guard let target = ReaderBookmarkNavigation.targetPage(index, totalPages: totalPages) else { return }
+        guard let raw = ReaderBookmarkNavigation.targetPage(index, totalPages: totalPages) else { return }
+        let target = normalizedPageIndex(raw)
         if activeMode == .vertical || activeMode.isHorizontalContinuous {
             armContinuousJump(to: target)
             lastGeometryResolvedPage = target
@@ -1268,7 +1364,8 @@ public struct ReaderView: View {
             viewportLength: viewportLength,
             isVertical: isVertical,
             isAtStart: isAtStart,
-            isAtEnd: isAtEnd
+            isAtEnd: isAtEnd,
+            totalPages: totalPages
         ) else {
             return
         }
@@ -1337,7 +1434,13 @@ public struct ReaderView: View {
 
     // MARK: - Session & Page Lifecycle
 
+    private func startOpenSession() {
+        sessionLifetime.openTask?.cancel()
+        sessionLifetime.openTask = Task { await openSession() }
+    }
+
     private func openSession() async {
+        let lifetime = sessionLifetime
         guard session == nil else { return }
         isLoadingSession = true
         sessionError = nil
@@ -1345,23 +1448,25 @@ public struct ReaderView: View {
 
         do {
             let opened = try await client.openReaderSession(request: request)
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, lifetime.viewAlive else {
                 _ = try? await client.closeReaderSession(sessionId: opened.sessionId)
                 return
             }
             session = opened
             totalPages = max(1, opened.totalPages)
-            let targetIndex = max(0, min(totalPages - 1, request.initialIndex ?? opened.lastReadIndex))
             bookmarks = Set(opened.bookmarks)
 
             let settings = opened.readSettings
+            suppressReadSettingPersistence = true
             hasLoadedSessionSettings = false
+            sessionReadDirection = settings.readDirection
+            sessionAutoModeInterval = settings.autoModeInterval
             let resolvedBaseMode = ReaderMode.from(readDirection: settings.readDirection)
             baseMode = resolvedBaseMode
             keepScreenAwake = settings.keepScreenAwake
             displayFirstPageAlone = settings.displayFirstPageAlone
             showStatusInfo = settings.showStatusInfo
-            autoTurnInterval = max(1.0, settings.autoModeInterval)
+            autoTurnInterval = min(15, max(1, settings.autoModeInterval))
             volumeKeyPaging = settings.enablePageTurnByVolumeKeys
             doubleTapZoomEnabled = settings.enableDoubleTapToScaleUp
             doubleTapZoomScale = settings.doubleTapZoomScale
@@ -1372,8 +1477,11 @@ public struct ReaderView: View {
             reverseTurnPageDirection = settings.reverseTurnPageDirection
             enableKeyboardNavigation = settings.enableKeyboardNavigation
             hasLoadedSessionSettings = true
-
-            let resolvedMode = resolvedBaseMode.effectiveMode(for: duo, smartAutoSpread: smartAutoSpread)
+            let resolvedMode = resolvedBaseMode.effectiveMode(for: volumeKeyContext.duo ?? duo, smartAutoSpread: smartAutoSpread)
+            let targetIndex = normalizedPageIndex(
+                max(0, min(totalPages - 1, request.initialIndex ?? opened.lastReadIndex)),
+                mode: resolvedMode
+            )
             if resolvedMode == .vertical || resolvedMode.isHorizontalContinuous {
                 armContinuousJump(to: targetIndex)
                 lastGeometryResolvedPage = targetIndex
@@ -1381,12 +1489,24 @@ public struct ReaderView: View {
             currentPage = targetIndex
             sliderValue = Double(targetIndex)
             jumpSerial += 1
+            // onChange for these assignments runs after this function suspends.
+            await Task.yield()
+            guard !Task.isCancelled, lifetime.viewAlive else {
+                await abandonOpenedSession(opened.sessionId, lifetime: lifetime)
+                return
+            }
+            suppressReadSettingPersistence = false
 
             applyKeepAwake(keepScreenAwake)
             configureVolumePaging(volumeKeyPaging)
 
             await loadVisibleAndPrefetch(for: currentPage)
-            guard !Task.isCancelled, session?.sessionId == opened.sessionId else { return }
+            guard !Task.isCancelled, lifetime.viewAlive, session?.sessionId == opened.sessionId else {
+                if !lifetime.viewAlive || Task.isCancelled {
+                    await abandonOpenedSession(opened.sessionId, lifetime: lifetime)
+                }
+                return
+            }
             let selectedPage = currentPage
             let savedPages = sortedBookmarkPages.filter { $0 != selectedPage }
             thumbnailWarmingTask = Task(priority: .utility) {
@@ -1394,7 +1514,7 @@ public struct ReaderView: View {
                 await warmThumbnails(around: savedPages, sessionID: opened.sessionId)
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, lifetime.viewAlive else { return }
             if case NativeBridgeError.remoteError(let code, _) = error,
                code == "LAN_GALLERY_UNAVAILABLE" {
                 sessionError = client.t("lanReaderUnavailable")
@@ -1404,8 +1524,29 @@ public struct ReaderView: View {
         }
     }
 
+    private func abandonOpenedSession(_ sessionId: String, lifetime: ReaderSessionLifetime) async {
+        if session?.sessionId == sessionId {
+            session = nil
+        }
+        _ = try? await client.closeReaderSession(sessionId: sessionId)
+        _ = lifetime
+    }
+
     private func persistReadSetting(_ key: String, value: JSONValue) {
-        guard hasLoadedSessionSettings else { return }
+        guard hasLoadedSessionSettings, !suppressReadSettingPersistence else { return }
+        if key == "readDirection" {
+            let candidate = value.stringValue ?? ""
+            guard ReaderReadSettingWriteback.shouldPersistReadDirection(stored: sessionReadDirection, candidate: candidate) else {
+                return
+            }
+            sessionReadDirection = candidate
+        }
+        if key == "autoModeInterval", let candidate = value.doubleValue {
+            guard ReaderReadSettingWriteback.shouldPersistAutoModeInterval(stored: sessionAutoModeInterval, candidate: candidate) else {
+                return
+            }
+            sessionAutoModeInterval = candidate
+        }
         Task {
             _ = try? await client.updateDetailedSettingsSection("read", values: [key: value])
         }
@@ -1485,10 +1626,15 @@ public struct ReaderView: View {
         _ index: Int,
         forceRefresh: Bool = false,
         requestTranslation: Bool? = nil,
-        requestSuperResolution: Bool? = nil
+        requestSuperResolution: Bool? = nil,
+        retranslate: Bool = false
     ) async -> Bool {
         guard let sessionId = session?.sessionId, index >= 0, index < totalPages else { return false }
-        let useTranslation = requestTranslation ?? preferTranslation
+        // `preferTranslation` only drives the AI progress label while a batch is in
+        // flight. A page load outside the batch must not silently start translating
+        // every page that appears (it would queue behind the batch on Dart's
+        // serialized translation tail and translate non-target pages).
+        let useTranslation = requestTranslation ?? false
         let useSuperRes = requestSuperResolution ?? preferSuperResolution
         while let existing = inFlightPages[index] {
             guard forceRefresh || useTranslation || useSuperRes else { return false }
@@ -1497,9 +1643,16 @@ public struct ReaderView: View {
             guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
         }
         let previous = pageStates[index]
-        if !forceRefresh, case .loaded(let existing) = previous,
-           FileManager.default.fileExists(atPath: existing.filePath),
-           (!useTranslation || existing.isTranslated), (!useSuperRes || existing.isSuperResolved) {
+        if case .loaded(let existing) = previous,
+           ReaderPageLoadPolicy.shouldReuseLoaded(
+               fileExists: FileManager.default.fileExists(atPath: existing.filePath),
+               isTranslated: existing.isTranslated,
+               isSuperResolved: existing.isSuperResolved,
+               forceRefresh: forceRefresh,
+               useTranslation: useTranslation,
+               useSuperRes: useSuperRes,
+               retranslate: retranslate
+           ) {
             return true
         }
         if previous?.loadedFilePath == nil { pageStates[index] = .loading }
@@ -1513,18 +1666,38 @@ public struct ReaderView: View {
                 forceRefresh: forceRefresh
             )
         }
+        let generation = UUID()
+        pageLoadGeneration[index] = generation
         inFlightPages[index] = task
-        defer { inFlightPages.removeValue(forKey: index) }
+        defer {
+            if pageLoadGeneration[index] == generation {
+                pageLoadGeneration[index] = nil
+                inFlightPages[index] = nil
+            }
+        }
         do {
-            let dto = try await task.value
-            guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
+            var dto = try await task.value
+            guard !Task.isCancelled, session?.sessionId == sessionId, pageLoadGeneration[index] == generation else { return false }
             if revision != translationRevision, useTranslation {
-                pageStates[index] = .loaded(dto.originalImage)
+                // A settings change bumped the revision. Keep the page on screen and
+                // fetch again instead of replacing a translation with the original.
+                let retryRevision = translationRevision
+                Task {
+                    guard !Task.isCancelled, session?.sessionId == sessionId, retryRevision == translationRevision else { return }
+                    _ = await loadPage(index, requestTranslation: true, requestSuperResolution: useSuperRes, retranslate: true)
+                }
                 return false
+            }
+            if useTranslation, case .loaded(let existing) = previous, existing.isTranslated, !dto.isTranslated {
+                dto = ReaderPageTranslationMerge.merged(dto, preserving: existing)
             }
             if !useTranslation, case .loaded(let existing) = previous,
                existing.isTranslated, dto.filePath == existing.filePath {
                 return true
+            }
+            guard !dto.filePath.isEmpty, FileManager.default.fileExists(atPath: dto.filePath) else {
+                pageStates[index] = .failed(client.t("statusFailed"))
+                return false
             }
             pageStates[index] = .loaded(dto)
             if let code = dto.translationError {
@@ -1575,51 +1748,85 @@ public struct ReaderView: View {
         startBatchTranslation(targets: targets)
     }
 
-    private func startBatchTranslation(targets: [Int]) {
+    private func startBatchTranslation(targets: [Int], retranslate: Bool = false) {
         guard batchTranslateTask == nil, let sessionId = session?.sessionId, !targets.isEmpty else { return }
 
+        let batchID = UUID()
+        translationBatchID = batchID
+        preferTranslation = true
         batchTranslateTask = Task {
+            defer {
+                if translationBatchID == batchID {
+                    translateBatchProgress = nil
+                    batchTranslateTask = nil
+                    translatingPages = []
+                    preferTranslation = false
+                }
+            }
             let total = targets.count
             var allSucceeded = true
             for (offset, pageIdx) in targets.enumerated() {
-                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                guard !Task.isCancelled, session?.sessionId == sessionId, translationBatchID == batchID else { return }
                 translatingPages.insert(pageIdx)
                 translateBatchProgress = (completed: offset, total: total)
                 let succeeded = await loadPage(
                     pageIdx,
                     requestTranslation: true,
-                    requestSuperResolution: preferSuperResolution
+                    requestSuperResolution: preferSuperResolution,
+                    retranslate: retranslate
                 )
-                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                guard !Task.isCancelled, session?.sessionId == sessionId, translationBatchID == batchID else { return }
                 allSucceeded = allSucceeded && succeeded
                 translatingPages.remove(pageIdx)
             }
-            translateBatchProgress = nil
-            batchTranslateTask = nil
-            if allSucceeded { client.showLocalToast(client.t("translationBatchDone")) }
+            if allSucceeded, translationBatchID == batchID {
+                client.showLocalToast(client.t("translationBatchDone"))
+            }
         }
     }
 
-    private func enhanceVisiblePagesInPlace() {
-        Task {
-            var visible: [Int] = [currentPage]
-            if activeMode.isDoublePage {
-                let spreads = ReaderSpreadLayout.computeSpreads(
-                    totalPages: totalPages,
-                    displayFirstPageAlone: displayFirstPageAlone,
-                    isRTL: activeMode.isRTL
-                )
-                let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
-                if spreads.indices.contains(spreadIdx) {
-                    visible = spreads[spreadIdx]
-                }
+    private func retranslateAfterImageSettingsChange() {
+        var targets: [Int] = []
+        var seen: Set<Int> = []
+        for page in currentVisibleActionPages where seen.insert(page).inserted {
+            if case .loaded(let dto) = pageStates[page], dto.isTranslated {
+                targets.append(page)
             }
+        }
+        for page in pageStates.keys.sorted() where seen.insert(page).inserted {
+            if case .loaded(let dto) = pageStates[page], dto.isTranslated {
+                targets.append(page)
+            }
+        }
+        for page in translatingPages.sorted() where seen.insert(page).inserted {
+            targets.append(page)
+        }
+        guard !targets.isEmpty else { return }
+        translationBatchID = UUID()
+        batchTranslateTask?.cancel()
+        batchTranslateTask = nil
+        translatingPages = []
+        translateBatchProgress = nil
+        preferTranslation = false
+        // These pages already hold an `isTranslated` DTO, so the normal
+        // "already loaded" short-circuit would make this a no-op. Force a fresh
+        // translation request for the new configuration.
+        startBatchTranslation(targets: targets, retranslate: true)
+    }
+
+    private func enhanceVisiblePagesInPlace() {
+        let visible = currentVisibleActionPages
+        Task {
             for idx in visible {
+                let wasTranslated: Bool = {
+                    if case .loaded(let dto) = pageStates[idx] { return dto.isTranslated }
+                    return translatingPages.contains(idx)
+                }()
                 await loadPage(
                     idx,
                     forceRefresh: false,
-                    requestTranslation: preferTranslation,
-                    requestSuperResolution: preferSuperResolution
+                    requestTranslation: wasTranslated,
+                    requestSuperResolution: true
                 )
             }
         }
@@ -1706,26 +1913,28 @@ public struct ReaderView: View {
         }
     }
 
-    private func handleStep(_ delta: Int) {
-        if activeMode.isDoublePage {
+    private func handleStep(_ delta: Int, duo layout: DuoLayoutMetrics? = nil) {
+        let mode = baseMode.effectiveMode(for: layout ?? volumeKeyContext.duo ?? duo, smartAutoSpread: smartAutoSpread)
+        if mode.isDoublePage {
             let spreads = ReaderSpreadLayout.computeSpreads(
                 totalPages: totalPages,
                 displayFirstPageAlone: displayFirstPageAlone,
-                isRTL: activeMode.isRTL
+                isRTL: mode.isRTL
             )
             let currentSpread = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
             let targetSpread = max(0, min(spreads.count - 1, currentSpread + delta))
-            if spreads.indices.contains(targetSpread),
-               let leadPage = spreads[targetSpread].min(),
-               leadPage != currentPage {
-                currentPage = leadPage
-            }
+            // Staying on the same spread (including the last spread's next) must not
+            // rewrite currentPage away from, or onto, a non-lead index.
+            guard targetSpread != currentSpread,
+                  spreads.indices.contains(targetSpread),
+                  let leadPage = spreads[targetSpread].min() else { return }
+            currentPage = leadPage
             return
         }
 
         let target = max(0, min(totalPages - 1, currentPage + delta))
         if target != currentPage {
-            if activeMode == .vertical || activeMode.isHorizontalContinuous {
+            if mode == .vertical || mode.isHorizontalContinuous {
                 armContinuousJump(to: target)
             }
             currentPage = target
@@ -1740,7 +1949,16 @@ public struct ReaderView: View {
                 let ns = UInt64(max(1.0, autoTurnInterval) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: ns)
                 guard !Task.isCancelled && isAutoTurnActive else { break }
-                if currentPage + 1 < totalPages {
+                let mode = baseMode.effectiveMode(
+                    for: volumeKeyContext.duo ?? duo,
+                    smartAutoSpread: smartAutoSpread
+                )
+                if ReaderAutoTurnAdvance.hasForwardTarget(
+                    pageIndex: currentPage,
+                    totalPages: totalPages,
+                    mode: mode,
+                    displayFirstPageAlone: displayFirstPageAlone
+                ) {
                     handleStep(1)
                 } else {
                     isAutoTurnActive = false
@@ -1765,8 +1983,112 @@ public struct ReaderView: View {
     }
 
     private func configureVolumePaging(_ enabled: Bool) {
+        let context = volumeKeyContext
         hostHooks?.setVolumeKeyPagingEnabled?(enabled) { delta in
-            handleStep(delta)
+            // Read the layout captured when the key fires. The view value that
+            // created this closure keeps the environment from that moment.
+            handleStep(delta, duo: context.duo)
+        }
+    }
+
+    private func normalizedPageIndex(_ index: Int, mode: ReaderMode? = nil) -> Int {
+        let resolved = mode ?? activeMode
+        guard resolved.isDoublePage else { return index }
+        return ReaderSpreadLayout.normalizedLeadPage(
+            pageIndex: index,
+            totalPages: totalPages,
+            displayFirstPageAlone: displayFirstPageAlone,
+            isRTL: resolved.isRTL
+        )
+    }
+
+    private func normalizeCurrentPageIfNeeded(mode: ReaderMode? = nil) {
+        let lead = normalizedPageIndex(currentPage, mode: mode)
+        guard lead != currentPage else { return }
+        currentPage = lead
+        if !isScrubbingSlider {
+            sliderValue = Double(lead)
+        }
+    }
+
+    /// Drop zoom state for pages that are no longer visible. Otherwise returning to a
+    /// previously zoomed page restores its scale, and `visiblePageZoomed` disables the
+    /// pager so the user cannot swipe away until they double-tap to reset the zoom.
+    private func prunePageTransforms() {
+        guard !pageTransforms.isEmpty else { return }
+        let keep = Set(currentVisibleActionPages)
+        let pruned = pageTransforms.filter { keep.contains($0.key) }
+        if pruned.count != pageTransforms.count {
+            pageTransforms = pruned
+        }
+    }
+
+    private func publishContinuousVisiblePages() {
+        guard activeMode == .vertical || activeMode.isHorizontalContinuous else { return }
+        let visible = currentVisibleActionPages
+        guard visible != scrollTracker.publishedVisiblePages else { return }
+        scrollTracker.publishedVisiblePages = visible
+        continuousVisibleRevision &+= 1
+    }
+
+    /// iOS paged spreads always force `.environment(\.layoutDirection, .leftToRight)`
+    /// (TabView page and the manual-swipe branch alike), so their HStack order is
+    /// already the visual left-to-right order. macOS follows the ambient direction.
+    private var pagedSpreadForcesLeftToRight: Bool {
+        #if os(iOS)
+        return activeMode.isDoublePage || activeMode.isSinglePageHorizontal
+        #else
+        return false
+        #endif
+    }
+
+    private func visualSpreadPages(_ hstackOrder: [Int]) -> [Int] {
+        ReaderSpreadHitTesting.visualPages(
+            hstackOrder: hstackOrder,
+            forcedLeftToRight: pagedSpreadForcesLeftToRight,
+            ambientIsRightToLeft: layoutDirection == .rightToLeft
+        )
+    }
+
+    private func spreadPagesInDisplayOrder() -> [Int] {
+        if activeMode.isDoublePage || activeMode.isSinglePageHorizontal {
+            let spreads = activeMode.isDoublePage
+                ? ReaderSpreadLayout.computeSpreads(
+                    totalPages: totalPages,
+                    displayFirstPageAlone: displayFirstPageAlone,
+                    isRTL: activeMode.isRTL
+                )
+                : (0..<max(totalPages, 1)).map { [$0] }
+            let spreadIndex = ReaderSpreadLayout.spreadIndex(forPage: currentPage, in: spreads)
+            if spreads.indices.contains(spreadIndex) { return spreads[spreadIndex] }
+        }
+        let visible = currentVisibleActionPages
+        return visible.isEmpty ? [currentPage] : visible
+    }
+
+    private func pointerTargetPages(location: CGPoint, viewSize: CGSize, overReader: Bool) -> [Int] {
+        let hstack = spreadPagesInDisplayOrder()
+        let visual = visualSpreadPages(hstack)
+        let paged = activeMode.isDoublePage || activeMode.isSinglePageHorizontal
+        if paged, overReader,
+           let page = ReaderSpreadHitTesting.pageIndex(x: location.x, width: viewSize.width, pagesLeftToRight: visual) {
+            return [page]
+        }
+        return visual.isEmpty ? [currentPage] : visual
+    }
+
+    private func pageAt(_ location: CGPoint, in size: CGSize, pages: [Int]) -> Int? {
+        let visual = visualSpreadPages(pages)
+        return ReaderSpreadHitTesting.pageIndex(x: location.x, width: size.width, pagesLeftToRight: visual)
+    }
+
+    private func toggleSpreadZoom(_ page: Int) {
+        guard doubleTapZoomEnabled else { return }
+        let current = pageTransforms[page] ?? ReaderPageTransform()
+        withAnimation(.spring(duration: 0.25)) {
+            pageTransforms[page] = current.scale > ReaderPageTurnGuard.zoomedScale
+                ? ReaderPageTransform()
+                : ReaderPageTransform(scale: min(5, max(1.5, doubleTapZoomScale)))
         }
     }
 
@@ -1789,6 +2111,21 @@ private struct ScrollGeometrySnapshot: Equatable, Sendable {
 private final class ContinuousScrollTracker {
     var frames: [Int: CGRect] = [:]
     var geometry: ScrollGeometrySnapshot?
+    var publishedVisiblePages: [Int] = []
+}
+
+/// Latest Duo metrics for the volume-key callback, which outlives the view value
+/// that registered it.
+@MainActor
+private final class ReaderVolumeKeyContext {
+    var duo: DuoLayoutMetrics?
+}
+
+/// Tracks whether the reader view still owns an in-flight open, including retries.
+@MainActor
+private final class ReaderSessionLifetime {
+    var viewAlive = true
+    var openTask: Task<Void, Never>?
 }
 
 #if os(macOS)
@@ -1796,11 +2133,11 @@ private final class ContinuousScrollTracker {
 private struct ReaderInputMonitor: NSViewRepresentable {
     let reloadBindings: [String]
     let keyboardFocused: Bool
-    let reload: () -> Void
-    let zoom: (CGFloat) -> Void
+    let reload: (CGPoint, CGSize, Bool) -> Void
+    let zoom: (CGFloat, CGPoint, CGSize) -> Void
 
     final class MonitorView: NSView {
-        var handleInput: ((NSEvent, Bool) -> Bool)?
+        var handleInput: ((NSEvent, Bool, CGPoint, CGSize) -> Bool)?
         private var token: Any?
 
         override func viewDidMoveToWindow() {
@@ -1809,8 +2146,9 @@ private struct ReaderInputMonitor: NSViewRepresentable {
             guard window != nil else { return }
             token = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .otherMouseDown, .keyDown]) { [weak self] event in
                 guard let self, event.window == self.window else { return event }
-                let overReader = self.visibleRect.contains(self.convert(event.locationInWindow, from: nil))
-                return self.handleInput?(event, overReader) == true ? nil : event
+                let location = self.convert(event.locationInWindow, from: nil)
+                let overReader = self.bounds.contains(location)
+                return self.handleInput?(event, overReader, location, self.bounds.size) == true ? nil : event
             }
         }
 
@@ -1833,20 +2171,20 @@ private struct ReaderInputMonitor: NSViewRepresentable {
     func makeNSView(context: Context) -> MonitorView { MonitorView() }
 
     func updateNSView(_ view: MonitorView, context: Context) {
-        view.handleInput = { event, overReader in
+        view.handleInput = { event, overReader, location, viewSize in
             let modifiers = event.modifierFlags.intersection([.command, .control, .option])
             switch event.type {
             case .scrollWheel where overReader && !modifiers.intersection([.command, .control]).isEmpty && event.scrollingDeltaY != 0:
-                zoom(exp(event.scrollingDeltaY * 0.008))
+                zoom(exp(event.scrollingDeltaY * 0.008), location, viewSize)
                 return true
             case .otherMouseDown where overReader:
                 let name = event.buttonNumber == 4 ? "mouseButton4" : event.buttonNumber == 3 ? "mouseButton5" : ""
                 guard reloadBindings.contains(name), !name.isEmpty else { return false }
-                reload()
+                reload(location, viewSize, true)
                 return true
             case .keyDown where keyboardFocused && modifiers.isEmpty && !event.isARepeat:
                 guard let name = keyName(event), reloadBindings.contains(name) else { return false }
-                reload()
+                reload(location, viewSize, overReader)
                 return true
             default:
                 return false

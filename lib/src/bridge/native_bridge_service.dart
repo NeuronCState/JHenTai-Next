@@ -23,6 +23,7 @@ import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/history_service.dart';
@@ -34,6 +35,7 @@ import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/service/schedule_service.dart';
 import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
+import 'package:jhentai/src/service/windows_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/setting/download_setting.dart';
@@ -48,6 +50,7 @@ import 'package:jhentai/src/setting/site_setting.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/convert_util.dart';
+import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
 import 'package:jhentai/src/utils/locale_util.dart';
 
@@ -277,12 +280,21 @@ class NativeBridgeService {
       'section': 'security',
       'key': key,
       'value': value,
-      'lockEnabled': securitySetting.enablePasswordAuth.isTrue ||
-          securitySetting.enableBiometricAuth.isTrue,
+      'lockEnabled': _isAppLockEnabled,
       'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
       'enableBlur': securitySetting.enableBlur.value,
       'bootstrapState': buildBootstrapState(),
     });
+  }
+
+  /// A lock method only counts when it can actually be used: a password lock
+  /// needs a stored hash and a biometric lock needs supported hardware.
+  /// Otherwise SwiftUI would show a lock screen with no unlock method.
+  bool get _isAppLockEnabled {
+    return (securitySetting.enablePasswordAuth.isTrue &&
+            (securitySetting.encryptedPassword.value?.isNotEmpty ?? false)) ||
+        (securitySetting.enableBiometricAuth.isTrue &&
+            securitySetting.supportBiometricAuth);
   }
 
   void _emitLanAuthorizationChanged() {
@@ -441,10 +453,21 @@ class NativeBridgeService {
       'locale': preferenceSetting.locale.value.toString(),
       'hasLoggedIn': userSetting.hasLoggedIn(),
       'userName': userSetting.nickName.value ?? userSetting.userName.value,
-      'lockEnabled': securitySetting.enablePasswordAuth.isTrue ||
-          securitySetting.enableBiometricAuth.isTrue,
+      'lockEnabled': _isAppLockEnabled,
+      'enablePasswordAuth': securitySetting.enablePasswordAuth.value,
+      'enableBiometricAuth': securitySetting.enableBiometricAuth.value,
+      'supportBiometricAuth': securitySetting.supportBiometricAuth,
+      'encryptedPassword': securitySetting.encryptedPassword.value,
       'enableAuthOnResume': securitySetting.enableAuthOnResume.value,
       'enableBlur': securitySetting.enableBlur.value,
+      'silentModeActive': windowService.isSilentModeActive,
+      'windowWidth': windowService.windowWidth,
+      'windowHeight': windowService.windowHeight,
+      'windowMaximized': windowService.isMaximized,
+      'windowFullScreen': windowService.isFullScreen ||
+          preferenceSetting.launchInFullScreen.isTrue,
+      'residentTray': advancedSetting.lanStayResident.value ||
+          windowService.isSilentModeActive,
       'isOS26Plus': StyleSetting.isAppleOS26Plus,
       'site': ehSetting.site.value,
       'listMode': styleSetting.listMode.value.name,
@@ -471,6 +494,8 @@ class NativeBridgeService {
         return buildBootstrapState();
       case NativeBridgeMethod.appSetNativeMode:
         return _handleSetNativeMode(args);
+      case NativeBridgeMethod.appSaveWindowGeometry:
+        return _handleSaveWindowGeometry(args);
       case NativeBridgeMethod.appSetAppleVisualStyle:
         return _handleSetAppleVisualStyle(args);
       case NativeBridgeMethod.appSetThemeMode:
@@ -749,22 +774,60 @@ class NativeBridgeService {
     _nativeMode = enabled;
     if (enabled) {
       _flutterActivationComplete = false;
-    } else if (!_flutterActivationComplete) {
-      // Publish the shared future before invoking either activation callback.
-      final Future<void> activation =
-          _pendingFlutterActivation ??= Future<void>.microtask(_activateFlutterUi);
-      try {
-        await activation;
-      } finally {
-        if (identical(_pendingFlutterActivation, activation)) {
-          _pendingFlutterActivation = null;
+    } else {
+      if (!_flutterActivationComplete) {
+        // Publish the shared future before invoking either activation callback.
+        final Future<void> activation =
+            _pendingFlutterActivation ??= Future<void>.microtask(_activateFlutterUi);
+        try {
+          await activation;
+        } finally {
+          if (identical(_pendingFlutterActivation, activation)) {
+            _pendingFlutterActivation = null;
+          }
         }
       }
+      await _reapplyFlutterSideEffects();
     }
     return <String, dynamic>{
       'nativeMode': _nativeMode,
       'flutterUiMounted': _flutterUiMounted,
     };
+  }
+
+  Future<void> _reapplyFlutterSideEffects() async {
+    if (_nativeMode) {
+      return;
+    }
+    await styleSetting.reapplyFlutterPresentation();
+    try {
+      relayout();
+    } catch (error, stack) {
+      try {
+        log.warning('Relayout after leaving native mode failed', error, true);
+        log.trace(stack);
+      } catch (_) {}
+    }
+    AppleNativeShellService.instance.forceSync();
+  }
+
+  Future<Map<String, dynamic>> _handleSaveWindowGeometry(
+    Map<String, dynamic> args,
+  ) async {
+    try {
+      await windowService.saveReportedGeometry(
+        width: (args['width'] as num?)?.toDouble(),
+        height: (args['height'] as num?)?.toDouble(),
+        maximized: args['maximized'] is bool ? args['maximized'] as bool : null,
+        fullScreen: args['fullScreen'] is bool ? args['fullScreen'] as bool : null,
+      );
+    } catch (error, stack) {
+      try {
+        log.warning('Saving native window geometry failed', error, true);
+        log.trace(stack);
+      } catch (_) {}
+    }
+    return <String, dynamic>{'ok': true};
   }
 
   Future<void> _activateFlutterUi() async {
@@ -1974,7 +2037,8 @@ class NativeBridgeService {
             _readObservedSettingValue('security', key) !=
                 previousSecurityValues[key];
         if (!workerAlreadyEmitted) {
-          _emitSecuritySettingChanged(key, values[key]);
+          // Never echo a raw PIN through the settings.changed payload.
+          _emitSecuritySettingChanged(key, key == 'password' ? null : values[key]);
         }
       }
     }

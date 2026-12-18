@@ -95,9 +95,12 @@ public struct GalleryDetailView: View {
     @State private var ratingCount: Int?
     @State private var errorMessage: String?
     @State private var loadMoreThumbsError: String?
+    @State private var favoriteCountDelta: Int = 0
+    @State private var detailGeneration = SearchRequestGeneration()
+    @State private var thumbPageGeneration = SearchRequestGeneration()
 
     @State private var activeSheet: ActiveSheet?
-    @State private var pendingRating: Double = 4.0
+    @State private var pendingRating: Double?
     @State private var isSubmittingRating: Bool = false
 
     public init(
@@ -117,7 +120,16 @@ public struct GalleryDetailView: View {
         _favoriteTagName = State(initialValue: gallery.favoriteTagName)
         _displayedRating = State(initialValue: gallery.rating)
         _hasRated = State(initialValue: gallery.hasRated)
-        _pendingRating = State(initialValue: max(0.5, min(5.0, (gallery.rating * 2).rounded() / 2)))
+        _pendingRating = State(initialValue: gallery.hasRated ? Self.normalizedRating(gallery.rating) : nil)
+    }
+
+    private static func normalizedRating(_ value: Double) -> Double {
+        min(5, max(0.5, (value * 2).rounded() / 2))
+    }
+
+    private var shownFavoriteCount: Int? {
+        guard let base = detail?.favoriteCount else { return nil }
+        return max(0, base + favoriteCountDelta)
     }
 
     public var body: some View {
@@ -127,11 +139,24 @@ public struct GalleryDetailView: View {
 
                 actionBar
 
-                if let errorMessage, detail == nil {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
-                        .padding()
-                        .jhGlassCard(cornerRadius: 16)
+                if let errorMessage {
+                    HStack(alignment: .top, spacing: 10) {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if detail != nil {
+                            Button {
+                                self.errorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding()
+                    .jhGlassCard(cornerRadius: 16)
                 }
 
                 if let detail {
@@ -190,7 +215,7 @@ public struct GalleryDetailView: View {
                 }
             }
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet.gated(by: client.isLocked)) { sheet in
             switch sheet {
             case .comments:
                 CommentsSheetView(
@@ -318,7 +343,7 @@ public struct GalleryDetailView: View {
                         if !detail.size.isEmpty {
                             Label(detail.size, systemImage: "internaldrive")
                         }
-                        Label("\(detail.favoriteCount)", systemImage: "heart")
+                        Label("\(shownFavoriteCount ?? detail.favoriteCount)", systemImage: "heart")
                         if !detail.torrentCount.isEmpty && detail.torrentCount != "0" {
                             Label(detail.torrentCount, systemImage: "arrow.down.doc")
                         }
@@ -666,12 +691,19 @@ public struct GalleryDetailView: View {
     private var ratingSheet: some View {
         NavigationStack {
             VStack(spacing: 20) {
-                Text(String(format: "%.1f ★", pendingRating))
+                Text(pendingRating.map { String(format: "%.1f ★", $0) } ?? "—")
                     .font(.largeTitle.weight(.bold).monospacedDigit())
                     .foregroundStyle(.orange)
 
-                Slider(value: $pendingRating, in: 0.5...5.0, step: 0.5)
-                    .padding(.horizontal, 24)
+                Slider(
+                    value: Binding(
+                        get: { pendingRating ?? 0.5 },
+                        set: { pendingRating = $0 }
+                    ),
+                    in: 0.5...5.0,
+                    step: 0.5
+                )
+                .padding(.horizontal, 24)
 
                 Button {
                     Task { await submitRating() }
@@ -686,7 +718,7 @@ public struct GalleryDetailView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isSubmittingRating)
+                .disabled(isSubmittingRating || pendingRating == nil)
                 .padding(.horizontal, 24)
             }
             .padding(.vertical, 24)
@@ -734,9 +766,12 @@ public struct GalleryDetailView: View {
     }
 
     private func loadDetail(useCacheIfAvailable: Bool = true) async {
+        let generation = detailGeneration.begin()
+        _ = thumbPageGeneration.begin()
         isLoading = true
+        isLoadingMoreThumbs = false
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if detailGeneration.accepts(generation) { isLoading = false } }
 
         do {
             let fetched = try await client.fetchGalleryDetail(
@@ -745,6 +780,8 @@ public struct GalleryDetailView: View {
                 galleryUrl: gallery.galleryUrl,
                 useCacheIfAvailable: useCacheIfAvailable
             )
+            guard detailGeneration.accepts(generation), !Task.isCancelled else { return }
+            _ = thumbPageGeneration.begin()
             detail = fetched
             thumbnails = fetched.thumbnails
             comments = fetched.comments
@@ -754,10 +791,31 @@ public struct GalleryDetailView: View {
             displayedRating = fetched.realRating
             hasRated = fetched.hasRated
             ratingCount = fetched.ratingCount
+            favoriteCountDelta = 0
+            if fetched.hasRated, pendingRating == nil {
+                pendingRating = Self.normalizedRating(fetched.realRating)
+            }
             currentThumbPage = 0
             loadMoreThumbsError = nil
+            // Do not publish `realRating`/`hasRated` here: the list DTO's `rating` comes
+            // from the 0.5-step star parser (`_parseGalleryRating`), while `realRating`
+            // is the precise average from `#rating_label` (4.76 vs 4.5). Opening a detail
+            // must not silently change the list card's rating scale. Rating actions still
+            // publish through `submitRating()` below.
+            publishGalleryStatus(
+                isFavorite: fetched.isFavorite,
+                rating: nil,
+                hasRated: nil,
+                favoriteCount: fetched.favoriteCount,
+                favoriteTagIndex: fetched.favoriteTagIndex,
+                favoriteTagName: fetched.favoriteTagName
+            )
         } catch {
+            guard detailGeneration.accepts(generation), !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
+            if detail != nil {
+                client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -805,9 +863,15 @@ public struct GalleryDetailView: View {
         if let totalPages = detail?.thumbnailsPageCount, currentThumbPage + 1 >= totalPages {
             return
         }
+        let detailToken = detailGeneration.current
+        let pageToken = thumbPageGeneration.current
         isLoadingMoreThumbs = true
         loadMoreThumbsError = nil
-        defer { isLoadingMoreThumbs = false }
+        defer {
+            if detailGeneration.accepts(detailToken), thumbPageGeneration.accepts(pageToken) {
+                isLoadingMoreThumbs = false
+            }
+        }
 
         let nextPage = currentThumbPage + 1
         do {
@@ -817,11 +881,15 @@ public struct GalleryDetailView: View {
                 pageIndex: nextPage,
                 galleryUrl: gallery.galleryUrl
             )
+            guard detailGeneration.accepts(detailToken), thumbPageGeneration.accepts(pageToken),
+                  !Task.isCancelled else { return }
             let existing = Set(thumbnails.map(\.href))
             let newThumbs = response.thumbnails.filter { !existing.contains($0.href) }
             thumbnails.append(contentsOf: newThumbs)
             currentThumbPage = response.pageIndex
         } catch {
+            guard detailGeneration.accepts(detailToken), thumbPageGeneration.accepts(pageToken),
+                  !Task.isCancelled else { return }
             let message = localizedBridgeErrorMessage(error)
             loadMoreThumbsError = message
             client.showLocalToast("\(client.t("unableToLoad")): \(message)")
@@ -831,6 +899,9 @@ public struct GalleryDetailView: View {
     private func performToggleFavorite(favIndex: Int?) async {
         isTogglingFavorite = true
         defer { isTogglingFavorite = false }
+        // Capture before yielding: a concurrent detail refresh may change `isFavorite`
+        // while the toggle request is in flight.
+        let wasFavorite = isFavorite
         do {
             let response = try await client.toggleFavorite(
                 gid: gallery.gid,
@@ -841,6 +912,18 @@ public struct GalleryDetailView: View {
             isFavorite = response.isFavorite
             favoriteTagIndex = response.favoriteTagIndex
             favoriteTagName = response.favoriteTagName
+            if wasFavorite != response.isFavorite {
+                favoriteCountDelta += response.isFavorite ? 1 : -1
+            }
+            let count = shownFavoriteCount
+            publishGalleryStatus(
+                isFavorite: response.isFavorite,
+                rating: nil,
+                hasRated: nil,
+                favoriteCount: count,
+                favoriteTagIndex: response.favoriteTagIndex,
+                favoriteTagName: response.favoriteTagName
+            )
             client.showLocalToast(response.isFavorite ? client.t("favoriteAdded") : client.t("favoriteRemoved"))
         } catch {
             client.showLocalToast("\(client.t("favoriteFailed")): \(localizedBridgeErrorMessage(error))")
@@ -848,13 +931,14 @@ public struct GalleryDetailView: View {
     }
 
     private func submitRating() async {
+        guard let selectedRating = pendingRating else { return }
         isSubmittingRating = true
         defer { isSubmittingRating = false }
         do {
             let response = try await client.rateGallery(
                 gid: gallery.gid,
                 token: gallery.token,
-                rating: pendingRating,
+                rating: selectedRating,
                 galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl
             )
             displayedRating = response.rating
@@ -862,10 +946,41 @@ public struct GalleryDetailView: View {
             if let count = response.ratingCount {
                 ratingCount = count
             }
+            publishGalleryStatus(
+                isFavorite: nil,
+                rating: response.rating,
+                hasRated: response.hasRated,
+                favoriteCount: nil,
+                favoriteTagIndex: nil,
+                favoriteTagName: nil,
+                replaceFavoriteTag: false
+            )
             activeSheet = nil
-            client.showLocalToast("\(client.t("ratedGallery")) \(String(format: "%.1f", pendingRating)) ★")
+            client.showLocalToast("\(client.t("ratedGallery")) \(String(format: "%.1f", selectedRating)) ★")
         } catch {
             client.showLocalToast("\(client.t("ratingFailed")): \(localizedBridgeErrorMessage(error))")
+        }
+    }
+
+    private func publishGalleryStatus(
+        isFavorite: Bool?,
+        rating: Double?,
+        hasRated: Bool?,
+        favoriteCount: Int?,
+        favoriteTagIndex: Int?,
+        favoriteTagName: String?,
+        replaceFavoriteTag: Bool = true
+    ) {
+        GalleryStatusBroadcast.apply(gid: gallery.gid) { overlay in
+            if let isFavorite { overlay.isFavorite = isFavorite }
+            if let rating { overlay.rating = rating }
+            if let hasRated { overlay.hasRated = hasRated }
+            if let favoriteCount { overlay.favoriteCount = favoriteCount }
+            if replaceFavoriteTag {
+                overlay.replacesFavoriteTag = true
+                overlay.favoriteTagIndex = favoriteTagIndex
+                overlay.favoriteTagName = favoriteTagName
+            }
         }
     }
 
@@ -973,6 +1088,7 @@ public struct CommentsSheetView: View {
     let galleryUrl: String
     @State private var comments: [CommentDTO]
     @State private var isRefreshing = false
+    @State private var commentsError: String?
     @State private var newCommentText = ""
     @State private var isPosting = false
 
@@ -1001,6 +1117,17 @@ public struct CommentsSheetView: View {
                 if comments.isEmpty && isRefreshing {
                     ProgressView(client.t("loadingComments"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let commentsError, comments.isEmpty {
+                    ContentUnavailableView {
+                        Label(client.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(commentsError)
+                    } actions: {
+                        Button(client.t("retry")) {
+                            Task { await refreshComments() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else if comments.isEmpty {
                     ContentUnavailableView(
                         client.t("noComments"),
@@ -1008,8 +1135,22 @@ public struct CommentsSheetView: View {
                         description: Text(client.t("noCommentsHint"))
                     )
                 } else {
-                    List(comments) { comment in
-                        commentRow(comment)
+                    List {
+                        if let commentsError {
+                            Section {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(commentsError)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Button(client.t("retry")) {
+                                        Task { await refreshComments() }
+                                    }
+                                }
+                            }
+                        }
+                        ForEach(comments) { comment in
+                            commentRow(comment)
+                        }
                     }
                 }
             }
@@ -1152,14 +1293,17 @@ public struct CommentsSheetView: View {
 
     private func refreshComments() async {
         isRefreshing = true
+        commentsError = nil
         defer { isRefreshing = false }
-        if let fresh = try? await client.fetchComments(
-            gid: gid,
-            token: token,
-            galleryUrl: galleryUrl,
-            useCacheIfAvailable: false
-        ) {
-            comments = fresh
+        do {
+            comments = try await client.fetchComments(
+                gid: gid,
+                token: token,
+                galleryUrl: galleryUrl,
+                useCacheIfAvailable: false
+            )
+        } catch {
+            commentsError = error.localizedDescription
         }
     }
 

@@ -31,6 +31,7 @@ struct LanSyncOptionsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selection: Set<LanSyncPermission>
     @State private var isSubmitting = false
+    @State private var errorMessage: String?
 
     init(client: JHenTaiBridgeClient, peer: LanPeerDTO, savedPermissions: [String]?, onConnected: @escaping ([String]) -> Void) {
         self.client = client
@@ -72,6 +73,13 @@ struct LanSyncOptionsSheet: View {
                 } footer: {
                     Text(client.t("lanSyncOptionsHint"))
                 }
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
             .disabled(isSubmitting)
             .navigationTitle(client.t("lanSyncOptionsTitle"))
@@ -102,7 +110,10 @@ struct LanSyncOptionsSheet: View {
         do {
             let response = try await client.respondLanPairingRequest(requestId: request.requestId, approve: false)
             if response.ok { onConnected([]); dismiss() }
-        } catch { client.showLocalToast(error.localizedDescription) }
+        } catch {
+            errorMessage = error.localizedDescription
+            client.showLocalToast(error.localizedDescription)
+        }
     }
 
     private func connect() async {
@@ -113,14 +124,25 @@ struct LanSyncOptionsSheet: View {
         do {
             if let request {
                 let result = try await client.respondLanPairingRequest(requestId: request.requestId, approve: true, permissions: permissions, reviewSyncOptions: true)
-                guard result.ok && result.approved else { return }
+                guard result.ok && result.approved else {
+                    errorMessage = client.t("unableToLoad")
+                    client.showLocalToast(errorMessage ?? "")
+                    return
+                }
             } else if let peer {
                 let result = try await client.trustLanPeer(peerId: peer.peerId, deviceName: peer.name, permissions: permissions, reviewSyncOptions: true)
-                guard result.ok else { return }
+                guard result.ok else {
+                    errorMessage = client.t("unableToLoad")
+                    client.showLocalToast(errorMessage ?? "")
+                    return
+                }
             }
             onConnected(permissions)
             dismiss()
-        } catch { client.showLocalToast(error.localizedDescription) }
+        } catch {
+            errorMessage = error.localizedDescription
+            client.showLocalToast(error.localizedDescription)
+        }
     }
 }
 

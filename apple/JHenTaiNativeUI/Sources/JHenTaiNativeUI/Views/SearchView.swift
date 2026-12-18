@@ -80,15 +80,94 @@ public struct SavedSearchTag: Sendable, Equatable, Hashable, Codable, Identifiab
         }
         return str
     }
+
+    public static func encodeJSON(_ tags: [SavedSearchTag]) -> JSONValue {
+        .array(tags.map { tag in
+            var object: [String: JSONValue] = [
+                "namespace": .string(tag.namespace),
+                "key": .string(tag.key),
+            ]
+            if let translatedNamespace = tag.translatedNamespace, !translatedNamespace.isEmpty {
+                object["translatedNamespace"] = .string(translatedNamespace)
+            }
+            if let tagName = tag.tagName, !tagName.isEmpty {
+                object["tagName"] = .string(tagName)
+            }
+            return .object(object)
+        })
+    }
+
+    public static func decodeJSON(_ value: JSONValue?) -> [SavedSearchTag] {
+        guard let items = value?.arrayValue else { return [] }
+        return items.compactMap { item in
+            guard let object = item.objectValue else { return nil }
+            let namespace = object["namespace"]?.stringValue ?? ""
+            let key = object["key"]?.stringValue ?? object["_key"]?.stringValue ?? ""
+            guard !key.isEmpty else { return nil }
+            return SavedSearchTag(
+                namespace: namespace,
+                key: key,
+                translatedNamespace: object["translatedNamespace"]?.stringValue,
+                tagName: object["tagName"]?.stringValue
+            )
+        }
+    }
+}
+
+/// Dart `SearchType.values` order: gallery, popular, favorite, watched, history.
+public enum SearchTypeWire {
+    public static let names = ["gallery", "popular", "favorite", "watched", "history"]
+    /// Scopes that can be routed through `gallery.fetchList(source: .search, searchConfig:)`.
+    /// `history` is a local page-indexed source and has no URL path in Dart's `SearchConfig.toPath()`.
+    public static let searchableNames = ["gallery", "popular", "favorite", "watched"]
+
+    public static func parse(_ value: JSONValue?) -> String? {
+        if let raw = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if let match = names.first(where: { $0.caseInsensitiveCompare(raw) == .orderedSame }) {
+                return match
+            }
+            return raw
+        }
+        if let index = value?.intValue, names.indices.contains(index) {
+            return names[index]
+        }
+        return nil
+    }
+
+    /// Parses a value that is safe to use as the keyword-search scope. Unknown values and
+    /// the unsupported `history` source return nil so the caller keeps the default scope.
+    public static func parseSearchScope(_ value: JSONValue?) -> String? {
+        guard let parsed = parse(value), searchableNames.contains(parsed) else { return nil }
+        return parsed
+    }
+}
+
+/// One option in the Search scope picker.
+public struct SearchScopeOption: Identifiable, Equatable, Sendable {
+    public let value: String
+    public let titleKey: String
+    public var id: String { value }
+
+    public init(value: String, titleKey: String) {
+        self.value = value
+        self.titleKey = titleKey
+    }
 }
 
 /// Native Search filter state mapped to Dart `SearchConfig` keys.
 public struct SearchFilterState: Sendable, Equatable {
+    public static let searchScopeOptions: [SearchScopeOption] = [
+        SearchScopeOption(value: "gallery", titleKey: "mainSite"),
+        SearchScopeOption(value: "popular", titleKey: "popular"),
+        SearchScopeOption(value: "favorite", titleKey: "favorite"),
+        SearchScopeOption(value: "watched", titleKey: "watched"),
+    ]
+
     public static let allCategories: [(key: String, label: String)] = [
         ("includeDoujinshi", "Doujinshi"),
         ("includeManga", "Manga"),
         ("includeArtistCG", "Artist CG"),
-        ("includeGameCG", "Game CG"),
+        ("includeGameCg", "Game CG"),
         ("includeWestern", "Western"),
         ("includeNonH", "Non-H"),
         ("includeImageSet", "Image Set"),
@@ -97,14 +176,19 @@ public struct SearchFilterState: Sendable, Equatable {
         ("includeMisc", "Misc"),
     ]
 
-    public var searchType: String = "gallery" // gallery | favorite | watched
+    public var searchType: String = "gallery" // gallery | popular | favorite | watched
     public var includedCategories: Set<String> = Set(allCategories.map(\.key))
     public var minimumRating: Int = 1 // 1 = Any, 2..5 = stars
     public var pageAtLeast: String = ""
     public var pageAtMost: String = ""
     public var onlySearchExpunged = false
+    public var language: String = ""
+    public var searchFavoriteCategoryIndex: Int?
+    public var tags: [SavedSearchTag] = []
 
     public init() {}
+
+    public static let legacyGameCgKey = "includeGameCG"
 
     public var hasActiveFilters: Bool {
         searchType != "gallery"
@@ -113,6 +197,9 @@ public struct SearchFilterState: Sendable, Equatable {
             || minimumRating > 1
             || !pageAtLeast.trimmingCharacters(in: .whitespaces).isEmpty
             || !pageAtMost.trimmingCharacters(in: .whitespaces).isEmpty
+            || !language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || searchFavoriteCategoryIndex != nil
+            || !tags.isEmpty
     }
 
     public mutating func reset() {
@@ -123,13 +210,13 @@ public struct SearchFilterState: Sendable, Equatable {
         reset()
         onlySearchExpunged = searchConfig["searchExpungedGalleries"]?.boolValue
             ?? searchConfig["onlySearchExpungedGalleries"]?.boolValue ?? false
-        if let st = searchConfig["searchType"]?.stringValue, !st.isEmpty {
-            searchType = st
+        if let parsed = SearchTypeWire.parseSearchScope(searchConfig["searchType"]) {
+            searchType = parsed
         }
         var hasExplicitCategoryKey = false
         var nextCategories = Set<String>()
         for cat in Self.allCategories {
-            if let flag = searchConfig[cat.key]?.boolValue {
+            if let flag = Self.categoryFlag(in: searchConfig, key: cat.key) {
                 hasExplicitCategoryKey = true
                 if flag { nextCategories.insert(cat.key) }
             }
@@ -146,15 +233,43 @@ public struct SearchFilterState: Sendable, Equatable {
         if let maxP = searchConfig["pageAtMost"]?.intValue, maxP > 0 {
             pageAtMost = String(maxP)
         }
+        if let language = searchConfig["language"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !language.isEmpty {
+            self.language = language
+        }
+        if let index = searchConfig["searchFavoriteCategoryIndex"]?.intValue {
+            searchFavoriteCategoryIndex = index
+        }
+        tags = SavedSearchTag.decodeJSON(searchConfig["tags"])
     }
 
-    public func toSearchConfig(keyword: String) -> [String: JSONValue] {
+    public static func categoryFlag(in searchConfig: [String: JSONValue], key: String) -> Bool? {
+        if let flag = searchConfig[key]?.boolValue { return flag }
+        if key == "includeGameCg" { return searchConfig[legacyGameCgKey]?.boolValue }
+        return nil
+    }
+
+    public func toSearchConfig(
+        keyword: String,
+        tags overrideTags: [SavedSearchTag]? = nil,
+        includeHiddenFilters: Bool = true
+    ) -> [String: JSONValue] {
+        let resolvedTags = overrideTags ?? tags
         var config: [String: JSONValue] = [
             "keyword": .string(keyword),
             "searchType": .string(searchType),
-            "minimumRating": .int(minimumRating),
             "onlySearchExpungedGalleries": .bool(onlySearchExpunged),
         ]
+        if !resolvedTags.isEmpty {
+            config["tags"] = SavedSearchTag.encodeJSON(resolvedTags)
+        }
+        guard includeHiddenFilters else {
+            config["disableFilterForLanguage"] = .bool(true)
+            config["disableFilterForUploader"] = .bool(true)
+            config["disableFilterForTags"] = .bool(true)
+            return config
+        }
+        config["minimumRating"] = .int(minimumRating)
         for cat in Self.allCategories {
             config[cat.key] = .bool(includedCategories.contains(cat.key))
         }
@@ -163,6 +278,13 @@ public struct SearchFilterState: Sendable, Equatable {
         }
         if let maxP = Int(pageAtMost.trimmingCharacters(in: .whitespaces)), maxP > 0 {
             config["pageAtMost"] = .int(maxP)
+        }
+        let trimmedLanguage = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLanguage.isEmpty {
+            config["language"] = .string(trimmedLanguage)
+        }
+        if let searchFavoriteCategoryIndex {
+            config["searchFavoriteCategoryIndex"] = .int(searchFavoriteCategoryIndex)
         }
         return config
     }
@@ -177,34 +299,87 @@ public struct SearchView: View {
     @ObservedObject var navModel: JHenTaiNavigationModel
 
     @Environment(\.duoLayoutMetrics) private var duo
+    @ObservedObject private var session: SearchSession
 
-    @State private var queryText: String = ""
-    @State private var isShowingResults: Bool = false
     @State private var suppressQueryChangeReset: Bool = false
     private var listMode: NativeGalleryListMode {
         client.bootstrapState.galleryListMode(for: .search)
     }
-    @State private var results: [GalleryDTO] = []
-    @State private var totalCount: Int?
-    @State private var nextGid: String?
-    @State private var hasMore: Bool = false
-    @State private var isSearching: Bool = false
-    @State private var isLoadingMore: Bool = false
-    @State private var errorMessage: String?
-    @State private var searchGeneration = SearchRequestGeneration()
-    @State private var activeResultsQuery: [String: JSONValue] = [:]
 
-    @State private var filter = SearchFilterState()
-    @State private var useSearchFilters = true
+    private var queryText: String {
+        get { session.queryText }
+        nonmutating set { session.queryText = newValue }
+    }
+    private var isShowingResults: Bool {
+        get { session.isShowingResults }
+        nonmutating set { session.isShowingResults = newValue }
+    }
+    private var results: [GalleryDTO] {
+        get { session.results }
+        nonmutating set { session.results = newValue }
+    }
+    private var totalCount: Int? {
+        get { session.totalCount }
+        nonmutating set { session.totalCount = newValue }
+    }
+    private var nextGid: String? {
+        get { session.nextGid }
+        nonmutating set { session.nextGid = newValue }
+    }
+    private var hasMore: Bool {
+        get { session.hasMore }
+        nonmutating set { session.hasMore = newValue }
+    }
+    private var isSearching: Bool {
+        get { session.isSearching }
+        nonmutating set { session.isSearching = newValue }
+    }
+    private var isLoadingMore: Bool {
+        get { session.isLoadingMore }
+        nonmutating set { session.isLoadingMore = newValue }
+    }
+    private var errorMessage: String? {
+        get { session.errorMessage }
+        nonmutating set { session.errorMessage = newValue }
+    }
+    private var loadMoreError: String? {
+        get { session.loadMoreError }
+        nonmutating set { session.loadMoreError = newValue }
+    }
+    private var activeResultsQuery: [String: JSONValue] {
+        get { session.activeResultsQuery }
+        nonmutating set { session.activeResultsQuery = newValue }
+    }
+    private var filter: SearchFilterState {
+        get { session.filter }
+        nonmutating set { session.filter = newValue }
+    }
+    private var useSearchFilters: Bool {
+        get { session.useSearchFilters }
+        nonmutating set { session.useSearchFilters = newValue }
+    }
+    private var tagSuggestions: [TagSuggestionItem] {
+        get { session.tagSuggestions }
+        nonmutating set { session.tagSuggestions = newValue }
+    }
+    private var selectedTags: [SavedSearchTag] {
+        session.selectedTags
+    }
+    private var searchGeneration: SearchRequestGeneration {
+        get { session.requestGeneration }
+        nonmutating set { session.requestGeneration = newValue }
+    }
+    private var loadMoreGeneration: SearchRequestGeneration {
+        get { session.loadMoreGeneration }
+        nonmutating set { session.loadMoreGeneration = newValue }
+    }
+
     @State private var isFilterSheetPresented: Bool = false
     @State private var isSaveQuickSearchAlertPresented: Bool = false
     @State private var quickSearchName: String = ""
 
     @State private var searchHistory: [SearchHistoryItem] = []
-    @State private var tagSuggestions: [TagSuggestionItem] = []
-    @State private var selectedTags: [SavedSearchTag] = []
     @AppStorage(SavedSearchTag.storageKey) private var savedTagsJSON: String = "[]"
-    @State private var suggestionTask: Task<Void, Never>?
 
     private var savedTags: [SavedSearchTag] {
         SavedSearchTag.decodeList(from: savedTagsJSON)
@@ -225,11 +400,7 @@ public struct SearchView: View {
     }
 
     private func toggleSelectTag(_ tag: SavedSearchTag) {
-        if let idx = selectedTags.firstIndex(where: { $0.id == tag.id }) {
-            selectedTags.remove(at: idx)
-        } else {
-            selectedTags.append(tag)
-        }
+        session.toggleSelectedTag(tag)
     }
 
     private var combinedSearchKeyword: String {
@@ -245,6 +416,7 @@ public struct SearchView: View {
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
         self.client = client
         self.navModel = navModel
+        self.session = navModel.searchSession
     }
 
     public var body: some View {
@@ -264,22 +436,25 @@ public struct SearchView: View {
             }
         }
         .navigationTitle(l10n.t("search"))
-        .searchable(text: $queryText, prompt: l10n.t("searchPrompt"))
+        .searchable(text: $session.queryText, prompt: l10n.t("searchPrompt"))
         .onSubmit(of: .search) {
             Task { await executeSearch() }
         }
-        .onChange(of: queryText) { _, newValue in
+        .onChange(of: session.queryText) { _, newValue in
             if suppressQueryChangeReset {
                 suppressQueryChangeReset = false
                 return
             }
             // Strict 2-mode rule: manual editing reveals suggestions/history immediately.
             _ = searchGeneration.begin()
+            _ = loadMoreGeneration.begin()
             isShowingResults = false
             isSearching = false
             isLoadingMore = false
+            loadMoreError = nil
             scheduleSuggestions(for: newValue)
         }
+        .onAppear { GalleryStatusBroadcast.register(navModel) }
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Menu {
@@ -343,9 +518,10 @@ public struct SearchView: View {
                 }
             }
         }
-        .sheet(isPresented: $isFilterSheetPresented) {
-            SearchFilterSheet(client: client, filter: $filter) {
+        .sheet(isPresented: $isFilterSheetPresented.gated(by: client.isLocked)) {
+            SearchFilterSheet(client: client, filter: $session.filter) {
                 isFilterSheetPresented = false
+                session.setSelectedTags(filter.tags)
                 if isShowingResults {
                     restartVisibleSearch()
                 } else {
@@ -353,12 +529,17 @@ public struct SearchView: View {
                 }
             }
         }
-        .alert(l10n.t("saveQuickSearch"), isPresented: $isSaveQuickSearchAlertPresented) {
+        .alert(l10n.t("saveQuickSearch"), isPresented: $isSaveQuickSearchAlertPresented.gated(by: client.isLocked)) {
             TextField(l10n.t("quickSearchName"), text: $quickSearchName)
             Button(l10n.t("save")) {
                 Task { await performSaveQuickSearch() }
             }
+            .disabled(quickSearchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button(l10n.t("cancel"), role: .cancel) {}
+        } message: {
+            if quickSearchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(l10n.t("quickSearchName"))
+            }
         }
         .task {
             await loadSearchHistory()
@@ -460,7 +641,7 @@ public struct SearchView: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button(l10n.t("clear")) {
-                                selectedTags.removeAll()
+                                session.setSelectedTags([])
                             }
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
@@ -493,11 +674,13 @@ public struct SearchView: View {
                                                 let edited = SavedSearchTag(namespace: namespace, key: tag.key,
                                                                            translatedNamespace: tag.translatedNamespace,
                                                                            tagName: tag.tagName)
+                                                var tags = selectedTags
                                                 if selectedTags.contains(where: { $0.id == edited.id }) {
-                                                    selectedTags.remove(at: index)
+                                                    tags.remove(at: index)
                                                 } else {
-                                                    selectedTags[index] = edited
+                                                    tags[index] = edited
                                                 }
+                                                session.setSelectedTags(tags)
                                             }
                                         } label: {
                                             Label(l10n.t(tag.namespace.hasPrefix("-") ? "includeSearchTag" : "excludeSearchTag"),
@@ -546,7 +729,7 @@ public struct SearchView: View {
                                 HStack(spacing: 10) {
                                     Button {
                                         if !selectedTags.contains(where: { $0.id == savedCandidate.id }) {
-                                            selectedTags.append(savedCandidate)
+                                            session.setSelectedTags(selectedTags + [savedCandidate])
                                         }
                                         // Clear the partial token from queryText so user can keep picking tags
                                         var parts = queryText.split(separator: " ").map(String.init)
@@ -706,6 +889,14 @@ public struct SearchView: View {
         let l10n = client.l10n
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                if let errorMessage, !results.isEmpty {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                }
+
                 if let totalCount {
                     Text("\(l10n.t("totalResults")): \(totalCount)")
                         .font(.caption)
@@ -715,7 +906,7 @@ public struct SearchView: View {
                 }
 
                 NativeGalleryCollection(
-                    galleries: results,
+                    galleries: results.map(navModel.displayGallery),
                     mode: listMode,
                     onOpen: { navModel.openGallery($0) },
                     onAppear: { gallery in
@@ -732,6 +923,20 @@ public struct SearchView: View {
                         Spacer()
                     }
                     .padding(.vertical, 16)
+                } else if let loadMoreError {
+                    VStack(spacing: 8) {
+                        Text(loadMoreError)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button(l10n.t("retry")) {
+                            self.loadMoreError = nil
+                            Task { await loadMoreResults() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
                 } else if hasMore && !isSearching {
                     Color.clear
                         .frame(height: 1)
@@ -768,12 +973,19 @@ public struct SearchView: View {
 
     private func performSaveQuickSearch() async {
         let trimmedName = quickSearchName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else { return }
-        let trimmedQuery = combinedSearchKeyword
+        guard !trimmedName.isEmpty else {
+            client.showLocalToast(client.t("quickSearchName"))
+            return
+        }
+        let rawKeyword = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let res = try await client.saveQuickSearch(
                 name: trimmedName,
-                searchConfig: filter.toSearchConfig(keyword: trimmedQuery)
+                searchConfig: filter.toSearchConfig(
+                    keyword: rawKeyword,
+                    tags: selectedTags,
+                    includeHiddenFilters: useSearchFilters
+                )
             )
             if res.ok {
                 client.showLocalToast(client.t("save"))
@@ -784,7 +996,8 @@ public struct SearchView: View {
     }
 
     private func scheduleSuggestions(for text: String) {
-        suggestionTask?.cancel()
+        session.suggestionTask?.cancel()
+        let generation = session.suggestionGeneration.begin()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               SearchURLDetector.detectDirectGallery(in: trimmed) == nil,
@@ -793,11 +1006,15 @@ public struct SearchView: View {
             return
         }
         let lastToken = trimmed.split(separator: " ").last.map(String.init) ?? trimmed
-        suggestionTask = Task {
+        session.suggestionTask = Task {
             try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled else { return }
-            if let suggestions = try? await client.getTagSuggestions(query: lastToken, limit: 15) {
+            guard !Task.isCancelled, session.suggestionGeneration.accepts(generation) else { return }
+            do {
+                let suggestions = try await client.getTagSuggestions(query: lastToken, limit: 15)
+                guard !Task.isCancelled, session.suggestionGeneration.accepts(generation) else { return }
                 tagSuggestions = suggestions
+            } catch {
+                guard !Task.isCancelled, session.suggestionGeneration.accepts(generation) else { return }
             }
         }
     }
@@ -814,10 +1031,11 @@ public struct SearchView: View {
 
         if let pendingConfig {
             filter.apply(searchConfig: pendingConfig)
+            session.setSelectedTags(filter.tags)
         } else {
             filter.reset()
+            session.setSelectedTags([])
         }
-        selectedTags.removeAll()
         if queryText != pendingKeyword {
             suppressQueryChangeReset = true
             queryText = pendingKeyword
@@ -826,22 +1044,17 @@ public struct SearchView: View {
     }
 
     private func activeSearchConfig(keyword: String) -> [String: JSONValue] {
-        if useSearchFilters { return filter.toSearchConfig(keyword: keyword) }
-        return [
-            "keyword": .string(keyword),
-            "searchType": .string(filter.searchType),
-            "onlySearchExpungedGalleries": .bool(filter.onlySearchExpunged),
-            "disableFilterForLanguage": .bool(true),
-            "disableFilterForUploader": .bool(true),
-            "disableFilterForTags": .bool(true),
-        ]
+        filter.toSearchConfig(keyword: keyword, tags: selectedTags, includeHiddenFilters: useSearchFilters)
     }
 
     private func restartVisibleSearch() {
         guard isShowingResults else { return }
         // Invalidate immediately, before the new task can yield to old work.
         let generation = searchGeneration.begin()
+        _ = loadMoreGeneration.begin()
         isSearching = true
+        isLoadingMore = false
+        loadMoreError = nil
         Task {
             guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
             await executeSearch()
@@ -850,14 +1063,22 @@ public struct SearchView: View {
 
     private func executeSearch(useCacheIfAvailable: Bool = false) async {
         let generation = searchGeneration.begin()
-        let query = activeSearchConfig(keyword: combinedSearchKeyword)
-        activeResultsQuery = query
+        _ = loadMoreGeneration.begin()
+        let rawKeyword = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = activeSearchConfig(keyword: rawKeyword)
+        let previousQuery = activeResultsQuery
+        let hadResults = !results.isEmpty
+        let keepsPreviousResults = SearchResultsRetention.keepsPreviousResults(
+            hadResults: hadResults,
+            previousQuery: previousQuery,
+            nextQuery: query
+        )
+        let statusRevision = navModel.galleryStatusRevision
         isShowingResults = true
         isSearching = true
         isLoadingMore = false
         errorMessage = nil
-        nextGid = nil
-        hasMore = false
+        loadMoreError = nil
         defer { if searchGeneration.accepts(generation) { isSearching = false } }
 
         do {
@@ -867,20 +1088,34 @@ public struct SearchView: View {
                 useCacheIfAvailable: useCacheIfAvailable
             )
             guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
+            _ = loadMoreGeneration.begin()
+            activeResultsQuery = query
             results = response.galleries.uniqueGalleries()
             totalCount = response.totalCount
             nextGid = response.nextGid
             hasMore = response.hasMore
+            if !useCacheIfAvailable {
+                navModel.clearGalleryStatusOverlays(
+                    for: response.galleries.map(\.gid),
+                    notNewerThan: statusRevision
+                )
+            }
             await loadSearchHistory()
         } catch {
             guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
-            isShowingResults = false
+            if keepsPreviousResults {
+                isShowingResults = true
+                client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+            } else {
+                isShowingResults = false
+                hasMore = false
+            }
         }
     }
 
     private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
-        guard isShowingResults, hasMore, !isSearching, !isLoadingMore,
+        guard isShowingResults, hasMore, !isSearching, !isLoadingMore, loadMoreError == nil,
               results.suffix(6).contains(where: { $0.id == current.id }) else {
             return
         }
@@ -888,10 +1123,16 @@ public struct SearchView: View {
     }
 
     private func loadMoreResults() async {
-        guard isShowingResults, !isSearching, !isLoadingMore, hasMore, let cursor = nextGid else { return }
+        guard isShowingResults, !isSearching, !isLoadingMore, hasMore, loadMoreError == nil,
+              let cursor = nextGid else { return }
         let generation = searchGeneration.current
+        let pageGeneration = loadMoreGeneration.current
         isLoadingMore = true
-        defer { if searchGeneration.accepts(generation) { isLoadingMore = false } }
+        defer {
+            if searchGeneration.accepts(generation), loadMoreGeneration.accepts(pageGeneration) {
+                isLoadingMore = false
+            }
+        }
 
         do {
             let response = try await client.fetchGalleryList(
@@ -899,14 +1140,16 @@ public struct SearchView: View {
                 nextGid: cursor,
                 searchConfig: activeResultsQuery
             )
-            guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
+            guard searchGeneration.accepts(generation), loadMoreGeneration.accepts(pageGeneration),
+                  !Task.isCancelled else { return }
             let newItems = response.galleries.uniqueGalleries(excluding: Set(results.map(\.id)))
             results.append(contentsOf: newItems)
             nextGid = response.nextGid
             hasMore = response.hasMore && !newItems.isEmpty
         } catch {
-            guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
-            client.showLocalToast(error.localizedDescription)
+            guard searchGeneration.accepts(generation), loadMoreGeneration.accepts(pageGeneration),
+                  !Task.isCancelled else { return }
+            loadMoreError = error.localizedDescription
         }
     }
 }
@@ -922,6 +1165,19 @@ struct SearchRequestGeneration {
     func accepts(_ generation: Int) -> Bool { current == generation }
 }
 
+/// Decides whether a failed search may keep the results that are already on screen.
+/// Only a refresh of the same query is allowed to keep them; a failed search for a
+/// different query must not masquerade the previous query's results as the new ones.
+public enum SearchResultsRetention {
+    public static func keepsPreviousResults(
+        hadResults: Bool,
+        previousQuery: [String: JSONValue],
+        nextQuery: [String: JSONValue]
+    ) -> Bool {
+        hadResults && previousQuery == nextQuery
+    }
+}
+
 /// Native Filter Sheet for `SearchView` (`SearchConfig` scope, 10 categories, rating, page count).
 @available(iOS 26.0, macOS 26.0, *)
 public struct SearchFilterSheet: View {
@@ -930,6 +1186,7 @@ public struct SearchFilterSheet: View {
     public let onApply: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var draft: SearchFilterState
 
     public init(
         client: JHenTaiBridgeClient,
@@ -939,6 +1196,7 @@ public struct SearchFilterSheet: View {
         self.client = client
         self._filter = filter
         self.onApply = onApply
+        self._draft = State(initialValue: filter.wrappedValue)
     }
 
     public var body: some View {
@@ -946,24 +1204,23 @@ public struct SearchFilterSheet: View {
         NavigationStack {
             JHSettingsForm {
                 Section(l10n.t("searchScope")) {
-                    Picker(l10n.t("searchScope"), selection: $filter.searchType) {
-                        Text(l10n.t("mainSite")).tag("gallery")
-                        Text(l10n.t("favorite")).tag("favorite")
-                        Text(l10n.t("watched")).tag("watched")
+                    Picker(l10n.t("searchScope"), selection: $draft.searchType) {
+                        ForEach(SearchFilterState.searchScopeOptions) { option in
+                            Text(l10n.t(option.titleKey)).tag(option.value)
+                        }
                     }
-                    .pickerStyle(.segmented)
                 }
 
                 Section(l10n.t("categories")) {
                     let cols = [GridItem(.adaptive(minimum: 100), spacing: 8)]
                     LazyVGrid(columns: cols, spacing: 8) {
                         ForEach(SearchFilterState.allCategories, id: \.key) { cat in
-                            let selected = filter.includedCategories.contains(cat.key)
+                            let selected = draft.includedCategories.contains(cat.key)
                             Button {
                                 if selected {
-                                    filter.includedCategories.remove(cat.key)
+                                    draft.includedCategories.remove(cat.key)
                                 } else {
-                                    filter.includedCategories.insert(cat.key)
+                                    draft.includedCategories.insert(cat.key)
                                 }
                             } label: {
                                 Text(cat.label)
@@ -983,7 +1240,7 @@ public struct SearchFilterSheet: View {
                 }
 
                 Section(l10n.t("minimumRating")) {
-                    Picker(l10n.t("minimumRating"), selection: $filter.minimumRating) {
+                    Picker(l10n.t("minimumRating"), selection: $draft.minimumRating) {
                         Text(l10n.t("noLimit")).tag(1)
                         Text("2★").tag(2)
                         Text("3★").tag(3)
@@ -995,22 +1252,40 @@ public struct SearchFilterSheet: View {
 
                 Section(l10n.t("pageCountRange")) {
                     HStack {
-                        TextField(l10n.t("minPages"), text: $filter.pageAtLeast)
+                        TextField(l10n.t("minPages"), text: $draft.pageAtLeast)
                             #if os(iOS)
                             .keyboardType(.numberPad)
                             #endif
                         Text("—")
                             .foregroundStyle(.secondary)
-                        TextField(l10n.t("maxPages"), text: $filter.pageAtMost)
+                        TextField(l10n.t("maxPages"), text: $draft.pageAtMost)
                             #if os(iOS)
                             .keyboardType(.numberPad)
                             #endif
                     }
                 }
 
+                Section(l10n.t("language")) {
+                    TextField(l10n.t("language"), text: $draft.language)
+                }
+
+                if draft.searchType == "favorite" {
+                    Section(l10n.t("favorite")) {
+                        Picker(l10n.t("favorite"), selection: Binding(
+                            get: { draft.searchFavoriteCategoryIndex ?? -1 },
+                            set: { draft.searchFavoriteCategoryIndex = $0 >= 0 ? $0 : nil }
+                        )) {
+                            Text(l10n.t("allFavorites")).tag(-1)
+                            ForEach(0..<10, id: \.self) { index in
+                                Text("\(l10n.t("favoriteSlot")) \(index)").tag(index)
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     Button(l10n.t("resetFilters"), role: .destructive) {
-                        filter.reset()
+                        draft.reset()
                     }
                 }
             }
@@ -1020,7 +1295,10 @@ public struct SearchFilterSheet: View {
                     Button(l10n.t("cancel")) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(l10n.t("applyFilters"), action: onApply)
+                    Button(l10n.t("applyFilters")) {
+                        filter = draft
+                        onApply()
+                    }
                 }
             }
         }
@@ -1039,6 +1317,7 @@ public struct QuickSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [QuickSearchItem] = []
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(
         client: JHenTaiBridgeClient,
@@ -1053,6 +1332,17 @@ public struct QuickSearchSheet: View {
             Group {
                 if isLoading {
                     ProgressView(client.t("loading"))
+                } else if let loadError {
+                    ContentUnavailableView {
+                        Label(client.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(loadError)
+                    } actions: {
+                        Button(client.t("retry")) {
+                            Task { await reload() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else if items.isEmpty {
                     ContentUnavailableView(
                         client.t("noQuickSearches"),
@@ -1079,14 +1369,24 @@ public struct QuickSearchSheet: View {
                             .buttonStyle(.plain)
                         }
                         .onDelete { offsets in
+                            let snapshot = items
                             let targets = offsets.map { items[$0] }
                             items.remove(atOffsets: offsets)
                             Task {
+                                var failed = false
                                 for target in targets {
                                     do {
                                         _ = try await client.deleteQuickSearch(name: target.name)
                                     } catch {
+                                        failed = true
                                         client.showLocalToast("\(client.t("deleteQuickSearchFailed")): \(error.localizedDescription)")
+                                    }
+                                }
+                                if failed {
+                                    if let fresh = try? await client.getQuickSearches() {
+                                        items = fresh
+                                    } else {
+                                        items = snapshot
                                     }
                                 }
                             }
@@ -1105,9 +1405,18 @@ public struct QuickSearchSheet: View {
         }
         .jhSettingsSheet()
         .presentationDetents([.medium, .large])
-        .task {
-            defer { isLoading = false }
-            items = (try? await client.getQuickSearches()) ?? []
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            items = try await client.getQuickSearches()
+            loadError = nil
+        } catch {
+            items = []
+            loadError = error.localizedDescription
         }
     }
 }

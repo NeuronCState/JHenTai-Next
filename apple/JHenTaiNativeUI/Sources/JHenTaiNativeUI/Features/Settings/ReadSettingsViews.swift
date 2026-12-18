@@ -1,11 +1,28 @@
 import SwiftUI
 
+/// Dart read-setting defaults and the preload dropdown (`0, 1, 2, 3, 5, 8, 10`).
+enum ReadSettingDefaults {
+    static let preloadPageCounts = [0, 1, 2, 3, 5, 8, 10]
+    static let doubleTapToScaleUpDefault = false
+
+    /// Mobile (including iOS) uses `top2bottomList`; desktop uses `left2rightList`.
+    static func readDirection(isMobile: Bool) -> String {
+        isMobile ? "top2bottomList" : "left2rightList"
+    }
+
+    static func preloadOptions(including current: Int) -> [Int] {
+        guard !preloadPageCounts.contains(current) else { return preloadPageCounts }
+        return (preloadPageCounts + [current]).sorted()
+    }
+}
+
 /// Read Settings hub + TapZone, Keyboard Shortcuts, and Mouse Wheel subpages.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ReadSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var values: [String: JSONValue] = [:]
     @State private var isLoading = true
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -13,22 +30,37 @@ public struct ReadSettingsView: View {
 
     public var body: some View {
         let l10n = client.l10n
+        #if os(macOS)
+        let defaultDirection = ReadSettingDefaults.readDirection(isMobile: false)
+        #else
+        let defaultDirection = ReadSettingDefaults.readDirection(isMobile: true)
+        #endif
+        let preloadCount = values["preloadPageCount"]?.intValue ?? 2
         JHSettingsForm {
+            if let loadError {
+                Section {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await loadRead() } }
+                }
+            }
             Section(l10n.t("readingMode")) {
                 Picker(
                     l10n.t("readDirection"),
-                    selection: stringBinding("readDirection", defaultValue: "top2bottomList")
+                    selection: stringBinding("readDirection", defaultValue: defaultDirection)
                 ) {
                     ForEach(NativeReadDirection.allCases) { direction in
                         Text(l10n.t(direction.rawValue)).tag(direction.rawValue)
                     }
                 }
 
-                Stepper(
-                    "\(l10n.t("preloadPageCount")): \(values["preloadPageCount"]?.intValue ?? 2)",
-                    value: intBinding("preloadPageCount", defaultValue: 2),
-                    in: 1...10
-                )
+                Picker(
+                    "\(l10n.t("preloadPageCount")): \(preloadCount)",
+                    selection: intBinding("preloadPageCount", defaultValue: 2)
+                ) {
+                    ForEach(ReadSettingDefaults.preloadOptions(including: preloadCount), id: \.self) { count in
+                        Text("\(count)").tag(count)
+                    }
+                }
 
                 Toggle(
                     l10n.t("displayFirstPageAlone"),
@@ -67,10 +99,10 @@ public struct ReadSettingsView: View {
 
                 Toggle(
                     l10n.t("doubleTapZoom"),
-                    isOn: boolBinding("enableDoubleTapToScaleUp", defaultValue: true)
+                    isOn: boolBinding("enableDoubleTapToScaleUp", defaultValue: ReadSettingDefaults.doubleTapToScaleUpDefault)
                 )
 
-                if values["enableDoubleTapToScaleUp"]?.boolValue ?? true {
+                if values["enableDoubleTapToScaleUp"]?.boolValue ?? ReadSettingDefaults.doubleTapToScaleUpDefault {
                     let zoom = values["doubleTapZoomScale"]?.doubleValue ?? 2.5
                     Picker(l10n.t("doubleTapZoomScale"), selection: doubleBinding("doubleTapZoomScale", defaultValue: 2.5)) {
                         ForEach(Set([1.5, 2, 2.5, 3, 4, 5, zoom]).sorted(), id: \.self) { scale in
@@ -125,11 +157,17 @@ public struct ReadSettingsView: View {
                 ProgressView()
             }
         }
-        .task {
-            defer { isLoading = false }
-            if let res = try? await client.getDetailedSettingsSection("read") {
-                values = res.values
-            }
+        .task { await loadRead() }
+    }
+
+    private func loadRead() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            values = try await client.getDetailedSettingsSection("read").values
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 
@@ -137,10 +175,13 @@ public struct ReadSettingsView: View {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
-                values[key] = .bool(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("read", values: [key: .bool(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .bool(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("read", values: [key: .bool(next)]) }
+                )
             }
         )
     }
@@ -149,10 +190,13 @@ public struct ReadSettingsView: View {
         Binding(
             get: { values[key]?.intValue ?? defaultValue },
             set: { next in
-                values[key] = .int(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("read", values: [key: .int(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .int(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("read", values: [key: .int(next)]) }
+                )
             }
         )
     }
@@ -161,10 +205,13 @@ public struct ReadSettingsView: View {
         Binding(
             get: { values[key]?.doubleValue ?? defaultValue },
             set: { next in
-                values[key] = .double(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("read", values: [key: .double(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .double(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("read", values: [key: .double(next)]) }
+                )
             }
         )
     }
@@ -173,10 +220,13 @@ public struct ReadSettingsView: View {
         Binding(
             get: { values[key]?.stringValue ?? defaultValue },
             set: { next in
-                values[key] = .string(next)
-                Task {
-                    _ = try? await client.updateDetailedSettingsSection("read", values: [key: .string(next)])
-                }
+                let previous = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .string(next) },
+                    restore: { values[key] = previous },
+                    save: { try await client.updateDetailedSettingsSection("read", values: [key: .string(next)]) }
+                )
             }
         )
     }
@@ -207,13 +257,18 @@ public struct TapZoneSettingsView: View {
                     isOn: Binding(
                         get: { values["enableTappingToTurnPage"]?.boolValue ?? true },
                         set: { next in
-                            values["enableTappingToTurnPage"] = .bool(next)
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection(
-                                    "read",
-                                    values: ["enableTappingToTurnPage": .bool(next)]
-                                )
-                            }
+                            let previous = values["enableTappingToTurnPage"]
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { values["enableTappingToTurnPage"] = .bool(next) },
+                                restore: { values["enableTappingToTurnPage"] = previous },
+                                save: {
+                                    try await client.updateDetailedSettingsSection(
+                                        "read",
+                                        values: ["enableTappingToTurnPage": .bool(next)]
+                                    )
+                                }
+                            )
                         }
                     )
                 )
@@ -222,13 +277,18 @@ public struct TapZoneSettingsView: View {
                     isOn: Binding(
                         get: { values["reverseTurnPageDirection"]?.boolValue ?? false },
                         set: { next in
-                            values["reverseTurnPageDirection"] = .bool(next)
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection(
-                                    "read",
-                                    values: ["reverseTurnPageDirection": .bool(next)]
-                                )
-                            }
+                            let previous = values["reverseTurnPageDirection"]
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { values["reverseTurnPageDirection"] = .bool(next) },
+                                restore: { values["reverseTurnPageDirection"] = previous },
+                                save: {
+                                    try await client.updateDetailedSettingsSection(
+                                        "read",
+                                        values: ["reverseTurnPageDirection": .bool(next)]
+                                    )
+                                }
+                            )
                         }
                     )
                 )
@@ -291,13 +351,18 @@ public struct KeyboardShortcutsSettingsView: View {
                     isOn: Binding(
                         get: { values["enableKeyboardNavigation"]?.boolValue ?? true },
                         set: { next in
-                            values["enableKeyboardNavigation"] = .bool(next)
-                            Task {
-                                _ = try? await client.updateDetailedSettingsSection(
-                                    "read",
-                                    values: ["enableKeyboardNavigation": .bool(next)]
-                                )
-                            }
+                            let previous = values["enableKeyboardNavigation"]
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { values["enableKeyboardNavigation"] = .bool(next) },
+                                restore: { values["enableKeyboardNavigation"] = previous },
+                                save: {
+                                    try await client.updateDetailedSettingsSection(
+                                        "read",
+                                        values: ["enableKeyboardNavigation": .bool(next)]
+                                    )
+                                }
+                            )
                         }
                     )
                 )
@@ -315,7 +380,7 @@ public struct MouseWheelSettingsView: View {
 
     public var body: some View {
         let l10n = client.l10n
-        let speed = values["wheelScrollSpeed"]?.doubleValue ?? values["mouseWheelSpeed"]?.doubleValue ?? 1.0
+        let speed = values["wheelScrollSpeed"]?.doubleValue ?? values["mouseWheelSpeed"]?.doubleValue ?? 5.0
         JHSettingsForm {
             Section(l10n.t("scrollSpeed")) {
                 VStack(alignment: .leading) {
@@ -325,13 +390,18 @@ public struct MouseWheelSettingsView: View {
                         value: Binding(
                             get: { speed },
                             set: { next in
-                                values["wheelScrollSpeed"] = .double(next)
-                                Task {
-                                    _ = try? await client.updateDetailedSettingsSection(
-                                        "read",
-                                        values: ["wheelScrollSpeed": .double(next)]
-                                    )
-                                }
+                                let previous = values["wheelScrollSpeed"]
+                                SettingsWrite.commit(
+                                    client: client,
+                                    apply: { values["wheelScrollSpeed"] = .double(next) },
+                                    restore: { values["wheelScrollSpeed"] = previous },
+                                    save: {
+                                        try await client.updateDetailedSettingsSection(
+                                            "read",
+                                            values: ["wheelScrollSpeed": .double(next)]
+                                        )
+                                    }
+                                )
                             }
                         ),
                         in: 0.5...5.0,

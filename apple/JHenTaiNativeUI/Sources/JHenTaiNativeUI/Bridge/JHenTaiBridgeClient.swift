@@ -30,6 +30,9 @@ public final class JHenTaiBridgeClient: ObservableObject {
     private var snackDismissTask: Task<Void, Never>?
     private var inFlightGalleryTextTranslations: Set<String> = []
     private let decoder = JSONDecoder()
+    /// Bumped whenever bootstrapState can have been updated from newer info.
+    /// The initial bootstrap RPC response is dropped if this changed in flight.
+    private var bootstrapRevision: UInt64 = 0
 
     public init(
         transport: any NativeBridgeTransport,
@@ -64,11 +67,15 @@ public final class JHenTaiBridgeClient: ObservableObject {
             }
         }
 
+        let revisionAtStart = bootstrapRevision
         Task { [weak self] in
             guard let self else { return }
-            if let state = try? await self.getBootstrapState() {
-                self.applyBootstrapState(state)
-            }
+            guard let state = try? await self.getBootstrapState() else { return }
+            // An engine.ready/settings event that landed while this RPC was in
+            // flight is newer than this snapshot; applying it would roll
+            // bootstrapState (theme/locale/lock state) back to stale values.
+            guard self.bootstrapRevision == revisionAtStart else { return }
+            self.applyBootstrapState(state)
         }
     }
 
@@ -96,22 +103,62 @@ public final class JHenTaiBridgeClient: ObservableObject {
 
     internal func applyLocalSecuritySettings(
         lockEnabled: Bool? = nil,
-        enableAuthOnResume: Bool? = nil
+        enableAuthOnResume: Bool? = nil,
+        enablePasswordAuth: Bool? = nil,
+        enableBiometricAuth: Bool? = nil,
+        supportBiometricAuth: Bool? = nil,
+        encryptedPassword: String? = nil
     ) {
+        bootstrapRevision &+= 1
         if let lockEnabled {
             bootstrapState.lockEnabled = lockEnabled
         }
         if let enableAuthOnResume {
             bootstrapState.enableAuthOnResume = enableAuthOnResume
         }
+        if let enablePasswordAuth {
+            bootstrapState.enablePasswordAuth = enablePasswordAuth
+        }
+        if let enableBiometricAuth {
+            bootstrapState.enableBiometricAuth = enableBiometricAuth
+        }
+        if let supportBiometricAuth {
+            bootstrapState.supportBiometricAuth = supportBiometricAuth
+        }
+        if let encryptedPassword {
+            bootstrapState.encryptedPassword = encryptedPassword
+        }
+    }
+
+    /// Loads the security section when bootstrap does not yet include the PIN hash.
+    public func refreshAppLockPolicy() async -> AppLockPolicy {
+        if let section = try? await getDetailedSettingsSection("security") {
+            let policy = AppLockPolicy(
+                enablePasswordAuth: section.values["enablePasswordAuth"]?.boolValue ?? false,
+                enableBiometricAuth: section.values["enableBiometricAuth"]?.boolValue ?? false,
+                supportBiometricAuth: section.values["supportBiometricAuth"]?.boolValue ?? false,
+                encryptedPassword: section.values["encryptedPassword"]?.stringValue ?? ""
+            )
+            applyLocalSecuritySettings(
+                lockEnabled: policy.lockEnabled,
+                enablePasswordAuth: policy.enablePasswordAuth,
+                enableBiometricAuth: policy.enableBiometricAuth,
+                supportBiometricAuth: policy.supportBiometricAuth,
+                encryptedPassword: policy.encryptedPassword
+            )
+            return policy
+        }
+        return bootstrapState.appLockPolicy
     }
 
     internal func applyLocalListMode(_ listMode: String) {
         guard !listMode.isEmpty else { return }
+        bootstrapRevision &+= 1
         bootstrapState.listMode = listMode
     }
 
     internal func applyLocalPageListModes(_ updates: [String: JSONValue]) {
+        bootstrapRevision &+= 1
         var modes = bootstrapState.pageListMode ?? [:]
         for (route, value) in updates {
             if let raw = value.stringValue, NativeGalleryListMode(rawValue: raw) != nil {
@@ -165,12 +212,18 @@ public final class JHenTaiBridgeClient: ObservableObject {
     internal func handle(event: NativeBridgeEvent) {
         switch event {
         case .engineReady(let state):
+            bootstrapRevision &+= 1
             applyBootstrapState(state)
         case .uiToast(let toast):
             presentToast(toast)
         case .uiSnack(let snack):
             presentSnack(snack)
         case .settingsChanged(let changed):
+            if changed.bootstrapState != nil
+                || (changed.section == "preference" && changed.key == "locale")
+                || changed.section == "security" {
+                bootstrapRevision &+= 1
+            }
             lastSettingsChange = changed
             if let state = changed.bootstrapState {
                 applyBootstrapState(state)
@@ -212,6 +265,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
         case .lanPairingRequest(let req):
             incomingPairingRequest = req
         case .lanSilentModeChanged(let enabled):
+            bootstrapRevision &+= 1
             isLanSilentModeActive = enabled
         case .unknown:
             break
@@ -246,7 +300,13 @@ public final class JHenTaiBridgeClient: ObservableObject {
         let wasReady = isEngineReady
         let previousLocale = bootstrapState.locale
         bootstrapState = state
-        isEngineReady = state.ready
+        // A bootstrap RPC that finishes after engine.ready must not flip readiness back off.
+        if state.ready || !wasReady {
+            isEngineReady = state.ready
+        }
+        if let silent = state.silentModeActive {
+            isLanSilentModeActive = silent
+        }
         let nextAutoTranslate = state.autoTranslateGalleryText ?? false
         if isGalleryTextAutoTranslateEnabled != nextAutoTranslate {
             updateAutoTranslateGalleryTextEnabled(nextAutoTranslate, clearCache: !nextAutoTranslate)
@@ -314,6 +374,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
             arguments: args
         )
         let response = try box.decode(SetAppleVisualStyleResponse.self, decoder: decoder)
+        bootstrapRevision &+= 1
         bootstrapState.appleVisualStyle = response.appleVisualStyle
         if let prefer = response.preferNativeAppleUI {
             bootstrapState.preferNativeAppleUI = prefer
@@ -334,6 +395,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
             arguments: ["themeMode": themeMode]
         )
         let response = try box.decode(SetThemeModeResponse.self, decoder: decoder)
+        bootstrapRevision &+= 1
         bootstrapState.themeMode = response.themeMode
         return response
     }

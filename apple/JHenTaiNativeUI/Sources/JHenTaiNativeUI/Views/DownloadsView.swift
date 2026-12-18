@@ -58,6 +58,7 @@ public struct DownloadsView: View {
     @State private var selectedGroup: String? = nil
     @State private var isLoading: Bool = true
     @State private var isRefreshingLocal: Bool = false
+    @State private var isChangingGroup: Bool = false
     @State private var errorMessage: String?
 
     @State private var moveGroupTarget: DownloadedGalleryDTO?
@@ -86,10 +87,10 @@ public struct DownloadsView: View {
             .padding(.vertical, 10)
 
             Group {
-                if isLoading && summary == .empty && (segment == .galleries || segment == .archives) {
+                if isLoading && summary == .empty && segment != .bookmarks {
                     ProgressView(l10n.t("loading"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorMessage, summary == .empty, segment == .galleries || segment == .archives {
+                } else if let errorMessage, summary == .empty, segment != .bookmarks {
                     ContentUnavailableView {
                         Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
                     } description: {
@@ -189,13 +190,13 @@ public struct DownloadsView: View {
                 }
             }
         }
-        .sheet(item: $moveGroupTarget) { gallery in
+        .sheet(item: $moveGroupTarget.gated(by: client.isLocked)) { gallery in
             moveGroupSheet(for: gallery)
         }
         .confirmationDialog(
             l10n.t("confirmDeleteTitle"),
             isPresented: Binding(
-                get: { pendingDeleteGallery != nil || pendingDeleteArchive != nil },
+                get: { !client.isLocked && (pendingDeleteGallery != nil || pendingDeleteArchive != nil) },
                 set: { if !$0 { pendingDeleteGallery = nil; pendingDeleteArchive = nil } }
             ),
             titleVisibility: .visible
@@ -403,7 +404,16 @@ public struct DownloadsView: View {
                 }
             }
             if lanError {
-                Text(client.t("unableToLoad")).font(.footnote).foregroundStyle(.secondary)
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(client.t("unableToLoad"))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button(client.t("retry")) {
+                            Task { await loadLanGalleries() }
+                        }
+                    }
+                }
             } else if lanEnabled && lanGroups.isEmpty {
                 Text(client.t(hasTrustedLanPeers ? "lanNoSharedGalleries" : "lanNoConnectedPeers")).font(.footnote).foregroundStyle(.secondary)
             }
@@ -412,12 +422,24 @@ public struct DownloadsView: View {
     }
 
     private var bookmarksContent: some View {
-        List {
+        Group {
             if bookmarkError {
-                Button(client.t("retry")) { Task { await loadBookmarkGalleries() } }
+                ContentUnavailableView {
+                    Label(client.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                } actions: {
+                    Button(client.t("retry")) { Task { await loadBookmarkGalleries() } }
+                        .buttonStyle(.borderedProminent)
+                }
             } else if bookmarkGalleries.isEmpty {
                 ContentUnavailableView(client.t("noBookmarks"), systemImage: "bookmark")
+            } else {
+                bookmarkList
             }
+        }
+    }
+
+    private var bookmarkList: some View {
+        List {
             ForEach(bookmarkGalleries) { gallery in
                 VStack(alignment: .leading, spacing: 10) {
                     Button { openBookmarkedGallery(gallery) } label: {
@@ -469,7 +491,10 @@ public struct DownloadsView: View {
             bookmarkGalleries = response.galleries
             bookmarkError = false
         } catch {
-            if bookmarkLoad.accepts(generation), !Task.isCancelled { bookmarkError = true }
+            if bookmarkLoad.accepts(generation), !Task.isCancelled {
+                bookmarkGalleries = []
+                bookmarkError = true
+            }
         }
     }
 
@@ -496,7 +521,10 @@ public struct DownloadsView: View {
             lanGroups = groups
             lanError = hadError
         } catch {
-            if lanLoad.accepts(generation), !Task.isCancelled { lanError = true }
+            if lanLoad.accepts(generation), !Task.isCancelled {
+                lanGroups = []
+                lanError = true
+            }
         }
     }
 
@@ -782,7 +810,12 @@ public struct DownloadsView: View {
                         .tint(.accentColor)
 
                     HStack {
-                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(item.downloadedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))")
+                        let counts = ArchiveDownloadByteLabel.counts(
+                            summaryDownloaded: item.downloadedBytes,
+                            summaryTotal: item.size,
+                            live: live
+                        )
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(counts.downloaded), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(counts.total), countStyle: .file))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -821,6 +854,7 @@ public struct DownloadsView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .disabled(isChangingGroup)
                         }
                     }
                 }
@@ -832,7 +866,7 @@ public struct DownloadsView: View {
                         guard !trimmed.isEmpty else { return }
                         Task { await performChangeGroup(gallery: gallery, group: trimmed) }
                     }
-                    .disabled(customGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isChangingGroup || customGroupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .navigationTitle(l10n.t("moveToGroup"))
@@ -904,7 +938,12 @@ public struct DownloadsView: View {
             summary = nextSummary
             availableGroups = groups?.allGroups ?? nextSummary.groups
         } catch {
-            if summaryLoad.accepts(generation), !Task.isCancelled { errorMessage = error.localizedDescription }
+            if summaryLoad.accepts(generation), !Task.isCancelled {
+                errorMessage = error.localizedDescription
+                if summary != .empty {
+                    client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -953,6 +992,9 @@ public struct DownloadsView: View {
     }
 
     private func performChangeGroup(gallery: DownloadedGalleryDTO, group: String) async {
+        guard !isChangingGroup else { return }
+        isChangingGroup = true
+        defer { isChangingGroup = false }
         do {
             try await client.changeGalleryGroup(gid: gallery.gid, group: group)
             moveGroupTarget = nil
@@ -1003,6 +1045,18 @@ public struct DownloadsView: View {
     }
 }
 
+
+enum ArchiveDownloadByteLabel {
+    static func counts(
+        summaryDownloaded: Int,
+        summaryTotal: Int,
+        live: DownloadProgressEvent?
+    ) -> (downloaded: Int, total: Int) {
+        let downloaded = live?.downloadedCount ?? summaryDownloaded
+        let total = live.flatMap { $0.totalCount > 0 ? $0.totalCount : nil } ?? summaryTotal
+        return (downloaded, total)
+    }
+}
 
 struct DownloadsRequestGeneration {
     private var current = 0

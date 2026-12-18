@@ -13,6 +13,7 @@ public struct GalleryImageDeepLinkView: View {
     @State private var isResolving = true
     @State private var resolved: ResolvedImagePageURLDTO?
     @State private var errorMessage: String?
+    @State private var resolveGeneration = SearchRequestGeneration()
 
     public init(
         client: JHenTaiBridgeClient,
@@ -104,12 +105,19 @@ public struct GalleryImageDeepLinkView: View {
         }
         .presentationDetents([.height(300)])
         .task(id: url) {
+            let generation = resolveGeneration.begin()
             isResolving = true
             errorMessage = nil
-            defer { isResolving = false }
+            resolved = nil
+            defer { if resolveGeneration.accepts(generation) { isResolving = false } }
             do {
-                resolved = try await client.resolveImagePageUrl(url)
+                let result = try await client.resolveImagePageUrl(url)
+                // The bridge transport does not abort an in-flight RPC on Task cancellation.
+                // Drop a response from an older URL instead of writing it under the new one.
+                guard resolveGeneration.accepts(generation), !Task.isCancelled else { return }
+                resolved = result
             } catch {
+                guard resolveGeneration.accepts(generation), !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
         }

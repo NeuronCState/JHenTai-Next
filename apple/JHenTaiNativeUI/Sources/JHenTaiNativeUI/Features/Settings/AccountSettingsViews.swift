@@ -13,6 +13,7 @@ public struct AccountSettingsView: View {
     @State private var isCookieImportPresented = false
     @State private var rawCookieInput = ""
     @State private var isWorking = false
+    @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -36,6 +37,9 @@ public struct AccountSettingsView: View {
                     LabeledContent(l10n.t("storedCookies"), value: "\(status.cookieCount)")
                 } else if isLoading {
                     ProgressView(l10n.t("loading"))
+                } else if let loadError {
+                    Text(loadError).foregroundStyle(.red)
+                    Button(l10n.t("retry")) { Task { await reload() } }
                 }
             }
 
@@ -46,7 +50,11 @@ public struct AccountSettingsView: View {
                         get: { status?.site ?? client.bootstrapState.site },
                         set: { newSite in
                             Task {
-                                _ = try? await client.updateSetting(section: "eh", key: "site", value: newSite)
+                                do {
+                                    _ = try await client.updateSetting(section: "eh", key: "site", value: newSite)
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
                                 await reload()
                             }
                         }
@@ -88,13 +96,13 @@ public struct AccountSettingsView: View {
             }
         }
         .navigationTitle(l10n.t("account"))
-        .sheet(isPresented: $isWebLoginPresented) {
+        .sheet(isPresented: $isWebLoginPresented.gated(by: client.isLocked)) {
             NativeWebLoginSheet(client: client) {
                 isWebLoginPresented = false
                 Task { await reload() }
             }
         }
-        .sheet(isPresented: $isCookieImportPresented) {
+        .sheet(isPresented: $isCookieImportPresented.gated(by: client.isLocked)) {
             manualCookieImportSheet
         }
         .task {
@@ -132,7 +140,12 @@ public struct AccountSettingsView: View {
     private func reload() async {
         isLoading = true
         defer { isLoading = false }
-        status = try? await client.getAccountStatus()
+        do {
+            status = try await client.getAccountStatus()
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
+        }
     }
 
     private func performLogout() async {
@@ -186,6 +199,7 @@ public struct CookieSettingsView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var cookies: [BridgeCookieDTO] = []
     @State private var isLoading = true
+    @State private var errorMessage: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -196,6 +210,15 @@ public struct CookieSettingsView: View {
         Group {
             if isLoading {
                 ProgressView(l10n.t("loading"))
+            } else if let errorMessage, cookies.isEmpty {
+                ContentUnavailableView {
+                    Label(l10n.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button(l10n.t("retry")) { Task { await load() } }
+                        .buttonStyle(.borderedProminent)
+                }
             } else if cookies.isEmpty {
                 ContentUnavailableView(
                     l10n.t("noCookies"),
@@ -227,8 +250,18 @@ public struct CookieSettingsView: View {
         }
         .navigationTitle("Cookie")
         .task {
-            defer { isLoading = false }
-            cookies = (try? await client.getAccountCookies()) ?? []
+            await load()
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            cookies = try await client.getAccountCookies()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

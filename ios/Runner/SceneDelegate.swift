@@ -31,17 +31,21 @@ class SceneDelegate: FlutterSceneDelegate {
   }
 
   override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-    if let url = URLContexts.first?.url, NativeHostManager.shared.isNativeUIMode {
+    if let url = URLContexts.first?.url {
       NativeHostManager.shared.handleIncomingURL(url)
-      return
+      if NativeHostManager.shared.isNativeUIMode {
+        return
+      }
     }
     super.scene(scene, openURLContexts: URLContexts)
   }
 
   override func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
-    if let url = userActivity.webpageURL, NativeHostManager.shared.isNativeUIMode {
+    if let url = userActivity.webpageURL {
       NativeHostManager.shared.handleIncomingURL(url)
-      return
+      if NativeHostManager.shared.isNativeUIMode {
+        return
+      }
     }
     super.scene(scene, continue: userActivity)
   }

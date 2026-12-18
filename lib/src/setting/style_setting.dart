@@ -305,7 +305,44 @@ class StyleSetting
     final int? major = parseOsMajorVersion(
       operatingSystemVersion ?? Platform.operatingSystemVersion,
     );
+    // OS 26 gate: major >= 26, same threshold as NativeHostManager.supportsNativeUI.
     return major != null && major >= 26;
+  }
+
+  /// Replays theme, locale, and layout after leaving native mode.
+  Future<void> reapplyFlutterPresentation() async {
+    if (Get.context == null) {
+      return;
+    }
+    // This is invoked from the host's app.setNativeMode handler. Keep it
+    // best-effort so a failure here can never skip the caller's later
+    // AppleNativeShellService.forceSync()/relayout cleanup.
+    try {
+      Get.changeThemeMode(themeMode.value);
+      Get.rootController.theme = ThemeConfig.theme(
+        lightThemeColor.value,
+        Brightness.light,
+      );
+      Get.rootController.darkTheme = ThemeConfig.theme(
+        darkThemeColor.value,
+        Brightness.dark,
+      );
+    } catch (error, stack) {
+      log.warning('reapplyFlutterPresentation theme failed', error, true);
+      log.trace(stack);
+    }
+    try {
+      preferenceSetting.reapplyLocale();
+    } catch (error, stack) {
+      log.warning('reapplyFlutterPresentation locale failed', error, true);
+      log.trace(stack);
+    }
+    try {
+      await Get.forceAppUpdate();
+    } catch (error, stack) {
+      log.warning('reapplyFlutterPresentation reassemble failed', error, true);
+      log.trace(stack);
+    }
   }
 
   @override

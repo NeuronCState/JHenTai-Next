@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:io';
 
 // Retain compatibility with stable Flutter SDKs before the Material package split.
 // ignore: deprecated_member_use
@@ -16,6 +17,7 @@ import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/download_path_resolver.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
+import 'package:jhentai/src/utils/file_util.dart';
 
 /// Channel & protocol constants shared with Apple native SwiftUI host/package.
 const String kNativeBridgeChannelName = 'jhentai/native_bridge';
@@ -45,6 +47,7 @@ class NativeBridgeMethod {
   static const String appSetThemeMode = 'app.setThemeMode';
   static const String appGetLocalizedStrings = 'app.getLocalizedStrings';
   static const String appCheckUpdate = 'app.checkUpdate';
+  static const String appSaveWindowGeometry = 'app.saveWindowGeometry';
   static const String uiInvokeSnackAction = 'ui.invokeSnackAction';
 
   // Images
@@ -465,11 +468,32 @@ Map<String, dynamic> localGalleryToBridgeMap(
   return <String, dynamic>{
     'title': gallery.title,
     'path': gallery.path,
-    'pageCount': pageCount,
+    'pageCount': pageCount > 0 ? pageCount : countLocalGalleryPages(gallery.path),
     'coverPath': absoluteCoverPath,
     'isFromEHViewer': isFromEHViewer,
     'modifiedMillis': gallery.modified.millisecondsSinceEpoch,
   };
+}
+
+int countLocalGalleryPages(String path) {
+  if (path.isEmpty) {
+    return 0;
+  }
+  try {
+    final Directory dir = Directory(path);
+    if (!dir.existsSync()) {
+      return 0;
+    }
+    var count = 0;
+    for (final FileSystemEntity entity in dir.listSync(followLinks: false)) {
+      if (entity is File && FileUtil.isImageExtension(entity.path)) {
+        count++;
+      }
+    }
+    return count;
+  } catch (_) {
+    return 0;
+  }
 }
 
 /// Parses a flexible bridge `searchConfig` JSON map into JHenTai's [SearchConfig].

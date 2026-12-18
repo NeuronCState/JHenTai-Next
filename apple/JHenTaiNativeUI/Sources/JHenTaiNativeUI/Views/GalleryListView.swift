@@ -15,7 +15,10 @@ public struct GalleryListView: View {
     @State private var hasMore: Bool = false
     @State private var isLoading: Bool = false
     @State private var isLoadingMore: Bool = false
+    @State private var loadMoreError: String?
     @State private var errorMessage: String?
+    @State private var refreshGeneration = SearchRequestGeneration()
+    @State private var pageGeneration = SearchRequestGeneration()
     @State private var selectedRanklist: RanklistType = .allTime
     @State private var selectedFavCat: Int? = nil
     @State private var lastLoadedFilterKey: String? = nil
@@ -87,7 +90,7 @@ public struct GalleryListView: View {
                     ScrollView {
                         LazyVStack(spacing: 12) {
                             NativeGalleryCollection(
-                                galleries: galleries,
+                                galleries: galleries.map(navModel.displayGallery),
                                 mode: listMode,
                                 onOpen: { navModel.openGallery($0) },
                                 onAppear: { triggerLoadMoreIfNeeded(current: $0) }
@@ -98,6 +101,20 @@ public struct GalleryListView: View {
                             if isLoadingMore {
                                 ProgressView()
                                     .padding(.vertical, 16)
+                            } else if let loadMoreError {
+                                VStack(spacing: 8) {
+                                    Text(loadMoreError)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    Button(l10n.t("retry")) {
+                                        self.loadMoreError = nil
+                                        Task { await loadMore() }
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
                             } else if hasMore && !isLoading {
                                 Color.clear
                                     .frame(height: 1)
@@ -173,6 +190,7 @@ public struct GalleryListView: View {
                 }
             }
         }
+        .onAppear { GalleryStatusBroadcast.register(navModel) }
         .task(id: "\(filterKey)-\(source == .favorite ? client.favoriteRevision : 0)") {
             if lastLoadedFilterKey != filterKey {
                 galleries = []
@@ -219,9 +237,14 @@ public struct GalleryListView: View {
     }
 
     private func loadInitial(useCacheIfAvailable: Bool = true) async {
+        let generation = refreshGeneration.begin()
+        _ = pageGeneration.begin()
+        let statusRevision = navModel.galleryStatusRevision
         isLoading = true
+        isLoadingMore = false
         errorMessage = nil
-        defer { isLoading = false }
+        loadMoreError = nil
+        defer { if refreshGeneration.accepts(generation) { isLoading = false } }
 
         do {
             let response = try await client.fetchGalleryList(
@@ -231,11 +254,20 @@ public struct GalleryListView: View {
                 favcat: source == .favorite ? selectedFavCat : nil,
                 useCacheIfAvailable: useCacheIfAvailable
             )
+            guard refreshGeneration.accepts(generation), !Task.isCancelled else { return }
+            _ = pageGeneration.begin()
             galleries = response.galleries.uniqueGalleries()
             nextGid = response.nextGid
             pageIndex = 0
             hasMore = response.hasMore
+            if !useCacheIfAvailable {
+                navModel.clearGalleryStatusOverlays(
+                    for: response.galleries.map(\.gid),
+                    notNewerThan: statusRevision
+                )
+            }
         } catch {
+            guard refreshGeneration.accepts(generation), !Task.isCancelled else { return }
             if galleries.isEmpty {
                 errorMessage = error.localizedDescription
             } else {
@@ -245,7 +277,7 @@ public struct GalleryListView: View {
     }
 
     private func triggerLoadMoreIfNeeded(current: GalleryDTO) {
-        guard hasMore, !isLoading, !isLoadingMore,
+        guard hasMore, !isLoading, !isLoadingMore, loadMoreError == nil,
               galleries.suffix(6).contains(where: { $0.id == current.id }) else {
             return
         }
@@ -256,9 +288,15 @@ public struct GalleryListView: View {
     }
 
     private func loadMore() async {
-        guard hasMore, !isLoading, !isLoadingMore else { return }
+        guard hasMore, !isLoading, !isLoadingMore, loadMoreError == nil else { return }
+        let generation = refreshGeneration.current
+        let page = pageGeneration.current
         isLoadingMore = true
-        defer { isLoadingMore = false }
+        defer {
+            if refreshGeneration.accepts(generation), pageGeneration.accepts(page) {
+                isLoadingMore = false
+            }
+        }
 
         let nextPage = pageIndex + 1
         do {
@@ -269,13 +307,17 @@ public struct GalleryListView: View {
                 ranklistType: source == .ranklist ? selectedRanklist : nil,
                 favcat: source == .favorite ? selectedFavCat : nil
             )
+            guard refreshGeneration.accepts(generation), pageGeneration.accepts(page),
+                  !Task.isCancelled else { return }
             let newItems = response.galleries.uniqueGalleries(excluding: Set(galleries.map(\.id)))
             galleries.append(contentsOf: newItems)
             nextGid = response.nextGid
             pageIndex = nextPage
             hasMore = response.hasMore && !newItems.isEmpty
         } catch {
-            client.showLocalToast("\(client.t("unableToLoad")): \(error.localizedDescription)")
+            guard refreshGeneration.accepts(generation), pageGeneration.accepts(page),
+                  !Task.isCancelled else { return }
+            loadMoreError = error.localizedDescription
         }
     }
 }
