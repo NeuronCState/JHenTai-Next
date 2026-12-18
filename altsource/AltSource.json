@@ -60,12 +60,12 @@
       },
       "versions": [
         {
-          "version": "1.2.3",
+          "version": "1.2.4",
           "buildVersion": "1",
-          "date": "2026-12-09T08:01:00Z",
-          "localizedDescription": "## 更新内容\n\n### 收藏功能修复\n- **自动清理收藏页缓存**：收藏、取消收藏及切换收藏排序后，自动清除 `/favorites.php*` 的页面缓存（含 E-Hentai / ExHentai 及域前置 IP 变体），解决新收藏画廊不出现以及空分类长期被缓存为“暂无画廊”的问题。\n- **收藏分类筛选栏常驻与即时刷新**：将 Apple 原生 `GalleryListView` 的收藏分类筛选栏移出空态分支，避免切换到空分类（如 Favorite 1）时筛选栏消失；收藏变更或切换分类时自动跳过旧缓存并刷新列表。\n\n### 图片翻译与修补（Inpainting）优化\n- 改进文字擦除/修补推理与翻译渲染管线，并优化阅读器翻译覆盖层显示表现。\n\n### 应用锁、检查更新与局域网静默模式\n- 完善恢复时锁定（`enableAuthOnResume`）跨端状态同步。\n- 支持在关于页与 Apple 原生系统设置中手动检查版本更新，并持续优化局域网静默模式交互体验。\n\n### 浏览与标签性能改进\n- 优化画廊页面请求去重与封面预加载并发控制、标签翻译数据库查询以及搜索筛选切换逻辑。\n",
-          "downloadURL": "https://github.com/NeuronCState/JHenTai-Next/releases/download/v1.2.3/JHenTai-Next_1.2.3+1.ipa",
-          "size": 28274026
+          "date": "2026-12-18T04:30:11Z",
+          "localizedDescription": "## 更新内容\n\n### 应用锁\n- SwiftUI 锁屏改为校验应用内 4 位密码（与 Flutter 相同的 MD5），生物识别不再用设备密码代替。\n- 锁屏时关闭详情、搜索、深链等 sheet；控制中心或来电离开超过 3 秒后返回也会重新锁定。\n\n### 阅读器\n- 打开阅读器不再把 FitWidth 方向或 0.5 秒自动翻页写回设置。\n- 双页进度、书签和缩放翻页按当前跨页计算；放大任一页时不再误翻页。\n- 连续模式按可见页更新进度，缺页或解码失败可以重试。\n- 超分辨率和翻译设置不再把已翻译页还原成原图。\n\n### 搜索、列表与设置\n- 加载更多失败会停下来并提供重试，旧请求不会覆盖新的筛选或搜索。\n- 快速搜索正确带上搜索类型、标签、语言和 Game CG 过滤。\n- 屏蔽规则、超分模型、网络超时、缓存大小和预加载页数与 Flutter 保存的值一致。\n- 设置保存失败会回滚并提示；韩语和葡萄牙语设置文案不再整页退回英文。\n\n### macOS / iOS 宿主\n- 切换 SwiftUI 后关闭窗口不再直接退出；窗口尺寸和托盘会恢复。\n- 切回 Flutter 时重放主题、语言和布局，并重新显示 iOS 底部 TabBar。\n- 已在 Flutter 中处理过的深链不会在首次进入 SwiftUI 时再次弹出。\n",
+          "downloadURL": "https://github.com/NeuronCState/JHenTai-Next/releases/download/v1.2.4/JHenTai-Next_1.2.4+1.ipa",
+          "size": 28523084
         }
       ]
     }
