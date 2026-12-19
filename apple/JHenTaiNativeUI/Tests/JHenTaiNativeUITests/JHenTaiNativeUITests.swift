@@ -950,6 +950,23 @@ struct ContentShiftDrawerTests {
         #expect(nav.selectedDestination == .favorite)
         #expect(nav.canSwipeCompactDrawer)
 
+        nav.openGallery(
+            GalleryDTO(
+                gid: 202,
+                token: "def",
+                galleryUrl: "https://e-hentai.org/g/202/def/",
+                title: "Sidebar",
+                category: "Misc",
+                coverUrl: ""
+            )
+        )
+        #expect(!nav.mainSitePath.isEmpty)
+        nav.selectSidebarDestination(.settings)
+        #expect(nav.selectedDestination == .settings)
+        #expect(nav.mainSitePath.isEmpty)
+        #expect(nav.settingsPath.isEmpty)
+        nav.selectSidebarDestination(.favorite)
+
         // Pushing a gallery disables drawer swipe so NavigationStack swipe-back is never intercepted
         nav.openGallery(
             GalleryDTO(

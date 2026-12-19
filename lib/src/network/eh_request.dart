@@ -393,9 +393,11 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }
 
   ProxyConfig? currentProxyConfig(Uri destination) {
+    if (shouldBypassProxy(destination)) {
+      return ProxyConfig(type: ProxyType.direct, address: '');
+    }
     switch (networkSetting.proxyType.value) {
       case JProxyType.system:
-        if (shouldBypassProxy(destination)) return null;
         final settings = systemProxyMonitor.settings;
         if (settings == null) throw const SocketException('System proxy settings unavailable');
         final endpoint = settings.forUri(destination);

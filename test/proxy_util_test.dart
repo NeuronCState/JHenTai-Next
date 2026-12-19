@@ -38,6 +38,29 @@ void main() {
         networkSetting.proxyType.value = previousType;
       }
     });
+
+    test('keeps LAN requests direct under global HTTP and SOCKS proxies', () {
+      final JProxyType previousType = networkSetting.proxyType.value;
+      final String previousAddress = networkSetting.proxyAddress.value;
+      addTearDown(() {
+        networkSetting.proxyType.value = previousType;
+        networkSetting.proxyAddress.value = previousAddress;
+      });
+      networkSetting.proxyAddress.value = '127.0.0.1:7890';
+
+      for (final JProxyType type in <JProxyType>[
+        JProxyType.http,
+        JProxyType.socks5,
+        JProxyType.socks4,
+      ]) {
+        networkSetting.proxyType.value = type;
+        final String Function(Uri) findProxy = findProxySettingFunc(() => null);
+        expect(findProxy(Uri.parse('http://192.168.1.8:43822')), 'DIRECT');
+        expect(findProxy(Uri.parse('ws://10.0.0.5:43822')), 'DIRECT');
+        expect(findProxy(Uri.parse('http://[fe80::1%en0]:43822')), 'DIRECT');
+        expect(findProxy(Uri.parse('https://e-hentai.org')), isNot('DIRECT'));
+      }
+    });
   });
 
   test('reads HTTP, HTTPS, SOCKS and bypass rules from Apple settings', () {

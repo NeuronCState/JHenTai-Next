@@ -205,6 +205,7 @@ class NativeReaderSessionManager {
                 : binding.type.name,
       ],
       'followSwipe': readSetting.followSwipe,
+      'enablePageTurnAnime': readSetting.enablePageTurnAnime.value,
       'enableTappingToTurnPage':
           nativeReadPrefs?['enableTappingToTurnPage'] ?? true,
       'reverseTurnPageDirection':

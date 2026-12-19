@@ -56,6 +56,8 @@ public struct ReaderView: View {
     @State private var doubleTapZoomScale: CGFloat = 2.5
     @State private var readerBackgroundName = "black"
     @State private var followSwipe = true
+    @State private var pageTurnAnimation = true
+    @State private var pageTurnForward = true
     @State private var reloadImageBindings: [String] = []
 
     private var readerBackground: Color {
@@ -287,6 +289,15 @@ public struct ReaderView: View {
 
                 // Bottom scrubber HUD anchored cleanly at the bottom edge when visible.
                 if isHUDVisible {
+                    #if os(macOS)
+                    Color.clear
+                        .safeAreaBar(edge: .bottom) {
+                            bottomHUDBar
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 12)
+                        }
+                        .transition(.opacity)
+                    #else
                     VStack(spacing: 0) {
                         Spacer()
                         bottomHUDBar
@@ -296,6 +307,7 @@ public struct ReaderView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea(.container, edges: .horizontal)
                     .transition(.opacity)
+                    #endif
                 }
             }
             #if os(iOS)
@@ -326,6 +338,8 @@ public struct ReaderView: View {
                         Text("\(displayedPageIndex + 1) / \(totalPages)")
                             .font(.subheadline.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.primary)
+                            .contentTransition(.numericText())
+                            .animation(.snappy, value: displayedPageIndex)
                     }
                 }
 
@@ -583,6 +597,8 @@ public struct ReaderView: View {
         } else {
             spreadSurface(pages)
                 .id(spreadIndex)
+                .transition(pageTurnTransition)
+                .animation(pageTurnAnimation ? .easeInOut(duration: 0.22) : nil, value: spreadIndex)
                 // Match the TabView branch: the spread's HStack (and its page
                 // hit-testing) is always laid out left-to-right, independent of the
                 // ambient layout direction. RTL reading is expressed by the spread
@@ -591,9 +607,14 @@ public struct ReaderView: View {
                 .simultaneousGesture(horizontalSwipeGesture)
         }
         #else
-        spreadSurface(pages)
-            .id(spreadIndex)
-            .simultaneousGesture(horizontalSwipeGesture)
+        ZStack {
+            spreadSurface(pages)
+                .id(spreadIndex)
+                .transition(pageTurnTransition)
+        }
+        .clipped()
+        .animation(pageTurnAnimation ? .easeInOut(duration: 0.22) : nil, value: spreadIndex)
+        .simultaneousGesture(horizontalSwipeGesture)
         #endif
     }
 
@@ -624,6 +645,15 @@ public struct ReaderView: View {
                 }
             ))
         }
+    }
+
+    private var pageTurnTransition: AnyTransition {
+        let insertion: Edge = pageTurnForward ? .trailing : .leading
+        let removal: Edge = pageTurnForward ? .leading : .trailing
+        return .asymmetric(
+            insertion: .move(edge: insertion).combined(with: .opacity),
+            removal: .move(edge: removal).combined(with: .opacity)
+        )
     }
 
     private var horizontalSwipeGesture: some Gesture {
@@ -1472,6 +1502,7 @@ public struct ReaderView: View {
             doubleTapZoomScale = settings.doubleTapZoomScale
             readerBackgroundName = settings.readerBackground
             followSwipe = settings.followSwipe
+            pageTurnAnimation = settings.enablePageTurnAnime
             reloadImageBindings = settings.reloadImageBindings
             enableTappingToTurnPage = settings.enableTappingToTurnPage
             reverseTurnPageDirection = settings.reverseTurnPageDirection
@@ -1928,7 +1959,9 @@ public struct ReaderView: View {
             guard targetSpread != currentSpread,
                   spreads.indices.contains(targetSpread),
                   let leadPage = spreads[targetSpread].min() else { return }
-            currentPage = leadPage
+            applyPageTurn(forward: delta > 0) {
+                currentPage = leadPage
+            }
             return
         }
 
@@ -1937,8 +1970,21 @@ public struct ReaderView: View {
             if mode == .vertical || mode.isHorizontalContinuous {
                 armContinuousJump(to: target)
             }
-            currentPage = target
-            sliderValue = Double(target)
+            applyPageTurn(forward: delta > 0) {
+                currentPage = target
+                sliderValue = Double(target)
+            }
+        }
+    }
+
+    private func applyPageTurn(forward: Bool, _ update: () -> Void) {
+        pageTurnForward = activeMode.isRTL ? !forward : forward
+        if pageTurnAnimation {
+            withAnimation(.easeInOut(duration: 0.22), update)
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction, update)
         }
     }
 

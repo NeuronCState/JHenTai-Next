@@ -437,6 +437,10 @@ public struct SearchView: View {
         }
         .navigationTitle(l10n.t("search"))
         .searchable(text: $session.queryText, prompt: l10n.t("searchPrompt"))
+        #if os(iOS)
+        .searchToolbarBehavior(.minimize)
+        #endif
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .onSubmit(of: .search) {
             Task { await executeSearch() }
         }

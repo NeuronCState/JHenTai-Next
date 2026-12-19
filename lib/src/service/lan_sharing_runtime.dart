@@ -36,6 +36,7 @@ import '../setting/read_setting.dart';
 import '../setting/site_setting.dart';
 import '../setting/style_setting.dart';
 import '../utils/eh_spider_parser.dart';
+import '../utils/proxy_util.dart';
 import '../utils/image_cache_util.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
@@ -1279,8 +1280,7 @@ class LanSharingRuntime
       port: peer.port,
       path: '/v1/session',
     );
-    final HttpClient httpClient = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 10);
+    final HttpClient httpClient = createLanHttpClient();
     bool timedOut = false;
     final Future<WebSocket> connectFuture = WebSocket.connect(
       uri.toString(),
@@ -2979,8 +2979,7 @@ class LanSharingRuntime
     Object? lastError;
     StackTrace? lastStack;
     for (final String host in hosts) {
-      final HttpClient client =
-          HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      final HttpClient client = createLanHttpClient();
       try {
         final Uri uri = Uri(
           scheme: 'http',

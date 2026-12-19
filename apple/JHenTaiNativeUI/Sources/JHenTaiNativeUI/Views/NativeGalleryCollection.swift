@@ -56,10 +56,20 @@ struct NativeGalleryCollection: View {
     var body: some View {
         Group {
             if mode.isList {
-                LazyVStack(spacing: mode.isFlat ? 0 : 12) {
+                let count = mode.listColumnCount(availableWidth: availableWidth)
+                let columns = Array(
+                    repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
+                    count: count
+                )
+                LazyVGrid(columns: columns, spacing: mode.isFlat ? 0 : 12) {
                     ForEach(galleries) { gallery in
                         GalleryRowCard(gallery: gallery, mode: mode)
                             .galleryZoomSource(id: gallery.id, cornerRadius: mode.isFlat ? 0 : 16)
+                            .scrollTransition { content, phase in
+                                content
+                                    .opacity(phase.isIdentity ? 1 : 0.72)
+                                    .scaleEffect(phase.isIdentity ? 1 : 0.98)
+                            }
                             .onTapGesture { onOpen(gallery) }
                             .onAppear { onAppear(gallery) }
                     }
@@ -74,6 +84,11 @@ struct NativeGalleryCollection: View {
                             ForEach(columns[index]) { gallery in
                                 GalleryGridCard(gallery: gallery)
                                     .galleryZoomSource(id: gallery.id, cornerRadius: 18)
+                                    .scrollTransition { content, phase in
+                                        content
+                                            .opacity(phase.isIdentity ? 1 : 0.72)
+                                            .scaleEffect(phase.isIdentity ? 1 : 0.98)
+                                    }
                                     .onTapGesture { onOpen(gallery) }
                                     .onAppear { onAppear(gallery) }
                             }
@@ -84,6 +99,7 @@ struct NativeGalleryCollection: View {
             }
         }
         .frame(maxWidth: .infinity)
+        .animation(.snappy, value: mode)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
     }
 }
