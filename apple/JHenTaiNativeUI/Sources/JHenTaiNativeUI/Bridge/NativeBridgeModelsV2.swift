@@ -69,6 +69,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
     public var readerBackground: String
     public var doubleTapZoomScale: Double
     public var followSwipe: Bool
+    public var enablePageTurnAnime: Bool
     public var reloadImageBindings: [String]
     public var enableTappingToTurnPage: Bool
     public var reverseTurnPageDirection: Bool
@@ -87,6 +88,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         readerBackground: String = "black",
         doubleTapZoomScale: Double = 2.5,
         followSwipe: Bool = true,
+        enablePageTurnAnime: Bool = true,
         reloadImageBindings: [String] = [],
         enableTappingToTurnPage: Bool = true,
         reverseTurnPageDirection: Bool = false,
@@ -104,6 +106,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         self.readerBackground = readerBackground
         self.doubleTapZoomScale = doubleTapZoomScale
         self.followSwipe = followSwipe
+        self.enablePageTurnAnime = enablePageTurnAnime
         self.reloadImageBindings = reloadImageBindings
         self.enableTappingToTurnPage = enableTappingToTurnPage
         self.reverseTurnPageDirection = reverseTurnPageDirection
@@ -113,7 +116,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case readDirection, keepScreenAwake, enableImmersiveMode, showThumbnails, showStatusInfo
         case displayFirstPageAlone, autoModeInterval, enablePageTurnByVolumeKeys, enableDoubleTapToScaleUp
-        case readerBackground, doubleTapZoomScale, followSwipe, reloadImageBindings
+        case readerBackground, doubleTapZoomScale, followSwipe, enablePageTurnAnime, reloadImageBindings
         case enableTappingToTurnPage, reverseTurnPageDirection, enableKeyboardNavigation
     }
 
@@ -131,6 +134,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         self.readerBackground = try c.decodeIfPresent(String.self, forKey: .readerBackground) ?? "black"
         self.doubleTapZoomScale = try c.decodeIfPresent(Double.self, forKey: .doubleTapZoomScale) ?? 2.5
         self.followSwipe = try c.decodeIfPresent(Bool.self, forKey: .followSwipe) ?? true
+        self.enablePageTurnAnime = try c.decodeIfPresent(Bool.self, forKey: .enablePageTurnAnime) ?? true
         self.reloadImageBindings = try c.decodeIfPresent([String].self, forKey: .reloadImageBindings) ?? []
         self.enableTappingToTurnPage = try c.decodeIfPresent(Bool.self, forKey: .enableTappingToTurnPage) ?? true
         self.reverseTurnPageDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseTurnPageDirection) ?? false

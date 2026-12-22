@@ -3,7 +3,7 @@ import Testing
 @testable import JHenTaiNativeUI
 
 struct GalleryZoomNavigationTests {
-    @Test("Gallery destinations use the namespace owned by their navigation stack on iOS")
+    @Test("Gallery destinations use the namespace owned by their navigation stack")
     func stackOwnsZoomNamespace() throws {
         let entry = try source("Views/JHenTaiNativeEntryView.swift")
         #expect(entry.contains("GalleryZoomNavigationStack(path: pathBinding(for: destination))"))
@@ -17,12 +17,68 @@ struct GalleryZoomNavigationTests {
             .components(separatedBy: "private func destinationRootContent").first)
         #expect(destination.contains("let detail = GalleryDetailView("))
         #expect(destination.contains("#if os(iOS)\n                detail.navigationTransition(.zoom(sourceID: gallery.id, in: galleryZoomNamespace))"))
+        #expect(destination.contains("detail.navigationTransition(.automatic)"))
     }
 
-    @Test("Gallery rows, cards, and download details use the shared iOS zoom source")
+    @Test("Reader presentation keeps a single back button and the split sidebar")
+    func readerHidesHostBackAndKeepsSidebar() throws {
+        let entry = try source("Views/JHenTaiNativeEntryView.swift")
+        #expect(entry.contains(".navigationBarBackButtonHidden(hidesHostToolbar)"))
+        #expect(entry.contains(".toolbar(hidesHostToolbar ? .hidden : .automatic)"))
+        #expect(!entry.contains("toolbar(removing: .sidebarToggle)"))
+        #expect(entry.contains("if !duo.layoutMode.usesSplitView"))
+        #expect(entry.contains("readerOverlay"))
+        let reader = try source("Features/Reader/ReaderView.swift")
+        #expect(reader.contains("Image(systemName: \"chevron.backward\")"))
+        let nav = try source("Views/JHenTaiNavigationModel.swift")
+        #expect(nav.contains("closeReader()"))
+        #expect(nav.contains("returnToReaderSourceList()"))
+        #expect(entry.contains("navModel.returnToReaderSourceList()"))
+    }
+
+    @MainActor
+    @Test("Revealing the sidebar returns to the list that opened the reader")
+    func readerSidebarReturnsToSourceList() {
+        let nav = JHenTaiNavigationModel()
+        nav.selectSidebarDestination(.favorite)
+        nav.openGallery(
+            GalleryDTO(
+                gid: 7,
+                token: "fav",
+                galleryUrl: "https://e-hentai.org/g/7/fav/",
+                title: "Fav",
+                category: "Misc",
+                coverUrl: ""
+            )
+        )
+        nav.openReader(ReaderLaunchRequest(source: .online, gid: 7, token: "fav", title: "Fav"))
+        nav.returnToReaderSourceList()
+        #expect(nav.activeReaderRequest == nil)
+        #expect(nav.selectedDestination == .favorite)
+        #expect(nav.mainSitePath.isEmpty)
+
+        nav.selectSidebarDestination(.watched)
+        nav.openGallery(
+            GalleryDTO(
+                gid: 8,
+                token: "watch",
+                galleryUrl: "https://e-hentai.org/g/8/watch/",
+                title: "Watch",
+                category: "Misc",
+                coverUrl: ""
+            )
+        )
+        nav.openReader(ReaderLaunchRequest(source: .online, gid: 8, token: "watch", title: "Watch"))
+        nav.returnToReaderSourceList()
+        #expect(nav.selectedDestination == .watched)
+        #expect(nav.mainSitePath.isEmpty)
+    }
+
+    @Test("Gallery rows, cards, and download details use the shared zoom source")
     func gallerySourcesUseMatchingIDs() throws {
         let collection = try source("Views/NativeGalleryCollection.swift")
         #expect(collection.contains("GalleryRowCard(gallery: gallery, mode: mode)\n                            .galleryZoomSource(id: gallery.id, cornerRadius: mode.isFlat ? 0 : 16)"))
+        #expect(collection.contains("mode.listColumnCount(availableWidth: availableWidth)"))
         #expect(collection.contains("GalleryGridCard(gallery: gallery)\n                                    .galleryZoomSource(id: gallery.id, cornerRadius: 18)"))
         let lan = try source("Features/Settings/NetworkAndLanViews.swift")
         #expect(lan.contains("GalleryGridCard(gallery: gallery)\n                                .galleryZoomSource(id: gallery.id, cornerRadius: 18)"))
@@ -30,11 +86,11 @@ struct GalleryZoomNavigationTests {
         #expect(downloads.contains("downloadedGalleryRow(item)\n                        .galleryZoomSource(id: item.id)"))
 
         let modifier = try source("Environment/GalleryZoomEnvironment.swift")
-        let iosModifier = try #require(modifier.components(separatedBy: "#if os(iOS)").last?
-            .components(separatedBy: "#endif").first)
-        #expect(iosModifier.contains("@Environment(\\.galleryZoomNamespace)"))
-        #expect(iosModifier.contains("if let zoomNamespace"))
-        #expect(iosModifier.contains(".matchedTransitionSource(id: id, in: zoomNamespace)"))
+        #expect(modifier.contains("@Environment(\\.galleryZoomNamespace)"))
+        #expect(modifier.contains("if let zoomNamespace"))
+        #expect(modifier.contains(".matchedTransitionSource(id: id, in: zoomNamespace)"))
+        #expect(!modifier.contains("#if os(iOS)"))
+        #expect(modifier.contains("matchedGeometryEffect(id: id, in: zoomNamespace)"))
     }
 
     @Test("Repeated gallery IDs are filtered without reordering cards")

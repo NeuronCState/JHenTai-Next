@@ -137,11 +137,15 @@ public struct GalleryListView: View {
                             await loadInitial(useCacheIfAvailable: false)
                         }.value
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle(l10n.sourceTitle(source))
+        #if os(macOS)
+        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
+        #endif
         .toolbar {
             if !duo.layoutMode.usesSplitView && navModel.detailPath.isEmpty {
                 #if os(iOS)
@@ -170,6 +174,7 @@ public struct GalleryListView: View {
                     Label(l10n.t("refresh"), systemImage: "arrow.clockwise")
                 }
                 .disabled(isLoading)
+                .symbolEffect(.rotate, value: isLoading)
 
                 Button {
                     navModel.isQuickSearchPresented = true
@@ -356,6 +361,7 @@ public struct GalleryGridCard: View {
                     }
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .galleryCoverMatch(id: gallery.id)
 
                 HStack {
                     CategoryBadge(category: gallery.category)
@@ -435,6 +441,7 @@ public struct GalleryRowCard: View {
             .frame(width: mode.showsTags ? 96 : 72, height: mode.showsTags ? 136 : 102)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .galleryCoverMatch(id: gallery.id)
 
             VStack(alignment: .leading, spacing: 6) {
                 NativeTranslatedText(gallery.title)

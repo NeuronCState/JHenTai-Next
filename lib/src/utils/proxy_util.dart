@@ -189,11 +189,27 @@ String Function(Uri) findProxySettingFunc(
   };
 }
 
-/// LAN pairing and WebSocket sessions must not be routed through the system
-/// proxy. The proxy is commonly unable to reach private addresses, and even
-/// when it can, the extra hop breaks peer discovery/pairing timeouts.
+/// LAN pairing and WebSocket sessions must not be routed through any proxy.
+/// Discovery uses mDNS, but pairing and session sockets still go through
+/// [HttpClient] and would otherwise follow [HttpOverrides.global].
+HttpClient createLanHttpClient({
+  Duration connectionTimeout = const Duration(seconds: 10),
+}) {
+  return HttpClient()
+    ..connectionTimeout = connectionTimeout
+    ..findProxy = ((_) => 'DIRECT')
+    ..idleTimeout = const Duration(seconds: 15);
+}
+
 bool shouldBypassProxy(Uri uri) {
-  final String host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  String host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  final int zone = host.indexOf('%');
+  if (zone >= 0) {
+    host = host.substring(0, zone);
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.substring(1, host.length - 1);
+  }
   if (host == 'localhost' || host.endsWith('.local')) {
     return true;
   }

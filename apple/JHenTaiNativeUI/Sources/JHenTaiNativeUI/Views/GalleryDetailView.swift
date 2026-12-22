@@ -70,6 +70,7 @@ public struct GalleryDetailView: View {
     public let onBack: () -> Void
 
     @Environment(\.duoLayoutMetrics) private var duo
+    @Namespace private var detailGlassNamespace
 
     @State private var detail: GalleryDetailDTO?
     @State private var thumbnails: [ThumbnailDTO] = []
@@ -179,7 +180,8 @@ public struct GalleryDetailView: View {
                     .padding(.vertical, 32)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: detailContentMaxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .padding(.vertical, 16)
         }
@@ -191,11 +193,18 @@ public struct GalleryDetailView: View {
         .background(alignment: .top) {
             // Edge-to-edge ambient hero background that never widens the ScrollView.
             heroBackdrop
+                #if os(macOS)
+                .ignoresSafeArea(edges: .horizontal)
+                .backgroundExtensionEffect()
+                #else
                 .ignoresSafeArea(edges: [.top, .horizontal])
+                #endif
         }
-        .navigationTitle(gallery.category)
+        .navigationTitle(detail?.rawTitle ?? gallery.title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #else
+        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         #endif
         .toolbar {
             ToolbarItem(placement: .automatic) {
@@ -287,6 +296,22 @@ public struct GalleryDetailView: View {
         #endif
     }
 
+    private var detailContentMaxWidth: CGFloat {
+        #if os(macOS)
+        return 980
+        #else
+        return .infinity
+        #endif
+    }
+
+    private var readButtonMaxWidth: CGFloat {
+        #if os(macOS)
+        return 280
+        #else
+        return .infinity
+        #endif
+    }
+
     // MARK: - Header Card
 
     private var headerCard: some View {
@@ -303,6 +328,7 @@ public struct GalleryDetailView: View {
                 .frame(width: 118, height: 168)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .galleryCoverMatch(id: gallery.id)
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
             }
@@ -414,12 +440,15 @@ public struct GalleryDetailView: View {
                 Label(client.t("read"), systemImage: "book.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(maxWidth: readButtonMaxWidth, minHeight: 44)
                     .padding(.horizontal, 14)
                     .background(Color.accentColor, in: Capsule())
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            #if os(macOS)
+            Spacer(minLength: 0)
+            #endif
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
@@ -435,6 +464,8 @@ public struct GalleryDetailView: View {
                     .buttonStyle(.plain)
                     .disabled(isTogglingFavorite)
                     .glassEffect(.regular.interactive(), in: Circle())
+                    .glassEffectID("favorite", in: detailGlassNamespace)
+                    .glassEffectTransition(.matchedGeometry)
                     .accessibilityLabel(isFavorite ? client.t("favorited") : client.t("favorite"))
 
                     Menu {
@@ -502,6 +533,8 @@ public struct GalleryDetailView: View {
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .glassEffect(.regular.interactive(), in: Circle())
+                    .glassEffectID("download", in: detailGlassNamespace)
+                    .glassEffectTransition(.matchedGeometry)
                     .accessibilityLabel(client.t("download"))
 
                     #if os(iOS)
@@ -539,6 +572,8 @@ public struct GalleryDetailView: View {
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .glassEffect(.regular.interactive(), in: Circle())
+                    .glassEffectID("archive", in: detailGlassNamespace)
+                    .glassEffectTransition(.matchedGeometry)
                     .accessibilityLabel(client.t("archive"))
                     }
 
@@ -553,6 +588,8 @@ public struct GalleryDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular.interactive(), in: Circle())
+                    .glassEffectID("comments", in: detailGlassNamespace)
+                    .glassEffectTransition(.matchedGeometry)
                     .accessibilityLabel(client.t("comments"))
                 }
             }

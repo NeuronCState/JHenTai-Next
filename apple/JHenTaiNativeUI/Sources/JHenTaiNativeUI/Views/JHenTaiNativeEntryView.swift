@@ -264,6 +264,8 @@ public struct JHenTaiRootView: View {
             }
         }
         .modifier(PairingAlertModifier(client: client, presentedSheet: presentedSheet))
+        .dynamicTypeSize(JHAdaptiveChrome.typeSize(for: duo.viewportSize.width))
+        .controlSize(JHAdaptiveChrome.controlSize(for: duo.viewportSize.width))
     }
 
     private var shell: some View {
@@ -294,17 +296,8 @@ public struct JHenTaiRootView: View {
             }
             #endif
 
-            if let readerRequest = navModel.activeReaderRequest {
-                ReaderView(
-                    client: client,
-                    request: readerRequest,
-                    onDismiss: {
-                        navModel.closeReader()
-                    }
-                )
-                .id(readerRequest.id)
-                .zIndex(50)
-                .transition(.opacity)
+            if !duo.layoutMode.usesSplitView {
+                readerOverlay
             }
 
             #if !os(iOS)
@@ -327,7 +320,7 @@ public struct JHenTaiRootView: View {
         }
         .animation(.easeInOut(duration: 0.22), value: client.isEngineReady)
         .animation(.easeInOut(duration: 0.20), value: client.isLocked)
-        .animation(.easeInOut(duration: 0.20), value: navModel.activeReaderRequest?.id)
+        .animation(.easeInOut(duration: 0.24), value: navModel.activeReaderRequest?.id)
         .onChange(of: scenePhase) { _, newPhase in
             #if os(iOS)
             noteScenePhase(newPhase)
@@ -861,7 +854,10 @@ public struct JHenTaiRootView: View {
                     HStack(spacing: 10) {
                         Circle()
                             .fill(Color.accentColor.opacity(0.16))
-                            .frame(width: 32, height: 32)
+                            .frame(
+                                width: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width),
+                                height: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width)
+                            )
                             .overlay {
                                 if let user = client.bootstrapState.userName, let first = user.first {
                                     Text(String(first).uppercased())
@@ -913,11 +909,52 @@ public struct JHenTaiRootView: View {
                 .buttonStyle(.plain)
             }
             .navigationTitle("JHenTai-Next")
-            .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
+            .backgroundExtensionEffect()
+            .navigationSplitViewColumnWidth(
+                min: JHAdaptiveChrome.sidebarMin(for: duo.viewportSize.width),
+                ideal: JHAdaptiveChrome.sidebarIdeal(for: duo.viewportSize.width),
+                max: JHAdaptiveChrome.sidebarMax(for: duo.viewportSize.width)
+            )
         } detail: {
+            ZStack {
             destinationStack(for: navModel.selectedDestination)
+                .id(navModel.selectedDestination)
+                .navigationBarBackButtonHidden(hidesHostToolbar)
+                .toolbar(hidesHostToolbar ? .hidden : .automatic)
+                .animation(.snappy, value: navModel.selectedDestination)
+
+                readerOverlay
+            }
         }
         .navigationSplitViewStyle(.balanced)
+        .onChange(of: navModel.columnVisibility) { previous, current in
+            guard navModel.activeReaderRequest != nil else { return }
+            if previous == .detailOnly && current != .detailOnly {
+                navModel.returnToReaderSourceList()
+            }
+        }
+    }
+
+    private var hidesHostToolbar: Bool {
+        navModel.activeReaderRequest != nil
+            || navModel.isLanSilentModePresented
+            || client.isLocked
+    }
+
+    @ViewBuilder
+    private var readerOverlay: some View {
+        if let readerRequest = navModel.activeReaderRequest {
+            ReaderView(
+                client: client,
+                request: readerRequest,
+                onDismiss: {
+                    navModel.closeReader()
+                }
+            )
+            .id(readerRequest.id)
+            .zIndex(50)
+            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+        }
     }
 
     private var sidebarSelection: Binding<JHenTaiDestination?> {
@@ -925,11 +962,7 @@ public struct JHenTaiRootView: View {
             get: { navModel.selectedDestination },
             set: { newValue in
                 if let newValue {
-                    if JHenTaiDestination.drawerBrowseChannels.contains(newValue) {
-                        navModel.activeBrowseChannel = newValue
-                    }
-                    navModel.selectedDestination = newValue
-                    navModel.detailPath.removeAll()
+                    navModel.selectSidebarDestination(newValue)
                 }
             }
         )
@@ -987,7 +1020,7 @@ public struct JHenTaiRootView: View {
                 #if os(iOS)
                 detail.navigationTransition(.zoom(sourceID: gallery.id, in: galleryZoomNamespace))
                 #else
-                detail
+                detail.navigationTransition(.automatic)
                 #endif
             }
         }
@@ -1055,5 +1088,8 @@ private struct GalleryZoomNavigationStack<Content: View>: View {
             content(galleryZoomNamespace)
         }
         .environment(\.galleryZoomNamespace, galleryZoomNamespace)
+        #if os(macOS)
+        .animation(.easeInOut(duration: 0.22), value: path)
+        #endif
     }
 }

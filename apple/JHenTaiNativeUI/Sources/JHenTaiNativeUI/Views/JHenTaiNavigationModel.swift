@@ -234,6 +234,9 @@ public final class JHenTaiNavigationModel: ObservableObject {
     @Published public var isUserProfileSheetPresented: Bool = false
     @Published public var isLanSilentModePresented: Bool = false
     @Published public var activeReaderRequest: ReaderLaunchRequest?
+    /// List the current gallery/reader was opened from, so revealing the sidebar
+    /// returns to Favorites, Watched, Search, or whichever source was used.
+    public private(set) var readerSourceDestination: JHenTaiDestination?
     @Published public var galleryStatusOverlays: [Int: GalleryStatusOverlay] = [:]
     /// Monotonic revision bumped by every `updateGalleryStatus`. Views snapshot this
     /// before a network load so a stale response cannot clear a newer local update.
@@ -320,6 +323,33 @@ public final class JHenTaiNavigationModel: ObservableObject {
         }
     }
 
+    public func selectSidebarDestination(_ destination: JHenTaiDestination) {
+        closeReader()
+        readerSourceDestination = nil
+        if destination != selectedDestination {
+            clearPath(for: selectedDestination)
+        }
+        if JHenTaiDestination.drawerBrowseChannels.contains(destination) {
+            activeBrowseChannel = destination
+        }
+        selectedDestination = destination
+        clearPath(for: destination)
+        isCompactDrawerOpen = false
+    }
+
+    private func clearPath(for destination: JHenTaiDestination) {
+        switch destination {
+        case .downloads:
+            downloadsPath.removeAll()
+        case .settings:
+            settingsPath.removeAll()
+        case .search:
+            searchPath.removeAll()
+        case .home, .popular, .ranklist, .watched, .favorite, .history:
+            mainSitePath.removeAll()
+        }
+    }
+
     public func selectBrowseChannel(_ channel: JHenTaiDestination) {
         activeBrowseChannel = channel
         selectedDestination = channel
@@ -338,6 +368,9 @@ public final class JHenTaiNavigationModel: ObservableObject {
     }
 
     public func openReader(_ request: ReaderLaunchRequest) {
+        if readerSourceDestination == nil {
+            readerSourceDestination = selectedDestination
+        }
         activeReaderRequest = request
     }
 
@@ -345,8 +378,23 @@ public final class JHenTaiNavigationModel: ObservableObject {
         activeReaderRequest = nil
     }
 
+    public func returnToReaderSourceList() {
+        let source = readerSourceDestination ?? selectedDestination
+        closeReader()
+        if JHenTaiDestination.drawerBrowseChannels.contains(source) {
+            activeBrowseChannel = source
+        }
+        selectedDestination = source
+        clearPath(for: source)
+        readerSourceDestination = nil
+        isCompactDrawerOpen = false
+    }
+
     public func openGallery(_ gallery: GalleryDTO) {
         GalleryStatusBroadcast.register(self)
+        if detailPath.isEmpty {
+            readerSourceDestination = selectedDestination
+        }
         detailPath = GalleryStackPolicy.pushing(gallery, onto: detailPath)
     }
 

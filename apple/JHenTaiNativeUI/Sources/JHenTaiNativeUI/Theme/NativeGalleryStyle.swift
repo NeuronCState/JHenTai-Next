@@ -32,6 +32,16 @@ public enum NativeGalleryListMode: String, CaseIterable, Identifiable, Sendable 
     public func columnCount(availableWidth: CGFloat) -> Int {
         max(1, Int((max(0, availableWidth) + 12) / (minimumCardWidth + 12)))
     }
+
+    /// List rows stay single-column on narrow panes and split into multiple
+    /// columns once the detail area is wide enough for another readable row.
+    public var minimumListColumnWidth: CGFloat {
+        showsTags ? 420 : 340
+    }
+
+    public func listColumnCount(availableWidth: CGFloat) -> Int {
+        max(1, Int((max(0, availableWidth) + 12) / (minimumListColumnWidth + 12)))
+    }
 }
 
 public extension GallerySource {
