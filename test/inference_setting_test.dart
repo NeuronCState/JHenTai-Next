@@ -195,22 +195,22 @@ void main() {
       epConfig: 'coreml',
     );
     final InferenceSetting setting = InferenceSetting();
-    setting.canaryRecord.value = const InferenceCanaryRecord(
+    setting.canaryRecords[key.stableId] = const InferenceCanaryRecord(
       status: InferenceCanaryStatus.running,
       key: key,
     );
     final InferenceSetting restored = InferenceSetting();
     restored.applyBeanConfig(setting.toConfigString());
     expect(
-      InferenceProviderPolicy.isCanaryBlocked(key, restored.canaryRecord.value),
+      InferenceProviderPolicy.isCanaryBlocked(key, restored.canaryFor(key)),
       isTrue,
     );
-    restored.canaryRecord.value = const InferenceCanaryRecord(
+    restored.canaryRecords[key.stableId] = const InferenceCanaryRecord(
       status: InferenceCanaryStatus.succeeded,
       key: key,
     );
     expect(
-      InferenceProviderPolicy.isCanaryBlocked(key, restored.canaryRecord.value),
+      InferenceProviderPolicy.isCanaryBlocked(key, restored.canaryFor(key)),
       isFalse,
     );
   });

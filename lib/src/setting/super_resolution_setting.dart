@@ -13,13 +13,25 @@ SuperResolutionSetting superResolutionSetting = SuperResolutionSetting();
 class SuperResolutionSetting
     with JHLifeCircleBeanWithConfigStorage
     implements JHLifeCircleBean {
+  SuperResolutionSetting({String? operatingSystem})
+    : _operatingSystem = operatingSystem ?? Platform.operatingSystem;
+
+  final String _operatingSystem;
+
+  /// Linux keeps the ncnn-vulkan engine by default (the task falls back to
+  /// ONNX on the CPU when it cannot run); everything else uses ONNX.
+  SuperResolutionEngine get defaultEngine =>
+      _operatingSystem == 'linux'
+          ? SuperResolutionEngine.ncnnVulkan
+          : SuperResolutionEngine.onnx;
+
   RxnString modelDirectoryPath = RxnString(null);
   Rx<ModelType> model = Rx<ModelType>(ModelType.CUGAN);
   RxInt gpuId = 0.obs;
 
   /// 超分引擎：ncnn-vulkan 外部二进制或 AI Core 的 ONNX 分块推理。
-  Rx<SuperResolutionEngine> engine = Rx<SuperResolutionEngine>(
-    SuperResolutionEngine.onnx,
+  late Rx<SuperResolutionEngine> engine = Rx<SuperResolutionEngine>(
+    defaultEngine,
   );
 
   /// The active ONNX super-resolution model manifest id. Both current models
@@ -40,11 +52,12 @@ class SuperResolutionSetting
     gpuId.value = map['gpuId'] ?? gpuId.value;
     engine.value = SuperResolutionEngine.values.firstWhere(
       (value) => value.name == map['engine'],
-      orElse: () => SuperResolutionEngine.onnx,
+      orElse: () => defaultEngine,
     );
-    if (Platform.isIOS) {
+    if (_operatingSystem == 'ios') {
       engine.value = SuperResolutionEngine.onnx;
-    } else if (map['engine'] == SuperResolutionEngine.ncnnVulkan.name &&
+    } else if (_operatingSystem != 'linux' &&
+        map['engine'] == SuperResolutionEngine.ncnnVulkan.name &&
         (modelDirectoryPath.value == null ||
             modelDirectoryPath.value!.trim().isEmpty)) {
       engine.value = SuperResolutionEngine.onnx;

@@ -129,7 +129,14 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
     final ort.OrtSession? clsSession = sessions[1];
     final ort.OrtSession? recSession = sessions[2];
     if (detSession == null || clsSession == null || recSession == null) {
-      throw const InferenceNotReadyException('onnx-ocr');
+      throw InferenceNotReadyException(
+        'onnx-ocr',
+        reason: runtime.sessionErrorFor(<String>[
+          model.detPath,
+          model.clsPath,
+          model.recPath,
+        ]),
+      );
     }
 
     final image.Image? decoded = image.decodeImage(

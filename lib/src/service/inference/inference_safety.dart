@@ -22,6 +22,7 @@ class InferenceCanaryKey {
     required this.ortVersion,
     required this.modelHash,
     required this.epConfig,
+    this.domain = '',
   });
 
   final String deviceModel;
@@ -30,6 +31,19 @@ class InferenceCanaryKey {
   final String ortVersion;
   final String modelHash;
   final String epConfig;
+
+  /// Business domain name. Empty only for records written before domains were
+  /// part of the identity.
+  final String domain;
+
+  InferenceCanaryKey get withoutDomain => InferenceCanaryKey(
+    deviceModel: deviceModel,
+    systemVersion: systemVersion,
+    appVersion: appVersion,
+    ortVersion: ortVersion,
+    modelHash: modelHash,
+    epConfig: epConfig,
+  );
 
   /// JSON is used as a deterministic, inspectable key. It is not intended to
   /// be a secret or an authentication token.
@@ -42,6 +56,7 @@ class InferenceCanaryKey {
     'ortVersion': ortVersion,
     'modelHash': modelHash,
     'epConfig': epConfig,
+    if (domain.isNotEmpty) 'domain': domain,
   };
 
   factory InferenceCanaryKey.fromJson(Map<dynamic, dynamic> json) {
@@ -54,6 +69,7 @@ class InferenceCanaryKey {
       ortVersion: value('ortVersion'),
       modelHash: value('modelHash'),
       epConfig: value('epConfig'),
+      domain: json['domain']?.toString() ?? '',
     );
   }
 
@@ -78,8 +94,8 @@ extension InferenceCanaryKeyBackend on InferenceCanaryKey {
   }
 }
 
-/// One persisted canary result. Only the last attempted configuration is
-/// retained; a changed model hash or EP configuration gets a new key.
+/// One persisted canary result. Records are kept per [InferenceCanaryKey]; a
+/// changed model hash or EP configuration gets a new key.
 class InferenceCanaryRecord {
   const InferenceCanaryRecord({
     required this.status,
@@ -308,6 +324,18 @@ typedef InferenceCanaryFailureLifecycle =
       Object error,
     );
 
+/// Thrown by an accelerator-started hook when this exact configuration must run
+/// on the CPU. [runOnnxWithCpuFallback] then runs the task on the CPU without
+/// recording a failure.
+class InferenceAcceleratorBlockedException implements Exception {
+  const InferenceAcceleratorBlockedException([this.reason = 'blocked']);
+
+  final String reason;
+
+  @override
+  String toString() => 'InferenceAcceleratorBlockedException: $reason';
+}
+
 /// Conservative policy shared by the settings service and both worker
 /// engines. Platform auto-selection may choose an accelerator; an interrupted
 /// or failed canary blocks the same device/runtime/model configuration and
@@ -317,13 +345,17 @@ class InferenceProviderPolicy {
     'coreml',
     'nnapi',
     'qnn',
-    'cuda',
     'directml',
     'openvino',
   };
 
   static bool isAccelerated(String backend) =>
       highRiskBackends.contains(backend);
+
+  /// Default receiver for cancelled accelerator attempts, installed by the
+  /// inference service. Without it the `running` marker of a cancelled task
+  /// would read as a crash after the next launch.
+  static InferenceCanaryLifecycle? onAcceleratorCancelled;
 
   static bool isCanaryBlocked(
     InferenceCanaryKey key,
@@ -415,7 +447,6 @@ class InferenceProviderPolicy {
       switch (backend) {
         'cpu' => ort.OrtProvider.CPU,
         'directml' => ort.OrtProvider.DIRECT_ML,
-        'cuda' => ort.OrtProvider.CUDA,
         'openvino' => ort.OrtProvider.OPEN_VINO,
         'nnapi' => ort.OrtProvider.NNAPI,
         'qnn' => ort.OrtProvider.QNN,
@@ -459,7 +490,26 @@ Future<T> runOnnxWithCpuFallback<T>({
     );
   }
 
-  await onAcceleratorStarted?.call(modelHash, primaryProviders);
+  // The retry is the last resort, so it carries no provider options and no
+  // free-dimension overrides: on Apple the latter go through a private-header
+  // bridge that may itself be what made session creation fail. Overrides only
+  // pin dimensions the fixed-size tensors already have, so output is the same.
+  Future<T> attemptOnCpu() => attempt(
+    providers: const <ort.OrtProvider>[ort.OrtProvider.CPU],
+    safetyConfig: InferenceProviderPolicy.sessionConfig(
+      backend: 'cpu',
+      maxInputPixels: primarySafetyConfig.maxInputPixels,
+      memoryBudgetBytes: primarySafetyConfig.memoryBudgetBytes,
+      inputShape: primarySafetyConfig.inputShape,
+    ),
+  );
+
+  try {
+    await onAcceleratorStarted?.call(modelHash, primaryProviders);
+  } on InferenceAcceleratorBlockedException {
+    throwIfCancelled();
+    return attemptOnCpu();
+  }
   try {
     final T result = await attempt(
       providers: primaryProviders,
@@ -469,6 +519,10 @@ Future<T> runOnnxWithCpuFallback<T>({
     return result;
   } catch (error, stackTrace) {
     if (isCancelledError(error)) {
+      await InferenceProviderPolicy.onAcceleratorCancelled?.call(
+        modelHash,
+        primaryProviders,
+      );
       Error.throwWithStackTrace(error, stackTrace);
     }
 
@@ -480,17 +534,6 @@ Future<T> runOnnxWithCpuFallback<T>({
     throwIfCancelled();
     await resetAcceleratedSessions();
     throwIfCancelled();
-
-    final InferenceSessionSafetyConfig cpuSafetyConfig =
-        InferenceProviderPolicy.sessionConfig(
-          backend: 'cpu',
-          maxInputPixels: primarySafetyConfig.maxInputPixels,
-          memoryBudgetBytes: primarySafetyConfig.memoryBudgetBytes,
-          inputShape: primarySafetyConfig.inputShape,
-        );
-    return attempt(
-      providers: const <ort.OrtProvider>[ort.OrtProvider.CPU],
-      safetyConfig: cpuSafetyConfig,
-    );
+    return attemptOnCpu();
   }
 }

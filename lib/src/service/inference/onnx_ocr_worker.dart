@@ -260,7 +260,7 @@ class OnnxOcrWorker {
       case 'cancelled':
         return const InferenceCancelledException('cancelled');
       case 'not_ready':
-        return const InferenceNotReadyException('onnx-ocr');
+        return InferenceNotReadyException('onnx-ocr', reason: detail);
       default:
         return StateError(detail ?? 'ONNX OCR failed');
     }
@@ -609,7 +609,8 @@ Future<void> _handleRecognize(
       'done': true,
       'ok': false,
       'code': 'not_ready',
-      'detail': e.toString(),
+      // The native session creation error, when known.
+      'detail': e.reason,
     });
   } catch (e) {
     reply.send(<String, dynamic>{

@@ -18,6 +18,8 @@ import 'package:retry/retry.dart';
 import '../database/dao/super_resolution_info_dao.dart';
 import '../model/gallery_image.dart';
 import 'inference/inference_exception.dart';
+import 'inference/inference_policy.dart';
+import 'inference/super_resolution_engine_resolver.dart';
 import 'inference/inference_task.dart';
 import 'inference/onnx_model_store.dart';
 import 'inference_service.dart';
@@ -458,8 +460,8 @@ class SuperResolutionService extends GetxController
       updateSafely(['$superResolutionId::$gid']);
     }
 
-    if (superResolutionSetting.engine.value ==
-            SuperResolutionEngine.ncnnVulkan &&
+    final SuperResolutionEngine engine = await _resolveEngine();
+    if (engine == SuperResolutionEngine.ncnnVulkan &&
         !await _ensureExecutableRunnable()) {
       toast(
         '${'internalError'.tr}: super resolution executable unavailable',
@@ -493,8 +495,7 @@ class SuperResolutionService extends GetxController
         continue;
       }
 
-      if (superResolutionSetting.engine.value ==
-              SuperResolutionEngine.ncnnVulkan &&
+      if (engine == SuperResolutionEngine.ncnnVulkan &&
           superResolutionSetting.modelDirectoryPath.value == null) {
         return;
       }
@@ -515,6 +516,7 @@ class SuperResolutionService extends GetxController
         rawImages[i],
         superResolutionInfo,
         token,
+        engine,
       );
       if (token.isCancelled ||
           _taskTokens[taskKey] != token ||
@@ -560,6 +562,7 @@ class SuperResolutionService extends GetxController
     GalleryImage rawImage,
     SuperResolutionInfo superResolutionInfo,
     InferenceCancellationToken token,
+    SuperResolutionEngine engine,
   ) async {
     if (extension(rawImage.path!) == '.gif') {
       String inputAbsolutePath = DownloadPathResolver.computeImageDownloadAbsolutePathFromRelativePath(rawImage.path!);
@@ -573,7 +576,7 @@ class SuperResolutionService extends GetxController
       return true;
     }
 
-    if (superResolutionSetting.engine.value == SuperResolutionEngine.onnx) {
+    if (engine == SuperResolutionEngine.onnx) {
       return _handleOnnx(rawImage, token);
     }
 
@@ -679,6 +682,57 @@ class SuperResolutionService extends GetxController
   }
 
   String _taskKey(int gid, SuperResolutionType type) => '$gid:${type.index}';
+
+  /// Probe results by binary, model and device, for this process.
+  final Map<String, Future<NcnnProbeResult>> _ncnnProbes =
+      <String, Future<NcnnProbeResult>>{};
+
+  /// The engine for the next task. On Linux an ncnn-vulkan preference falls
+  /// back to ONNX on the CPU when the binary or a Vulkan device is unusable;
+  /// the stored preference is left alone.
+  Future<SuperResolutionEngine> _resolveEngine() async {
+    final SuperResolutionEngine preference =
+        superResolutionSetting.engine.value;
+    final SuperResolutionEngine resolved = await resolveSuperResolutionEngine(
+      platform: InferencePlatform.current,
+      preference: preference,
+      probe: probeNcnn,
+    );
+    if (resolved != preference) {
+      final NcnnProbeResult? status = ncnnVulkanStatus.value;
+      log.warning(
+        'ncnn-vulkan unavailable (${status?.reason?.name}: ${status?.detail}), using ONNX on CPU',
+      );
+      toast(
+        _trOr(
+          'superResolutionNcnnFallback',
+          'ncnn-vulkan is unavailable, using ONNX on the CPU',
+        ),
+        isShort: false,
+      );
+    }
+    return resolved;
+  }
+
+  String _trOr(String key, String fallback) => key.tr == key ? fallback : key.tr;
+
+  Future<NcnnProbeResult> probeNcnn() async {
+    // A missing binary is cheap to re-check and may have just been downloaded.
+    await _ensureExecutableRunnable();
+    final String key =
+        '${superResolutionSetting.modelDirectoryPath.value}|'
+        '${superResolutionSetting.model.value.name}|'
+        '${superResolutionSetting.gpuId.value}';
+    final NcnnProbeResult result = await (_ncnnProbes[key] ??= probeNcnnVulkan(
+      modelDirectory: superResolutionSetting.modelDirectoryPath.value,
+      model: superResolutionSetting.model.value,
+      gpuId: superResolutionSetting.gpuId.value,
+    ));
+    if (result.reason == NcnnUnavailableReason.binaryMissing) {
+      _ncnnProbes.remove(key);
+    }
+    return result;
+  }
 
   /// `extractArchiveToDisk` does not preserve the zip's Unix executable bit, so
   /// the ncnn-vulkan binary arrives non-executable and the shell refuses to run

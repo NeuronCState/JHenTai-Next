@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:battery_plus/battery_plus.dart';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:get/get.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -11,6 +13,13 @@ import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/setting/inference_setting.dart';
 import 'package:jhentai/src/setting/super_resolution_setting.dart';
 
+import 'inference/bubble_segmentation_inference_engine.dart';
+import 'inference/ctd_model_evidence.dart';
+import 'inference/inference_accelerator_gate.dart';
+import 'inference/inference_policy.dart';
+import 'inference/inference_probe.dart';
+import 'inference/inference_probe_worker.dart';
+import 'inference/inference_task.dart';
 import 'inference/ocr_inference_engine.dart';
 import 'inference/inference_safety.dart';
 import 'inference/onnx_model_store.dart';
@@ -20,8 +29,33 @@ import 'inference/onnx_super_resolution_engine.dart';
 import 'inference/onnx_super_resolution_worker.dart';
 import 'inference/super_resolution_inference_engine.dart';
 import 'jh_service.dart';
+import 'log.dart';
 
 InferenceService inferenceService = InferenceService();
+
+/// What the settings page shows for one domain.
+class InferenceDomainStatus {
+  const InferenceDomainStatus({
+    required this.resolved,
+    required this.effective,
+    this.reason,
+    this.detail,
+    this.probe,
+    this.hasRecords = false,
+  });
+
+  /// What the settings ask for.
+  final InferenceBackend? resolved;
+
+  /// What the next inference will use.
+  final InferenceBackend? effective;
+  final InferenceFallbackReason? reason;
+  final String? detail;
+
+  /// Latest probe of this domain.
+  final InferenceProbeRecord? probe;
+  final bool hasRecords;
+}
 
 class _InferenceCanaryEnvironment {
   const _InferenceCanaryEnvironment({
@@ -112,9 +146,11 @@ class InferenceService extends GetxController
   final RxnString _ocrSessionError = RxnString();
   final RxBool _srSessionsVerified = false.obs;
   final RxnString _srSessionError = RxnString();
-  /// Canary keys that already used their one accelerated probe in this
-  /// process; see [InferenceProviderPolicy.blocksAccelerator].
-  final Set<String> _probedCanaryKeys = <String>{};
+  late final InferenceAcceleratorGate _gate = InferenceAcceleratorGate(
+    inferenceSetting,
+  );
+  final InferenceProbeScheduler _probeScheduler = InferenceProbeScheduler();
+  final InferencePlatform _platform = InferencePlatform.current;
   _InferenceCanaryEnvironment _canaryEnvironment =
       const _InferenceCanaryEnvironment(
         deviceModel: 'unknown',
@@ -133,6 +169,7 @@ class InferenceService extends GetxController
 
     runtimeReady.value = await OnnxRuntime.instance.initialize();
     _canaryEnvironment = await _readCanaryEnvironment();
+    InferenceProviderPolicy.onAcceleratorCancelled = _canaryCancelled;
     _refreshAvailableBackends();
     await OnnxModelStore.instance.refreshInstalledState();
 
@@ -225,6 +262,8 @@ class InferenceService extends GetxController
     for (final Worker worker in _settingWorkers) {
       worker.dispose();
     }
+    InferenceProviderPolicy.onAcceleratorCancelled = null;
+    _probeScheduler.reset();
     unawaited(OnnxRuntime.instance.dispose());
     final OcrInferenceEngine? ocrEngine = _ocrEngine;
     if (ocrEngine is OnnxOcrIsolateEngine) {
@@ -296,157 +335,178 @@ class InferenceService extends GetxController
             .map(_backendForProvider)
             .whereType<InferenceBackend>()
             .toSet();
-    final List<InferenceBackend> platformPriority =
-        GetPlatform.isWindows
-            ? const <InferenceBackend>[
-              InferenceBackend.directml,
-              InferenceBackend.cuda,
-              InferenceBackend.xnnpack,
-              InferenceBackend.cpu,
-            ]
-            : GetPlatform.isLinux
-            ? const <InferenceBackend>[
-              InferenceBackend.cuda,
-              InferenceBackend.openvino,
-              InferenceBackend.xnnpack,
-              InferenceBackend.cpu,
-            ]
-            : GetPlatform.isAndroid
-            ? const <InferenceBackend>[
-              InferenceBackend.nnapi,
-              InferenceBackend.qnn,
-              InferenceBackend.xnnpack,
-              InferenceBackend.cpu,
-            ]
-            : (GetPlatform.isIOS || GetPlatform.isMacOS)
-            ? const <InferenceBackend>[
-              InferenceBackend.coreml,
-              InferenceBackend.xnnpack,
-              InferenceBackend.cpu,
-            ]
-            : const <InferenceBackend>[
-              InferenceBackend.xnnpack,
-              InferenceBackend.cpu,
-            ];
     availableBackends.assignAll(
-      platformPriority.where(detected.contains).toList(growable: false),
+      offeredInferenceBackends(_platform, detected),
     );
   }
 
-  Set<InferenceBackend> _supportedBy(InferenceDomain domain) =>
-      switch (domain) {
-        InferenceDomain.ocr ||
-        InferenceDomain.superResolution ||
-        InferenceDomain.detection ||
-        InferenceDomain.inpainting => const <InferenceBackend>{
-          InferenceBackend.directml,
-          InferenceBackend.cuda,
-          InferenceBackend.openvino,
-          InferenceBackend.nnapi,
-          InferenceBackend.qnn,
-          InferenceBackend.coreml,
-          InferenceBackend.xnnpack,
-          InferenceBackend.cpu,
-        },
-      };
-
   InferenceBackend? resolveBackendFor(InferenceDomain domain) {
-    final Set<InferenceBackend> supported = _supportedBy(domain);
-    final List<InferenceBackend> detected = availableBackends
-        .where(supported.contains)
+    final List<InferenceBackend> offered = availableBackends
         .where(
           (InferenceBackend backend) =>
               backend != InferenceBackend.nnapi ||
               inferenceSetting.enableNnapi.value,
         )
         .toList(growable: false);
-
-    // Auto follows the platform-specific priority already established by
-    // [_refreshAvailableBackends]. Accelerated attempts are still guarded by
-    // the persisted canary in [providersFor], and CPU remains the final item.
+    InferenceBackendMode mode = inferenceSetting.mode.value;
+    final InferenceBackend preferred = inferenceSetting.preferredBackend.value;
+    // A stored choice this platform can never append (synced or migrated
+    // config) behaves like automatic.
+    if (mode == InferenceBackendMode.manual &&
+        (preferred == InferenceBackend.auto ||
+            !appendableInferenceBackends(_platform).contains(preferred))) {
+      mode = InferenceBackendMode.auto;
+    }
     return selectResolvedInferenceBackend(
-      mode: inferenceSetting.mode.value,
-      preferred: inferenceSetting.preferredBackend.value,
-      detected: detected,
+      mode: mode,
+      preferred: preferred,
+      detected:
+          mode == InferenceBackendMode.auto
+              ? automaticInferenceBackends(
+                _platform,
+                offered,
+                nnapiProven: _nnapiProven(domain),
+              )
+              : offered,
       enableCpuFallback: inferenceSetting.enableCpuFallback.value,
     );
   }
 
-  /// Canary key of the configuration [domain] would use without a block.
-  InferenceCanaryKey? _candidateCanaryKey(InferenceDomain domain) {
-    final InferenceBackend? backend = resolveBackendFor(domain);
-    if (backend == null) {
-      return null;
-    }
-    final String modelHash =
-        onnxModels.fingerprintOf(_manifestIdFor(domain)) ?? 'unknown';
-    final InferenceSessionSafetyConfig config = sessionConfigFor(
-      domain,
-      modelHash,
-    );
-    final List<ort.OrtProvider> candidateProviders =
-        InferenceProviderPolicy.providers(
-          backend: backend.name,
-          available: OnnxRuntime.instance.availableProviders,
-          enableNnapi: inferenceSetting.enableNnapi.value,
-          enableCpuFallback: inferenceSetting.enableCpuFallback.value,
-          canaryBlocked: false,
-        );
-    return _canaryKey(domain, modelHash, candidateProviders, config);
-  }
+  bool get _autoMode =>
+      inferenceSetting.mode.value == InferenceBackendMode.auto ||
+      (inferenceSetting.mode.value == InferenceBackendMode.manual &&
+          (inferenceSetting.preferredBackend.value == InferenceBackend.auto ||
+              !appendableInferenceBackends(
+                _platform,
+              ).contains(inferenceSetting.preferredBackend.value)));
 
+  bool _requiresProof(InferenceBackend backend) =>
+      _platform == InferencePlatform.android &&
+      backend == InferenceBackend.nnapi &&
+      _autoMode;
+
+  String _primaryModelHash(InferenceDomain domain) =>
+      onnxModels.fingerprintOf(_manifestIdFor(domain)) ?? 'unknown';
+
+  bool _nnapiProven(InferenceDomain domain) =>
+      _platform == InferencePlatform.android &&
+      inferenceSetting.enableNnapi.value &&
+      inferenceSetting
+              .probeFor(
+                _keyForBackend(
+                  domain,
+                  _primaryModelHash(domain),
+                  InferenceBackend.nnapi,
+                ),
+              )
+              ?.outcome
+              .verdict ==
+          InferenceProbeVerdict.accelerator;
+
+  List<ort.OrtProvider> _providerListFor(InferenceBackend backend) =>
+      InferenceProviderPolicy.providers(
+        backend: backend.name,
+        available: OnnxRuntime.instance.availableProviders,
+        enableNnapi: inferenceSetting.enableNnapi.value,
+        enableCpuFallback: inferenceSetting.enableCpuFallback.value,
+        canaryBlocked: false,
+      );
+
+  /// Canary and probe identity of [domain] + model on [backend].
+  InferenceCanaryKey _keyForBackend(
+    InferenceDomain domain,
+    String modelHash,
+    InferenceBackend backend,
+  ) => _canaryKey(
+    domain,
+    modelHash,
+    _providerListFor(backend),
+    backend,
+    _sessionConfigForBackend(domain, backend.name),
+  );
+
+  /// Providers of the resolved backend. Crash markers and probe verdicts are
+  /// applied per model when the run starts, by [InferenceAcceleratorGate].
   List<ort.OrtProvider> providersFor(InferenceDomain domain) {
-    final InferenceCanaryKey? key = _candidateCanaryKey(domain);
-    if (key == null) {
-      return const <ort.OrtProvider>[];
-    }
-    final bool blocked = InferenceProviderPolicy.blocksAccelerator(
-      key,
-      inferenceSetting.canaryRecord.value,
-      _probedCanaryKeys,
-    );
-    return InferenceProviderPolicy.providers(
-      backend: resolveBackendFor(domain)!.name,
-      available: OnnxRuntime.instance.availableProviders,
-      enableNnapi: inferenceSetting.enableNnapi.value,
-      enableCpuFallback: inferenceSetting.enableCpuFallback.value,
-      canaryBlocked: blocked,
-    );
-  }
-
-  /// Backend that will actually serve [domain] right now, i.e. the resolved
-  /// backend unless the persisted canary keeps it on the CPU. Read-only,
-  /// unlike [providersFor], which may arm this launch's re-probe.
-  InferenceBackend? effectiveBackendFor(InferenceDomain domain) {
     final InferenceBackend? backend = resolveBackendFor(domain);
-    if (backend == null || !InferenceProviderPolicy.isAccelerated(backend.name)) {
-      return backend;
-    }
-    final InferenceCanaryKey? key = _candidateCanaryKey(domain);
-    final bool blocked =
-        key != null &&
-        InferenceProviderPolicy.isCanaryBlocked(
-          key,
-          inferenceSetting.canaryRecord.value,
-        );
-    return blocked ? InferenceBackend.cpu : backend;
+    return backend == null
+        ? const <ort.OrtProvider>[]
+        : _providerListFor(backend);
   }
 
-  /// Result of the last accelerated probe, as shown by the settings page.
-  InferenceCanaryRecord? get canaryRecord => inferenceSetting.canaryRecord.value;
+  /// Backend that will actually serve [domain] right now. Read-only.
+  InferenceBackend? effectiveBackendFor(InferenceDomain domain) =>
+      statusFor(domain).effective;
 
-  /// Forgets the last accelerated probe so the next request tries the
+  InferenceDomainStatus statusFor(InferenceDomain domain) {
+    final InferenceBackend? resolved = resolveBackendFor(domain);
+    InferenceBackend? effective = resolved;
+    InferenceFallbackReason? reason;
+    String? detail;
+    if (resolved != null && resolved != InferenceBackend.cpu) {
+      final InferenceCanaryKey key = _keyForBackend(
+        domain,
+        _primaryModelHash(domain),
+        resolved,
+      );
+      reason = _gate.blockReason(
+        key,
+        autoMode: _autoMode,
+        requiresProof: _requiresProof(resolved),
+      );
+      if (reason != null) {
+        effective = InferenceBackend.cpu;
+        detail = inferenceSetting.canaryFor(key)?.failureReason;
+      }
+    }
+    final InferenceBackend preferred = inferenceSetting.preferredBackend.value;
+    if (reason == null &&
+        inferenceSetting.mode.value == InferenceBackendMode.manual &&
+        preferred != InferenceBackend.auto &&
+        preferred != resolved) {
+      reason = InferenceFallbackReason.preferenceUnavailable;
+    }
+    bool belongs(InferenceCanaryKey key) => key.domain == domain.name;
+    final List<InferenceProbeRecord> probes =
+        inferenceSetting.probeRecords.values
+            .where((InferenceProbeRecord r) => belongs(r.key))
+            .toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+    return InferenceDomainStatus(
+      resolved: resolved,
+      effective: effective,
+      reason: reason,
+      detail: detail,
+      probe: probes.isEmpty ? null : probes.last,
+      hasRecords:
+          probes.isNotEmpty ||
+          inferenceSetting.canaryRecords.values.any(
+            (InferenceCanaryRecord r) =>
+                belongs(r.key) || r.key.domain.isEmpty,
+          ),
+    );
+  }
+
+  /// Forgets canaries and probe results so the next request tries the
   /// accelerator again.
-  Future<void> resetCanary() async {
-    await inferenceSetting.clearCanary();
+  Future<void> resetCanary([InferenceDomain? domain]) async {
+    _probeScheduler.reset();
+    await _gate.reset(domain: domain);
     updateSafely();
   }
 
   InferenceSessionSafetyConfig sessionConfigFor(
     InferenceDomain domain,
     String modelHash,
+  ) => _sessionConfigForBackend(
+    domain,
+    resolveBackendFor(domain)?.name ?? 'cpu',
+  );
+
+  InferenceSessionSafetyConfig _sessionConfigForBackend(
+    InferenceDomain domain,
+    String backend,
   ) {
-    final String backend = resolveBackendFor(domain)?.name ?? 'cpu';
     final bool mobile = GetPlatform.isAndroid || GetPlatform.isIOS;
     final int srTileSize = OnnxSuperResolutionInferenceEngine.tileInputSize;
     return InferenceProviderPolicy.sessionConfig(
@@ -490,11 +550,11 @@ class InferenceService extends GetxController
     InferenceDomain domain,
     String modelHash,
     List<ort.OrtProvider> providers,
+    InferenceBackend backend,
     InferenceSessionSafetyConfig config,
   ) {
-    final InferenceBackend backend =
-        resolveBackendFor(domain) ?? InferenceBackend.cpu;
     return InferenceCanaryKey(
+      domain: domain.name,
       deviceModel: _canaryEnvironment.deviceModel,
       systemVersion: _canaryEnvironment.systemVersion,
       appVersion: _canaryEnvironment.appVersion,
@@ -514,13 +574,30 @@ class InferenceService extends GetxController
     List<ort.OrtProvider> providers,
   ) async {
     if (providers.isEmpty || providers.first == ort.OrtProvider.CPU) return;
-    final InferenceSessionSafetyConfig config = sessionConfigFor(
+    final InferenceBackend backend =
+        _backendForProvider(providers.first) ?? InferenceBackend.cpu;
+    final InferenceCanaryKey key = _canaryKey(
       domain,
       modelHash,
+      providers,
+      backend,
+      _sessionConfigForBackend(domain, backend.name),
     );
-    await inferenceSetting.saveCanaryStarted(
-      _canaryKey(domain, modelHash, providers, config),
-    );
+    try {
+      await _gate.start(
+        key,
+        providers: providers,
+        autoMode: _autoMode,
+        requiresProof: _requiresProof(backend),
+      );
+    } on InferenceAcceleratorBlockedException {
+      // The task runs on the CPU. An unproven accelerator still gets probed
+      // once the app is idle.
+      _probeScheduler.touch();
+      _scheduleProbe(domain, modelHash);
+      rethrow;
+    }
+    _probeScheduler.activityStarted();
   }
 
   Future<void> _canarySucceeded(
@@ -528,14 +605,15 @@ class InferenceService extends GetxController
     String modelHash,
     List<ort.OrtProvider> providers,
   ) async {
-    if (providers.isEmpty || providers.first == ort.OrtProvider.CPU) return;
-    final InferenceSessionSafetyConfig config = sessionConfigFor(
-      domain,
+    final InferenceCanaryKey? key = await _gate.succeeded(
+      domain.name,
       modelHash,
+      providers,
     );
-    await inferenceSetting.saveCanarySucceeded(
-      _canaryKey(domain, modelHash, providers, config),
-    );
+    if (key == null) return;
+    // The user's result is already out; compare backends once idle.
+    _scheduleProbe(domain, modelHash);
+    _probeScheduler.activityFinished();
   }
 
   Future<void> _canaryFailed(
@@ -545,14 +623,198 @@ class InferenceService extends GetxController
     Object error,
   ) async {
     if (providers.isEmpty || providers.first == ort.OrtProvider.CPU) return;
-    final InferenceSessionSafetyConfig config = sessionConfigFor(
-      domain,
-      modelHash,
+    await _gate.failed(domain.name, modelHash, providers, error);
+    _probeScheduler.activityFinished();
+  }
+
+  Future<void> _canaryCancelled(
+    String modelHash,
+    List<ort.OrtProvider> providers,
+  ) async {
+    await _gate.cancelled(modelHash, providers);
+    _probeScheduler.activityFinished();
+  }
+
+  void _scheduleProbe(InferenceDomain domain, String modelHash) {
+    if (!_autoMode) return;
+    final InferenceBackend? candidate = probeCandidateBackend(
+      _platform,
+      availableBackends,
+      enableNnapi: inferenceSetting.enableNnapi.value,
     );
-    await inferenceSetting.saveCanaryFailed(
-      _canaryKey(domain, modelHash, providers, config),
-      error,
+    if (candidate == null) return;
+    final InferenceCanaryKey key = _keyForBackend(domain, modelHash, candidate);
+    if (inferenceSetting.probeFor(key) != null ||
+        inferenceSetting.canaryFor(key)?.status ==
+            InferenceCanaryStatus.failed) {
+      return;
+    }
+    _probeScheduler.request(
+      key.stableId,
+      (InferenceCancellationToken token) =>
+          _runProbe(domain, modelHash, candidate, key, token),
     );
+  }
+
+  Future<void> _runProbe(
+    InferenceDomain domain,
+    String modelHash,
+    InferenceBackend candidate,
+    InferenceCanaryKey key,
+    InferenceCancellationToken token,
+  ) async {
+    if (inferenceSetting.probeFor(key) != null) return;
+    // A marker left by a crash must survive: do not probe over it.
+    if (_gate.blockReason(key, autoMode: false) != null) return;
+    if (await _shouldDeferProbe()) {
+      throw const InferenceProbeDeferred();
+    }
+    token.throwIfCancelled();
+    final ({String path, List<InferenceProbeTensor> inputs})? target =
+        _probeTarget(domain, modelHash);
+    if (target == null) return;
+
+    InferenceProbeConfiguration configuration(InferenceBackend backend) => (
+      providers: _providerListFor(backend),
+      config: _sessionConfigForBackend(domain, backend.name),
+    );
+    final double tolerance = inferenceProbeTolerance(domain);
+    Future<void> Function()? removeMarker;
+    InferenceProbeOutcome outcome;
+    try {
+      outcome = await runInferenceProbeInIsolate(
+        InferenceProbeRequest(
+          modelPath: target.path,
+          fingerprint: modelHash,
+          inputs: target.inputs,
+          cpu: configuration(InferenceBackend.cpu),
+          accelerator: configuration(candidate),
+          // Android's default is XNNPACK: NNAPI has to beat that as well.
+          baseline:
+              _platform == InferencePlatform.android &&
+                      availableBackends.contains(InferenceBackend.xnnpack)
+                  ? configuration(InferenceBackend.xnnpack)
+                  : null,
+          tolerance: tolerance,
+        ),
+        token: token,
+        beforeAccelerator: () async {
+          removeMarker = await _gate.beginProbe(key);
+        },
+      );
+    } on InferenceCancelledException {
+      rethrow;
+    } catch (e) {
+      log.warning('inference probe failed for ${domain.name}: $e');
+      outcome = InferenceProbeOutcome(
+        verdict: InferenceProbeVerdict.inconclusive,
+        cause: InferenceProbeCause.failed,
+        tolerance: tolerance,
+      );
+    } finally {
+      await removeMarker?.call();
+    }
+    await inferenceSetting.saveProbe(
+      InferenceProbeRecord(
+        key: key,
+        outcome: outcome,
+        timestamp: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
+    log.info('inference probe ${domain.name}: ${outcome.toJson()}');
+    updateSafely();
+  }
+
+  Future<bool> _shouldDeferProbe() async {
+    final AppLifecycleState? lifecycle =
+        WidgetsBinding.instance.lifecycleState;
+    if (_platform.isMobile &&
+        lifecycle != null &&
+        lifecycle != AppLifecycleState.resumed) {
+      return true;
+    }
+    try {
+      return await Battery().isInBatterySaveMode.timeout(
+        const Duration(seconds: 2),
+      );
+    } catch (_) {
+      // Not available on every platform (Linux).
+      return false;
+    }
+  }
+
+  /// Model file and fixed input of a probe for the model with [modelHash].
+  ({String path, List<InferenceProbeTensor> inputs})? _probeTarget(
+    InferenceDomain domain,
+    String modelHash,
+  ) {
+    ({String path, List<InferenceProbeTensor> inputs})? target(
+      String manifestId,
+      String fileId,
+      List<InferenceProbeTensor> inputs, {
+      String hashSuffix = '',
+    }) {
+      final String? fingerprint = onnxModels.fingerprintOf(manifestId);
+      if (fingerprint == null || '$fingerprint$hashSuffix' != modelHash) {
+        return null;
+      }
+      final String? path = onnxModels.filePath(manifestId, fileId);
+      return path == null ? null : (path: path, inputs: inputs);
+    }
+
+    const List<InferenceProbeTensor> square640 = <InferenceProbeTensor>[
+      InferenceProbeTensor(<int>[1, 3, 640, 640]),
+    ];
+    final int tile = OnnxSuperResolutionInferenceEngine.tileInputSize;
+    const int bubble = BubbleSegmentationInferenceEngine.inputSize;
+    return switch (domain) {
+      InferenceDomain.ocr => target(_manifestIdFor(domain), 'det', square640),
+      InferenceDomain.superResolution => target(
+        _manifestIdFor(domain),
+        'model',
+        <InferenceProbeTensor>[
+          InferenceProbeTensor(<int>[1, 3, tile, tile]),
+        ],
+      ),
+      InferenceDomain.detection =>
+        target(
+              OnnxModelStore.ctdDetectionManifestId,
+              'model',
+              const <InferenceProbeTensor>[
+                InferenceProbeTensor(CtdModelEvidence.inputShape),
+              ],
+            ) ??
+            target(
+              OnnxModelStore.ppocrDetDetectionManifestId,
+              'model',
+              square640,
+            ) ??
+            target(
+              OnnxModelStore.ocrManifestId,
+              'det',
+              square640,
+              hashSuffix: '#det',
+            ) ??
+            target(
+              OnnxModelStore.bubbleSegmentationManifestId,
+              'model',
+              const <InferenceProbeTensor>[
+                InferenceProbeTensor(<int>[1, 3, bubble, bubble]),
+              ],
+            ),
+      InferenceDomain.inpainting => target(
+        OnnxModelStore.miganInpaintManifestId,
+        'model',
+        const <InferenceProbeTensor>[
+          InferenceProbeTensor(
+            <int>[1, 3, 512, 512],
+            name: 'image',
+            uint8: true,
+          ),
+          InferenceProbeTensor(<int>[1, 1, 512, 512], name: 'mask', uint8: true),
+        ],
+      ),
+    };
   }
 
   Future<_InferenceCanaryEnvironment> _readCanaryEnvironment() async {
@@ -636,6 +898,11 @@ class InferenceService extends GetxController
 
   String frameworkDetectionSummary() {
     final String providers = OnnxRuntime.instance.availableProviders
+        .where(
+          (ort.OrtProvider provider) =>
+              provider != ort.OrtProvider.CUDA &&
+              provider != ort.OrtProvider.TENSOR_RT,
+        )
         .map((ort.OrtProvider provider) => provider.name)
         .join(' / ');
     return providers.isEmpty ? 'ONNX Runtime unavailable' : providers;
@@ -663,6 +930,7 @@ class InferenceService extends GetxController
       inferenceSetting.saveDetectedDeviceLabel(frameworkDetectionSummary());
 
   void _backendPolicyChanged() {
+    _probeScheduler.reset();
     _resetSessionMirrors();
     updateSafely();
     final List<Future<void>> closes = <Future<void>>[
@@ -758,7 +1026,6 @@ class InferenceService extends GetxController
       switch (provider) {
         ort.OrtProvider.CPU => InferenceBackend.cpu,
         ort.OrtProvider.DIRECT_ML => InferenceBackend.directml,
-        ort.OrtProvider.CUDA => InferenceBackend.cuda,
         ort.OrtProvider.OPEN_VINO => InferenceBackend.openvino,
         ort.OrtProvider.NNAPI => InferenceBackend.nnapi,
         ort.OrtProvider.QNN => InferenceBackend.qnn,

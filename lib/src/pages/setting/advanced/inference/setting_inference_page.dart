@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/inference/inference_policy.dart';
+import 'package:jhentai/src/service/inference/inference_probe.dart';
 import 'package:jhentai/src/service/inference/inference_safety.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/inference/super_resolution_engine_resolver.dart';
 import 'package:jhentai/src/service/engine/fish_audio_model_catalog.dart';
 import 'package:jhentai/src/service/inference_service.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/super_resolution_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/setting/inference_setting.dart';
@@ -53,11 +57,14 @@ class SettingInferencePage extends StatelessWidget {
               title: 'inferenceDetectionSection'.tr,
               children: [
                 _buildDetectedDevice(),
-                _buildResolvedBackend(InferenceDomain.ocr),
-                _buildResolvedBackend(InferenceDomain.superResolution),
+                for (final InferenceDomain domain in InferenceDomain.values)
+                  _buildResolvedBackend(domain),
+                if (GetPlatform.isLinux &&
+                    superResolutionSetting.engine.value ==
+                        SuperResolutionEngine.ncnnVulkan)
+                  _buildNcnnStatus(),
                 if (GetPlatform.isAndroid) _buildEnableNnapi(),
                 _buildEnableCpuFallback(),
-                _buildCanary(),
               ],
             ),
             EHAppleSettingsGroup(
@@ -164,92 +171,140 @@ class SettingInferencePage extends StatelessWidget {
   }
 
   Widget _buildResolvedBackend(InferenceDomain domain) {
-    final String domainLabel =
-        domain == InferenceDomain.ocr
-            ? 'inferenceDomainOcr'.tr
-            : 'inferenceDomainSuperResolution'.tr;
     return Obx(() {
-      inferenceSetting.canaryRecord.value;
-      final InferenceBackend? resolved = inferenceService.resolveBackendFor(
-        domain,
-      );
-      final InferenceBackend? effective = inferenceService.effectiveBackendFor(
-        domain,
-      );
-      // The resolved backend is what the settings ask for; the effective one
-      // is what the next inference will use. They differ only when a failed
-      // probe keeps this configuration on the CPU.
-      final bool onCpuFallback =
-          resolved != null &&
-          effective != null &&
-          resolved != effective &&
-          effective == InferenceBackend.cpu;
+      // Rebuild when a run or a probe records a result.
+      inferenceSetting.canaryRecords.length;
+      inferenceSetting.probeRecords.length;
+      final InferenceDomainStatus status = inferenceService.statusFor(domain);
+      final List<String> lines = <String>[
+        status.effective?.label ?? 'inferenceDeviceNotDetected'.tr,
+      ];
+      if (status.reason case final InferenceFallbackReason reason) {
+        lines.add(
+          status.detail == null
+              ? _reasonText(reason)
+              : '${_reasonText(reason)}: ${status.detail}',
+        );
+      }
+      if (status.probe case final InferenceProbeRecord probe) {
+        lines.add(_probeText(probe));
+      }
       return ListTile(
-        title: Text(domainLabel),
+        title: Text(_domainLabel(domain)),
         subtitle: Text(
-          effective == null
-              ? 'inferenceDeviceNotDetected'.tr
-              : onCpuFallback
-              ? '${effective.label} · ${'inferenceCpuFallbackActive'.tr}'
-              : effective.label,
+          lines.join('\n'),
           style: const TextStyle(fontSize: 12),
+          maxLines: 5,
+          overflow: TextOverflow.ellipsis,
         ),
-        trailing: const Icon(Icons.memory, size: 18),
+        trailing:
+            status.hasRecords
+                ? TextButton(
+                  onPressed: () => inferenceService.resetCanary(domain),
+                  child: Text('inferenceCanaryReset'.tr),
+                )
+                : const Icon(Icons.memory, size: 18),
       );
     });
   }
 
-  Widget _buildCanary() {
+  Widget _buildNcnnStatus() {
+    if (ncnnVulkanStatus.value == null) {
+      superResolutionService.probeNcnn().then(
+        (NcnnProbeResult result) => ncnnVulkanStatus.value = result,
+      );
+    }
     return Obx(() {
-      final InferenceCanaryRecord? record = inferenceSetting.canaryRecord.value;
-      final StringBuffer status = StringBuffer();
-      bool canReset = false;
-      if (record == null) {
-        status.write('inferenceCanaryNone'.tr);
-      } else {
-        final String? backendName = record.key.backendName;
-        final String backendLabel =
-            backendName == null
-                ? ''
-                : InferenceBackend.values
-                    .where((InferenceBackend backend) => backend.name == backendName)
-                    .map((InferenceBackend backend) => backend.label)
-                    .firstOrNull ??
-                  backendName;
-        switch (record.status) {
-          case InferenceCanaryStatus.succeeded:
-            status.write('inferenceCanarySucceeded'.tr);
-            if (backendLabel.isNotEmpty) {
-              status.write(' $backendLabel');
-            }
-          case InferenceCanaryStatus.failed:
-            status.write('inferenceCanaryFailed'.tr);
-            canReset = true;
-            if (record.failureReason != null) {
-              status.write('\n${record.failureReason}');
-            }
-          case InferenceCanaryStatus.running:
-            status.write('inferenceCanaryInterrupted'.tr);
-            canReset = true;
-        }
-      }
-      return ListTile(
-        title: Text('inferenceCanaryTitle'.tr),
-        subtitle: Text(
-          status.toString(),
-          style: const TextStyle(fontSize: 12),
-          maxLines: 4,
-          overflow: TextOverflow.ellipsis,
+      final NcnnProbeResult? result = ncnnVulkanStatus.value;
+      final String text = switch (result?.reason) {
+        null => result?.device ?? '…',
+        NcnnUnavailableReason.binaryMissing => _trOr(
+          'superResolutionNcnnBinaryMissing',
+          'ncnn-vulkan is not installed, using ONNX on the CPU',
         ),
-        trailing:
-            !canReset
-                ? null
-                : TextButton(
-                  onPressed: inferenceService.resetCanary,
-                  child: Text('inferenceCanaryReset'.tr),
-                ),
+        NcnnUnavailableReason.noVulkanDevice => _trOr(
+          'superResolutionNcnnNoVulkan',
+          'No usable Vulkan device, using ONNX on the CPU',
+        ),
+        NcnnUnavailableReason.softwareVulkanOnly => _trOr(
+          'superResolutionNcnnSoftwareVulkan',
+          'Only software Vulkan found, using ONNX on the CPU',
+        ),
+        NcnnUnavailableReason.timedOut => _trOr(
+          'superResolutionNcnnTimedOut',
+          'ncnn-vulkan did not respond, using ONNX on the CPU',
+        ),
+        NcnnUnavailableReason.failed =>
+          '${_trOr('superResolutionNcnnFailed', 'ncnn-vulkan failed, using ONNX on the CPU')}\n${result!.detail}',
+      };
+      return ListTile(
+        title: Text('superResolutionEngineNcnnVulkan'.tr),
+        subtitle: Text(text, style: const TextStyle(fontSize: 12)),
       );
     });
+  }
+
+  /// Translation when present; l10n entries for new texts are added apart.
+  static String _trOr(String key, String fallback) =>
+      key.tr == key ? fallback : key.tr;
+
+  static String _domainLabel(InferenceDomain domain) => switch (domain) {
+    InferenceDomain.ocr => 'inferenceDomainOcr'.tr,
+    InferenceDomain.superResolution => 'inferenceDomainSuperResolution'.tr,
+    InferenceDomain.detection => _trOr(
+      'inferenceDomainDetection',
+      'Text and bubble detection',
+    ),
+    InferenceDomain.inpainting => _trOr(
+      'inferenceDomainInpainting',
+      'Text erasing (inpainting)',
+    ),
+  };
+
+  static String _reasonText(InferenceFallbackReason reason) => switch (reason) {
+    InferenceFallbackReason.crashed => 'inferenceCanaryInterrupted'.tr,
+    InferenceFallbackReason.failed => 'inferenceCanaryFailed'.tr,
+    InferenceFallbackReason.probeSlower => _trOr(
+      'inferenceReasonProbeSlower',
+      'The CPU measured faster',
+    ),
+    InferenceFallbackReason.probeIncorrect => _trOr(
+      'inferenceReasonProbeIncorrect',
+      'Accelerator output was inaccurate',
+    ),
+    InferenceFallbackReason.probeUnproven => _trOr(
+      'inferenceReasonProbeUnproven',
+      'Waiting for a speed test of the accelerator',
+    ),
+    InferenceFallbackReason.preferenceUnavailable => _trOr(
+      'inferenceReasonPreferenceUnavailable',
+      'The chosen backend is not available on this device',
+    ),
+  };
+
+  static String _probeText(InferenceProbeRecord record) {
+    final InferenceProbeOutcome outcome = record.outcome;
+    final String label = _trOr('inferenceProbeResult', 'Speed test');
+    if (outcome.cpuMs == null || outcome.acceleratorMs == null) {
+      return '$label: ${_trOr('inferenceProbeInconclusive', 'inconclusive')}';
+    }
+    final String backend =
+        InferenceBackend.values
+            .where((InferenceBackend b) => b.name == record.key.backendName)
+            .map((InferenceBackend b) => b.label)
+            .firstOrNull ??
+        record.key.backendName ??
+        '';
+    return <String>[
+      '$label: $backend ${outcome.acceleratorMs!.toStringAsFixed(1)} ms',
+      'CPU ${outcome.cpuMs!.toStringAsFixed(1)} ms',
+      if (outcome.baselineMs != null)
+        'XNNPACK ${outcome.baselineMs!.toStringAsFixed(1)} ms',
+      if (outcome.outputError != null)
+        '${_trOr('inferenceProbeError', 'error')} ${outcome.outputError!.toStringAsExponential(1)}',
+      if (outcome.verdict == InferenceProbeVerdict.inconclusive)
+        _trOr('inferenceProbeInconclusive', 'inconclusive'),
+    ].join(' · ');
   }
 
   Widget _buildEnableNnapi() {

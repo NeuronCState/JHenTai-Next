@@ -88,10 +88,25 @@ abstract interface class LlamaCppRuntime {
   });
 }
 
+enum LlamaAccelerator { metal, vulkan, cpu }
+
+/// Metal on Apple, Vulkan elsewhere when the library advertises it, else CPU.
+/// CUDA is never selected, and `nnapi` is not a llama.cpp backend.
+LlamaAccelerator selectLlamaAccelerator({
+  required String operatingSystem,
+  required Set<LlamaCppLibraryCapability> capabilities,
+}) {
+  if (operatingSystem == 'macos' || operatingSystem == 'ios') {
+    return LlamaAccelerator.metal;
+  }
+  return capabilities.contains(LlamaCppLibraryCapability.vulkan)
+      ? LlamaAccelerator.vulkan
+      : LlamaAccelerator.cpu;
+}
+
 /// Direct in-process llama.cpp runtime supplied by [lib_llama_cpp].
 ///
-/// Prefers Metal / GPU / NPU layer offloading whenever the platform or native
-/// library descriptor supports it, and automatically retries once on CPU
+/// Offloads layers per [selectLlamaAccelerator] and retries once on the CPU
 /// (`gpuLayerCount: 0`) if accelerated initialization or execution fails.
 class LibLlamaCppRuntime implements LlamaCppRuntime {
   LibLlamaCppRuntime({
@@ -103,10 +118,13 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
       required int maxOutputTokens,
     })?
     runnerOverride,
+    String? operatingSystem,
   }) : _platform = platform,
-       _runnerOverride = runnerOverride;
+       _runnerOverride = runnerOverride,
+       _operatingSystem = operatingSystem ?? Platform.operatingSystem;
 
   final LibLlamaCppPlatform? _platform;
+  final String _operatingSystem;
   final Future<String> Function({
     required LlamaModelConfig config,
     required Object input,
@@ -122,12 +140,11 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
   bool get isAvailable => _available;
 
   bool get _supportsGpuOffload =>
-      Platform.isMacOS ||
-      Platform.isIOS ||
-      _capabilities.contains(LlamaCppLibraryCapability.metal) ||
-      _capabilities.contains(LlamaCppLibraryCapability.cuda) ||
-      _capabilities.contains(LlamaCppLibraryCapability.vulkan) ||
-      _capabilities.contains(LlamaCppLibraryCapability.nnapi);
+      selectLlamaAccelerator(
+        operatingSystem: _operatingSystem,
+        capabilities: _capabilities,
+      ) !=
+      LlamaAccelerator.cpu;
 
   static int get defaultContextSize =>
       (Platform.isAndroid || Platform.isIOS) ? 2048 : 4096;

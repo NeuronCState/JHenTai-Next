@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 
 import '../service/jh_service.dart';
+import '../service/inference/inference_probe.dart';
 import '../service/inference/inference_safety.dart';
 import '../service/log.dart';
 
@@ -31,9 +32,6 @@ enum InferenceBackend {
 
   /// Windows DirectX 12 —— 通吃 NVIDIA / AMD / Intel。
   directml,
-
-  /// NVIDIA GPU（Linux / Windows，需运行时实际提供 CUDA provider）。
-  cuda,
 
   /// Intel CPU/GPU（Linux）。
   openvino,
@@ -93,9 +91,18 @@ class InferenceSetting
   /// 最近一次实际运行时/模型探测耗时摘要。
   final RxnString benchmarkSummary = RxnString();
 
-  /// Last accelerated-provider canary. A `running` record is treated like a
-  /// failure after an app/process interruption.
-  final Rxn<InferenceCanaryRecord> canaryRecord = Rxn<InferenceCanaryRecord>();
+  static const int maxRecords = 48;
+
+  /// Accelerator canaries by [InferenceCanaryKey.stableId]. A `running` record
+  /// is treated like a failure after an app/process interruption.
+  final RxMap<String, InferenceCanaryRecord> canaryRecords =
+      <String, InferenceCanaryRecord>{}.obs;
+
+  /// First-use probe results by [InferenceCanaryKey.stableId].
+  final RxMap<String, InferenceProbeRecord> probeRecords =
+      <String, InferenceProbeRecord>{}.obs;
+
+  final InferenceTaskQueue _saveQueue = InferenceTaskQueue();
 
   @override
   ConfigEnum get configEnum => ConfigEnum.inferenceSetting;
@@ -116,9 +123,31 @@ class InferenceSetting
     enableCpuFallback.value = config['enableCpuFallback'] ?? true;
     detectedDeviceLabel.value = config['detectedDeviceLabel'];
     benchmarkSummary.value = config['benchmarkSummary'];
-    final dynamic rawCanary = config['canary'];
-    canaryRecord.value =
-        rawCanary is Map ? InferenceCanaryRecord.fromJson(rawCanary) : null;
+    // `canary` is the single record written by earlier versions.
+    final dynamic rawCanaries =
+        config['canaries'] ??
+        <dynamic>[if (config['canary'] != null) config['canary']];
+    canaryRecords.assignAll(<String, InferenceCanaryRecord>{
+      if (rawCanaries is List)
+        for (final dynamic raw in rawCanaries)
+          if (raw is Map)
+            InferenceCanaryRecord.fromJson(raw).key.stableId:
+                InferenceCanaryRecord.fromJson(raw),
+    });
+    final Map<String, InferenceProbeRecord> probes =
+        <String, InferenceProbeRecord>{};
+    final dynamic rawProbes = config['probes'];
+    if (rawProbes is List) {
+      for (final dynamic raw in rawProbes) {
+        if (raw is Map && raw['key'] is Map && raw['outcome'] is Map) {
+          final InferenceProbeRecord record = InferenceProbeRecord.fromJson(
+            raw,
+          );
+          probes[record.key.stableId] = record;
+        }
+      }
+    }
+    probeRecords.assignAll(probes);
   }
 
   @override
@@ -129,7 +158,14 @@ class InferenceSetting
     'enableCpuFallback': enableCpuFallback.value,
     'detectedDeviceLabel': detectedDeviceLabel.value,
     'benchmarkSummary': benchmarkSummary.value,
-    'canary': canaryRecord.value?.toJson(),
+    'canaries':
+        canaryRecords.values
+            .map((InferenceCanaryRecord r) => r.toJson())
+            .toList(),
+    'probes':
+        probeRecords.values
+            .map((InferenceProbeRecord r) => r.toJson())
+            .toList(),
   });
 
   @override
@@ -174,38 +210,101 @@ class InferenceSetting
     await saveBeanConfig();
   }
 
-  Future<void> saveCanaryStarted(InferenceCanaryKey key) async {
-    canaryRecord.value = InferenceCanaryRecord(
-      status: InferenceCanaryStatus.running,
-      key: key,
-      timestamp: DateTime.now().toUtc().toIso8601String(),
-    );
-    await saveBeanConfig();
+  InferenceCanaryRecord? canaryFor(InferenceCanaryKey key) =>
+      canaryRecords[key.stableId] ?? canaryRecords[key.withoutDomain.stableId];
+
+  InferenceProbeRecord? probeFor(InferenceCanaryKey key) =>
+      probeRecords[key.stableId];
+
+  Future<void> saveCanaryStarted(InferenceCanaryKey key) =>
+      _putCanary(key, InferenceCanaryStatus.running);
+
+  Future<void> saveCanarySucceeded(InferenceCanaryKey key) =>
+      _putCanary(key, InferenceCanaryStatus.succeeded);
+
+  Future<void> saveCanaryFailed(InferenceCanaryKey key, Object error) =>
+      _putCanary(key, InferenceCanaryStatus.failed, reason: error.toString());
+
+  Future<void> restoreCanary(
+    InferenceCanaryKey key,
+    InferenceCanaryRecord? previous,
+  ) async {
+    canaryRecords.remove(key.stableId);
+    if (previous != null) {
+      canaryRecords[previous.key.stableId] = previous;
+    }
+    await _persist();
   }
 
-  Future<void> saveCanarySucceeded(InferenceCanaryKey key) async {
-    canaryRecord.value = InferenceCanaryRecord(
-      status: InferenceCanaryStatus.succeeded,
-      key: key,
-      timestamp: DateTime.now().toUtc().toIso8601String(),
-    );
-    await saveBeanConfig();
+  Future<void> saveProbe(InferenceProbeRecord record) async {
+    probeRecords.remove(record.key.stableId);
+    probeRecords[record.key.stableId] = record;
+    while (probeRecords.length > maxRecords) {
+      probeRecords.remove(probeRecords.keys.first);
+    }
+    await _persist();
   }
 
-  Future<void> saveCanaryFailed(InferenceCanaryKey key, Object error) async {
-    canaryRecord.value = InferenceCanaryRecord(
-      status: InferenceCanaryStatus.failed,
-      key: key,
-      failureReason: error.toString(),
-      timestamp: DateTime.now().toUtc().toIso8601String(),
+  /// Forgets canaries and probe results, of one domain or all. Legacy records
+  /// without a domain are dropped either way.
+  Future<void> clearRecords({InferenceDomain? domain}) async {
+    bool matches(InferenceCanaryKey key) =>
+        domain == null || key.domain == domain.name || key.domain.isEmpty;
+    canaryRecords.removeWhere(
+      (String _, InferenceCanaryRecord r) => matches(r.key),
     );
-    await saveBeanConfig();
+    probeRecords.removeWhere(
+      (String _, InferenceProbeRecord r) => matches(r.key),
+    );
+    await _persist();
   }
 
-  Future<void> clearCanary() async {
-    canaryRecord.value = null;
-    await saveBeanConfig();
+  Future<void> _putCanary(
+    InferenceCanaryKey key,
+    InferenceCanaryStatus status, {
+    String? reason,
+  }) async {
+    canaryRecords[key.stableId] = InferenceCanaryRecord(
+      status: status,
+      key: key,
+      failureReason: reason,
+      timestamp: DateTime.now().toUtc().toIso8601String(),
+    );
+    _trimCanaries(keep: key.stableId);
+    await _persist();
   }
+
+  /// Keeps the map bounded. Passed records go first; crash markers last.
+  void _trimCanaries({required String keep}) {
+    const List<InferenceCanaryStatus> evictionOrder = <InferenceCanaryStatus>[
+      InferenceCanaryStatus.succeeded,
+      InferenceCanaryStatus.failed,
+      InferenceCanaryStatus.running,
+    ];
+    while (canaryRecords.length > maxRecords) {
+      final List<MapEntry<String, InferenceCanaryRecord>> candidates =
+          canaryRecords.entries
+              .where((entry) => entry.key != keep)
+              .toList()
+            ..sort((a, b) {
+              final int status = evictionOrder
+                  .indexOf(a.value.status)
+                  .compareTo(evictionOrder.indexOf(b.value.status));
+              return status != 0
+                  ? status
+                  : (a.value.timestamp ?? '').compareTo(
+                    b.value.timestamp ?? '',
+                  );
+            });
+      canaryRecords.remove(candidates.first.key);
+    }
+  }
+
+  /// Serialized so that overlapping domains cannot write an older snapshot
+  /// after a newer one.
+  Future<void> _persist() => _saveQueue.run(() async {
+    await saveBeanConfig();
+  });
 }
 
 /// 后端的 i18n 展示名（key: `inferenceBackendXxx`）。

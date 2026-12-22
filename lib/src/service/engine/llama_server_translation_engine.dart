@@ -12,6 +12,51 @@ import 'llama_runtime_store.dart';
 import 'local_translation_prompt.dart';
 import 'model_catalog.dart';
 
+/// Device names from `llama-server --list-devices` output.
+List<String> parseLlamaDevices(String output) => RegExp(
+  r'^\s+([A-Za-z]+\d*):\s',
+  multiLine: true,
+).allMatches(output).map((RegExpMatch m) => m.group(1)!).toList();
+
+/// Device arguments for the first attempt and the CPU retry. [devices] is null
+/// when the build cannot list them. Apple keeps llama.cpp's Metal default;
+/// elsewhere only Vulkan devices are offered, never CUDA.
+({List<String> primary, List<String>? cpuRetry}) llamaServerDeviceArguments({
+  required String operatingSystem,
+  required List<String>? devices,
+}) {
+  if (devices == null) {
+    return (primary: const <String>[], cpuRetry: const <String>['-ngl', '0']);
+  }
+  const List<String> cpu = <String>['--device', 'none'];
+  if (operatingSystem == 'macos') {
+    return (primary: const <String>[], cpuRetry: cpu);
+  }
+  final List<String> vulkan =
+      devices.where((String d) => d.startsWith('Vulkan')).toList();
+  return vulkan.isEmpty
+      ? (primary: cpu, cpuRetry: null)
+      : (primary: <String>['--device', vulkan.join(',')], cpuRetry: cpu);
+}
+
+/// Runs [attempt] with the accelerated arguments and, unless the user
+/// cancelled, once more with the CPU arguments.
+Future<T> runLlamaServerWithCpuRetry<T>({
+  required ({List<String> primary, List<String>? cpuRetry}) arguments,
+  required Future<T> Function(List<String> deviceArguments) attempt,
+  required bool Function() isCancelled,
+}) async {
+  try {
+    return await attempt(arguments.primary);
+  } catch (_) {
+    final List<String>? cpu = arguments.cpuRetry;
+    if (cpu == null || isCancelled()) {
+      rethrow;
+    }
+    return attempt(cpu);
+  }
+}
+
 /// Desktop-only adapter. Each translation owns a localhost llama-server
 /// process; a server crash is therefore contained to the current task and the
 /// runtime binary can be upgraded independently of the Flutter bundle.
@@ -100,13 +145,12 @@ class LlamaServerTranslationEngine
             _store.artifactPath(modelId, model.imageProjectorArtifactId!),
           ]);
         }
-        final Process process = await Process.start(executable, arguments);
-        // Drain both pipes so a verbose server cannot block on a full pipe.
-        unawaited(process.stdout.drain<void>());
-        unawaited(process.stderr.drain<void>());
-        try {
-          context.report(EngineTaskStage.loading, 0.15);
-          await _waitUntilHealthy(process, port, context.cancellation);
+        return await _withServer<TranslationResult>(
+          executable,
+          arguments,
+          port,
+          context,
+          () async {
           context.report(EngineTaskStage.processing, 0.35);
           final LocalTranslationPrompt prompt = buildLocalTranslationPrompt(
             request.blocks,
@@ -151,13 +195,8 @@ class LlamaServerTranslationEngine
             lines: lines,
             groupTranslations: groupTranslations,
           );
-        } finally {
-          process.kill();
-          await Future.any<void>(<Future<void>>[
-            process.exitCode.then<void>((int _) {}),
-            Future<void>.delayed(const Duration(seconds: 2)),
-          ]);
-        }
+          },
+        );
       } on EngineException {
         rethrow;
       } on ProcessException catch (error) {
@@ -222,21 +261,21 @@ class LlamaServerTranslationEngine
         await _store.validateInstalled(modelId);
         context.cancellation.throwIfCancelled();
         final int port = await _reservePort();
-        final Process process = await Process.start(executable, <String>[
-          '-m',
-          _store.artifactPath(modelId, model.artifacts.first.id),
-          '--host',
-          '127.0.0.1',
-          '--port',
-          '$port',
-          '--parallel',
-          '1',
-        ]);
-        unawaited(process.stdout.drain<void>());
-        unawaited(process.stderr.drain<void>());
-        try {
-          context.report(EngineTaskStage.loading, 0.15);
-          await _waitUntilHealthy(process, port, context.cancellation);
+        return await _withServer<ContextTranslationResult>(
+          executable,
+          <String>[
+            '-m',
+            _store.artifactPath(modelId, model.artifacts.first.id),
+            '--host',
+            '127.0.0.1',
+            '--port',
+            '$port',
+            '--parallel',
+            '1',
+          ],
+          port,
+          context,
+          () async {
           context.report(EngineTaskStage.processing, 0.35);
           final LocalContextTranslationPrompt prompt =
               buildLocalContextTranslationPrompt(request);
@@ -257,13 +296,8 @@ class LlamaServerTranslationEngine
           }
           context.report(EngineTaskStage.finalizing, 0.98);
           return parseLocalContextTranslationResponse(content);
-        } finally {
-          process.kill();
-          await Future.any<void>(<Future<void>>[
-            process.exitCode.then<void>((int _) {}),
-            Future<void>.delayed(const Duration(seconds: 2)),
-          ]);
-        }
+          },
+        );
       } on EngineException {
         rethrow;
       } on ProcessException catch (error) {
@@ -294,14 +328,91 @@ class LlamaServerTranslationEngine
     },
   );
 
+  /// Device lists by executable path.
+  static final Map<String, Future<List<String>?>> _devices =
+      <String, Future<List<String>?>>{};
+
+  /// Never expose CUDA devices to the server outside Apple platforms.
+  Map<String, String>? get _environment =>
+      Platform.isMacOS
+          ? null
+          : const <String, String>{'CUDA_VISIBLE_DEVICES': '-1'};
+
+  Future<List<String>?> _listDevices(String executable) async {
+    Process? process;
+    try {
+      process = await Process.start(executable, const <String>[
+        '--list-devices',
+      ], environment: _environment);
+      final Future<String> output =
+          process.stdout
+              .transform(const Utf8Decoder(allowMalformed: true))
+              .join();
+      unawaited(process.stderr.drain<void>());
+      final int exitCode = await process.exitCode.timeout(
+        const Duration(seconds: 30),
+      );
+      return exitCode == 0 ? parseLlamaDevices(await output) : null;
+    } on Object {
+      process?.kill(ProcessSignal.sigkill);
+      return null;
+    }
+  }
+
+  /// Starts a server, runs [use] against it and stops it, retrying on the CPU
+  /// when the accelerated server fails to start or to answer.
+  Future<T> _withServer<T>(
+    String executable,
+    List<String> arguments,
+    int port,
+    EngineTaskContext context,
+    Future<T> Function() use,
+  ) async {
+    final ({List<String> primary, List<String>? cpuRetry}) devices =
+        llamaServerDeviceArguments(
+          operatingSystem: Platform.operatingSystem,
+          devices: await (_devices[executable] ??= _listDevices(executable)),
+        );
+    context.cancellation.throwIfCancelled();
+    return runLlamaServerWithCpuRetry<T>(
+      arguments: devices,
+      isCancelled: () => context.cancellation.isCancelled,
+      attempt: (List<String> deviceArguments) async {
+        final Process process = await Process.start(executable, <String>[
+          ...arguments,
+          ...deviceArguments,
+        ], environment: _environment);
+        // Drain both pipes so a verbose server cannot block on a full pipe.
+        unawaited(process.stdout.drain<void>());
+        unawaited(process.stderr.drain<void>());
+        try {
+          context.report(EngineTaskStage.loading, 0.15);
+          await _waitUntilHealthy(process, port, context.cancellation);
+          return await use();
+        } finally {
+          process.kill();
+          await Future.any<void>(<Future<void>>[
+            process.exitCode.then<void>((int _) {}),
+            Future<void>.delayed(const Duration(seconds: 2)),
+          ]);
+        }
+      },
+    );
+  }
+
   Future<void> _waitUntilHealthy(
     Process process,
     int port,
     EngineCancellationToken cancellation,
   ) async {
     final DateTime deadline = DateTime.now().add(const Duration(seconds: 90));
+    int? exitCode;
+    unawaited(process.exitCode.then<void>((int code) => exitCode = code));
     while (DateTime.now().isBefore(deadline)) {
       cancellation.throwIfCancelled();
+      if (exitCode != null) {
+        throw StateError('llama-server exited with code $exitCode');
+      }
       try {
         final HttpClientRequest request = await _client.getUrl(
           Uri.parse('http://127.0.0.1:$port/health'),

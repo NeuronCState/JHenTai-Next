@@ -220,7 +220,16 @@ class OnnxRuntime {
         interOpNumThreads: interOpNumThreads,
         useArena: safetyConfig?.useArena ?? true,
         providerOptions: safetyConfig?.providerOptions,
-        sessionConfigEntries: safetyConfig?.sessionConfigEntries,
+        // Profiling writes onnxruntime_profile__*.json into the working
+        // directory; never forward such an entry.
+        sessionConfigEntries:
+            safetyConfig == null
+                ? null
+                : <String, String>{
+                  for (final MapEntry<String, String> entry
+                      in safetyConfig.sessionConfigEntries.entries)
+                    if (!entry.key.contains('profil')) entry.key: entry.value,
+                },
         mlComputeUnits: safetyConfig?.mlComputeUnits,
         requireStaticShapes: safetyConfig?.requireStaticShapes,
         inputShape: safetyConfig?.inputShape,
