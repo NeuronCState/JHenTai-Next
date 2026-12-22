@@ -1,10 +1,47 @@
 import AVFoundation
 import Foundation
 
+/// Identifies the latest speech request of the reader, so results arriving after
+/// a page turn, gallery switch, stop or newer request are dropped.
+struct ReaderSpeechRequestGate: Sendable {
+    struct Ticket: Sendable, Equatable {
+        let id: Int
+        let sessionId: String?
+        let pageIndex: Int
+    }
+
+    private var latestId = 0
+    private(set) var hasPendingRequest = false
+
+    mutating func begin(sessionId: String?, pageIndex: Int) -> Ticket {
+        latestId += 1
+        hasPendingRequest = true
+        return Ticket(id: latestId, sessionId: sessionId, pageIndex: pageIndex)
+    }
+
+    mutating func invalidate() {
+        latestId += 1
+        hasPendingRequest = false
+    }
+
+    func accepts(_ ticket: Ticket, sessionId: String?, pageIndex: Int) -> Bool {
+        ticket.id == latestId && ticket.sessionId == sessionId && ticket.pageIndex == pageIndex
+    }
+
+    /// Returns false when `ticket` has been superseded.
+    mutating func finish(_ ticket: Ticket) -> Bool {
+        guard ticket.id == latestId else { return false }
+        hasPendingRequest = false
+        return true
+    }
+}
+
 @MainActor
 final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var onFinished: (@MainActor () -> Void)?
+
+    var isPlaying: Bool { player?.isPlaying ?? false }
 
     func play(
         path: String,

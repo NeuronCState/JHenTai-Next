@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/widget/image_translation_config_sheet.dart';
 import 'package:jhentai/src/widget/reader_voice_config_sheet.dart';
 
@@ -54,6 +55,27 @@ void main() {
     expect(find.text('Temperature'), findsOneWidget);
     expect(find.text('Top-P'), findsOneWidget);
     expect(find.text('Repetition Penalty'), findsOneWidget);
+  });
+
+  testWidgets('ReaderVoiceConfigSheet hides unimplemented options', (
+    WidgetTester tester,
+  ) async {
+    fishAudioSetting.textSource.value = FishAudioTextSource.vlmScript;
+    addTearDown(
+      () => fishAudioSetting.textSource.value =
+          FishAudioTextSource.translatedFirst,
+    );
+    await tester.binding.setSurfaceSize(const Size(800, 4000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      wrap(const ReaderVoiceConfigSheet(isMobileOverride: false)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('readerVoiceMultiSpeaker'.tr), findsNothing);
+    expect(find.text('readerVoiceSourceVlm'.tr), findsNothing);
+    expect(find.text('readerVoiceSourceTranslated'.tr), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('ImageTranslationConfigSheet exposes floating ball toggle', (

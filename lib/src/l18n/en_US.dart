@@ -790,7 +790,6 @@ class en_US {
       'readerVoiceSeedRandom': 'Leave blank for random seed',
       'readerVoiceNoText': 'No text available on this page. Translate or OCR it first.',
       'readerVoiceSynthesizeFailed': 'Voice synthesis failed. Check that the Fish Audio server is running.',
-      'readerVoicePlaybackUnsupported': 'Local audio playback is not available on this platform yet.',
       'inferenceModelReady': 'Ready',
       'inferenceModelNotIntegrated':
           'Inference is not ready; see Inference Settings for details',

@@ -179,7 +179,12 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
                     _dropdownRow(
                       'readerVoiceTextSource'.tr,
                       EHCodexStyleDropdown<FishAudioTextSource>(
-                        value: fishAudioSetting.textSource.value,
+                        // vlmScript has no implementation and behaves as
+                        // translatedFirst.
+                        value: fishAudioSetting.textSource.value ==
+                                FishAudioTextSource.vlmScript
+                            ? FishAudioTextSource.translatedFirst
+                            : fishAudioSetting.textSource.value,
                         onChanged: (FishAudioTextSource? value) {
                           if (value != null) {
                             fishAudioSetting.saveTextSource(value);
@@ -193,10 +198,6 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
                           DropdownMenuItem(
                             value: FishAudioTextSource.ocrOriginal,
                             child: Text('readerVoiceSourceOcr'.tr),
-                          ),
-                          DropdownMenuItem(
-                            value: FishAudioTextSource.vlmScript,
-                            child: Text('readerVoiceSourceVlm'.tr),
                           ),
                         ],
                       ),
@@ -287,12 +288,6 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
                       ),
                       trailing: const Icon(Icons.edit_outlined, size: 18),
                       onTap: () => _editReferenceText(context),
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoiceMultiSpeaker'.tr),
-                      subtitle: Text('readerVoiceMultiSpeakerHint'.tr),
-                      value: fishAudioSetting.enableMultiSpeaker.value,
-                      onChanged: fishAudioSetting.saveEnableMultiSpeaker,
                     ),
                     _dropdownRow(
                       'readerVoiceEmotionStyle'.tr,

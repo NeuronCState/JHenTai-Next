@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:get/get.dart';
 import 'package:path/path.dart' as p;
 
@@ -13,29 +16,63 @@ import '../setting/fish_audio_setting.dart';
 import '../utils/toast_util.dart';
 import 'engine/fish_audio_model_catalog.dart';
 import 'fish_audio_adaptive_prosody.dart';
+import 'fish_audio_cancellation.dart';
+import 'fish_audio_playback.dart';
 import 'lan_sharing_runtime.dart';
 import 'log.dart';
 import 'path_service.dart';
 
+export 'fish_audio_cancellation.dart';
+export 'fish_audio_playback.dart';
+
 enum FishAudioSpeechState { idle, synthesizing, playing, error }
 
-/// Zero-new-dependency Fish Audio 3/2 synthesis, caching, and playback service.
+/// Fish Audio 3/2 synthesis, caching, and playback service.
 ///
 /// Calls the configured local/LAN HTTP endpoint (`/v1/tts` with fallback to
 /// OpenAI-compatible `/v1/audio/speech`), caches generated WAV audio under
-/// `tempDir/fish_audio_cache`, and plays audio via `afplay` on macOS.
+/// `tempDir/fish_audio_cache` (bounded, least recently used first), and plays it
+/// through [FishAudioPlayback].
+///
+/// Only one local request is current: [stop] or a newer request cancels the
+/// older one, which then fails with [FishAudioCancelledException]. LAN host
+/// synthesis ([synthesizeAudioBytesCached]) is outside that scope.
 FishAudioSpeechService fishAudioSpeechService = FishAudioSpeechService();
 
 class FishAudioSpeechService extends GetxController {
+  FishAudioSpeechService({
+    FishAudioPlayback? playback,
+    Directory? cacheDirectory,
+    Future<List<int>> Function(String text, FishAudioCancelToken token)?
+    synthesizer,
+    this.maxCacheBytes = defaultMaxCacheBytes,
+  }) : _playback = playback ?? AudioplayersFishAudioPlayback(),
+       _cacheDirectoryOverride = cacheDirectory,
+       _synthesizer = synthesizer;
+
   static const String speechStateId = 'fish_audio_speech_state';
+  static const int defaultMaxCacheBytes = 512 * 1024 * 1024;
+
+  final FishAudioPlayback _playback;
+  final Directory? _cacheDirectoryOverride;
+  final Future<List<int>> Function(String text, FishAudioCancelToken token)?
+  _synthesizer;
+  final int maxCacheBytes;
 
   FishAudioSpeechState status = FishAudioSpeechState.idle;
   int? activePageIndex;
   String? lastError;
 
-  Process? _activeProcess;
-  HttpClient? _activeClient;
-  int _generation = 0;
+  /// The current local request; cancelled by [stop] and by newer requests.
+  FishAudioCancelToken? _current;
+  Future<void>? _foregroundSynthesis;
+  _PrefetchJob? _prefetch;
+
+  /// Files that cache eviction must keep: the one being played here, and the
+  /// last one handed to an external (native) player.
+  String? _playingPath;
+  String? _handedOutPath;
+  int _tempSequence = 0;
 
   bool get isSynthesizing => status == FishAudioSpeechState.synthesizing;
 
@@ -44,6 +81,7 @@ class FishAudioSpeechService extends GetxController {
   bool get isBusy => isSynthesizing || isPlaying;
 
   Directory get _cacheDirectory =>
+      _cacheDirectoryOverride ??
       Directory(p.join(pathService.tempDir.path, 'fish_audio_cache'));
 
   /// Removes short standalone SFX / onomatopoeia lines when enabled.
@@ -69,10 +107,15 @@ class FishAudioSpeechService extends GetxController {
     return kept.join('\n').trim();
   }
 
+  /// Synthesizes and plays [text]. Returns normally when stopped or superseded.
+  ///
+  /// [nextPageText] is read after this page has been synthesized; a non-empty
+  /// value is prefetched into the cache.
   Future<void> speakText({
     required int pageIndex,
     required String text,
     bool forceRegenerate = false,
+    String? Function()? nextPageText,
   }) async {
     final String cleaned = cleanTextForSpeech(
       text,
@@ -83,55 +126,196 @@ class FishAudioSpeechService extends GetxController {
       return;
     }
 
-    await stop();
-    final int token = ++_generation;
-    activePageIndex = pageIndex;
-    lastError = null;
-    status = FishAudioSpeechState.synthesizing;
-    update(<Object>[speechStateId]);
-
+    final FishAudioCancelToken token = _beginRequest(pageIndex);
     try {
-      final File audioFile = await _resolveOrSynthesize(
+      await token.guard(_playback.stop());
+      final File audioFile = await _obtainAudio(
         cleaned,
         forceRegenerate: forceRegenerate,
+        token: token,
       );
-      if (token != _generation) {
-        return;
+      token.throwIfCancelled();
+      final String? next = nextPageText?.call();
+      if (next != null) {
+        unawaited(prefetch(text: next));
       }
-      await _playAudioFile(audioFile, token: token);
+
+      _playingPath = audioFile.path;
+      status = FishAudioSpeechState.playing;
+      update(<Object>[speechStateId]);
+      await token.guard(
+        _playback.play(
+          audioFile,
+          speed: fishAudioSetting.speechSpeed.value,
+          volume: fishAudioSetting.speechVolume.value,
+        ),
+      );
+      _playingPath = null;
+      _finishRequest(token);
+    } on FishAudioCancelledException {
+      // Whoever cancelled owns the state now.
     } on Object catch (error, stack) {
-      if (token != _generation) {
+      if (!_isCurrent(token)) {
         return;
       }
       log.warning('Fish Audio synthesis/playback failed: $error');
       log.trace(stack);
+      _playingPath = null;
       lastError = error.toString();
       status = FishAudioSpeechState.error;
       update(<Object>[speechStateId]);
       toast('readerVoiceSynthesizeFailed'.tr);
-      status = FishAudioSpeechState.idle;
-      activePageIndex = null;
-      update(<Object>[speechStateId]);
+      _finishRequest(token);
     }
   }
 
-  Future<void> stop() async {
-    _generation++;
-    _activeClient?.close(force: true);
-    _activeClient = null;
-    final Process? proc = _activeProcess;
-    _activeProcess = null;
-    if (proc != null) {
-      try {
-        proc.kill();
-      } on Object {
-        // Ignore already-exited processes.
-      }
+  /// Marks the service busy while the caller prepares text (e.g. OCR). [stop]
+  /// or a newer request cancels the returned token.
+  FishAudioCancelToken beginPreparing(int pageIndex) {
+    final FishAudioCancelToken token = _beginRequest(pageIndex);
+    unawaited(_stopPlayback());
+    return token;
+  }
+
+  /// Ends a [beginPreparing] request that will not be spoken.
+  void finishPreparing(FishAudioCancelToken token) => _finishRequest(token);
+
+  /// Stops playback and cancels the current request. [keepPrefetch] leaves the
+  /// background synthesis of an upcoming page running (used on page turns).
+  Future<void> stop({bool keepPrefetch = false}) async {
+    _current?.cancel();
+    _current = null;
+    if (!keepPrefetch) {
+      _cancelPrefetch();
     }
+    _playingPath = null;
+    _handedOutPath = null;
     if (status != FishAudioSpeechState.idle || activePageIndex != null) {
       status = FishAudioSpeechState.idle;
       activePageIndex = null;
       update(<Object>[speechStateId]);
+    }
+    await _stopPlayback();
+  }
+
+  /// Synthesizes [text] into the cache at low priority. Changes no visible
+  /// state, and any foreground request for other text cancels it.
+  Future<void> prefetch({required String text}) async {
+    if (!fishAudioSetting.prefetchNextPage.value ||
+        !fishAudioSetting.enableAudioCache.value ||
+        lanSharingRuntime.isMobileZeroStorageActive) {
+      return;
+    }
+    final String cleaned = cleanTextForSpeech(
+      text,
+      skipOnomatopoeia: fishAudioSetting.skipOnomatopoeia.value,
+    );
+    if (cleaned.isEmpty) {
+      return;
+    }
+    final String key = _buildCacheKey(cleaned);
+    final _PrefetchJob? running = _prefetch;
+    if (running?.key == key) {
+      return running!.done;
+    }
+    _cancelPrefetch();
+    final _PrefetchJob job = _PrefetchJob(key);
+    _prefetch = job;
+    job.done = _runPrefetch(job, cleaned);
+    return job.done;
+  }
+
+  Future<void> _runPrefetch(_PrefetchJob job, String text) async {
+    try {
+      while (_foregroundSynthesis != null) {
+        await job.token.guard(_foregroundSynthesis!);
+      }
+      job.token.throwIfCancelled();
+      job.started = true;
+      await _resolveOrSynthesize(
+        text,
+        forceRegenerate: false,
+        token: job.token,
+      );
+    } on FishAudioCancelledException {
+      // Superseded by a foreground request or stopped.
+    } on Object catch (error) {
+      log.debug('Fish Audio prefetch failed: $error');
+    } finally {
+      if (identical(_prefetch, job)) {
+        _prefetch = null;
+      }
+    }
+  }
+
+  void _cancelPrefetch() {
+    _prefetch?.token.cancel();
+    _prefetch = null;
+  }
+
+  FishAudioCancelToken _beginRequest(int pageIndex) {
+    _current?.cancel();
+    final FishAudioCancelToken token = FishAudioCancelToken();
+    _current = token;
+    _playingPath = null;
+    activePageIndex = pageIndex;
+    lastError = null;
+    status = FishAudioSpeechState.synthesizing;
+    update(<Object>[speechStateId]);
+    return token;
+  }
+
+  bool _isCurrent(FishAudioCancelToken token) =>
+      identical(_current, token) && !token.isCancelled;
+
+  void _finishRequest(FishAudioCancelToken token) {
+    if (!_isCurrent(token)) {
+      return;
+    }
+    _current = null;
+    status = FishAudioSpeechState.idle;
+    activePageIndex = null;
+    update(<Object>[speechStateId]);
+  }
+
+  Future<void> _stopPlayback() async {
+    try {
+      await _playback.stop();
+    } on Object catch (error) {
+      log.warning('Failed to stop Fish Audio playback: $error');
+    }
+  }
+
+  /// Foreground synthesis: joins a running prefetch of the same text, and
+  /// cancels any other so it cannot delay this request.
+  Future<File> _obtainAudio(
+    String text, {
+    required bool forceRegenerate,
+    required FishAudioCancelToken token,
+  }) async {
+    final _PrefetchJob? job = _prefetch;
+    if (job != null) {
+      if (job.started && !forceRegenerate && job.key == _buildCacheKey(text)) {
+        await token.guard(job.done);
+      } else {
+        _cancelPrefetch();
+      }
+    }
+    final Completer<void> busy = Completer<void>();
+    _foregroundSynthesis = busy.future;
+    try {
+      return await token.guard(
+        _resolveOrSynthesize(
+          text,
+          forceRegenerate: forceRegenerate,
+          token: token,
+        ),
+      );
+    } finally {
+      busy.complete();
+      if (identical(_foregroundSynthesis, busy.future)) {
+        _foregroundSynthesis = null;
+      }
     }
   }
 
@@ -142,7 +326,7 @@ class FishAudioSpeechService extends GetxController {
     }
     int deleted = 0;
     await for (final FileSystemEntity entity in dir.list()) {
-      if (entity is File) {
+      if (entity is File && !_isProtected(entity.path)) {
         try {
           await entity.delete();
           deleted++;
@@ -152,6 +336,63 @@ class FishAudioSpeechService extends GetxController {
       }
     }
     return deleted;
+  }
+
+  bool _isProtected(String path) =>
+      (_playingPath != null && p.equals(path, _playingPath!)) ||
+      (_handedOutPath != null && p.equals(path, _handedOutPath!));
+
+  /// Deletes least recently used WAV files until the cache fits
+  /// [maxCacheBytes]. [keep] and files in use are never deleted.
+  @visibleForTesting
+  Future<void> trimCache({String? keep}) async {
+    try {
+      final Directory dir = _cacheDirectory;
+      if (!await dir.exists()) {
+        return;
+      }
+      final DateTime staleTemp = DateTime.now().subtract(
+        const Duration(hours: 1),
+      );
+      final List<(File, FileStat)> entries = <(File, FileStat)>[];
+      int total = 0;
+      await for (final FileSystemEntity entity in dir.list()) {
+        if (entity is! File) {
+          continue;
+        }
+        final FileStat stat = await entity.stat();
+        if (stat.type != FileSystemEntityType.file) {
+          continue;
+        }
+        if (entity.path.endsWith('.tmp')) {
+          // Left behind by an interrupted write.
+          if (stat.modified.isBefore(staleTemp)) {
+            await entity.delete();
+          }
+          continue;
+        }
+        total += stat.size;
+        entries.add((entity, stat));
+      }
+      entries.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+      for (final (File file, FileStat stat) in entries) {
+        if (total <= maxCacheBytes) {
+          break;
+        }
+        if (_isProtected(file.path) ||
+            (keep != null && p.equals(file.path, keep))) {
+          continue;
+        }
+        try {
+          await file.delete();
+          total -= stat.size;
+        } on Object {
+          // In use or already gone.
+        }
+      }
+    } on FileSystemException catch (error) {
+      log.warning('Failed to trim Fish Audio cache: $error');
+    }
   }
 
   Future<List<int>> synthesizeToBytes({
@@ -166,23 +407,12 @@ class FishAudioSpeechService extends GetxController {
     if (cleaned.isEmpty) {
       throw StateError('当前页未识别到可朗读文本');
     }
-    activePageIndex = pageIndex;
-    lastError = null;
-    status = FishAudioSpeechState.synthesizing;
-    update(<Object>[speechStateId]);
-    try {
-      final List<int> bytes = await _requestTtsAudio(cleaned);
-      status = FishAudioSpeechState.idle;
-      activePageIndex = null;
-      update(<Object>[speechStateId]);
-      return bytes;
-    } on Object catch (error) {
-      lastError = error.toString();
-      status = FishAudioSpeechState.idle;
-      activePageIndex = null;
-      update(<Object>[speechStateId]);
-      rethrow;
-    }
+    _cancelPrefetch();
+    return _runSynthesis(
+      pageIndex,
+      (FishAudioCancelToken token) =>
+          token.guard(_requestTtsAudio(cleaned, token)),
+    );
   }
 
   Future<File> synthesizeToFile({
@@ -197,24 +427,36 @@ class FishAudioSpeechService extends GetxController {
     if (cleaned.isEmpty) {
       throw StateError('当前页未识别到可朗读文本');
     }
-    activePageIndex = pageIndex;
-    lastError = null;
-    status = FishAudioSpeechState.synthesizing;
-    update(<Object>[speechStateId]);
-    try {
-      final File file = await _resolveOrSynthesize(
+    return _runSynthesis(pageIndex, (FishAudioCancelToken token) async {
+      final File file = await _obtainAudio(
         cleaned,
         forceRegenerate: forceRegenerate,
+        token: token,
       );
-      status = FishAudioSpeechState.idle;
-      activePageIndex = null;
-      update(<Object>[speechStateId]);
+      _handedOutPath = file.path;
       return file;
+    });
+  }
+
+  Future<T> _runSynthesis<T>(
+    int pageIndex,
+    Future<T> Function(FishAudioCancelToken token) synthesize,
+  ) async {
+    final FishAudioCancelToken token = _beginRequest(pageIndex);
+    try {
+      await token.guard(_playback.stop());
+      final T result = await synthesize(token);
+      token.throwIfCancelled();
+      _finishRequest(token);
+      return result;
+    } on FishAudioCancelledException {
+      rethrow;
     } on Object catch (error) {
+      if (!_isCurrent(token)) {
+        throw const FishAudioCancelledException();
+      }
       lastError = error.toString();
-      status = FishAudioSpeechState.idle;
-      activePageIndex = null;
-      update(<Object>[speechStateId]);
+      _finishRequest(token);
       rethrow;
     }
   }
@@ -222,6 +464,7 @@ class FishAudioSpeechService extends GetxController {
   Future<File> _resolveOrSynthesize(
     String text, {
     required bool forceRegenerate,
+    required FishAudioCancelToken token,
   }) async {
     await _cacheDirectory.create(recursive: true);
     final String cacheKey = _buildCacheKey(text);
@@ -230,16 +473,33 @@ class FishAudioSpeechService extends GetxController {
         !forceRegenerate &&
         await cached.exists() &&
         await cached.length() > 44) {
+      await _touch(cached);
       return cached;
     }
 
-    final List<int> audioBytes = await _requestTtsAudio(text);
-    final File temp = File('${cached.path}.tmp');
-    await temp.writeAsBytes(audioBytes, flush: true);
-    if (await cached.exists()) {
-      await cached.delete();
+    token.throwIfCancelled();
+    final List<int> audioBytes = await _requestTtsAudio(text, token);
+    token.throwIfCancelled();
+    final File file = await _writeCacheFile(cached, audioBytes);
+    await trimCache(keep: file.path);
+    return file;
+  }
+
+  Future<File> _writeCacheFile(File target, List<int> bytes) async {
+    final File temp = File('${target.path}.${_tempSequence++}.tmp');
+    await temp.writeAsBytes(bytes, flush: true);
+    if (await target.exists()) {
+      await target.delete();
     }
-    return temp.rename(cached.path);
+    return temp.rename(target.path);
+  }
+
+  Future<void> _touch(File file) async {
+    try {
+      await file.setLastModified(DateTime.now());
+    } on FileSystemException {
+      // Only affects eviction order.
+    }
   }
 
   String _buildCacheKey(
@@ -324,7 +584,13 @@ class FishAudioSpeechService extends GetxController {
     return false;
   }
 
-  Future<List<int>> _requestTtsAudio(String text) async {
+  Future<List<int>> _requestTtsAudio(
+    String text,
+    FishAudioCancelToken token,
+  ) async {
+    if (_synthesizer != null) {
+      return _synthesizer(text, token);
+    }
     final String base =
         fishAudioSetting.endpointUrl.value.replaceAll(RegExp(r'/+$'), '');
     final Uri? baseUri = Uri.tryParse(base);
@@ -379,8 +645,10 @@ class FishAudioSpeechService extends GetxController {
           'referenceText': fishAudioSetting.referenceAudioText.value,
         if (references != null) 'references': references,
       };
-      final List<int>? remoteBytes = await lanSharingRuntime.trustService
-          .requestRemoteTts(params: params);
+      token.throwIfCancelled();
+      final List<int>? remoteBytes = await token.guard(
+        lanSharingRuntime.trustService.requestRemoteTts(params: params),
+      );
       if (remoteBytes != null && remoteBytes.isNotEmpty) {
         return remoteBytes;
       }
@@ -389,7 +657,7 @@ class FishAudioSpeechService extends GetxController {
       }
     }
 
-    return synthesizeAudioBytes(text: text);
+    return synthesizeAudioBytes(text: text, cancelToken: token);
   }
 
   /// Host-side cached synthesis used by LAN remote TTS requests so mobile
@@ -440,6 +708,7 @@ class FishAudioSpeechService extends GetxController {
       if (!forceRegenerate &&
           await cached.exists() &&
           await cached.length() > 44) {
+        await _touch(cached);
         return cached.readAsBytes();
       }
     }
@@ -459,12 +728,8 @@ class FishAudioSpeechService extends GetxController {
     );
     if (cached != null && bytes.length > 44) {
       try {
-        final File temp = File('${cached.path}.tmp');
-        await temp.writeAsBytes(bytes, flush: true);
-        if (await cached.exists()) {
-          await cached.delete();
-        }
-        await temp.rename(cached.path);
+        await _writeCacheFile(cached, bytes);
+        await trimCache(keep: cached.path);
       } on Object {
         // Best-effort host WAV caching.
       }
@@ -486,6 +751,7 @@ class FishAudioSpeechService extends GetxController {
     String? toneModeOverride,
     String? customToneInstructOverride,
     FishAudioLlmProsodyAnnotator? llmAnnotator,
+    FishAudioCancelToken? cancelToken,
   }) async {
     final String base =
         fishAudioSetting.endpointUrl.value.replaceAll(RegExp(r'/+$'), '');
@@ -618,7 +884,7 @@ class FishAudioSpeechService extends GetxController {
       for (int attempt = 0; attempt < 2; attempt++) {
         final HttpClient client = HttpClient();
         client.connectionTimeout = const Duration(seconds: 10);
-        _activeClient = client;
+        cancelToken?.attach(client);
         try {
           for (final String route in const <String>[
             '/v1/tts',
@@ -656,13 +922,12 @@ class FishAudioSpeechService extends GetxController {
               await response.drain<void>();
               lastErr = StateError('HTTP ${response.statusCode} from $uri');
             } on Object catch (error) {
+              cancelToken?.throwIfCancelled();
               lastErr = error;
             }
           }
         } finally {
-          if (identical(_activeClient, client)) {
-            _activeClient = null;
-          }
+          cancelToken?.detach(client);
           client.close(force: true);
         }
         if (attempt == 0 &&
@@ -670,10 +935,12 @@ class FishAudioSpeechService extends GetxController {
             isLocalEndpoint &&
             modelId != null &&
             modelId.isNotEmpty) {
-          final bool started = await _tryStartLocalMlxServer(
+          final Future<bool> start = _startLocalMlxServerOnce(
             modelId: modelId,
             port: baseUri.hasPort ? baseUri.port : 8080,
           );
+          final bool started =
+              await (cancelToken == null ? start : cancelToken.guard(start));
           if (started) {
             continue;
           }
@@ -694,11 +961,21 @@ class FishAudioSpeechService extends GetxController {
     }
   }
 
+  /// Only ever holds a server process started by this app.
   Process? _localServerProcess;
+  Future<bool>? _localServerStart;
+  final List<Worker> _serverSettingWorkers = <Worker>[];
+  AppLifecycleListener? _exitListener;
 
   void stopLocalServer() {
     final Process? proc = _localServerProcess;
     _localServerProcess = null;
+    for (final Worker worker in _serverSettingWorkers) {
+      worker.dispose();
+    }
+    _serverSettingWorkers.clear();
+    _exitListener?.dispose();
+    _exitListener = null;
     if (proc != null) {
       try {
         proc.kill();
@@ -706,6 +983,52 @@ class FishAudioSpeechService extends GetxController {
         // Ignore already-exited server process.
       }
     }
+  }
+
+  /// Takes ownership of a server this app started: it is stopped when its
+  /// settings change or the app exits.
+  @visibleForTesting
+  void trackLocalServer(Process process) {
+    stopLocalServer();
+    _localServerProcess = process;
+    _serverSettingWorkers.addAll(<Worker>[
+      ever(fishAudioSetting.endpointUrl, (_) => stopLocalServer()),
+      ever(fishAudioSetting.selectedModelId, (_) => stopLocalServer()),
+      ever(fishAudioSetting.enabled, (bool enabled) {
+        if (!enabled) {
+          stopLocalServer();
+        }
+      }),
+    ]);
+    try {
+      _exitListener = AppLifecycleListener(
+        onExitRequested: () async {
+          stopLocalServer();
+          return AppExitResponse.exit;
+        },
+        onDetach: stopLocalServer,
+      );
+    } on Object {
+      // No widgets binding (headless tests).
+    }
+    unawaited(
+      process.exitCode.then((_) {
+        if (identical(_localServerProcess, process)) {
+          _localServerProcess = null;
+        }
+      }),
+    );
+  }
+
+  /// Concurrent requests share one startup attempt.
+  Future<bool> _startLocalMlxServerOnce({
+    required String modelId,
+    required int port,
+  }) {
+    return _localServerStart ??= _tryStartLocalMlxServer(
+      modelId: modelId,
+      port: port,
+    ).whenComplete(() => _localServerStart = null);
   }
 
   Future<bool> _tryStartLocalMlxServer({
@@ -736,7 +1059,7 @@ class FishAudioSpeechService extends GetxController {
           '$port',
         ],
       );
-      _localServerProcess = proc;
+      trackLocalServer(proc);
       unawaited(proc.stdout.drain<void>());
       proc.stderr.transform(utf8.decoder).listen((String chunk) {
         final String trimmed = chunk.trim();
@@ -744,13 +1067,6 @@ class FishAudioSpeechService extends GetxController {
           log.debug('mlx_audio.server: $trimmed');
         }
       });
-      unawaited(
-        proc.exitCode.then((_) {
-          if (identical(_localServerProcess, proc)) {
-            _localServerProcess = null;
-          }
-        }),
-      );
       final DateTime deadline = DateTime.now().add(const Duration(seconds: 25));
       while (DateTime.now().isBefore(deadline) && _localServerProcess != null) {
         final HttpClient probe = HttpClient();
@@ -779,37 +1095,13 @@ class FishAudioSpeechService extends GetxController {
       return false;
     }
   }
+}
 
-  Future<void> _playAudioFile(File audioFile, {required int token}) async {
-    if (!Platform.isMacOS) {
-      toast('readerVoicePlaybackUnsupported'.tr);
-      status = FishAudioSpeechState.idle;
-      activePageIndex = null;
-      update(<Object>[speechStateId]);
-      return;
-    }
+class _PrefetchJob {
+  _PrefetchJob(this.key);
 
-    status = FishAudioSpeechState.playing;
-    update(<Object>[speechStateId]);
-
-    final String speed = fishAudioSetting.speechSpeed.value.toStringAsFixed(2);
-    final String volume =
-        fishAudioSetting.speechVolume.value.toStringAsFixed(2);
-    final Process process = await Process.start('afplay', <String>[
-      '-r',
-      speed,
-      '-v',
-      volume,
-      audioFile.path,
-    ]);
-    _activeProcess = process;
-    await process.exitCode;
-    if (token != _generation) {
-      return;
-    }
-    _activeProcess = null;
-    status = FishAudioSpeechState.idle;
-    activePageIndex = null;
-    update(<Object>[speechStateId]);
-  }
+  final String key;
+  final FishAudioCancelToken token = FishAudioCancelToken();
+  bool started = false;
+  late final Future<void> done;
 }

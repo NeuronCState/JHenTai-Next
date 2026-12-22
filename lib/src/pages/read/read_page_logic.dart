@@ -58,6 +58,7 @@ import '../../service/local_config_service.dart';
 import '../../service/log.dart';
 import '../../service/lan_sharing_runtime.dart';
 import '../../service/lan_device_trust_service.dart';
+import '../../service/fish_audio_page_turn.dart';
 import '../../service/fish_audio_speech_service.dart';
 import '../../service/gallery_download/gallery_images_retainer.dart';
 import '../../service/read_progress_service.dart';
@@ -217,6 +218,20 @@ class ReadPageLogic extends GetxController
       readerBookmarkFloatingBallPositionStore;
   late final ReaderFloatingBallPositionStore
       readerVoiceFloatingBallPositionStore;
+
+  late final FishAudioPageTurnController _voicePageTurn =
+      FishAudioPageTurnController(
+    currentPage: () => state.readPageInfo.currentImageIndex,
+    speak: (int pageIndex) {
+      final BuildContext? context = Get.context;
+      if (context != null && !isClosed) {
+        unawaited(_speakPage(pageIndex, context));
+      }
+    },
+    interrupt: () => unawaited(
+      fishAudioSpeechService.stop(keepPrefetch: true),
+    ),
+  );
 
   bool inited = false;
   Completer<void> delayInitCompleter = Completer<void>();
@@ -631,6 +646,7 @@ class ReadPageLogic extends GetxController
     // Leaving the gallery must stop any in-flight translation batch so the
     // OCR/API work is not carried on in the background.
     imageTranslationService.cancelBatch();
+    _voicePageTurn.dispose();
     unawaited(fishAudioSpeechService.stop());
     _cancelInpaintingTasks();
     for (final ImageTranslationRequest request
@@ -1660,6 +1676,9 @@ class ReadPageLogic extends GetxController
 
   void handleSlideEnd(double pageNo) {
     jump2ImageIndex((pageNo - 1).toInt());
+    // handleSlide already moved currentImageIndex, so recordReadProgress will
+    // not see this as a page change.
+    _voicePageTurn.onPageChanged((pageNo - 1).toInt());
   }
 
   /// Sync thumbnails after user scrolling to image whose index is [targetImageIndex]
@@ -1986,6 +2005,7 @@ class ReadPageLogic extends GetxController
     }
 
     state.readPageInfo.currentImageIndex = index;
+    _voicePageTurn.onPageChanged(index);
 
     /// The thumbnail strip is only on screen while the menu is open; skip its
     /// rebuild when the menu is closed.
@@ -2070,42 +2090,155 @@ class ReadPageLogic extends GetxController
     BuildContext context, {
     bool forceRegenerate = false,
   }) async {
+    _voicePageTurn.cancelPending();
     if (fishAudioSpeechService.isBusy && !forceRegenerate) {
       await fishAudioSpeechService.stop();
       return;
     }
+    await _speakPage(
+      state.readPageInfo.currentImageIndex,
+      context,
+      forceRegenerate: forceRegenerate,
+    );
+  }
+
+  Future<void> _speakPage(
+    int pageIndex,
+    BuildContext context, {
+    bool forceRegenerate = false,
+  }) async {
     final bool isMobile = GetPlatform.isAndroid || GetPlatform.isIOS;
     if (isMobile && !lanDeviceTrustService.hasConnectedDevice) {
       toast('fishAudioMobileHostRequired'.tr);
       return;
     }
-    final int pageIndex = state.readPageInfo.currentImageIndex;
-    final ImageTranslationRequest? request =
-        state.imageTranslationRequests[pageIndex];
-    final String cacheKey = request?.cacheKey ?? _batchPageKey(pageIndex);
-    final ImageTranslationResult result = imageTranslationService.resultFor(
-      cacheKey,
-    );
-    final String text = switch (fishAudioSetting.textSource.value) {
-      FishAudioTextSource.translatedFirst =>
-        result.translatedText.trim().isNotEmpty
-            ? result.translatedText
-            : result.sourceText,
-      FishAudioTextSource.ocrOriginal => result.sourceText,
-      FishAudioTextSource.vlmScript =>
-        result.translatedText.trim().isNotEmpty
-            ? result.translatedText
-            : result.sourceText,
-    };
-    if (text.trim().isEmpty) {
-      toast('readerVoiceNoText'.tr);
+    final readPageInfo = state.readPageInfo;
+    bool isStillOnPage() =>
+        !isClosed &&
+        identical(state.readPageInfo, readPageInfo) &&
+        readPageInfo.currentImageIndex == pageIndex;
+
+    String text = _voiceTextFor(pageIndex);
+    if (text.isEmpty) {
+      final FishAudioCancelToken token =
+          fishAudioSpeechService.beginPreparing(pageIndex);
+      try {
+        text = await token.guard(
+          _recognizeVoiceText(pageIndex, context, token),
+        );
+      } on FishAudioCancelledException {
+        return;
+      } catch (e, stack) {
+        log.warning('Text recognition for speech failed on page $pageIndex: $e');
+        log.trace(stack);
+      }
+      if (token.isCancelled) {
+        return;
+      }
+      // speakText may return early (e.g. only sound effects), so release the
+      // busy state here.
+      fishAudioSpeechService.finishPreparing(token);
+      if (text.isEmpty) {
+        if (isStillOnPage()) {
+          toast('readerVoiceNoText'.tr);
+        }
+        return;
+      }
+    }
+    if (!isStillOnPage()) {
       return;
     }
     await fishAudioSpeechService.speakText(
       pageIndex: pageIndex,
       text: text,
       forceRegenerate: forceRegenerate,
+      nextPageText: () =>
+          isStillOnPage() ? _voiceTextFor(pageIndex + 1) : null,
     );
+  }
+
+  /// Text already known for a page of this gallery. Only the page's own
+  /// request key is used: the `batch-page:N` fallback key is shared between
+  /// galleries and may hold another gallery's result.
+  String _voiceTextFor(int pageIndex) {
+    final ImageTranslationRequest? request =
+        state.imageTranslationRequests[pageIndex];
+    if (request == null) {
+      return '';
+    }
+    return fishAudioPageText(
+      imageTranslationService.resultFor(request.cacheKey),
+      fishAudioSetting.textSource.value,
+    );
+  }
+
+  /// Runs the reader's recognition (and, unless reading the original,
+  /// translation) flow for one page and returns the text to speak.
+  Future<String> _recognizeVoiceText(
+    int pageIndex,
+    BuildContext context,
+    FishAudioCancelToken token,
+  ) async {
+    bool isAbandoned() =>
+        token.isCancelled ||
+        isClosed ||
+        state.readPageInfo.currentImageIndex != pageIndex;
+
+    // A freshly turned page may not have its image parsed yet.
+    for (int i = 0; i < 50 && state.images[pageIndex] == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (isAbandoned()) {
+        return '';
+      }
+    }
+
+    // A batch owns the shared OCR/translation task slots; only wait for it.
+    if (!imageTranslationService.isBatchTranslating) {
+      imageTranslationService.resetCancelFlag();
+      final RecognizedImage? recognized =
+          await layoutLogic.recognizeImage(pageIndex, context);
+      if (recognized != null) {
+        final bool originalOnly = fishAudioSetting.textSource.value ==
+            FishAudioTextSource.ocrOriginal;
+        if (originalOnly || isAbandoned()) {
+          // recognizeImage left the page waiting for a translation that will
+          // not run; drop that state.
+          imageTranslationService.removeResult(recognized.cacheKey);
+          layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
+          return originalOnly ? recognized.sourceText.trim() : '';
+        }
+        await layoutLogic.translateRecognizedImage(
+          pageIndex,
+          context,
+          recognized,
+        );
+        final String text = _voiceTextFor(pageIndex);
+        return text.isNotEmpty ? text : recognized.sourceText.trim();
+      }
+    }
+
+    // Already recognized (cache), or another flow is working on this page.
+    for (int i = 0; i < 300; i++) {
+      final ImageTranslationRequest? request =
+          state.imageTranslationRequests[pageIndex];
+      if (request == null) {
+        return '';
+      }
+      final ImageTranslationResult result =
+          imageTranslationService.resultFor(request.cacheKey);
+      final String text = _voiceTextFor(pageIndex);
+      if (text.isNotEmpty || result.isTerminal) {
+        return text;
+      }
+      if (result.status == ImageTranslationStatus.idle) {
+        return '';
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (isAbandoned()) {
+        return '';
+      }
+    }
+    return '';
   }
 
   Future<void> openFishAudioVoiceConfig(BuildContext context) async {

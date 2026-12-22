@@ -3253,6 +3253,16 @@ class NativeBridgeV3Handlers {
     final String text = args['text']?.toString() ?? '';
     final bool forceRegenerate = args['forceRegenerate'] == true;
     final bool returnAudioPath = args['returnAudioPath'] == true;
+    if (args['interrupt'] == true) {
+      // Page turn: stop this page but keep the next page's prefetch running.
+      await fishAudioSpeechService.stop(keepPrefetch: true);
+      return <String, dynamic>{'ok': true};
+    }
+    if (args['prefetch'] == true) {
+      // Background cache fill: no task entry and no visible state.
+      unawaited(fishAudioSpeechService.prefetch(text: text));
+      return <String, dynamic>{'ok': true};
+    }
     final String taskId = 'tts:${DateTime.now().microsecondsSinceEpoch}';
     _activeInferenceTasks[taskId] = <String, dynamic>{
       'id': taskId,
@@ -3297,6 +3307,8 @@ class NativeBridgeV3Handlers {
         forceRegenerate: forceRegenerate,
       );
       return <String, dynamic>{'ok': true};
+    } on FishAudioCancelledException {
+      return <String, dynamic>{'ok': false, 'cancelled': true};
     } finally {
       _activeInferenceTasks.remove(taskId);
     }

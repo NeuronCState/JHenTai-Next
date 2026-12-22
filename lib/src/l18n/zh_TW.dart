@@ -734,7 +734,6 @@ class zh_TW {
       'readerVoiceSeedRandom': '留空為隨機種子',
       'readerVoiceNoText': '目前頁暫無可朗讀文字，請先翻譯或辨識本頁。',
       'readerVoiceSynthesizeFailed': '語音合成失敗，請確認 Fish Audio 服務位址已啟動。',
-      'readerVoicePlaybackUnsupported': '目前平台暫未接入本機播放器，僅支援合成快取。',
       'inferenceModelReady': '已就緒',
       'inferenceModelNotIntegrated': '推理尚未就緒，請在推理設定查看具體狀態',
       'inferenceOcrModel': 'PP-OCRv6 small 多語言 OCR',

@@ -232,7 +232,7 @@ jobs:
         run: |
           # Prepare build depends
           sudo apt-get update -y
-          sudo apt-get install -y ninja-build libfuse2 webkit2gtk-4.1 libayatana-appindicator3-dev
+          sudo apt-get install -y ninja-build libfuse2 webkit2gtk-4.1 libayatana-appindicator3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
           
           # Compile
           flutter build linux --release -t lib/src/main.dart
@@ -264,7 +264,7 @@ jobs:
         run: |
           # Prepare build depends
           sudo apt-get update -y
-          sudo apt-get install -y ninja-build libfuse2 webkit2gtk-4.1
+          sudo apt-get install -y ninja-build libfuse2 webkit2gtk-4.1 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
           
           # Compile
           flutter build linux --release -t lib/src/main.dart

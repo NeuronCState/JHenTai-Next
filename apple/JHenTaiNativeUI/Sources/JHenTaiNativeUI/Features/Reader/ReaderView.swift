@@ -112,6 +112,9 @@ public struct ReaderView: View {
     @State private var aiVoiceConfig: [String: JSONValue] = [:]
     @State private var speechPlayer = NativeSpeechAudioPlayer()
     @State private var autoSpeakTask: Task<Void, Never>?
+    @State private var speechTask: Task<Void, Never>?
+    @State private var speechStopTask: Task<Void, Never>?
+    @State private var speechGate = ReaderSpeechRequestGate()
     @State private var isAutoTurnActive: Bool = false
     @State private var autoTurnInterval: Double = 3.0
     @State private var autoTurnTask: Task<Void, Never>?
@@ -669,6 +672,7 @@ public struct ReaderView: View {
             stopAutoTurn()
             autoSpeakTask?.cancel()
             autoSpeakTask = nil
+            cancelSpeechRequest()
             speechPlayer.stop()
             Task { _ = try? await client.stopSpeech() }
             verticalJumpTask?.cancel()
@@ -2003,10 +2007,13 @@ public struct ReaderView: View {
         if aiVoiceConfig["interruptOnPageTurn"]?.boolValue ?? true {
             autoSpeakTask?.cancel()
             autoSpeakTask = nil
+            // An in-flight request must die even while nothing is audible.
+            let hadSpeech = isSpeakingVoice || speechGate.hasPendingRequest
+            cancelSpeechRequest()
             speechPlayer.stop()
-            if isSpeakingVoice {
+            if hadSpeech {
                 isSpeakingVoice = false
-                Task { _ = try? await client.stopSpeech() }
+                requestSpeechInterrupt()
             }
         }
         guard let sessionId = session?.sessionId else { return }
@@ -2290,55 +2297,79 @@ public struct ReaderView: View {
             isSpeakingVoice = false
             autoSpeakTask?.cancel()
             autoSpeakTask = nil
+            cancelSpeechRequest()
             speechPlayer.stop()
-            Task {
-                _ = try? await client.stopSpeech()
-            }
+            requestSpeechStop()
             return
         }
         speakCurrentPage(forceRegenerate: false)
     }
 
+    private func cancelSpeechRequest() {
+        speechGate.invalidate()
+        speechTask?.cancel()
+        speechTask = nil
+    }
+
+    private func requestSpeechStop() {
+        speechStopTask = Task { _ = try? await client.stopSpeech() }
+    }
+
+    /// Page-turn stop: unlike `stopSpeech`, keeps the next page's prefetch running.
+    private func requestSpeechInterrupt() {
+        let transport = client.transport
+        speechStopTask = Task {
+            _ = try? await transport.invoke(method: "ai.speakText", arguments: ["interrupt": true])
+        }
+    }
+
     private func speakCurrentPage(forceRegenerate: Bool) {
         let targetPage = currentPage
-        let textSource = aiVoiceConfig["textSource"]?.stringValue ?? "translatedFirst"
+        let storedSource = aiVoiceConfig["textSource"]?.stringValue ?? "translatedFirst"
+        // vlmScript has no implementation and behaves as translatedFirst.
+        let textSource = storedSource == "ocrOriginal" ? storedSource : "translatedFirst"
         let existingText = pageSpeechText(for: targetPage, textSource: textSource)
-        if !existingText.isEmpty {
-            startSpeech(pageIndex: targetPage, text: existingText, forceRegenerate: forceRegenerate)
-            return
-        }
-        guard let sessionId = session?.sessionId else {
+        let sessionId = session?.sessionId
+        if existingText.isEmpty && sessionId == nil {
             client.showLocalToast("当前页未识别到可朗读文本")
             return
         }
-        client.showLocalToast("正在识别当前页文字...")
+        speechTask?.cancel()
+        let ticket = speechGate.begin(sessionId: sessionId, pageIndex: targetPage)
         isSpeakingVoice = true
-        Task {
-            do {
-                let extracted = try await client.extractReaderPageSpeechText(
-                    sessionId: sessionId,
-                    pageIndex: targetPage,
-                    textSource: textSource
-                )
-                let resolvedText = extracted.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !resolvedText.isEmpty else {
-                    isSpeakingVoice = false
-                    if extracted.error == "OCR_NOT_CONFIGURED" {
-                        client.showLocalToast("请先安装 PP-OCRv6 small OCR 模型（本机或局域网主机）")
-                    } else {
-                        client.showLocalToast("当前页未识别到可朗读文本")
+        speechTask = Task {
+            var text = existingText
+            if text.isEmpty, let sessionId {
+                client.showLocalToast("正在识别当前页文字...")
+                do {
+                    let extracted = try await client.extractReaderPageSpeechText(
+                        sessionId: sessionId,
+                        pageIndex: targetPage,
+                        textSource: textSource
+                    )
+                    guard isSpeechRequestLive(ticket) else {
+                        finishSpeechRequest(ticket)
+                        return
                     }
+                    text = extracted.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if text.isEmpty {
+                        finishSpeechRequest(ticket)
+                        if extracted.error == "OCR_NOT_CONFIGURED" {
+                            client.showLocalToast("请先安装 PP-OCRv6 small OCR 模型（本机或局域网主机）")
+                        } else {
+                            client.showLocalToast("当前页未识别到可朗读文本")
+                        }
+                        return
+                    }
+                } catch {
+                    if isSpeechRequestLive(ticket) {
+                        client.showLocalToast(error.localizedDescription)
+                    }
+                    finishSpeechRequest(ticket)
                     return
                 }
-                await runSpeechRequest(
-                    pageIndex: targetPage,
-                    text: resolvedText,
-                    forceRegenerate: forceRegenerate
-                )
-            } catch {
-                isSpeakingVoice = false
-                client.showLocalToast(error.localizedDescription)
             }
+            await runSpeechRequest(ticket: ticket, text: text, forceRegenerate: forceRegenerate)
         }
     }
 
@@ -2355,37 +2386,72 @@ public struct ReaderView: View {
         return (dto.ocrText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func startSpeech(pageIndex: Int, text: String, forceRegenerate: Bool) {
-        isSpeakingVoice = true
-        Task {
-            await runSpeechRequest(pageIndex: pageIndex, text: text, forceRegenerate: forceRegenerate)
-        }
+    private func isSpeechRequestLive(_ ticket: ReaderSpeechRequestGate.Ticket) -> Bool {
+        !Task.isCancelled
+            && speechGate.accepts(ticket, sessionId: session?.sessionId, pageIndex: currentPage)
     }
 
-    private func runSpeechRequest(pageIndex: Int, text: String, forceRegenerate: Bool) async {
+    /// No-op for a superseded request, so it cannot reset a newer one's state.
+    private func finishSpeechRequest(_ ticket: ReaderSpeechRequestGate.Ticket) {
+        guard speechGate.finish(ticket) else { return }
+        isSpeakingVoice = speechPlayer.isPlaying
+    }
+
+    private func runSpeechRequest(
+        ticket: ReaderSpeechRequestGate.Ticket,
+        text: String,
+        forceRegenerate: Bool
+    ) async {
+        // A pending stop must reach the host first, or it would cancel this request.
+        await speechStopTask?.value
+        guard isSpeechRequestLive(ticket) else {
+            finishSpeechRequest(ticket)
+            return
+        }
         do {
             let response = try await client.speakPageText(
-                pageIndex: pageIndex,
+                pageIndex: ticket.pageIndex,
                 text: text,
                 forceRegenerate: forceRegenerate,
                 returnAudioPath: true
             )
+            guard isSpeechRequestLive(ticket) else {
+                finishSpeechRequest(ticket)
+                return
+            }
             let speed = response.speed ?? (aiVoiceConfig["speechSpeed"]?.doubleValue ?? 1.0)
             let volume = response.volume ?? (aiVoiceConfig["speechVolume"]?.doubleValue ?? 1.0)
-            if let b64 = response.audioBase64, !b64.isEmpty, let audioData = Data(base64Encoded: b64) {
-                try speechPlayer.play(data: audioData, speed: speed, volume: volume) {
-                    isSpeakingVoice = false
-                }
-            } else if let audioPath = response.audioPath, !audioPath.isEmpty {
-                try speechPlayer.play(path: audioPath, speed: speed, volume: volume) {
-                    isSpeakingVoice = false
-                }
-            } else {
-                isSpeakingVoice = false
+            let onFinished: @MainActor () -> Void = {
+                if !speechGate.hasPendingRequest { isSpeakingVoice = false }
             }
+            if let b64 = response.audioBase64, !b64.isEmpty, let audioData = Data(base64Encoded: b64) {
+                try speechPlayer.play(data: audioData, speed: speed, volume: volume, onFinished: onFinished)
+            } else if let audioPath = response.audioPath, !audioPath.isEmpty {
+                try speechPlayer.play(path: audioPath, speed: speed, volume: volume, onFinished: onFinished)
+            }
+            finishSpeechRequest(ticket)
+            prefetchSpeech(after: ticket.pageIndex)
         } catch {
-            client.showLocalToast(error.localizedDescription)
-            isSpeakingVoice = false
+            if isSpeechRequestLive(ticket) {
+                client.showLocalToast(error.localizedDescription)
+            }
+            finishSpeechRequest(ticket)
+        }
+    }
+
+    /// Asks the host to synthesize the next page into its cache, only when the
+    /// page's text is already on hand.
+    private func prefetchSpeech(after pageIndex: Int) {
+        guard aiVoiceConfig["prefetchNextPage"]?.boolValue ?? true else { return }
+        let storedSource = aiVoiceConfig["textSource"]?.stringValue ?? "translatedFirst"
+        let text = pageSpeechText(for: pageIndex + 1, textSource: storedSource)
+        guard !text.isEmpty else { return }
+        let transport = client.transport
+        Task {
+            _ = try? await transport.invoke(
+                method: "ai.speakText",
+                arguments: ["pageIndex": pageIndex + 1, "text": text, "prefetch": true]
+            )
         }
     }
 
@@ -3075,6 +3141,15 @@ private struct ReaderVoiceConfigSheetView: View {
         selectedModelId.contains("drama-3")
     }
 
+    /// vlmScript has no implementation; a stored value shows as translatedFirst.
+    private var textSourceBinding: Binding<String> {
+        let stored = stringBinding("textSource", defaultValue: "translatedFirst")
+        return Binding(
+            get: { stored.wrappedValue == "vlmScript" ? "translatedFirst" : stored.wrappedValue },
+            set: { stored.wrappedValue = $0 }
+        )
+    }
+
     private var isS2Pro: Bool {
         selectedModelId.contains("s2-pro")
     }
@@ -3137,7 +3212,6 @@ private struct ReaderVoiceConfigSheetView: View {
 
             if isDrama3 {
                 Section(l10n.t("aiVoiceDrama3Config")) {
-                    Toggle(l10n.t("aiVoiceMultiSpeaker"), isOn: boolBinding("enableMultiSpeaker", defaultValue: true))
                     Picker(l10n.t("aiVoiceEmotionStyle"), selection: stringBinding("emotionStyle", defaultValue: "natural")) {
                         Text(l10n.t("aiVoiceEmotionOff")).tag("off")
                         Text(l10n.t("aiVoiceEmotionNatural")).tag("natural")
@@ -3201,12 +3275,9 @@ private struct ReaderVoiceConfigSheetView: View {
             }
 
             Section(l10n.t("aiVoice")) {
-                Picker(l10n.t("aiVoiceTextSource"), selection: stringBinding("textSource", defaultValue: "translatedFirst")) {
+                Picker(l10n.t("aiVoiceTextSource"), selection: textSourceBinding) {
                     Text(l10n.t("aiVoiceSourceTranslated")).tag("translatedFirst")
                     Text(l10n.t("aiVoiceSourceOcr")).tag("ocrOriginal")
-                    if isDrama3 {
-                        Text(l10n.t("aiVoiceSourceVlm")).tag("vlmScript")
-                    }
                 }
                 Toggle(l10n.t("aiVoiceSkipSfx"), isOn: boolBinding("skipOnomatopoeia", defaultValue: true))
                 Toggle(l10n.t("aiVoiceAudioCache"), isOn: boolBinding("enableAudioCache", defaultValue: true))

@@ -734,7 +734,6 @@ class zh_CN {
       'readerVoiceSeedRandom': '留空为随机种子',
       'readerVoiceNoText': '当前页暂无可朗读文本，请先翻译或识别本页。',
       'readerVoiceSynthesizeFailed': '语音合成失败，请确认 Fish Audio 服务地址已启动。',
-      'readerVoicePlaybackUnsupported': '当前平台暂未接入本地播放器，仅支持合成缓存。',
       'inferenceModelReady': '已就绪',
       'inferenceModelNotIntegrated': '推理尚未就绪，请在推理设置查看具体状态',
       'inferenceOcrModel': 'PP-OCRv6 small 多语言 OCR',
