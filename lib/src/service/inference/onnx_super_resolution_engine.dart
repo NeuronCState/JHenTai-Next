@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:image/image.dart' as image;
 
@@ -10,7 +11,14 @@ import 'inference_task.dart';
 import 'inference_safety.dart';
 import 'onnx_ocr_engine.dart' show OnnxProviderResolver;
 import 'onnx_runtime.dart';
+import 'onnx_super_resolution_raster.dart';
 import 'super_resolution_inference_engine.dart';
+
+/// Runs the model on one planar (CHW, RGB, 0..1) square tile of side
+/// [tileSize] and returns the planar output of side `tileSize * scale`. The
+/// input buffer is reused for the next tile once the returned future completes.
+typedef SuperResolutionTileRunner =
+    Future<Float32List> Function(Float32List input, int tileSize);
 
 /// Immutable Real-ESRGAN model-file info, resolved on the UI isolate and passed
 /// to the super-resolution worker isolate, which cannot touch [OnnxModelStore].
@@ -30,8 +38,10 @@ class OnnxSuperResolutionModelInfo {
 ///
 /// Tiles overlap to provide convolution context, while only the central core is
 /// copied to the destination. This prevents seams without retaining a whole
-/// float output tensor for the page. The final RGBA canvas remains bounded by a
-/// platform-specific pixel budget.
+/// float output tensor for the page. Output is produced one row of tiles at a
+/// time; when `source * scale` exceeds the platform pixel budget, each finished
+/// strip is area-averaged into a smaller canvas of the same aspect ratio, so
+/// the canvas never exceeds the budget.
 ///
 /// All work is performed on the calling isolate; the super-resolution worker
 /// isolate owns an [OnnxRuntime] instance and drives this engine off the UI
@@ -43,12 +53,18 @@ class OnnxSuperResolutionInferenceEngine
     required this.providerResolver,
     required this.model,
     this.safetyConfig,
+    @visibleForTesting this.tileRunnerOverride,
+    @visibleForTesting this.maxOutputPixelsOverride,
   });
 
   final OnnxRuntime runtime;
   final OnnxProviderResolver providerResolver;
   final OnnxSuperResolutionModelInfo model;
   final InferenceSessionSafetyConfig? safetyConfig;
+
+  /// Replaces the native session so the file pipeline can be tested.
+  final SuperResolutionTileRunner? tileRunnerOverride;
+  final int? maxOutputPixelsOverride;
 
   int get _modelScale => model.scale;
   static bool get _isMobile => Platform.isIOS || Platform.isAndroid;
@@ -60,12 +76,16 @@ class OnnxSuperResolutionInferenceEngine
   static int tileOutputElements(int scale) =>
       (tileInputSize * scale) * (tileInputSize * scale) * 3;
   static const int _maxInputBytes = 150 * 1024 * 1024;
+  static int get maxOutputPixels =>
+      (_isMobile ? 16 : 100) * 1024 * 1024;
 
   @override
   String get displayName => 'ONNX · Super-Resolution x${model.scale}';
 
   @override
-  bool get isReady => runtime.isAvailable && providerResolver().isNotEmpty;
+  bool get isReady =>
+      tileRunnerOverride != null ||
+      (runtime.isAvailable && providerResolver().isNotEmpty);
 
   @override
   Future<void> upscale({
@@ -93,96 +113,51 @@ class OnnxSuperResolutionInferenceEngine
         await sourceFile.length() > _maxInputBytes) {
       throw StateError('super-resolution input is missing or exceeds 150 MiB');
     }
-    final ort.OrtSession? session = await runtime.session(
-      model.modelPath,
-      modelFingerprint: model.fingerprint,
-      providers: providerResolver(),
-      safetyConfig: safetyConfig,
-    );
-    if (session == null) {
-      // Surface the native creation error: the worker isolate used to swallow
-      // it, which left "not ready" as the only clue for an EP failure.
-      throw InferenceNotReadyException(
-        'onnx-super-resolution',
-        reason: runtime.sessionErrorFor(<String>[model.modelPath]),
+    ort.OrtSession? session;
+    if (tileRunnerOverride == null) {
+      session = await runtime.session(
+        model.modelPath,
+        modelFingerprint: model.fingerprint,
+        providers: providerResolver(),
+        safetyConfig: safetyConfig,
       );
+      if (session == null) {
+        // Surface the native creation error: the worker isolate used to swallow
+        // it, which left "not ready" as the only clue for an EP failure.
+        throw InferenceNotReadyException(
+          'onnx-super-resolution',
+          reason: runtime.sessionErrorFor(<String>[model.modelPath]),
+        );
+      }
     }
     // Session creation (slow on first load) and the decode below are long
     // awaits with no checkpoint; honour a cancel that lands during setup so we
     // do not read + decode + allocate the output canvas only to discard it.
     token.throwIfCancelled();
 
-    final image.Image? decoded = image.decodeImage(
-      await sourceFile.readAsBytes(),
-    );
-    if (decoded == null) {
-      throw StateError('unsupported super-resolution image');
-    }
-    final image.Image source = image.bakeOrientation(decoded);
+    final SuperResolutionPixels source = await _decodeSource(sourceFile);
     token.throwIfCancelled();
-    final int outWidth = _checkedMultiply(source.width, scale);
-    final int outHeight = _checkedMultiply(source.height, scale);
-    final int outputPixels = _checkedMultiply(outWidth, outHeight);
-    final int maxOutputPixels =
-        (Platform.isAndroid || Platform.isIOS)
-            ? 16 * 1024 * 1024
-            : 100 * 1024 * 1024;
-    if (outputPixels > maxOutputPixels) {
-      throw StateError(
-        'super-resolution output ${outWidth}x$outHeight exceeds the platform memory budget',
-      );
-    }
-    final image.Image output = image.Image(
-      width: outWidth,
-      height: outHeight,
-      numChannels: 4,
+    final SuperResolutionRaster raster = await stitchTiles(
+      source: source,
+      scale: scale,
+      tileCore: _tileCore,
+      tileOverlap: _tileOverlap,
+      maxOutputPixels: maxOutputPixelsOverride ?? maxOutputPixels,
+      runner:
+          tileRunnerOverride ??
+          (Float32List input, int size) =>
+              _runTile(session!, input, size, token),
+      token: token,
+      onProgress: onProgress,
     );
-    // The full output canvas (up to ~400 MB on desktop / ~160 MB on mobile) is
-    // now allocated; abort here if the user cancelled during setup rather than
-    // running every tile for a result nobody will keep.
-    token.throwIfCancelled();
-
-    final int tilesX = (source.width / _tileCore).ceil();
-    final int tilesY = (source.height / _tileCore).ceil();
-    final int totalTiles = tilesX * tilesY;
-    int completedTiles = 0;
-    for (int coreY = 0; coreY < source.height; coreY += _tileCore) {
-      for (int coreX = 0; coreX < source.width; coreX += _tileCore) {
-        token.throwIfCancelled();
-        final int coreWidth = math.min(_tileCore, source.width - coreX);
-        final int coreHeight = math.min(_tileCore, source.height - coreY);
-        final int originX = coreX - _tileOverlap;
-        final int originY = coreY - _tileOverlap;
-        // Pad every tile (including image borders) to a fixed square
-        // (432x432 on desktop, 224x224 on mobile) using edge-pixel
-        // replication so static-shape accelerators (CoreML / ANE, QNN) never
-        // recompile or fall back to CPU on border tiles.
-        final image.Image tile = extractPaddedTile(
-          source,
-          originX: originX,
-          originY: originY,
-          tileSize: tileInputSize,
-        );
-        final _TileOutput tileOutput = await _runTile(session, tile, token);
-        final int cropOffsetX = _tileOverlap * scale;
-        final int cropOffsetY = _tileOverlap * scale;
-        _copyCore(
-          tileOutput,
-          output,
-          sourceOffsetX: cropOffsetX,
-          sourceOffsetY: cropOffsetY,
-          destinationX: coreX * scale,
-          destinationY: coreY * scale,
-          width: coreWidth * scale,
-          height: coreHeight * scale,
-        );
-        completedTiles++;
-        onProgress?.call(completedTiles / totalTiles * 0.92);
-      }
-    }
 
     token.throwIfCancelled();
-    final Uint8List png = encodeRgbaPngNative(output, level: 3);
+    final Uint8List png = _encodeScanlines(
+      raster.width,
+      raster.height,
+      raster.scanlines,
+      level: 3,
+    );
     token.throwIfCancelled();
     final File destination = File(outputPath);
     await destination.parent.create(recursive: true);
@@ -202,27 +177,100 @@ class OnnxSuperResolutionInferenceEngine
     }
   }
 
-  Future<_TileOutput> _runTile(
-    ort.OrtSession session,
-    image.Image tile,
-    InferenceCancellationToken token,
-  ) async {
-    final int pixels = _checkedMultiply(tile.width, tile.height);
-    final Float32List input = Float32List(_checkedMultiply(pixels, 3));
-    for (int y = 0; y < tile.height; y++) {
-      for (int x = 0; x < tile.width; x++) {
-        final image.Pixel pixel = tile.getPixel(x, y);
-        final int index = y * tile.width + x;
-        input[index] = pixel.rNormalized.toDouble();
-        input[pixels + index] = pixel.gNormalized.toDouble();
-        input[pixels * 2 + index] = pixel.bNormalized.toDouble();
+  static Future<SuperResolutionPixels> _decodeSource(File file) async {
+    final image.Image? decoded = image.decodeImage(await file.readAsBytes());
+    if (decoded == null) {
+      throw StateError('unsupported super-resolution image');
+    }
+    return SuperResolutionPixels.fromImage(image.bakeOrientation(decoded));
+  }
+
+  /// Tiles [source] through [runner] and assembles the output one tile row at a
+  /// time. The result is `source * scale` when that fits [maxOutputPixels],
+  /// otherwise the exact area average of it at [outputSizeFor].
+  static Future<SuperResolutionRaster> stitchTiles({
+    required SuperResolutionPixels source,
+    required int scale,
+    required int tileCore,
+    required int tileOverlap,
+    required int maxOutputPixels,
+    required SuperResolutionTileRunner runner,
+    InferenceCancellationToken? token,
+    InferenceProgressCallback? onProgress,
+  }) async {
+    final int fullWidth = source.width * scale;
+    final int fullHeight = source.height * scale;
+    final ({int width, int height}) size = outputSizeFor(
+      fullWidth,
+      fullHeight,
+      maxOutputPixels,
+    );
+    final SuperResolutionRasterWriter writer = SuperResolutionRasterWriter(
+      sourceWidth: fullWidth,
+      sourceHeight: fullHeight,
+      width: size.width,
+      height: size.height,
+    );
+
+    final int tileSize = tileCore + tileOverlap * 2;
+    final int outTile = tileSize * scale;
+    final Float32List input = Float32List(tileSize * tileSize * 3);
+    final int maxStripRows = math.min(tileCore, source.height);
+    final Uint8List strip = Uint8List(fullWidth * maxStripRows * scale * 3);
+    final int tilesX = (source.width / tileCore).ceil();
+    final int totalTiles = tilesX * (source.height / tileCore).ceil();
+    int completedTiles = 0;
+    for (int coreY = 0; coreY < source.height; coreY += tileCore) {
+      final int stripRows = math.min(tileCore, source.height - coreY) * scale;
+      for (int coreX = 0; coreX < source.width; coreX += tileCore) {
+        token?.throwIfCancelled();
+        // Pad every tile (including image borders) to a fixed square
+        // (432x432 on desktop, 224x224 on mobile) using edge-pixel
+        // replication so static-shape accelerators (CoreML / ANE, QNN) never
+        // recompile or fall back to CPU on border tiles.
+        source.fillTile(
+          input,
+          originX: coreX - tileOverlap,
+          originY: coreY - tileOverlap,
+          tileSize: tileSize,
+        );
+        final Float32List output = await runner(input, tileSize);
+        if (output.length != outTile * outTile * 3) {
+          throw StateError('super-resolution tile output size mismatch');
+        }
+        copySuperResolutionCore(
+          output,
+          outputSide: outTile,
+          cropOffset: tileOverlap * scale,
+          strip: strip,
+          stripWidth: fullWidth,
+          destinationX: coreX * scale,
+          width: math.min(tileCore, source.width - coreX) * scale,
+          height: stripRows,
+        );
+        completedTiles++;
+        onProgress?.call(completedTiles / totalTiles * 0.92);
+      }
+      for (int y = 0; y < stripRows; y++) {
+        writer.addRow(strip, y * fullWidth * 3);
       }
     }
+    token?.throwIfCancelled();
+    writer.applyAlpha(source);
+    return SuperResolutionRaster(size.width, size.height, writer.scanlines);
+  }
+
+  Future<Float32List> _runTile(
+    ort.OrtSession session,
+    Float32List input,
+    int size,
+    InferenceCancellationToken token,
+  ) async {
     final ort.OrtValue inputTensor = await ort.OrtValue.fromList(input, <int>[
       1,
       3,
-      tile.height,
-      tile.width,
+      size,
+      size,
     ]);
     Map<String, ort.OrtValue>? outputs;
     try {
@@ -236,8 +284,8 @@ class OnnxSuperResolutionInferenceEngine
       if (shape.length != 4 ||
           shape[0] != 1 ||
           shape[1] != 3 ||
-          shape[2] != tileInputSize * _modelScale ||
-          shape[3] != tileInputSize * _modelScale) {
+          shape[2] != size * _modelScale ||
+          shape[3] != size * _modelScale) {
         throw StateError('unexpected super-resolution output shape: $shape');
       }
       final int outPixels = _checkedMultiply(shape[2], shape[3]);
@@ -254,16 +302,14 @@ class OnnxSuperResolutionInferenceEngine
       if (rawValues.length != elements) {
         throw StateError('Real-ESRGAN output data/shape mismatch');
       }
-      final Float32List values;
       if (rawValues is Float32List) {
-        values = rawValues;
-      } else {
-        values = Float32List(elements);
-        for (int i = 0; i < elements; i++) {
-          values[i] = (rawValues[i] as num).toDouble();
-        }
+        return rawValues;
       }
-      return _TileOutput(shape[3], shape[2], values);
+      final Float32List values = Float32List(elements);
+      for (int i = 0; i < elements; i++) {
+        values[i] = (rawValues[i] as num).toDouble();
+      }
+      return values;
     } finally {
       if (outputs != null) {
         for (final ort.OrtValue value in outputs.values) {
@@ -281,71 +327,9 @@ class OnnxSuperResolutionInferenceEngine
     int? tileSize,
   }) {
     final int size = tileSize ?? tileInputSize;
-    final image.Image tile = image.Image(
-      width: size,
-      height: size,
-      numChannels: 4,
-    );
-    final int maxX = source.width - 1;
-    final int maxY = source.height - 1;
-    for (int ty = 0; ty < size; ty++) {
-      final int sy = (originY + ty).clamp(0, maxY);
-      for (int tx = 0; tx < size; tx++) {
-        final int sx = (originX + tx).clamp(0, maxX);
-        final image.Pixel pixel = source.getPixel(sx, sy);
-        tile.setPixelRgba(tx, ty, pixel.r, pixel.g, pixel.b, pixel.a);
-      }
-    }
-    return tile;
-  }
-
-  void _copyCore(
-    _TileOutput source,
-    image.Image destination, {
-    required int sourceOffsetX,
-    required int sourceOffsetY,
-    required int destinationX,
-    required int destinationY,
-    required int width,
-    required int height,
-  }) {
-    final int plane = source.width * source.height;
-    final Float32List values = source.values;
-    final image.ImageData? data = destination.data;
-    if (data != null &&
-        data.format == image.Format.uint8 &&
-        data.numChannels == 4) {
-      final Uint8List dstBytes = data.toUint8List();
-      final int rowStride = data.rowStride;
-      for (int y = 0; y < height; y++) {
-        final int sourceRow = (sourceOffsetY + y) * source.width + sourceOffsetX;
-        int dstOffset = (destinationY + y) * rowStride + destinationX * 4;
-        for (int x = 0; x < width; x++) {
-          final int si = sourceRow + x;
-          dstBytes[dstOffset] = _clamp255(values[si] * 255.0);
-          dstBytes[dstOffset + 1] = _clamp255(values[plane + si] * 255.0);
-          dstBytes[dstOffset + 2] = _clamp255(values[plane * 2 + si] * 255.0);
-          dstBytes[dstOffset + 3] = 255;
-          dstOffset += 4;
-        }
-      }
-      return;
-    }
-    for (int y = 0; y < height; y++) {
-      final int sourceRow = (sourceOffsetY + y) * source.width;
-      final int destinationRow = destinationY + y;
-      for (int x = 0; x < width; x++) {
-        final int sourceIndex = sourceRow + sourceOffsetX + x;
-        destination.setPixelRgba(
-          destinationX + x,
-          destinationRow,
-          _clamp255(values[sourceIndex] * 255.0),
-          _clamp255(values[plane + sourceIndex] * 255.0),
-          _clamp255(values[plane * 2 + sourceIndex] * 255.0),
-          255,
-        );
-      }
-    }
+    return SuperResolutionPixels.fromImage(
+      source,
+    ).paddedTileImage(originX: originX, originY: originY, tileSize: size);
   }
 
   /// Fast RGBA PNG encoder backed by `dart:io`'s native zlib implementation,
@@ -380,6 +364,16 @@ class OnnxSuperResolutionInferenceEngine
         }
       }
     }
+    return _encodeScanlines(width, height, rawScanlines, level: level);
+  }
+
+  /// [rawScanlines] holds RGBA rows, each prefixed with PNG filter type 0.
+  static Uint8List _encodeScanlines(
+    int width,
+    int height,
+    Uint8List rawScanlines, {
+    required int level,
+  }) {
     final List<int> compressed = ZLibEncoder(level: level).convert(rawScanlines);
 
     final Uint8List ihdr = Uint8List(13);
@@ -447,14 +441,4 @@ class OnnxSuperResolutionInferenceEngine
     }
     return left * right;
   }
-
-  int _clamp255(double value) => value.isNaN ? 0 : value.round().clamp(0, 255);
-}
-
-class _TileOutput {
-  const _TileOutput(this.width, this.height, this.values);
-
-  final int width;
-  final int height;
-  final Float32List values;
 }

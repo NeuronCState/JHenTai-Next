@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -85,22 +86,30 @@ class ReaderPageSuperResolutionService {
         () => _runner(inputPath, outputPath),
       );
     } on Object catch (error) {
-      log.warning('Reader page super-resolution failed: $error');
+      _warnSafely('Reader page super-resolution failed: $error');
       return null;
     } finally {
       if (pauseAcquired) {
         try {
           await _releaseWholeGalleryPause();
         } on Object catch (error, stack) {
-          log.warning(
-            'Failed to resume whole-gallery super-resolution after reader task',
+          _warnSafely(
+            'Failed to resume whole-gallery super-resolution after reader task\n$stack',
             error,
-            true,
           );
-          log.trace(stack);
         }
       }
     }
+  }
+
+  /// A logger that is not initialised (or whose disk is full) must not turn a
+  /// handled failure into an uncaught one or skip releasing the pause lease.
+  static void _warnSafely(String message, [Object? error]) {
+    unawaited(
+      Future<void>.sync(
+        () => log.warning(message, error, error != null),
+      ).catchError((Object _) {}),
+    );
   }
 
   Future<void> _acquireWholeGalleryPause() async {

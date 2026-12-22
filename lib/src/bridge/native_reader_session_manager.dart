@@ -14,6 +14,7 @@ import 'package:jhentai/src/model/gallery_detail.dart';
 import 'package:jhentai/src/model/gallery_image.dart';
 import 'package:jhentai/src/model/gallery_thumbnail.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
+import 'package:jhentai/src/bridge/native_translation_queue.dart';
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/model/reader_bookmark.dart';
@@ -87,6 +88,8 @@ class NativeReaderSession {
   final pendingPrefetchPages = <int, bool>{};
   final activePrefetchPages = <int>{};
   int thumbnailsPerPage = 40;
+  /// Page on screen, from openSession and saveProgress; orders translation jobs.
+  int currentPageIndex = 0;
   final Set<int> loadedThumbnailPages = <int>{};
 
   NativeReaderSession({
@@ -104,6 +107,15 @@ class NativeReaderSession {
     this.retainedDownloadedImages = false,
     this.localFilePaths,
   });
+}
+
+/// Logging must never turn a handled failure into a second one.
+void _logTranslationFailure(String message, Object error, StackTrace stack) {
+  unawaited(
+    Future<void>.sync(
+      () => log.error(message, error, stack),
+    ).catchError((Object _) {}),
+  );
 }
 
 /// Manages headless Dart reader sessions backing the native SwiftUI Reader.
@@ -231,7 +243,7 @@ class NativeReaderSessionManager {
     };
   }
 
-  Future<void> _translationTail = Future<void>.value();
+  final NativeTranslationQueue _translationQueue = NativeTranslationQueue();
   String? _translationOwner;
   String? _activeTranslationKey;
 
@@ -499,6 +511,7 @@ class NativeReaderSessionManager {
       localFilePaths: localFiles,
     );
     session.thumbnailsPerPage = thumbsPerPage;
+    session.currentPageIndex = lastReadIndex;
     session.onlinePageHrefs.addAll(initialHrefs);
     if (loadedFirstThumbPage) {
       session.loadedThumbnailPages.add(0);
@@ -811,6 +824,7 @@ class NativeReaderSessionManager {
     }
 
     String? translationError;
+    String? translationErrorDetail;
     String? translatedImagePath;
     bool translationImageEmbedded = false;
     String? ocrText;
@@ -827,7 +841,7 @@ class NativeReaderSessionManager {
         sourceUrl: imageUrl,
         imageBytes: inMemoryDisplayBytes,
       );
-      final next = _translationTail.then((_) async {
+      Future<void> run() async {
         if (!_isOpen(session)) {
           return;
         }
@@ -920,12 +934,23 @@ class NativeReaderSessionManager {
                 }
               } else {
                 translationError = 'INPAINT_FALLBACK';
+                translationErrorDetail = repair.errorCode;
               }
             }
           }
-        } catch (_) {
+        } catch (error, stack) {
           translationError =
-              isTranslated ? 'INPAINT_FALLBACK' : 'TRANSLATION_FAILED';
+              isTranslated
+                  ? 'INPAINT_FALLBACK'
+                  : error is ImageTranslationException
+                  ? error.code
+                  : 'TRANSLATION_FAILED';
+          translationErrorDetail = error.toString();
+          _logTranslationFailure(
+            isTranslated ? 'Native inpainting failed' : 'Native translation failed',
+            error,
+            stack,
+          );
         } finally {
           _translationOwner = null;
           _activeTranslationKey = null;
@@ -933,12 +958,17 @@ class NativeReaderSessionManager {
             _translationService.removeResult(request.cacheKey);
           }
         }
-      });
-      _translationTail = next.then<void>(
-        (_) {},
-        onError: (Object _, StackTrace __) {},
+      }
+
+      await _translationQueue.add(
+        owner: session.sessionId,
+        priority:
+            () =>
+                pageIndex == session.currentPageIndex
+                    ? NativeTranslationPriority.interactive
+                    : NativeTranslationPriority.background,
+        run: run,
       );
-      await next;
     }
     if (!_isOpen(session)) {
       throw PlatformException(code: 'SESSION_NOT_FOUND');
@@ -965,6 +995,8 @@ class NativeReaderSessionManager {
       if (translatedBlocks != null) 'translatedBlocks': translatedBlocks,
       if (ocrText != null) 'ocrText': ocrText,
       if (translationError != null) 'translationError': translationError,
+      if (translationErrorDetail != null)
+        'translationErrorDetail': translationErrorDetail,
       if (translatedImagePath != null)
         'translatedImagePath': translatedImagePath,
       if (translatedImagePath != null)
@@ -1055,7 +1087,9 @@ class NativeReaderSessionManager {
     String outText = '';
     String outSource = 'none';
     String? outError;
-    final next = _translationTail.then((_) async {
+    bool ran = false;
+    Future<void> run() async {
+      ran = true;
       if (!_isOpen(session)) {
         outError = 'SESSION_NOT_FOUND';
         return;
@@ -1063,7 +1097,12 @@ class NativeReaderSessionManager {
       session.translationKeys.add(request.cacheKey);
       _translationOwner = session.sessionId;
       _activeTranslationKey = request.cacheKey;
+      bool abandoned = false;
       try {
+        // A cancel from an earlier, closed session must not latch onto this one.
+        if (!_translationService.isBatchTranslating) {
+          _translationService.resetCancelFlag();
+        }
         final RecognizedImage? recognized = await _translationService
             .recognizeImage(request, force: false);
         if (!_isOpen(session)) {
@@ -1072,6 +1111,9 @@ class NativeReaderSessionManager {
         }
         if (recognized != null) {
           if (textSource == 'ocrOriginal') {
+            // Only OCR was wanted: the result is still marked "translating",
+            // which would block a later translation of this page.
+            abandoned = true;
             outText = recognized.sourceText.trim();
             outSource = outText.isEmpty ? 'none' : 'ocr';
             return;
@@ -1109,18 +1151,26 @@ class NativeReaderSessionManager {
         } else {
           outError = tr.errorMessage ?? 'NO_TEXT';
         }
-      } catch (error) {
+      } catch (error, stack) {
         outError = error.toString();
+        _logTranslationFailure('Native speech text failed', error, stack);
       } finally {
         _translationOwner = null;
         _activeTranslationKey = null;
+        if (abandoned || !_isOpen(session)) {
+          _translationService.removeResult(request.cacheKey);
+        }
       }
-    });
-    _translationTail = next.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace __) {},
+    }
+
+    await _translationQueue.add(
+      owner: session.sessionId,
+      priority: () => NativeTranslationPriority.interactive,
+      run: run,
     );
-    await next;
+    if (!ran) {
+      outError = 'SESSION_NOT_FOUND';
+    }
     return <String, dynamic>{
       'ok': true,
       'text': outText,
@@ -1485,6 +1535,7 @@ class NativeReaderSessionManager {
     final int clamped = session.totalPages > 0
         ? pageIndex.clamp(0, session.totalPages - 1)
         : pageIndex;
+    session.currentPageIndex = clamped;
 
     final Future<void> Function(String, int)? saver = _readProgressSaver;
     if (saver != null) {
@@ -1590,6 +1641,7 @@ class NativeReaderSessionManager {
     removed.transientLanImages.clear();
     removed.memoryPageBytes.clear();
     removed.memorySrBytes.clear();
+    _translationQueue.drop(sessionId);
     if (_translationOwner == sessionId) {
       final key = _activeTranslationKey!;
       _translationService.cancelActiveRequest(key);

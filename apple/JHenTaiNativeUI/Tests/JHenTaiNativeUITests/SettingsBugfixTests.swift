@@ -12,7 +12,7 @@ struct SettingsBugfixTests {
         #expect(SuperResolutionModelType.fromPersistedIndex(1) == .ESRGAN_ANIME)
         #expect(SuperResolutionModelType.fromPersistedIndex(2) == .CUGAN)
         #expect(SuperResolutionModelType.fromPersistedIndex(99) == .CUGAN)
-        #expect(SuperResolutionModelType.defaultEngine == "ncnnVulkan")
+        #expect(SuperResolutionModelType.defaultEngine == "onnx")
         #expect(SuperResolutionModelType(rawValue: "ESRGAN_ANIME")?.persistedIndex == 1)
     }
 

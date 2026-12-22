@@ -54,8 +54,12 @@ class RecognizedImage {
     this.mergeTextBlocks = true,
     required this.imageWidth,
     required this.imageHeight,
+    this.configurationKey,
   });
 
+  /// [ImageTranslationService.configurationKey] when recognition started.
+  /// [persistentKey] names results of that configuration only.
+  final String? configurationKey;
   final String cacheKey;
   final String persistentKey;
   final String sourceHash;
@@ -522,6 +526,7 @@ class ImageTranslationService extends GetxController
     );
     _setStage(ImageTranslationStage.recognizing);
     _activeCacheKey = request.cacheKey;
+    final String startConfigurationKey = configurationKey;
 
     late final Uint8List sourceBytes;
     try {
@@ -709,6 +714,7 @@ class ImageTranslationService extends GetxController
         mergeTextBlocks: mergeTextBlocks,
         imageWidth: imageWidth,
         imageHeight: imageHeight,
+        configurationKey: startConfigurationKey,
       );
     } on ImageTranslationException catch (e, stack) {
       if (_cancelRequested) {
@@ -780,6 +786,11 @@ class ImageTranslationService extends GetxController
     ImageTranslationRequest request,
     RecognizedImage recognized,
   ) async {
+    // A cancel that landed between the OCR and translation stages.
+    if (_cancelRequested) {
+      markCanceled(request.cacheKey);
+      return;
+    }
     _activeCacheKey = request.cacheKey;
     final TranslationEngine engine = engineRegistry.selectedTranslation;
     EngineTask<TranslationResult>? task;
@@ -832,6 +843,11 @@ class ImageTranslationService extends GetxController
       }
       if (translation == null) {
         await engine.ensureReady();
+        // There is no task to cancel yet while the engine warms up.
+        if (_cancelRequested) {
+          markCanceled(request.cacheKey);
+          return;
+        }
         if (!engine.descriptor.supports(currentEnginePlatform)) {
           throw const ImageTranslationException('UNSUPPORTED_COMBINATION');
         }
@@ -872,6 +888,13 @@ class ImageTranslationService extends GetxController
         ),
       );
       final ImageTranslationResult completed = resultFor(request.cacheKey);
+      // Show a result whose settings changed mid-flight, but never store it:
+      // its cache key and target language no longer describe it.
+      if (recognized.configurationKey != null &&
+          recognized.configurationKey != configurationKey) {
+        _setStage(ImageTranslationStage.done);
+        return;
+      }
       if (lanSharingRuntime.isMobileZeroStorageActive) {
         unawaited(
           lanSharingRuntime.pushTranslationResult(
@@ -1094,6 +1117,8 @@ class ImageTranslationService extends GetxController
               : imageTranslationSetting.translatorModel.value,
       'target': imageTranslationSetting.targetLanguage.value,
       'mergeTextBlocks': imageTranslationSetting.autoMergeText.value,
+      // Only added when on, so existing default configuration keys survive.
+      if (imageTranslationSetting.enableThinking.value) 'thinking': true,
       // Group-aware translation (speech bubbles translated as one utterance).
       'promptVersion': promptVersion,
     });
