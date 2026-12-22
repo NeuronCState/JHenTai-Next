@@ -12,7 +12,9 @@ import 'package:extended_image/extended_image.dart'
         extendedImageDiskCacheDirectory,
         ExtendedNetworkImageProvider,
         getExtendedImageDiskCacheDirectory;
-import 'package:flutter/foundation.dart' show VoidCallback;
+import 'package:flutter/foundation.dart' show VoidCallback, visibleForTesting;
+import 'package:flutter/widgets.dart'
+    show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:get/get.dart' show RxInterface, Worker, everAll;
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
@@ -49,6 +51,8 @@ import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_device_trust_service.dart';
 import 'lan_protocol_v2.dart';
+import 'lan_send_scheduler.dart';
+import 'lan_trust_repository.dart' show LanEndpoint;
 import 'lan_unified_state_service.dart';
 import 'log.dart';
 import 'path_service.dart';
@@ -69,6 +73,7 @@ class LanPendingRequestRegistry<T> {
   final Map<String, Completer<T>> _pending = {};
   final Map<String, LanScheduledTask> _timers = {};
   final Map<String, T> _timeoutValues = {};
+  final Map<String, void Function()> _onTimeouts = {};
 
   LanPendingRequestRegistry({
     required LanTimerScheduler timerScheduler,
@@ -89,16 +94,25 @@ class LanPendingRequestRegistry<T> {
     final Completer<T> completer = Completer<T>();
     _pending[id] = completer;
     _timeoutValues[id] = timeoutValue;
+    if (onTimeout != null) {
+      _onTimeouts[id] = onTimeout;
+    }
+    _arm(id);
+    return completer.future;
+  }
+
+  bool contains(String id) => _pending.containsKey(id);
+
+  void _arm(String id) {
     _timers[id] = _timerScheduler.schedule(_timeout, () {
       final Completer<T>? current = _pending.remove(id);
       _timers.remove(id);
-      _timeoutValues.remove(id);
-      onTimeout?.call();
+      final T? timeoutValue = _timeoutValues.remove(id);
+      _onTimeouts.remove(id)?.call();
       if (current != null && !current.isCompleted) {
-        current.complete(timeoutValue);
+        current.complete(timeoutValue as T);
       }
     });
-    return completer.future;
   }
 
   bool complete(String id, T value) {
@@ -108,6 +122,7 @@ class LanPendingRequestRegistry<T> {
     }
     _timers.remove(id)?.cancel();
     _timeoutValues.remove(id);
+    _onTimeouts.remove(id);
     if (!completer.isCompleted) {
       completer.complete(value);
     }
@@ -122,16 +137,8 @@ class LanPendingRequestRegistry<T> {
     if (current == null || !_timeoutValues.containsKey(id)) {
       return;
     }
-    final T timeoutValue = _timeoutValues[id] as T;
     current.cancel();
-    _timers[id] = _timerScheduler.schedule(_timeout, () {
-      final Completer<T>? completer = _pending.remove(id);
-      _timers.remove(id);
-      _timeoutValues.remove(id);
-      if (completer != null && !completer.isCompleted) {
-        completer.complete(timeoutValue);
-      }
-    });
+    _arm(id);
   }
 
   void completeAll(T value) {
@@ -140,6 +147,7 @@ class LanPendingRequestRegistry<T> {
     }
     _timers.clear();
     _timeoutValues.clear();
+    _onTimeouts.clear();
     for (final Completer<T> completer in _pending.values) {
       if (!completer.isCompleted) {
         completer.complete(value);
@@ -166,6 +174,57 @@ class _LanComputeTimerSchedulerAdapter implements LanComputeTimerScheduler {
   @override
   LanComputeScheduledTask schedule(Duration delay, void Function() callback) =>
       _LanComputeScheduledTaskAdapter(_delegate.schedule(delay, callback));
+}
+
+/// Transport timings and switches. The defaults are the production values.
+class LanTransportOptions {
+  /// Capabilities neither offered nor accepted; makes this runtime behave like
+  /// an older peer.
+  final Set<String> disabledCapabilities;
+  final Duration progressInterval;
+
+  /// Longest time keepalives alone can hold an image request open.
+  final Duration requestOverallTimeout;
+  final Duration connectStagger;
+  final Duration maintenanceInterval;
+  final Duration networkChangeDebounce;
+  final Duration sessionProbeTimeout;
+  final int? imageConcurrency;
+
+  /// Lets tests corrupt an outgoing binary image chunk's metadata.
+  @visibleForTesting
+  final void Function(Map<String, dynamic> meta)? tamperImageChunk;
+
+  const LanTransportOptions({
+    this.tamperImageChunk,
+    this.disabledCapabilities = const <String>{},
+    this.progressInterval = const Duration(seconds: 1),
+    this.requestOverallTimeout = const Duration(seconds: 120),
+    this.connectStagger = const Duration(milliseconds: 250),
+    this.maintenanceInterval = const Duration(seconds: 15),
+    this.networkChangeDebounce = const Duration(milliseconds: 500),
+    this.sessionProbeTimeout = const Duration(seconds: 8),
+    this.imageConcurrency,
+  });
+}
+
+/// Calls [onResume] when the app returns from the background.
+class _LanLifecycleObserver with WidgetsBindingObserver {
+  final void Function() onResume;
+  bool _wasInBackground = false;
+
+  _LanLifecycleObserver(this.onResume);
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _wasInBackground = true;
+    } else if (state == AppLifecycleState.resumed && _wasInBackground) {
+      _wasInBackground = false;
+      onResume();
+    }
+  }
 }
 
 class LanSharingRuntime
@@ -309,7 +368,32 @@ class LanSharingRuntime
   static const Duration uploadRequestTimeout = Duration(seconds: 30);
   final Map<String, GalleryImage> _imagePageManifest = {};
   Future<void> _manifestWrite = Future<void>.value();
-  final LanTaskQueue _imageTasks = LanTaskQueue(maxConcurrent: 2);
+  late final LanTaskQueue _imageTasks = LanTaskQueue(
+    maxConcurrent:
+        transportOptions.imageConcurrency ??
+        LanTaskQueue.concurrencyFor(
+          processors: Platform.numberOfProcessors,
+          mobile: isMobilePlatform,
+        ),
+  );
+  final LanTransportOptions transportOptions;
+  final Future<List<String>> Function()? _networkAddressesOverride;
+  late final _LanLifecycleObserver _lifecycleObserver = _LanLifecycleObserver(
+    () => unawaited(notifyNetworkChanged()),
+  );
+  Set<String>? _networkAddresses;
+  LanScheduledTask? _refreshDebounce;
+  Completer<void>? _refreshCompleter;
+  bool _refreshRunning = false;
+  bool _refreshAgain = false;
+  bool _discoveryFailed = false;
+
+  /// Accepted peer sockets. Closing the HTTP server does not close upgraded
+  /// connections, so `stop` closes them explicitly.
+  final Set<WebSocket> _acceptedSockets = <WebSocket>{};
+
+  /// Number of connection refreshes that actually ran.
+  int connectionRefreshCount = 0;
 
   HttpServer? _server;
   BonsoirBroadcast? _broadcast;
@@ -340,7 +424,10 @@ class LanSharingRuntime
     )?
     translationResultResolver,
     String? imageCacheDirectory,
+    this.transportOptions = const LanTransportOptions(),
+    Future<List<String>> Function()? networkAddresses,
   }) : trustService = trustService ?? lanDeviceTrustService,
+       _networkAddressesOverride = networkAddresses,
        bindAddress = bindAddress ?? InternetAddress.anyIPv4,
        _secureRandom = secureRandom ?? Random.secure(),
        _timerScheduler = timerScheduler ?? const RealLanTimerScheduler(),
@@ -1099,11 +1186,7 @@ class LanSharingRuntime
     // therefore needs a small inbound transport endpoint, including mobile
     // clients. `lanServerMode` only controls the desktop content/compute role;
     // it must not disable the transport required to approve a phone pairing.
-    final HttpServer server = await HttpServer.bind(
-      bindAddress,
-      0,
-      shared: false,
-    );
+    final HttpServer server = await _bindServer();
     _server = server;
     server.listen(
       (request) => unawaited(_handleRequest(request)),
@@ -1116,12 +1199,8 @@ class LanSharingRuntime
     _registerComputeSettingsListeners();
     _reconnectKeepaliveTimer?.cancel();
     _reconnectKeepaliveTimer = Timer.periodic(
-      const Duration(seconds: 15),
-      (_) {
-        if (_started && trustService.isEnabled) {
-          unawaited(trustService.reconnectTrustedDiscoveredPeers());
-        }
-      },
+      transportOptions.maintenanceInterval,
+      (_) => _runMaintenance(),
     );
     try {
       if (useServiceDiscovery) {
@@ -1131,18 +1210,146 @@ class LanSharingRuntime
       await _stopInternal();
       rethrow;
     }
+    try {
+      WidgetsBinding.instance.addObserver(_lifecycleObserver);
+    } on Object {
+      // No widget binding (plain Dart tests).
+    }
+    _networkAddresses = null;
+    unawaited(checkNetworkAddresses());
+    // Cached endpoints of trusted devices do not need to wait for mDNS.
+    _reconnectInBackground();
   });
 
-  Future<void> stop() => _runLifecycleSerialized(_stopInternal);
+  /// Prefers the previous port so peers can reach us at a cached endpoint.
+  Future<HttpServer> _bindServer() async {
+    final int? previous = await trustService.readListenPort();
+    if (previous != null) {
+      try {
+        return await HttpServer.bind(bindAddress, previous, shared: false);
+      } on SocketException {
+        // The port is taken; fall back to any free one.
+      }
+    }
+    final HttpServer server = await HttpServer.bind(
+      bindAddress,
+      0,
+      shared: false,
+    );
+    await trustService.saveListenPort(server.port);
+    return server;
+  }
 
-  Future<void> _stopInternal() async {
-    _started = false;
-    _reconnectKeepaliveTimer?.cancel();
-    _reconnectKeepaliveTimer = null;
-    _disposeComputeSettingsListeners();
-    _activeComputeAdvertisers.clear();
-    _activeComputeRuntimes.clear();
-    _computeArtifacts.clear();
+  void _reconnectInBackground() {
+    unawaited(
+      trustService.reconnectTrustedDiscoveredPeers().catchError((Object error) {
+        _logV2HandlerFailure(error);
+      }),
+    );
+  }
+
+  void _runMaintenance() {
+    if (!_started || !trustService.isEnabled) {
+      return;
+    }
+    if (_discoveryFailed) {
+      unawaited(_restartServiceDiscovery());
+    }
+    unawaited(checkNetworkAddresses());
+    _reconnectInBackground();
+  }
+
+  /// Compares the device's addresses with the previous check.
+  Future<void> checkNetworkAddresses() async {
+    final Set<String> current;
+    try {
+      current = (await (_networkAddressesOverride ?? _listAddresses)()).toSet();
+    } on Object {
+      return;
+    }
+    final Set<String>? previous = _networkAddresses;
+    _networkAddresses = current;
+    if (previous != null &&
+        (previous.length != current.length || !previous.containsAll(current))) {
+      unawaited(notifyNetworkChanged());
+    }
+  }
+
+  static Future<List<String>> _listAddresses() async => <String>[
+    for (final NetworkInterface interface in await NetworkInterface.list())
+      for (final InternetAddress address in interface.addresses)
+        address.address,
+  ];
+
+  /// Restarts discovery, resets the reconnect backoff and reconnects at once.
+  Future<void> notifyNetworkChanged() => refreshConnections();
+
+  /// Debounced and single-flight: calls made close together share one refresh,
+  /// and calls during a refresh cause exactly one more afterwards.
+  Future<void> refreshConnections() {
+    if (!_started || !trustService.isEnabled) {
+      return Future<void>.value();
+    }
+    final Completer<void> completer = _refreshCompleter ??= Completer<void>();
+    if (_refreshRunning) {
+      _refreshAgain = true;
+    } else {
+      _refreshDebounce?.cancel();
+      _refreshDebounce = _timerScheduler.schedule(
+        transportOptions.networkChangeDebounce,
+        () => unawaited(_runRefresh()),
+      );
+    }
+    return completer.future;
+  }
+
+  Future<void> _runRefresh() async {
+    _refreshDebounce = null;
+    _refreshRunning = true;
+    try {
+      do {
+        _refreshAgain = false;
+        if (!_started || !trustService.isEnabled) {
+          break;
+        }
+        connectionRefreshCount++;
+        await _restartServiceDiscovery();
+        await trustService.refreshConnections(
+          probeTimeout: transportOptions.sessionProbeTimeout,
+        );
+      } while (_refreshAgain);
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
+    } finally {
+      _refreshRunning = false;
+      _completeRefresh();
+    }
+  }
+
+  void _completeRefresh() {
+    final Completer<void>? completer = _refreshCompleter;
+    _refreshCompleter = null;
+    completer?.complete();
+  }
+
+  @visibleForTesting
+  WidgetsBindingObserver get lifecycleObserver => _lifecycleObserver;
+
+  Future<void> _restartServiceDiscovery() => _runLifecycleSerialized(() async {
+    if (!useServiceDiscovery || !_started || _server == null) {
+      return;
+    }
+    _discoveryFailed = false;
+    try {
+      await _stopServiceDiscovery();
+      await _startServiceDiscovery();
+    } on Object catch (error) {
+      _discoveryFailed = true;
+      _logV2HandlerFailure(error);
+    }
+  });
+
+  Future<void> _stopServiceDiscovery() async {
     await _discoverySubscription?.cancel();
     _discoverySubscription = null;
     final BonsoirDiscovery? discovery = _discovery;
@@ -1155,8 +1362,38 @@ class LanSharingRuntime
     if (broadcast != null && !broadcast.isStopped) {
       await broadcast.stop();
     }
+  }
+
+  Future<void> stop() => _runLifecycleSerialized(_stopInternal);
+
+  Future<void> _stopInternal() async {
+    _started = false;
+    _reconnectKeepaliveTimer?.cancel();
+    _reconnectKeepaliveTimer = null;
+    _disposeComputeSettingsListeners();
+    _activeComputeAdvertisers.clear();
+    _activeComputeRuntimes.clear();
+    _computeArtifacts.clear();
+    _refreshDebounce?.cancel();
+    _refreshDebounce = null;
+    if (!_refreshRunning) {
+      _completeRefresh();
+    }
+    try {
+      WidgetsBinding.instance.removeObserver(_lifecycleObserver);
+    } on Object {
+      // No widget binding (plain Dart tests).
+    }
+    trustService.cancelRetries();
+    await _stopServiceDiscovery();
     await _server?.close(force: true);
     _server = null;
+    for (final WebSocket socket in _acceptedSockets.toList()) {
+      // Not awaited: an unresponsive peer must not delay stopping.
+      unawaited(
+        socket.close(WebSocketStatus.goingAway).catchError((Object _) {}),
+      );
+    }
   }
 
   @override
@@ -1190,7 +1427,7 @@ class LanSharingRuntime
         'name': trustService.localDisplayName,
         'pk': trustService.localIdentityPublicKey,
         'fp': trustService.localIdentityFingerprint,
-        'caps': LanComputeRuntime.sessionCapabilities.join(','),
+        'caps': _sessionCapabilities.join(','),
       },
     );
     final BonsoirBroadcast broadcast = BonsoirBroadcast(
@@ -1213,6 +1450,12 @@ class LanSharingRuntime
     }
     _broadcast = broadcast;
   }
+
+  List<String> get _sessionCapabilities => <String>[
+    for (final String capability in LanComputeRuntime.sessionCapabilities)
+      if (!transportOptions.disabledCapabilities.contains(capability))
+        capability,
+  ];
 
   Future<void> _startServiceDiscovery() async {
     await _startBroadcast();
@@ -1460,29 +1703,60 @@ class LanSharingRuntime
         peer.candidateHosts.isNotEmpty
             ? <String>{peer.host, ...peer.candidateHosts}.toList()
             : <String>[peer.host];
-    Object? lastError;
-    StackTrace? lastStack;
-    for (final String host in hosts) {
-      try {
-        return await _connectV2Host(
-          peer: peer,
-          host: host,
-          accessToken: accessToken,
-          expectedIdentityPublicKey: expectedIdentityPublicKey,
-          expectedIdentityFingerprint: expectedIdentityFingerprint,
-        );
-      } on Object catch (error, stack) {
-        lastError = error;
-        lastStack = stack;
-        if (error is FormatException) {
-          rethrow;
-        }
+    final _LanConnectRace race = _LanConnectRace();
+    final Completer<LanPeerSession> result = Completer<LanPeerSession>();
+    Timer? stagger;
+    int next = 0;
+    int running = 0;
+    (Object, StackTrace)? failure;
+
+    void startNext() {
+      stagger?.cancel();
+      stagger = null;
+      if (result.isCompleted || next >= hosts.length) {
+        return;
       }
+      final int attempt = next;
+      final String host = hosts[next++];
+      running++;
+      if (next < hosts.length) {
+        stagger = Timer(transportOptions.connectStagger, startNext);
+      }
+      _connectV2Host(
+        peer: peer,
+        host: host,
+        accessToken: accessToken,
+        expectedIdentityPublicKey: expectedIdentityPublicKey,
+        expectedIdentityFingerprint: expectedIdentityFingerprint,
+        race: race,
+        attempt: attempt,
+      ).then(
+        (LanPeerSession session) {
+          running--;
+          stagger?.cancel();
+          result.complete(session);
+          race.abortAllExcept(attempt);
+        },
+        onError: (Object error, StackTrace stack) {
+          running--;
+          if (result.isCompleted) {
+            return;
+          }
+          // An identity or protocol error says more than "unreachable".
+          if (failure == null || failure!.$1 is! FormatException) {
+            failure = (error, stack);
+          }
+          if (next < hosts.length) {
+            startNext();
+          } else if (running == 0) {
+            result.completeError(failure!.$1, failure!.$2);
+          }
+        },
+      );
     }
-    Error.throwWithStackTrace(
-      lastError ?? const SocketException('Unable to connect to LAN peer'),
-      lastStack ?? StackTrace.current,
-    );
+
+    startNext();
+    return result.future;
   }
 
   Future<LanPeerSession> _connectV2Host({
@@ -1491,6 +1765,8 @@ class LanSharingRuntime
     required String accessToken,
     required String expectedIdentityPublicKey,
     required String expectedIdentityFingerprint,
+    required _LanConnectRace race,
+    required int attempt,
   }) async {
     final Uri uri = Uri(
       scheme: 'ws',
@@ -1499,6 +1775,7 @@ class LanSharingRuntime
       path: '/v1/session',
     );
     final HttpClient httpClient = createLanHttpClient();
+    race.onAbort(attempt, () => httpClient.close(force: true));
     bool timedOut = false;
     final Future<WebSocket> connectFuture = WebSocket.connect(
       uri.toString(),
@@ -1531,8 +1808,13 @@ class LanSharingRuntime
     }
     socket.pingInterval = const Duration(seconds: 20);
     final StreamIterator<dynamic> iterator = StreamIterator(socket);
+    race.onAbort(attempt, () => unawaited(socket.close()));
     final SimpleKeyPair ephemeral = await X25519().newKeyPair();
+    bool claimed = false;
     try {
+      if (race.isAborted(attempt)) {
+        throw const SocketException('LAN connection attempt superseded');
+      }
       final SimplePublicKey ephemeralPublic =
           await ephemeral.extractPublicKey();
       final Map<String, dynamic> clientHello = <String, dynamic>{
@@ -1542,7 +1824,7 @@ class LanSharingRuntime
         'identityFingerprint': trustService.localIdentityFingerprint,
         'ephemeralPublicKey': _encodeBytes(ephemeralPublic.bytes),
         'nonce': _randomBase64Url(32),
-        'capabilities': LanComputeRuntime.sessionCapabilities,
+        'capabilities': _sessionCapabilities,
       };
       final List<int> clientSignature = await trustService.signChallenge(
         utf8.encode(LanProtocolV2.canonicalJson(clientHello)),
@@ -1594,6 +1876,12 @@ class LanSharingRuntime
         transcript: transcript,
         isClient: true,
       );
+      // Only one attempt at a time may authenticate, and none after a winner:
+      // the host registers a session on `auth`, so losers never create one.
+      if (!await race.claim()) {
+        throw const SocketException('LAN connection attempt superseded');
+      }
+      claimed = true;
       socket.add(
         jsonEncode(
           await secureSession.encrypt(<String, dynamic>{
@@ -1616,9 +1904,6 @@ class LanSharingRuntime
           (ack['capabilities'] as List? ?? const [])
               .whereType<String>()
               .toSet();
-      final bool supportsBinary = negotiatedCaps.contains(
-        LanProtocolV2.binaryFramesCapability,
-      );
       final bool supportsBidirectional = negotiatedCaps.contains(
         LanProtocolV2.bidirectionalCapability,
       );
@@ -1626,8 +1911,10 @@ class LanSharingRuntime
         socket: socket,
         iterator: iterator,
         secureSession: secureSession,
-        supportsBinaryFrames: supportsBinary,
+        capabilities: negotiatedCaps,
+        timerScheduler: _timerScheduler,
       );
+      race.settle(success: true);
       final _LanComputeSessionArtifacts peerArtifacts =
           _LanComputeSessionArtifacts();
       return _WebSocketLanPeerSession(
@@ -1640,6 +1927,8 @@ class LanSharingRuntime
         timerScheduler: _timerScheduler,
         secureSession: secureSession,
         secureChannel: channel,
+        requestOverallTimeout: transportOptions.requestOverallTimeout,
+        remoteEndpoint: LanEndpoint(host: host, port: peer.port),
         onIncomingRequest:
             supportsBidirectional
                 ? (
@@ -1656,9 +1945,13 @@ class LanSharingRuntime
                 : null,
       );
     } on Object {
+      if (claimed) {
+        race.settle(success: false);
+      }
       ephemeral.destroy();
-      await iterator.cancel();
-      await socket.close();
+      // Do not hold up the next candidate on the closing handshake.
+      unawaited(iterator.cancel());
+      unawaited(socket.close());
       rethrow;
     }
   }
@@ -1771,6 +2064,7 @@ class LanSharingRuntime
     final WebSocket socket = await WebSocketTransformer.upgrade(request);
     socket.pingInterval = const Duration(seconds: 20);
     final StreamIterator<dynamic> iterator = StreamIterator(socket);
+    _acceptedSockets.add(socket);
     try {
       final Map<String, dynamic> auth = await _nextSocketJson(iterator);
       if (auth['type'] == 'hello' &&
@@ -1789,6 +2083,7 @@ class LanSharingRuntime
     } on Object catch (error) {
       await socket.close(WebSocketStatus.protocolError, error.toString());
     } finally {
+      _acceptedSockets.remove(socket);
       await iterator.cancel();
     }
   }
@@ -1832,6 +2127,7 @@ class LanSharingRuntime
     bool inboundRegistered = false;
     final _LanComputeSessionArtifacts sessionArtifacts =
         _LanComputeSessionArtifacts();
+    _LanV2SocketChannel? openChannel;
     try {
       final SimplePublicKey ephemeralPublic =
           await ephemeral.extractPublicKey();
@@ -1850,7 +2146,7 @@ class LanSharingRuntime
         'capabilities': LanProtocolV2.negotiateCapabilities(
           (clientHello['capabilities'] as List? ?? const [])
               .whereType<String>(),
-          LanComputeRuntime.sessionCapabilities,
+          _sessionCapabilities,
         ),
       };
       final List<int> serverSignature = await trustService.signChallenge(
@@ -1896,9 +2192,6 @@ class LanSharingRuntime
           (serverHello['capabilities'] as List? ?? const [])
               .whereType<String>()
               .toSet();
-      final bool supportsBinary = negotiatedCaps.contains(
-        LanProtocolV2.binaryFramesCapability,
-      );
       final bool supportsBidirectional = negotiatedCaps.contains(
         LanProtocolV2.bidirectionalCapability,
       );
@@ -1906,14 +2199,23 @@ class LanSharingRuntime
         socket: socket,
         iterator: iterator,
         secureSession: secureSession,
-        supportsBinaryFrames: supportsBinary,
+        capabilities: negotiatedCaps,
+        timerScheduler: _timerScheduler,
       );
+      openChannel = channel;
       await channel.send(<String, dynamic>{
         'type': 'auth_ack',
         'capabilities': serverHello['capabilities'],
       });
       trustService.registerInboundSession(deviceId);
       inboundRegistered = true;
+      final int listenPort = (auth['serverPort'] as num?)?.toInt() ?? 0;
+      if (remoteHost != null && listenPort > 0 && listenPort <= 65535) {
+        trustService.rememberEndpoint(
+          deviceId,
+          LanEndpoint(host: remoteHost, port: listenPort),
+        );
+      }
       log.info(
         'LAN server session accepted: $deviceId '
         'version=${negotiation.version} '
@@ -1986,6 +2288,7 @@ class LanSharingRuntime
           timerScheduler: _timerScheduler,
           secureSession: secureSession,
           secureChannel: channel,
+          requestOverallTimeout: transportOptions.requestOverallTimeout,
           onIncomingRequest: (
             Map<String, dynamic> message,
             Uint8List? binaryPayload,
@@ -2067,6 +2370,7 @@ class LanSharingRuntime
       log.info('LAN server session closed: $deviceId');
       secureSession.close();
     } finally {
+      openChannel?.close();
       if (inboundRegistered) {
         onPeerSessionClosed?.call(deviceId);
         trustService.unregisterInboundSession(deviceId);
@@ -2102,15 +2406,31 @@ class LanSharingRuntime
       return;
     }
     try {
-      if (operation == 'list_galleries') {
+      if (operation == 'ping') {
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': true,
+        });
+      } else if (operation == 'cancel_request') {
+        final Object? target = (message['params'] as Map?)?['requestId'];
+        if (target is String) {
+          channel.cancelHostRequest(target);
+        }
+      } else if (operation == 'list_galleries') {
         await _handleV2ListGalleries(channel, deviceId, requestId, message);
       } else if (operation == 'gallery_manifest') {
         await _handleV2GalleryManifest(channel, deviceId, requestId, message);
       } else if (operation == 'cache_image') {
-        unawaited(
-          _imageTasks
-              .run(() => _handleV2Image(channel, deviceId, requestId, message))
-              .catchError(_logV2HandlerFailure),
+        _scheduleImageRequest(
+          channel,
+          requestId,
+          operation,
+          message,
+          (_LanHostRequest job) =>
+              _handleV2Image(channel, deviceId, message, job),
+          () => <String, dynamic>{'type': 'image_miss', 'id': requestId},
         );
       } else if (operation == 'login_state') {
         await _handleV2LoginState(channel, deviceId, requestId);
@@ -2141,17 +2461,20 @@ class LanSharingRuntime
           message,
         );
       } else if (operation == 'fetch_url_image') {
-        unawaited(
-          _imageTasks
-              .run(
-                () => _handleV2FetchUrlImage(
-                  channel,
-                  deviceId,
-                  requestId,
-                  message,
-                ),
-              )
-              .catchError(_logV2HandlerFailure),
+        _scheduleImageRequest(
+          channel,
+          requestId,
+          operation,
+          message,
+          (_LanHostRequest job) =>
+              _handleV2FetchUrlImage(channel, deviceId, message, job),
+          () => <String, dynamic>{
+            'type': 'response',
+            'id': requestId,
+            'op': 'fetch_url_image',
+            'ok': false,
+            'error': 'fetch_failed',
+          },
         );
       } else if (operation == 'inpaint_and_embed') {
         final Map<String, dynamic> params = Map<String, dynamic>.from(
@@ -2440,6 +2763,90 @@ class LanSharingRuntime
         // The socket is already gone; the receive loop exits on its own.
       }
     }
+  }
+
+  /// Queues an image request, keeping the peer informed while it waits and is
+  /// served (`requestProgressV1`).
+  void _scheduleImageRequest(
+    _LanV2SocketChannel channel,
+    String requestId,
+    String operation,
+    Map<String, dynamic> message,
+    Future<void> Function(_LanHostRequest job) serve,
+    Map<String, dynamic> Function() failure,
+  ) {
+    final Object? rawPriority = (message['params'] as Map?)?['priority'];
+    final _LanHostRequest job = _LanHostRequest(
+      requestId,
+      rawPriority is int
+          ? rawPriority.clamp(0, LanImageRequestPriority.values.length - 1)
+          : LanImageRequestPriority.normal.index,
+    );
+    channel.hostRequests[requestId] = job;
+    if (channel.supportsProgress) {
+      _sendProgress(channel, job, operation, 'accepted');
+      final int maxTicks =
+          transportOptions.requestOverallTimeout.inMicroseconds ~/
+          transportOptions.progressInterval.inMicroseconds;
+      int ticks = 0;
+      void arm() {
+        job.keepalive = _timerScheduler.schedule(
+          transportOptions.progressInterval,
+          () {
+            if (job.cancelled || channel.isClosed || ++ticks > maxTicks) {
+              return;
+            }
+            _sendProgress(
+              channel,
+              job,
+              operation,
+              job.processing ? 'processing' : 'queued',
+            );
+            arm();
+          },
+        );
+      }
+
+      arm();
+    }
+    unawaited(
+      _imageTasks
+          .run(() async {
+            if (job.cancelled || channel.isClosed) {
+              return;
+            }
+            job.processing = true;
+            try {
+              await serve(job);
+            } on Object catch (error) {
+              if (job.cancelled || channel.isClosed) {
+                return;
+              }
+              _logV2HandlerFailure(error);
+              await channel.send(failure());
+            }
+          }, priority: job.priority)
+          .catchError(_logV2HandlerFailure)
+          .whenComplete(() => channel.finishHostRequest(job)),
+    );
+  }
+
+  void _sendProgress(
+    _LanV2SocketChannel channel,
+    _LanHostRequest job,
+    String operation,
+    String state,
+  ) {
+    unawaited(
+      channel
+          .send(<String, dynamic>{
+            'type': 'progress',
+            'id': job.id,
+            'op': operation,
+            'state': state,
+          })
+          .catchError((Object _) {}),
+    );
   }
 
   List<LanComputeExecutor> _effectiveComputeExecutors(
@@ -2942,9 +3349,10 @@ class LanSharingRuntime
   Future<void> _handleV2FetchUrlImage(
     _LanV2SocketChannel channel,
     String deviceId,
-    String requestId,
     Map<String, dynamic> request,
+    _LanHostRequest job,
   ) async {
+    final String requestId = job.id;
     final TrustedLanDevice? device = trustService.deviceById(deviceId);
     if (device == null ||
         (!device.permissions.contains(LanSharePermission.imageCache) &&
@@ -3031,6 +3439,9 @@ class LanSharingRuntime
               : (lower.contains('.jpg') || lower.contains('.jpeg'))
               ? 'image/jpeg'
               : null;
+      if (job.cancelled) {
+        return;
+      }
       trustService.recordTrafficSent(bytes.length, deviceId: deviceId);
       if (channel.supportsBinaryFrames) {
         await channel.sendBinary(
@@ -3044,6 +3455,7 @@ class LanSharingRuntime
             },
           },
           bytes,
+          priority: job.priority,
         );
       } else {
         await channel.send(<String, dynamic>{
@@ -3463,9 +3875,10 @@ class LanSharingRuntime
   Future<void> _handleV2Image(
     _LanV2SocketChannel channel,
     String deviceId,
-    String requestId,
     Map<String, dynamic> request,
+    _LanHostRequest job,
   ) async {
+    final String requestId = job.id;
     final TrustedLanDevice? device = trustService.deviceById(deviceId);
     if (device == null) {
       await channel.send(<String, dynamic>{
@@ -3511,7 +3924,12 @@ class LanSharingRuntime
           await (_downloadResolverOverride?.call(galleryUrl, pageIndex) ??
               _resolveLocalDownload(galleryUrl, pageIndex));
     }
-    if (shared == null || shared.bytes.isEmpty) {
+    if (job.cancelled) {
+      return;
+    }
+    if (shared == null ||
+        shared.bytes.isEmpty ||
+        shared.bytes.length > LanProtocolV2.maxImageBytes) {
       log.debug(
         'LAN image miss for $deviceId: $href '
         '(gallery=$galleryUrl page=$pageIndex)',
@@ -3522,28 +3940,60 @@ class LanSharingRuntime
       });
       return;
     }
+    final bool binary = channel.supportsBinaryImages;
+    final Uint8List bytes =
+        shared.bytes is Uint8List
+            ? shared.bytes as Uint8List
+            : Uint8List.fromList(shared.bytes);
+    // Without binaryImageV1 the begin record shares the chunks' lane so it
+    // cannot be overtaken by them.
     await channel.send(<String, dynamic>{
       'type': 'image_begin',
       'id': requestId,
       'image': shared.image,
-      'byteLength': shared.bytes.length,
-    });
+      'byteLength': bytes.length,
+      if (binary) 'binary': true,
+    }, bulk: !binary, priority: job.priority);
+    final int chunkBytes =
+        binary
+            ? LanProtocolV2.binaryImageChunkBytes
+            : LanProtocolV2.maxImageChunkBytes;
     for (
       int offset = 0, chunkIndex = 0;
-      offset < shared.bytes.length;
-      offset += LanProtocolV2.maxImageChunkBytes, chunkIndex++
+      offset < bytes.length;
+      offset += chunkBytes, chunkIndex++
     ) {
-      final int end = min(
-        offset + LanProtocolV2.maxImageChunkBytes,
-        shared.bytes.length,
-      );
-      await channel.send(<String, dynamic>{
-        'type': 'image_chunk',
-        'id': requestId,
-        'index': chunkIndex,
-        'final': end == shared.bytes.length,
-        'data': _encodeBytes(shared.bytes.sublist(offset, end)),
-      });
+      if (job.cancelled) {
+        return;
+      }
+      final int end = min(offset + chunkBytes, bytes.length);
+      final Uint8List chunk = Uint8List.sublistView(bytes, offset, end);
+      if (binary) {
+        final Map<String, dynamic> meta = <String, dynamic>{
+          'type': 'image_chunk',
+          'id': requestId,
+          'index': chunkIndex,
+          'offset': offset,
+          'final': end == bytes.length,
+        };
+        transportOptions.tamperImageChunk?.call(meta);
+        await channel.sendBinary(
+          meta,
+          chunk,
+          bulk: true,
+          priority: job.priority,
+          // Room for the metadata so a full chunk stays one frame.
+          maxFramePlaintextBytes: LanProtocolV2.binaryImageChunkBytes + 4096,
+        );
+      } else {
+        await channel.send(<String, dynamic>{
+          'type': 'image_chunk',
+          'id': requestId,
+          'index': chunkIndex,
+          'final': end == bytes.length,
+          'data': _encodeBytes(chunk),
+        }, bulk: true, priority: job.priority);
+      }
     }
     trustService.recordTrafficSent(shared.bytes.length, deviceId: deviceId);
     log.debug(
@@ -3991,44 +4441,208 @@ class LanSharingRuntime
   );
 }
 
+/// One `cache_image` / `fetch_url_image` request being served.
+class _LanHostRequest {
+  final String id;
+  final int priority;
+  bool cancelled = false;
+  bool processing = false;
+  LanScheduledTask? keepalive;
+
+  _LanHostRequest(this.id, this.priority);
+}
+
+/// Coordinates the racing connection attempts of one `connect` call.
+class _LanConnectRace {
+  final Map<int, List<void Function()>> _aborts = {};
+  final Set<int> _aborted = <int>{};
+  Completer<void>? _claim;
+  bool _won = false;
+
+  bool isAborted(int attempt) => _aborted.contains(attempt);
+
+  void onAbort(int attempt, void Function() abort) {
+    if (_aborted.contains(attempt)) {
+      abort();
+    } else {
+      (_aborts[attempt] ??= <void Function()>[]).add(abort);
+    }
+  }
+
+  /// Waits for the right to authenticate; false once another attempt won.
+  Future<bool> claim() async {
+    while (_claim != null) {
+      await _claim!.future;
+    }
+    if (_won) {
+      return false;
+    }
+    _claim = Completer<void>();
+    return true;
+  }
+
+  void settle({required bool success}) {
+    _won = _won || success;
+    final Completer<void>? claim = _claim;
+    _claim = null;
+    claim?.complete();
+  }
+
+  void abortAllExcept(int winner) {
+    for (final int attempt in _aborts.keys.toList()) {
+      if (attempt == winner) {
+        continue;
+      }
+      _aborted.add(attempt);
+      for (final void Function() abort in _aborts.remove(attempt)!) {
+        abort();
+      }
+    }
+    _aborts.clear();
+  }
+}
+
 class _LanV2SocketChannel {
   final WebSocket socket;
   final StreamIterator<dynamic> iterator;
   final LanSecureSession secureSession;
-  final bool supportsBinaryFrames;
-  Future<void> _sendTail = Future<void>.value();
+  final Set<String> capabilities;
+  final Map<String, _LanHostRequest> hostRequests = {};
+  late final LanSendScheduler scheduler;
+  int _unacknowledgedBytes = 0;
 
   _LanV2SocketChannel({
     required this.socket,
     required this.iterator,
     required this.secureSession,
-    this.supportsBinaryFrames = false,
-  });
-
-  Future<void> send(Map<String, dynamic> payload) {
-    final Future<void> next = _sendTail.then((_) async {
-      final List<Map<String, dynamic>> records =
-          await secureSession.encryptChunked(payload);
-      for (final Map<String, dynamic> record in records) {
-        socket.add(jsonEncode(record));
-      }
-    });
-    _sendTail = next.catchError((Object _) {});
-    return next;
+    required this.capabilities,
+    required LanTimerScheduler timerScheduler,
+  }) {
+    scheduler = LanSendScheduler(
+      session: secureSession,
+      write: socket.add,
+      onFatal: (Object error) => unawaited(socket.close()),
+      timerScheduler: timerScheduler,
+      flowControl: _flowControl,
+    );
   }
 
-  Future<void> sendBinary(Map<String, dynamic> meta, List<int> payload) {
-    final Future<void> next = _sendTail.then((_) async {
-      final List<Uint8List> frames = await secureSession.encryptBinaryChunked(
-        meta,
-        payload,
-      );
-      for (final Uint8List frame in frames) {
-        socket.add(frame);
-      }
-    });
-    _sendTail = next.catchError((Object _) {});
-    return next;
+  bool get supportsBinaryFrames =>
+      capabilities.contains(LanProtocolV2.binaryFramesCapability);
+
+  bool get supportsBinaryImages =>
+      supportsBinaryFrames &&
+      capabilities.contains(LanProtocolV2.binaryImageCapability);
+
+  bool get supportsProgress =>
+      capabilities.contains(LanProtocolV2.requestProgressCapability);
+
+  bool get _flowControl =>
+      capabilities.contains(LanProtocolV2.flowAckCapability) &&
+      capabilities.contains(LanProtocolV2.bidirectionalCapability);
+
+  bool get isClosed => scheduler.isClosed;
+
+  static String? _tagOf(Map<String, dynamic> message) {
+    final Object? id = message['id'];
+    return id == null
+        ? null
+        : '${message['type'] == 'request' ? 'req' : 'res'}:$id';
+  }
+
+  Future<void> send(
+    Map<String, dynamic> payload, {
+    bool bulk = false,
+    int priority = 1,
+    String? tag,
+  }) => Future<void>.sync(() {
+    final List<LanPendingRecord> records = secureSession.prepareRecords(
+      payload,
+    );
+    return scheduler.enqueue(
+      records,
+      bulk: bulk || records.length > 1,
+      priority: priority,
+      tag: tag ?? _tagOf(payload),
+    );
+  });
+
+  Future<void> sendBinary(
+    Map<String, dynamic> meta,
+    List<int> payload, {
+    bool bulk = false,
+    int priority = 1,
+    int maxFramePlaintextBytes = LanProtocolV2.maxBinaryChunkBytes,
+  }) => Future<void>.sync(() {
+    final List<LanPendingRecord> records = secureSession.prepareBinaryRecords(
+      meta,
+      payload,
+      maxFramePlaintextBytes: maxFramePlaintextBytes,
+    );
+    return scheduler.enqueue(
+      records,
+      bulk:
+          bulk ||
+          records.length > 1 ||
+          payload.length > LanProtocolV2.maxRecordPlaintextBytes,
+      priority: priority,
+      tag: _tagOf(meta),
+    );
+  });
+
+  /// Call after decrypting a wire frame of [wireBytes].
+  void noteReceived(int wireBytes) {
+    if (!_flowControl) {
+      return;
+    }
+    _unacknowledgedBytes += wireBytes;
+    if (_unacknowledgedBytes < LanProtocolV2.flowAckEveryBytes) {
+      return;
+    }
+    _unacknowledgedBytes = 0;
+    unawaited(
+      send(<String, dynamic>{
+        'type': 'flow_ack',
+        'seq': secureSession.nextReceiveSequence - 1,
+      }).catchError((Object _) {}),
+    );
+  }
+
+  bool handleFlowAck(Map<String, dynamic> message) {
+    if (message['type'] != 'flow_ack') {
+      return false;
+    }
+    final Object? sequence = message['seq'];
+    if (sequence is int) {
+      scheduler.acknowledge(sequence);
+    }
+    return true;
+  }
+
+  void cancelHostRequest(String id) {
+    final _LanHostRequest? job = hostRequests[id];
+    if (job == null) {
+      return;
+    }
+    job.cancelled = true;
+    job.keepalive?.cancel();
+    scheduler.removeUnstarted('res:$id');
+  }
+
+  void finishHostRequest(_LanHostRequest job) {
+    job.keepalive?.cancel();
+    if (identical(hostRequests[job.id], job)) {
+      hostRequests.remove(job.id);
+    }
+  }
+
+  void close() {
+    for (final _LanHostRequest job in hostRequests.values) {
+      job.cancelled = true;
+      job.keepalive?.cancel();
+    }
+    hostRequests.clear();
+    scheduler.close();
   }
 
   Future<({Map<String, dynamic> meta, Uint8List? payload})?>
@@ -4042,6 +4656,7 @@ class _LanV2SocketChannel {
         final LanBinaryEnvelope? env = await secureSession.decryptBinaryFrame(
           current is Uint8List ? current : Uint8List.fromList(current),
         );
+        noteReceived(current.length);
         if (env != null) {
           return (meta: env.meta, payload: env.payload);
         }
@@ -4057,16 +4672,11 @@ class _LanV2SocketChannel {
       final Map<String, dynamic>? payload = await secureSession.decrypt(
         Map<String, dynamic>.from(decoded),
       );
-      if (payload != null) {
+      noteReceived(current.length);
+      if (payload != null && !handleFlowAck(payload)) {
         return (meta: payload, payload: null);
       }
     }
-  }
-
-  Future<Map<String, dynamic>?> receive() async {
-    final ({Map<String, dynamic> meta, Uint8List? payload})? frame =
-        await receiveFrame();
-    return frame?.meta;
   }
 }
 
@@ -4080,7 +4690,18 @@ class _WebSocketLanPeerSession
         LanTranslationResultsSession,
         LanComputeArtifactSession,
         LanComputeSession,
-        LanModelManagementSession {
+        LanModelManagementSession,
+        LanEndpointSession,
+        LanProbeableSession {
+  @override
+  final LanEndpoint? remoteEndpoint;
+  final LanTimerScheduler _timerScheduler;
+  final Duration _requestOverallTimeout;
+
+  /// Requests that `progress` messages may still keep alive.
+  final Map<String, LanScheduledTask> _progressLimits = {};
+  Future<void> _dispatchTail = Future<void>.value();
+  int _receivedFrames = 0;
   final WebSocket _socket;
   final StreamIterator<dynamic> _iterator;
   final bool _supportsImageCache;
@@ -4126,7 +4747,6 @@ class _WebSocketLanPeerSession
   String? _pendingBinaryRequestId;
   Map<String, dynamic>? _pendingBinaryImage;
   final Map<String, _LanImageAssembly> _pendingSecureImages = {};
-  Future<void> _secureSendTail = Future<void>.value();
 
   _WebSocketLanPeerSession(
     this._socket,
@@ -4137,6 +4757,8 @@ class _WebSocketLanPeerSession
     required LanTimerScheduler timerScheduler,
     LanSecureSession? secureSession,
     _LanV2SocketChannel? secureChannel,
+    Duration requestOverallTimeout = const Duration(seconds: 120),
+    this.remoteEndpoint,
     Future<void> Function(
       Map<String, dynamic> message,
       Uint8List? binaryPayload,
@@ -4148,7 +4770,9 @@ class _WebSocketLanPeerSession
       _LanV2SocketChannel channel,
     )?
     onIncomingComputeEnvelope,
-  }) : _supportsImageCache = supportsImageCache,
+  }) : _timerScheduler = timerScheduler,
+       _requestOverallTimeout = requestOverallTimeout,
+       _supportsImageCache = supportsImageCache,
        _capabilities = Set.unmodifiable(capabilities),
        _onBytesReceived = onBytesReceived,
        _secureSession = secureSession,
@@ -4244,12 +4868,14 @@ class _WebSocketLanPeerSession
     try {
       while (await _iterator.moveNext()) {
         final dynamic message = _iterator.current;
+        _receivedFrames++;
         if (_secureSession != null) {
           if (message is List<int>) {
             final LanBinaryEnvelope? env = await _secureSession
                 .decryptBinaryFrame(
                   message is Uint8List ? message : Uint8List.fromList(message),
                 );
+            _secureChannel?.noteReceived(message.length);
             if (env != null) {
               await _handleSecureMessage(env.meta, binaryPayload: env.payload);
             }
@@ -4267,6 +4893,7 @@ class _WebSocketLanPeerSession
           final Map<String, dynamic>? payload = await _secureSession.decrypt(
             Map<String, dynamic>.from(decoded),
           );
+          _secureChannel?.noteReceived(message.length);
           if (payload != null) {
             await _handleSecureMessage(payload);
           }
@@ -4324,7 +4951,13 @@ class _WebSocketLanPeerSession
       _logWarningSafe('LAN client session read ended with error: $error');
       unawaited(log.trace(stack).catchError((Object _) {}));
     } finally {
+      _secureChannel?.close();
       await _iterator.cancel();
+      for (final LanScheduledTask timer in _progressLimits.values) {
+        timer.cancel();
+      }
+      _progressLimits.clear();
+      _pendingSecureImages.clear();
       _pending.completeAll(null);
       _pendingListGalleries.completeAll(const <LanSharedGallerySummary>[]);
       _pendingGalleryPages.completeAll(
@@ -4374,6 +5007,10 @@ class _WebSocketLanPeerSession
     if (!_supportsImageCache) {
       return Future<LanSharedImage?>.value();
     }
+    final LanRequestOptions options = LanRequestOptions.current;
+    if (options.cancellation?.isCancelled ?? false) {
+      return Future<LanSharedImage?>.value();
+    }
     final String id = '${++_nextRequestId}';
     final Future<LanSharedImage?> future = _pending.register(
       id,
@@ -4383,10 +5020,9 @@ class _WebSocketLanPeerSession
           _pendingBinaryRequestId = null;
           _pendingBinaryImage = null;
         }
-        // The secure assembly buffers every late chunk until the final one;
-        // drop it on timeout so a slow transfer the caller already gave up on
-        // does not keep buffering the whole image in RAM.
+        // Free the partial buffer; late chunks are ignored.
         _pendingSecureImages.remove(id);
+        _abandonRequest(id);
       },
     );
     if (_secureSession != null) {
@@ -4399,13 +5035,19 @@ class _WebSocketLanPeerSession
             'href': imagePageHref,
             if (galleryUrl != null) 'galleryUrl': galleryUrl,
             if (pageIndex != null) 'pageIndex': pageIndex,
+            if (_supportsProgress) 'priority': options.priority.index,
           },
         },
+        priority: options.priority.index,
         onError: () {
           _pendingSecureImages.remove(id);
           _pending.complete(id, null);
         },
       );
+      _trackRequest(id, future, options, () {
+        _pendingSecureImages.remove(id);
+        _pending.complete(id, null);
+      });
     } else {
       _socket.add(
         jsonEncode({
@@ -4418,6 +5060,87 @@ class _WebSocketLanPeerSession
       );
     }
     return future;
+  }
+
+  bool get _supportsProgress =>
+      _capabilities.contains(LanProtocolV2.requestProgressCapability);
+
+  /// Arms the keepalive limit and the caller's cancellation for one request.
+  void _trackRequest(
+    String id,
+    Future<Object?> future,
+    LanRequestOptions options,
+    void Function() complete,
+  ) {
+    if (_supportsProgress) {
+      _progressLimits[id] = _timerScheduler.schedule(
+        _requestOverallTimeout,
+        () => _progressLimits.remove(id),
+      );
+    }
+    final void Function()? detach = options.cancellation?.addListener(() {
+      complete();
+      _abandonRequest(id);
+    });
+    future.whenComplete(() {
+      _progressLimits.remove(id)?.cancel();
+      detach?.call();
+    });
+  }
+
+  /// Tells the host to stop working on [id].
+  void _abandonRequest(String id) {
+    final _LanV2SocketChannel? channel = _secureChannel;
+    if (!_supportsProgress || channel == null || channel.isClosed) {
+      return;
+    }
+    final String tag = 'req:$id';
+    if (channel.scheduler.removeUnstarted(tag)) {
+      return;
+    }
+    unawaited(
+      channel
+          .send(
+            <String, dynamic>{
+              'type': 'request',
+              'id': 'cxl${++_nextRequestId}',
+              'op': 'cancel_request',
+              'params': <String, dynamic>{'requestId': id},
+            },
+            // Never overtake a request that is still being written.
+            bulk: channel.scheduler.hasQueued(tag),
+            priority: -1,
+          )
+          .catchError((Object _) {}),
+    );
+  }
+
+  @override
+  Future<bool> probe(Duration timeout) {
+    final int before = _receivedFrames;
+    final Completer<bool> result = Completer<bool>();
+    final LanScheduledTask timer = _timerScheduler.schedule(timeout, () {
+      if (!result.isCompleted) {
+        result.complete(_receivedFrames != before);
+      }
+    });
+    // Any answer proves liveness; older peers reply `unsupported_op`.
+    unawaited(
+      _sendSecure(<String, dynamic>{
+        'type': 'request',
+        'id': 'ping${++_nextRequestId}',
+        'op': 'ping',
+      }).catchError((Object _) {}),
+    );
+    unawaited(
+      closed.then((_) {
+        timer.cancel();
+        if (!result.isCompleted) {
+          result.complete(false);
+        }
+      }),
+    );
+    return result.future;
   }
 
   @override
@@ -4714,9 +5437,17 @@ class _WebSocketLanPeerSession
     if (_secureSession == null) {
       return null;
     }
+    final LanRequestOptions options = LanRequestOptions.current;
+    if (options.cancellation?.isCancelled ?? false) {
+      return null;
+    }
     final String reqId = 'ui${++_nextRequestId}';
     final Future<({List<int> bytes, String? mimeType})?> future =
-        _pendingUrlImages.register(reqId, timeoutValue: null);
+        _pendingUrlImages.register(
+          reqId,
+          timeoutValue: null,
+          onTimeout: () => _abandonRequest(reqId),
+        );
     _sendSecureRequest(
       <String, dynamic>{
         'type': 'request',
@@ -4725,10 +5456,18 @@ class _WebSocketLanPeerSession
         'params': <String, dynamic>{
           'url': url,
           'forceRefresh': forceRefresh,
+          if (_supportsProgress) 'priority': options.priority.index,
         },
       },
+      priority: options.priority.index,
       onSent: () => _pendingUrlImages.touch(reqId),
       onError: () => _pendingUrlImages.complete(reqId, null),
+    );
+    _trackRequest(
+      reqId,
+      future,
+      options,
+      () => _pendingUrlImages.complete(reqId, null),
     );
     return future;
   }
@@ -5098,23 +5837,38 @@ class _WebSocketLanPeerSession
     if (_secureSession == null || targetRequestId.isEmpty) {
       return;
     }
+    final _LanV2SocketChannel? channel = _secureChannel;
+    if (channel == null) {
+      return;
+    }
+    final String tag = 'req:$targetRequestId';
+    if (channel.scheduler.removeUnstarted(tag)) {
+      return;
+    }
     unawaited(
-      _sendSecure(<String, dynamic>{
-        'type': 'request',
-        'id': 'csr${++_nextRequestId}',
-        'op': 'cancel_super_resolve',
-        'params': <String, dynamic>{'requestId': targetRequestId},
-      }).catchError((Object _) {}),
+      channel
+          .send(
+            <String, dynamic>{
+              'type': 'request',
+              'id': 'csr${++_nextRequestId}',
+              'op': 'cancel_super_resolve',
+              'params': <String, dynamic>{'requestId': targetRequestId},
+            },
+            bulk: channel.scheduler.hasQueued(tag),
+            priority: -1,
+          )
+          .catchError((Object _) {}),
     );
   }
 
   void _sendSecureRequest(
     Map<String, dynamic> payload, {
+    int priority = 1,
     VoidCallback? onSent,
     required VoidCallback onError,
   }) {
     unawaited(
-      _sendSecure(payload).then(
+      _sendSecure(payload, priority: priority).then(
         (_) => onSent?.call(),
         onError: (Object _) {
           try {
@@ -5147,48 +5901,42 @@ class _WebSocketLanPeerSession
     );
   }
 
-  Future<void> _sendSecure(Map<String, dynamic> payload) {
-    final _LanV2SocketChannel? channel = _secureChannel;
-    if (channel != null) {
-      return channel.send(payload);
-    }
-    final Future<void> next = _secureSendTail.then((_) async {
-      final List<Map<String, dynamic>> records = await _secureSession!
-          .encryptChunked(payload);
-      for (final Map<String, dynamic> record in records) {
-        _socket.add(jsonEncode(record));
-      }
-    });
-    _secureSendTail = next.catchError((Object _) {});
-    return next;
+  Future<void> _sendSecure(
+    Map<String, dynamic> payload, {
+    int priority = 1,
+  }) {
+    // Every secure session has a channel; it is the socket's only writer.
+    return _secureChannel?.send(payload, priority: priority) ??
+        Future<void>.error(StateError('LAN secure channel unavailable'));
   }
 
   Future<void> _sendSecureBinary(Map<String, dynamic> meta, List<int> payload) {
-    final _LanV2SocketChannel? channel = _secureChannel;
-    if (channel != null) {
-      return channel.sendBinary(meta, payload);
-    }
-    final Future<void> next = _secureSendTail.then((_) async {
-      final List<Uint8List> frames = await _secureSession!.encryptBinaryChunked(
-        meta,
-        payload,
-      );
-      for (final Uint8List frame in frames) {
-        _socket.add(frame);
-      }
-    });
-    _secureSendTail = next.catchError((Object _) {});
-    return next;
+    return _secureChannel?.sendBinary(meta, payload) ??
+        Future<void>.error(StateError('LAN secure channel unavailable'));
   }
 
   Future<void> _handleSecureMessage(
     Map<String, dynamic> message, {
     Uint8List? binaryPayload,
   }) async {
+    if (_secureChannel?.handleFlowAck(message) ?? false) {
+      return;
+    }
     if (message['type'] == 'request') {
       final _LanV2SocketChannel? channel = _secureChannel;
       if (_onIncomingRequest != null && channel != null) {
-        await _onIncomingRequest(message, binaryPayload, channel);
+        // The read loop must keep running: a handler may be sending bulk data
+        // that waits for acknowledgements read by this loop.
+        Future<void> handle(Object? _) =>
+            _onIncomingRequest(message, binaryPayload, channel);
+        final Object? op = message['op'];
+        if (op == 'ping' || op == 'cancel_request') {
+          unawaited(handle(null).catchError((Object _) {}));
+        } else {
+          _dispatchTail = _dispatchTail.then(handle).catchError((Object error) {
+            _logWarningSafe('LAN request handling failed: $error');
+          });
+        }
       }
       return;
     }
@@ -5210,47 +5958,24 @@ class _WebSocketLanPeerSession
     }
     final String type = message['type'] as String? ?? '';
     final String id = message['id'] as String? ?? '';
+    if (type == 'progress') {
+      if (_progressLimits.containsKey(id)) {
+        _pending.touch(id);
+        _pendingUrlImages.touch(id);
+      }
+      return;
+    }
     if (type == 'image_miss') {
       _pendingSecureImages.remove(id);
       _pending.complete(id, null);
       return;
     }
     if (type == 'image_begin') {
-      _pendingSecureImages[id] = _LanImageAssembly(
-        image: Map<String, dynamic>.from(message['image'] as Map? ?? const {}),
-        byteLength: (message['byteLength'] as num?)?.toInt() ?? 0,
-      );
-      // The transfer is alive; drop the fixed no-activity deadline.
-      _pending.touch(id);
+      _beginImage(id, message);
       return;
     }
     if (type == 'image_chunk') {
-      final _LanImageAssembly? assembly = _pendingSecureImages[id];
-      if (assembly == null) {
-        throw const FormatException('LAN v2 image chunk has no begin record');
-      }
-      final int index = (message['index'] as num?)?.toInt() ?? -1;
-      if (index != assembly.nextIndex) {
-        throw const FormatException('LAN v2 image chunks are out of order');
-      }
-      // Keep extending the deadline while chunks keep arriving, so a large or
-      // slow image is not spuriously reported as a cache miss.
-      _pending.touch(id);
-      assembly.bytes.addAll(_decodeBytes(message['data'] as String? ?? ''));
-      assembly.nextIndex++;
-      if (message['final'] == true) {
-        if (assembly.bytes.length != assembly.byteLength) {
-          throw const FormatException('LAN v2 image byte length mismatch');
-        }
-        _pendingSecureImages.remove(id);
-        final bool completed = _pending.complete(
-          id,
-          LanSharedImage(image: assembly.image, bytes: assembly.bytes),
-        );
-        if (completed) {
-          _onBytesReceived(assembly.bytes.length);
-        }
-      }
+      _acceptImageChunk(id, message, binaryPayload);
       return;
     }
     if (type != 'response') {
@@ -5462,6 +6187,84 @@ class _WebSocketLanPeerSession
     }
   }
 
+  void _beginImage(String id, Map<String, dynamic> message) {
+    // Timed out, cancelled or never requested.
+    if (!_pending.contains(id)) {
+      return;
+    }
+    final Object? length = message['byteLength'];
+    final Object? image = message['image'];
+    if (_pendingSecureImages.containsKey(id) ||
+        length is! int ||
+        length <= 0 ||
+        length > LanProtocolV2.maxImageBytes ||
+        image is! Map) {
+      _failImage(id, 'invalid begin record');
+      return;
+    }
+    _pendingSecureImages[id] = _LanImageAssembly(
+      image: Map<String, dynamic>.from(image),
+      bytes: Uint8List(length),
+    );
+    _pending.touch(id);
+  }
+
+  void _acceptImageChunk(
+    String id,
+    Map<String, dynamic> message,
+    Uint8List? binaryPayload,
+  ) {
+    final _LanImageAssembly? assembly = _pendingSecureImages[id];
+    // Late chunk of a request we already gave up on.
+    if (assembly == null) {
+      return;
+    }
+    List<int>? chunk = binaryPayload;
+    final Object? encoded = message['data'];
+    if (chunk == null && encoded is String) {
+      try {
+        chunk = _decodeBytes(encoded);
+      } on FormatException {
+        chunk = null;
+      }
+    }
+    if (chunk == null || chunk.isEmpty) {
+      _failImage(id, 'empty chunk');
+      return;
+    }
+    final Object? offset = message['offset'];
+    final int end = assembly.received + chunk.length;
+    final bool isFinal = message['final'] == true;
+    if (message['index'] != assembly.nextIndex ||
+        (offset != null && offset != assembly.received) ||
+        end > assembly.bytes.length ||
+        isFinal != (end == assembly.bytes.length)) {
+      _failImage(id, 'chunk does not match the announced image');
+      return;
+    }
+    _pending.touch(id);
+    assembly.bytes.setRange(assembly.received, end, chunk);
+    assembly.received = end;
+    assembly.nextIndex++;
+    if (isFinal) {
+      _pendingSecureImages.remove(id);
+      if (_pending.complete(
+        id,
+        LanSharedImage(image: assembly.image, bytes: assembly.bytes),
+      )) {
+        _onBytesReceived(assembly.bytes.length);
+      }
+    }
+  }
+
+  /// Fails one transfer and keeps the session.
+  void _failImage(String id, String reason) {
+    _logWarningSafe('LAN image transfer $id rejected: $reason');
+    _pendingSecureImages.remove(id);
+    _pending.complete(id, null);
+    _abandonRequest(id);
+  }
+
   @override
   Future<void> close() async {
     await _socket.close(WebSocketStatus.normalClosure);
@@ -5502,11 +6305,11 @@ class _WebSocketLanPeerSession
 
 class _LanImageAssembly {
   final Map<String, dynamic> image;
-  final int byteLength;
-  final List<int> bytes = <int>[];
+  final Uint8List bytes;
+  int received = 0;
   int nextIndex = 0;
 
-  _LanImageAssembly({required this.image, required this.byteLength});
+  _LanImageAssembly({required this.image, required this.bytes});
 }
 
 class _LanComputeSessionArtifacts {

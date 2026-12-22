@@ -7,6 +7,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
 import 'package:jhentai/src/pages/setting/network/lan/setting_lan_sharing_page.dart';
+import 'package:jhentai/src/service/lan_device_identity_resolver.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_trust_repository.dart';
 import 'package:jhentai/src/service/lan_unified_state_service.dart';
@@ -111,6 +112,11 @@ void main() {
       final LanDeviceTrustService testTrust = LanDeviceTrustService(
         repository: repo,
         secureRandom: Random(1234),
+        // testWidgets runs in a FakeAsync zone. The default resolver queries
+        // the real host (platform plugin / process), which never completes
+        // there and hung doInitBean forever.
+        deviceIdentityResolver:
+            () async => const LanDeviceIdentityInfo(deviceModelName: 'Test'),
       );
       await testTrust.doInitBean();
 

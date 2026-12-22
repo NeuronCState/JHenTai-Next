@@ -16,6 +16,30 @@ class LanProtocolV2 {
   static const int maxImageChunkBytes = 32 * 1024;
   static const String binaryFramesCapability = 'binaryFramesV1';
   static const String bidirectionalCapability = 'bidirectionalV1';
+  /// `cache_image` answers travel as bounded binary chunks instead of base64
+  /// inside JSON records.
+  static const String binaryImageCapability = 'binaryImageV1';
+
+  /// The receiver acknowledges received records so the sender can bound the
+  /// amount of bulk data in flight.
+  static const String flowAckCapability = 'flowAckV1';
+
+  /// `cache_image` / `fetch_url_image` are acknowledged at once and kept alive
+  /// with `progress` messages, accept a priority, and can be cancelled.
+  static const String requestProgressCapability = 'requestProgressV1';
+
+  /// Payload size of one `binaryImageV1` chunk.
+  static const int binaryImageChunkBytes = 256 * 1024;
+
+  /// Largest image accepted by either image transfer path.
+  static const int maxImageBytes = 96 * 1024 * 1024;
+
+  /// Bulk bytes allowed to be unacknowledged under [flowAckCapability].
+  static const int flowWindowBytes = 1024 * 1024;
+
+  /// The receiver sends a `flow_ack` after receiving this many bytes.
+  static const int flowAckEveryBytes = 256 * 1024;
+
   static const String cipherSuite = 'X25519-HKDF-SHA256-XChaCha20-Poly1305';
 
   static const List<String> capabilities = <String>[
@@ -32,6 +56,9 @@ class LanProtocolV2 {
     'translationResultsV1',
     binaryFramesCapability,
     bidirectionalCapability,
+    binaryImageCapability,
+    flowAckCapability,
+    requestProgressCapability,
   ];
 
   static String encodeBytes(List<int> bytes) =>
@@ -88,6 +115,72 @@ class LanProtocolException implements Exception {
 
   @override
   String toString() => 'LanProtocolException: $message';
+}
+
+/// Priority of an image request in the host queue (`params.priority`). An
+/// omitted value means [normal].
+enum LanImageRequestPriority { prefetch, normal, current }
+
+/// Lets a caller abandon image requests it no longer needs.
+class LanRequestCancellation {
+  final Set<void Function()> _listeners = <void Function()>{};
+  bool _cancelled = false;
+
+  bool get isCancelled => _cancelled;
+
+  void cancel() {
+    if (_cancelled) {
+      return;
+    }
+    _cancelled = true;
+    for (final void Function() listener in _listeners.toList()) {
+      listener();
+    }
+    _listeners.clear();
+  }
+
+  /// Runs [listener] on cancellation and returns a function that removes it.
+  void Function() addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return () {};
+    }
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
+}
+
+class LanRequestOptions {
+  static const Symbol _zoneKey = #jhentaiLanRequestOptions;
+
+  final LanImageRequestPriority priority;
+  final LanRequestCancellation? cancellation;
+
+  const LanRequestOptions({
+    this.priority = LanImageRequestPriority.normal,
+    this.cancellation,
+  });
+
+  static LanRequestOptions get current =>
+      Zone.current[_zoneKey] as LanRequestOptions? ?? const LanRequestOptions();
+
+  /// Applies these options to every LAN image request made inside [body],
+  /// without widening the signatures of the request chain in between.
+  T run<T>(T Function() body) =>
+      runZoned(body, zoneValues: <Object?, Object?>{_zoneKey: this});
+}
+
+/// One wire record that has not been encrypted yet. [seal] assigns the send
+/// sequence, so records must be sealed one at a time in the order they are
+/// written to the socket.
+class LanPendingRecord {
+  final int plainBytes;
+  final Future<Object> Function() _seal;
+
+  const LanPendingRecord._(this.plainBytes, this._seal);
+
+  /// Returns the JSON text ([String]) or binary ([Uint8List]) wire frame.
+  Future<Object> seal() => _seal();
 }
 
 class LanProtocolNegotiation {
@@ -231,33 +324,66 @@ class LanSecureSession {
   Future<List<Map<String, dynamic>>> encryptChunked(
     Map<String, dynamic> payload,
   ) async {
-    final List<int> clearText = utf8.encode(
-      LanProtocolV2.canonicalJson(payload),
-    );
-    if (clearText.length <= LanProtocolV2.maxRecordPlaintextBytes) {
-      return <Map<String, dynamic>>[
-        await _encryptFragment(clearText, fragmentIndex: null, fragmentTotal: null),
-      ];
-    }
-    final int total =
-        (clearText.length + LanProtocolV2.maxRecordPlaintextBytes - 1) ~/
-        LanProtocolV2.maxRecordPlaintextBytes;
     final List<Map<String, dynamic>> records = <Map<String, dynamic>>[];
-    for (int index = 0; index < total; index++) {
-      final int start = index * LanProtocolV2.maxRecordPlaintextBytes;
-      final int end = min(
-        start + LanProtocolV2.maxRecordPlaintextBytes,
-        clearText.length,
-      );
+    for (final ({
+      List<int> clearText,
+      int? index,
+      int? total,
+    }) fragment in _textFragments(payload)) {
       records.add(
         await _encryptFragment(
-          clearText.sublist(start, end),
-          fragmentIndex: index,
-          fragmentTotal: total,
+          fragment.clearText,
+          fragmentIndex: fragment.index,
+          fragmentTotal: fragment.total,
         ),
       );
     }
     return records;
+  }
+
+  /// Splits [payload] like [encryptChunked] but leaves encryption to the
+  /// caller, one record at a time.
+  List<LanPendingRecord> prepareRecords(Map<String, dynamic> payload) =>
+      <LanPendingRecord>[
+        for (final ({
+          List<int> clearText,
+          int? index,
+          int? total,
+        }) fragment in _textFragments(payload))
+          LanPendingRecord._(
+            fragment.clearText.length,
+            () async => jsonEncode(
+              await _encryptFragment(
+                fragment.clearText,
+                fragmentIndex: fragment.index,
+                fragmentTotal: fragment.total,
+              ),
+            ),
+          ),
+      ];
+
+  List<({List<int> clearText, int? index, int? total})> _textFragments(
+    Map<String, dynamic> payload,
+  ) {
+    final List<int> clearText = utf8.encode(
+      LanProtocolV2.canonicalJson(payload),
+    );
+    const int cap = LanProtocolV2.maxRecordPlaintextBytes;
+    if (clearText.length <= cap) {
+      return [(clearText: clearText, index: null, total: null)];
+    }
+    final int total = (clearText.length + cap - 1) ~/ cap;
+    return [
+      for (int index = 0; index < total; index++)
+        (
+          clearText: clearText.sublist(
+            index * cap,
+            min((index + 1) * cap, clearText.length),
+          ),
+          index: index,
+          total: total,
+        ),
+    ];
   }
 
   Future<Map<String, dynamic>> _encryptFragment(
@@ -413,9 +539,24 @@ class LanSecureSession {
     Map<String, dynamic> meta,
     List<int> payload,
   ) async {
+    final List<Uint8List> wireFrames = <Uint8List>[];
+    for (final LanPendingRecord record in prepareBinaryRecords(meta, payload)) {
+      wireFrames.add(await record.seal() as Uint8List);
+    }
+    return wireFrames;
+  }
+
+  /// Splits one binary message like [encryptBinaryChunked] but leaves
+  /// encryption to the caller. [maxFramePlaintextBytes] may be raised so a
+  /// full-size payload chunk plus its metadata still fits one frame.
+  List<LanPendingRecord> prepareBinaryRecords(
+    Map<String, dynamic> meta,
+    List<int> payload, {
+    int maxFramePlaintextBytes = LanProtocolV2.maxBinaryChunkBytes,
+  }) {
     _ensureOpen();
     final List<int> metaBytes = utf8.encode(LanProtocolV2.canonicalJson(meta));
-    final int maxPlain = LanProtocolV2.maxBinaryChunkBytes;
+    final int maxPlain = maxFramePlaintextBytes;
     if (4 + metaBytes.length > maxPlain) {
       throw const LanProtocolException(
         'LAN v2 binary frame metadata exceeds chunk limit',
@@ -426,73 +567,95 @@ class LanSecureSession {
         'LAN v2 binary payload exceeds maximum size',
       );
     }
-    final int firstPayloadCap = maxPlain - (4 + metaBytes.length);
-    final List<Uint8List> chunks = <Uint8List>[];
-    if (payload.length <= firstPayloadCap) {
-      final BytesBuilder first = BytesBuilder(copy: false);
-      final ByteData lenBuf = ByteData(4)..setUint32(0, metaBytes.length);
-      first.add(lenBuf.buffer.asUint8List());
-      first.add(metaBytes);
-      first.add(payload);
-      chunks.add(first.takeBytes());
-    } else {
-      final BytesBuilder first = BytesBuilder(copy: false);
-      final ByteData lenBuf = ByteData(4)..setUint32(0, metaBytes.length);
-      first.add(lenBuf.buffer.asUint8List());
-      first.add(metaBytes);
-      first.add(payload.sublist(0, firstPayloadCap));
-      chunks.add(first.takeBytes());
-      int offset = firstPayloadCap;
-      while (offset < payload.length) {
-        final int end = min(offset + maxPlain, payload.length);
-        chunks.add(Uint8List.fromList(payload.sublist(offset, end)));
-        offset = end;
-      }
-    }
-    if (chunks.length > maxFragmentCount) {
+    final Uint8List bytes =
+        payload is Uint8List ? payload : Uint8List.fromList(payload);
+    final int firstPayloadLength = min(
+      bytes.length,
+      maxPlain - (4 + metaBytes.length),
+    );
+    final int total =
+        1 + (bytes.length - firstPayloadLength + maxPlain - 1) ~/ maxPlain;
+    if (total > maxFragmentCount) {
       throw const LanProtocolException(
         'LAN v2 binary payload exceeds maximum fragment count',
       );
     }
-    final int total = chunks.length;
     final int flags = total == 1 ? _binaryFlagSingle : _binaryFlagChunked;
-    final List<Uint8List> wireFrames = <Uint8List>[];
-    for (int index = 0; index < total; index++) {
-      final int sequence = _nextSendSequence;
-      _checkSequenceRange(sequence);
-      final Uint8List header = Uint8List(_binaryHeaderLength);
-      final ByteData hd = ByteData.sublistView(header);
-      header[0] = _binaryMagic0;
-      header[1] = _binaryMagic1;
-      header[2] = LanProtocolV2.version;
-      header[3] = flags;
-      hd.setUint64(4, sequence);
-      hd.setUint16(12, index);
-      hd.setUint16(14, total);
-      final SecretBox box = await _aead.encrypt(
-        chunks[index],
-        secretKey: _sendKey,
-        nonce: _nonce(_sendNoncePrefix, sequence),
-        aad: header,
-      );
-      _nextSendSequence++;
-      final Uint8List frame = Uint8List(
-        _binaryHeaderLength + box.cipherText.length + box.mac.bytes.length,
-      );
-      frame.setRange(0, _binaryHeaderLength, header);
-      frame.setRange(
-        _binaryHeaderLength,
-        _binaryHeaderLength + box.cipherText.length,
-        box.cipherText,
-      );
-      frame.setRange(
-        _binaryHeaderLength + box.cipherText.length,
-        frame.length,
-        box.mac.bytes,
-      );
-      wireFrames.add(frame);
+    Uint8List firstPlaintext() {
+      final BytesBuilder first = BytesBuilder(copy: false);
+      final ByteData lenBuf = ByteData(4)..setUint32(0, metaBytes.length);
+      first.add(lenBuf.buffer.asUint8List());
+      first.add(metaBytes);
+      first.add(Uint8List.sublistView(bytes, 0, firstPayloadLength));
+      return first.takeBytes();
     }
-    return wireFrames;
+
+    final List<LanPendingRecord> records = <LanPendingRecord>[
+      LanPendingRecord._(
+        4 + metaBytes.length + firstPayloadLength,
+        () => _encryptBinaryFrame(firstPlaintext(), flags, 0, total),
+      ),
+    ];
+    int offset = firstPayloadLength;
+    for (int index = 1; index < total; index++) {
+      final int start = offset;
+      final int end = min(start + maxPlain, bytes.length);
+      records.add(
+        LanPendingRecord._(
+          end - start,
+          () => _encryptBinaryFrame(
+            Uint8List.sublistView(bytes, start, end),
+            flags,
+            index,
+            total,
+          ),
+        ),
+      );
+      offset = end;
+    }
+    return records;
+  }
+
+  Future<Uint8List> _encryptBinaryFrame(
+    Uint8List clearText,
+    int flags,
+    int index,
+    int total,
+  ) async {
+    _ensureOpen();
+    final int sequence = _nextSendSequence;
+    _checkSequenceRange(sequence);
+    final Uint8List header = Uint8List(_binaryHeaderLength);
+    final ByteData hd = ByteData.sublistView(header);
+    header[0] = _binaryMagic0;
+    header[1] = _binaryMagic1;
+    header[2] = LanProtocolV2.version;
+    header[3] = flags;
+    hd.setUint64(4, sequence);
+    hd.setUint16(12, index);
+    hd.setUint16(14, total);
+    final SecretBox box = await _aead.encrypt(
+      clearText,
+      secretKey: _sendKey,
+      nonce: _nonce(_sendNoncePrefix, sequence),
+      aad: header,
+    );
+    _nextSendSequence++;
+    final Uint8List frame = Uint8List(
+      _binaryHeaderLength + box.cipherText.length + box.mac.bytes.length,
+    );
+    frame.setRange(0, _binaryHeaderLength, header);
+    frame.setRange(
+      _binaryHeaderLength,
+      _binaryHeaderLength + box.cipherText.length,
+      box.cipherText,
+    );
+    frame.setRange(
+      _binaryHeaderLength + box.cipherText.length,
+      frame.length,
+      box.mac.bytes,
+    );
+    return frame;
   }
 
   /// Decrypts one WebSocket binary wire frame. Returns `null` for intermediate
@@ -660,33 +823,46 @@ class LanSecureSession {
   }
 }
 
-/// Bounded FIFO work queue for server-side image reads/downloads.
+/// Bounded work queue for server-side image reads/downloads. Higher priority
+/// runs first; equal priorities run in arrival order.
 class LanTaskQueue {
   final int maxConcurrent;
-  final List<Future<void> Function()> _pending = <Future<void> Function()>[];
+  final List<({int priority, Future<void> Function() task})> _pending =
+      <({int priority, Future<void> Function() task})>[];
   int _active = 0;
 
   LanTaskQueue({this.maxConcurrent = 2}) : assert(maxConcurrent > 0);
 
+  /// Concurrency for this device: 2-3 on mobile, 2-6 on desktop.
+  static int concurrencyFor({required int processors, required bool mobile}) =>
+      mobile ? (processors ~/ 3).clamp(2, 3) : (processors ~/ 2).clamp(2, 6);
+
   int get activeCount => _active;
   int get pendingCount => _pending.length;
 
-  Future<T> run<T>(Future<T> Function() task) {
+  Future<T> run<T>(Future<T> Function() task, {int priority = 0}) {
     final Completer<T> completer = Completer<T>();
-    _pending.add(() async {
-      try {
-        completer.complete(await task());
-      } on Object catch (error, stack) {
-        completer.completeError(error, stack);
-      }
-    });
+    int index = _pending.length;
+    while (index > 0 && _pending[index - 1].priority < priority) {
+      index--;
+    }
+    _pending.insert(index, (
+      priority: priority,
+      task: () async {
+        try {
+          completer.complete(await task());
+        } on Object catch (error, stack) {
+          completer.completeError(error, stack);
+        }
+      },
+    ));
     _pump();
     return completer.future;
   }
 
   void _pump() {
     while (_active < maxConcurrent && _pending.isNotEmpty) {
-      final Future<void> Function() task = _pending.removeAt(0);
+      final Future<void> Function() task = _pending.removeAt(0).task;
       _active++;
       task().whenComplete(() {
         _active--;

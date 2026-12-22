@@ -180,6 +180,56 @@ class LanDeviceCredentials {
   });
 }
 
+/// An address that has reached a trusted device before.
+class LanEndpoint {
+  final String host;
+  final int port;
+
+  const LanEndpoint({required this.host, required this.port});
+
+  static LanEndpoint? tryParse(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    final Object? host = json['host'];
+    final Object? port = json['port'];
+    return host is String &&
+            host.isNotEmpty &&
+            port is int &&
+            port > 0 &&
+            port <= 65535
+        ? LanEndpoint(host: host, port: port)
+        : null;
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'host': host,
+    'port': port,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is LanEndpoint && other.host == host && other.port == port;
+
+  @override
+  int get hashCode => Object.hash(host, port);
+
+  @override
+  String toString() => '$host:$port';
+}
+
+/// Optional repository surface for reconnecting without mDNS.
+abstract interface class LanEndpointRepository {
+  Future<Map<String, List<LanEndpoint>>> loadEndpoints();
+
+  /// Replaces the endpoints of a trusted device, most recent first.
+  Future<void> saveEndpoints(String deviceId, List<LanEndpoint> endpoints);
+
+  Future<int?> readListenPort();
+
+  Future<void> saveListenPort(int port);
+}
+
 abstract interface class LanTrustRepository {
   Future<void> init();
 
@@ -208,7 +258,8 @@ abstract interface class LanTrustRepository {
   Future<void> revokeDevice(String deviceId);
 }
 
-class FileLanTrustRepository implements LanTrustRepository {
+class FileLanTrustRepository
+    implements LanTrustRepository, LanEndpointRepository {
   static const int schemaVersion = 1;
   static const String _remoteTokenPrefix = 'lan.remote.';
   static const String _inboundTokenPrefix = 'lan.inbound.';
@@ -216,6 +267,9 @@ class FileLanTrustRepository implements LanTrustRepository {
 
   final Directory directory;
   final LanSecretStore secretStore;
+
+  /// Serializes read-modify-write of the metadata file.
+  final Lock _metadataLock = Lock();
 
   FileLanTrustRepository({required this.directory, required this.secretStore});
 
@@ -260,6 +314,9 @@ class FileLanTrustRepository implements LanTrustRepository {
         if (decoded['localDeviceName'] is String)
           'localDeviceName': decoded['localDeviceName'],
         'devices': validDevices.map((device) => device.toJson()).toList(),
+        // Absent in files written by older versions.
+        if (decoded['endpoints'] is Map) 'endpoints': decoded['endpoints'],
+        if (decoded['listenPort'] is int) 'listenPort': decoded['listenPort'],
       };
     } on Object {
       final File corrupt = File(
@@ -285,8 +342,10 @@ class FileLanTrustRepository implements LanTrustRepository {
     if (!TrustedLanDevice.deviceIdPattern.hasMatch(generated)) {
       throw ArgumentError.value(generated, 'generator', 'Invalid device id');
     }
-    _metadata['localDeviceId'] = generated;
-    await _persist();
+    await _metadataLock.synchronized(() async {
+      _metadata['localDeviceId'] = generated;
+      await _persist();
+    });
     return generated;
   }
 
@@ -297,8 +356,10 @@ class FileLanTrustRepository implements LanTrustRepository {
   @override
   Future<void> saveLocalDeviceName(String name) async {
     final String trimmed = name.trim();
-    _metadata['localDeviceName'] = trimmed;
-    await _persist();
+    await _metadataLock.synchronized(() async {
+      _metadata['localDeviceName'] = trimmed;
+      await _persist();
+    });
   }
 
   @override
@@ -348,19 +409,76 @@ class FileLanTrustRepository implements LanTrustRepository {
   }
 
   @override
-  Future<void> updateDevice(TrustedLanDevice device) async {
-    final List<Map<String, dynamic>> devices = _deviceList();
-    devices.removeWhere((entry) => entry['deviceId'] == device.deviceId);
-    devices.add(device.toJson());
-    devices.sort(
-      (a, b) =>
-          (a['displayName'] as String).compareTo(b['displayName'] as String),
-    );
-    final Map<String, dynamic> updated = Map<String, dynamic>.from(_metadata)
-      ..['devices'] = devices;
-    await _persist(updated);
-    _metadata = updated;
+  Future<void> updateDevice(TrustedLanDevice device) =>
+      _metadataLock.synchronized(() async {
+        final List<Map<String, dynamic>> devices = _deviceList();
+        devices.removeWhere((entry) => entry['deviceId'] == device.deviceId);
+        devices.add(device.toJson());
+        devices.sort(
+          (a, b) => (a['displayName'] as String).compareTo(
+            b['displayName'] as String,
+          ),
+        );
+        final Map<String, dynamic> updated = Map<String, dynamic>.from(_metadata)
+          ..['devices'] = devices;
+        await _persist(updated);
+        _metadata = updated;
+      });
+
+  @override
+  Future<Map<String, List<LanEndpoint>>> loadEndpoints() async {
+    final Set<Object?> trusted = <Object?>{
+      for (final Map<String, dynamic> device in _deviceList())
+        device['deviceId'],
+    };
+    return <String, List<LanEndpoint>>{
+      for (final MapEntry<String, dynamic> entry in _endpointMap().entries)
+        if (trusted.contains(entry.key) && entry.value is List)
+          entry.key:
+              (entry.value as List)
+                  .map(LanEndpoint.tryParse)
+                  .whereType<LanEndpoint>()
+                  .toList(),
+    };
   }
+
+  @override
+  Future<void> saveEndpoints(String deviceId, List<LanEndpoint> endpoints) =>
+      _metadataLock.synchronized(() async {
+        // A removed device must not come back through a late save.
+        if (!_deviceList().any((device) => device['deviceId'] == deviceId)) {
+          return;
+        }
+        final Map<String, dynamic> updated = Map<String, dynamic>.from(_metadata)
+          ..['endpoints'] = <String, dynamic>{
+            ..._endpointMap(),
+            deviceId: <Map<String, dynamic>>[
+              for (final LanEndpoint endpoint in endpoints) endpoint.toJson(),
+            ],
+          };
+        await _persist(updated);
+        _metadata = updated;
+      });
+
+  @override
+  Future<int?> readListenPort() async {
+    final Object? port = _metadata['listenPort'];
+    return port is int && port > 0 && port <= 65535 ? port : null;
+  }
+
+  @override
+  Future<void> saveListenPort(int port) =>
+      _metadataLock.synchronized(() async {
+        final Map<String, dynamic> updated = Map<String, dynamic>.from(_metadata)
+          ..['listenPort'] = port;
+        await _persist(updated);
+        _metadata = updated;
+      });
+
+  Map<String, dynamic> _endpointMap() => switch (_metadata['endpoints']) {
+    final Map<dynamic, dynamic> map => Map<String, dynamic>.from(map),
+    _ => <String, dynamic>{},
+  };
 
   @override
   Future<LanDeviceCredentials?> credentialsFor(String deviceId) async {
@@ -381,12 +499,15 @@ class FileLanTrustRepository implements LanTrustRepository {
 
   @override
   Future<void> revokeDevice(String deviceId) async {
-    final List<Map<String, dynamic>> devices = _deviceList();
-    devices.removeWhere((entry) => entry['deviceId'] == deviceId);
-    final Map<String, dynamic> updated = Map<String, dynamic>.from(_metadata)
-      ..['devices'] = devices;
-    await _persist(updated);
-    _metadata = updated;
+    await _metadataLock.synchronized(() async {
+      final List<Map<String, dynamic>> devices = _deviceList();
+      devices.removeWhere((entry) => entry['deviceId'] == deviceId);
+      final Map<String, dynamic> updated = Map<String, dynamic>.from(_metadata)
+        ..['devices'] = devices
+        ..['endpoints'] = (_endpointMap()..remove(deviceId));
+      await _persist(updated);
+      _metadata = updated;
+    });
     await Future.wait([
       secretStore.delete('$_remoteTokenPrefix$deviceId'),
       secretStore.delete('$_inboundTokenPrefix$deviceId'),

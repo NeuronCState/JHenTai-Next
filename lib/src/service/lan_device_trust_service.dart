@@ -17,6 +17,7 @@ import 'jh_service.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_device_identity_resolver.dart';
+import 'lan_protocol_v2.dart' show LanRequestOptions;
 import 'lan_trust_repository.dart';
 import 'lan_unified_state_service.dart';
 import 'log.dart';
@@ -165,6 +166,16 @@ abstract interface class LanModelManagementSession {
   ) async => null;
 }
 
+/// A session that knows which endpoint it connected to.
+abstract interface class LanEndpointSession {
+  LanEndpoint? get remoteEndpoint;
+}
+
+/// A session that can check whether the peer still answers.
+abstract interface class LanProbeableSession {
+  Future<bool> probe(Duration timeout);
+}
+
 abstract interface class LanPeerBroadcaster {
   Future<void> refreshBroadcast();
 }
@@ -269,7 +280,14 @@ class LanDeviceTrustService extends GetxController
   static const Duration remoteTtsTimeout = Duration(seconds: 180);
   static const Duration remoteSuperResolveTimeout = Duration(seconds: 60);
   static const Duration remoteInpaintTimeout = Duration(seconds: 120);
-  static const Duration remoteUrlImageTimeout = Duration(seconds: 30);
+  // Upper limit only; the session times out sooner when nothing progresses.
+  static const Duration remoteUrlImageTimeout = Duration(seconds: 120);
+
+  /// Attempts at the fast backoff before an unseen device is retried slowly.
+  static const int fastRetryAttempts = 5;
+  static const Duration slowRetryDelay = Duration(minutes: 1);
+  static const Duration maxSlowRetryDelay = Duration(minutes: 5);
+  static const int maxEndpointsPerDevice = 5;
 
   /// Optional callback invoked whenever a peer transitions to connected.
   void Function(String deviceId)? onPeerConnected;
@@ -291,6 +309,10 @@ class LanDeviceTrustService extends GetxController
   final Map<String, LanDiscoveredPeer> _discoveredPeers = {};
   final Map<String, DateTime> _discoveredAt = {};
   final Set<String> _lostPeerIds = <String>{};
+
+  /// Last successful endpoints per trusted device, most recent first.
+  final Map<String, List<LanEndpoint>> _endpoints = {};
+  final Random _jitterRandom = Random();
 
   /// Devices already shown the global trust dialog this session, so a
   /// re-broadcast heartbeat does not re-prompt.
@@ -417,6 +439,10 @@ class LanDeviceTrustService extends GetxController
     trustedDevices
       ..clear()
       ..addAll(await _repository.loadDevices());
+    _endpoints.clear();
+    if (_repository case final LanEndpointRepository endpoints) {
+      _endpoints.addAll(await endpoints.loadEndpoints());
+    }
     if (_registerWithGet) {
       Get.put(this, permanent: true);
     }
@@ -872,6 +898,9 @@ class LanDeviceTrustService extends GetxController
         );
         if (image != null) {
           return image;
+        }
+        if (LanRequestOptions.current.cancellation?.isCancelled ?? false) {
+          return null;
         }
       } on Object catch (error) {
         log.warning('LAN image cache request failed: $error');
@@ -1752,6 +1781,10 @@ class LanDeviceTrustService extends GetxController
     await disconnect(deviceId);
     await _repository.revokeDevice(deviceId);
     trustedDevices.removeWhere((device) => device.deviceId == deviceId);
+    _endpoints.remove(deviceId);
+    _discoveredPeers.remove(deviceId);
+    _discoveredAt.remove(deviceId);
+    _lostPeerIds.remove(deviceId);
     _inboundSessionCounts.remove(deviceId);
     _connectionStates.remove(deviceId);
     _retryTimers.remove(deviceId)?.cancel();
@@ -1846,7 +1879,11 @@ class LanDeviceTrustService extends GetxController
         previousPeer != null &&
         (previousPeer.host != peer.host || previousPeer.port != peer.port);
     _rememberDiscoveredPeer(peer);
-    _lostPeerIds.remove(peer.deviceId);
+    // A device that comes back does not wait out its slow backoff.
+    final bool reappeared =
+        _lostPeerIds.remove(peer.deviceId) ||
+        (previousPeer == null &&
+            (_retryAttempts[peer.deviceId] ?? 0) > fastRetryAttempts);
     final TrustedLanDevice? device = deviceById(peer.deviceId);
     if (device == null) {
       log.debug(
@@ -1908,7 +1945,8 @@ class LanDeviceTrustService extends GetxController
         _connecting.containsKey(peer.deviceId) ||
         (_retryTimers.containsKey(peer.deviceId) &&
             !connectNow &&
-            !endpointChanged)) {
+            !endpointChanged &&
+            !reappeared)) {
       if (seen.autoConnect &&
           _connector != null &&
           !_sessions.containsKey(peer.deviceId)) {
@@ -1930,25 +1968,170 @@ class LanDeviceTrustService extends GetxController
     );
     await _connecting.putIfAbsent(
       peer.deviceId,
-      () => _connectTrustedPeer(peer, seen),
+      () => _connectTrustedPeer(_candidatesFor(seen, live: peer), seen),
     );
   }
 
-  /// Triggers auto-connect attempts for any discovered trusted peer that is
-  /// currently offline.
+  /// Connects every offline trusted peer that has a discovered or cached
+  /// endpoint and no retry pending.
   Future<void> reconnectTrustedDiscoveredPeers() async {
     if (!isEnabled || _connector == null) {
       return;
     }
-    for (final LanDiscoveredPeer peer in _discoveredPeers.values.toList()) {
-      final TrustedLanDevice? device = deviceById(peer.deviceId);
-      if (device != null &&
-          device.autoConnect &&
-          !_sessions.containsKey(peer.deviceId) &&
-          !_connecting.containsKey(peer.deviceId)) {
-        await handlePeerDiscovered(peer);
-      }
+    await Future.wait(<Future<void>>[
+      for (final TrustedLanDevice device in trustedDevices.toList())
+        if (device.autoConnect &&
+            !_retryTimers.containsKey(device.deviceId))
+          _connectKnown(device.deviceId),
+    ]);
+  }
+
+  Future<void> _connectKnown(String deviceId) async {
+    final TrustedLanDevice? device = deviceById(deviceId);
+    if (!isEnabled ||
+        _connector == null ||
+        device == null ||
+        !device.autoConnect ||
+        _sessions.containsKey(deviceId) ||
+        _connecting.containsKey(deviceId)) {
+      return;
     }
+    final LanDiscoveredPeer? live = _discoveredPeers[deviceId];
+    // An inbound session already links the two devices.
+    if (live == null && (_inboundSessionCounts[deviceId] ?? 0) > 0) {
+      return;
+    }
+    final List<LanDiscoveredPeer> candidates = _candidatesFor(
+      device,
+      live: live,
+    );
+    if (candidates.isEmpty) {
+      return;
+    }
+    await _connecting.putIfAbsent(
+      deviceId,
+      () => _connectTrustedPeer(candidates, device),
+    );
+  }
+
+  /// The live announcement first, then cached endpoints grouped by port. The
+  /// connector verifies the device identity on every one of them.
+  List<LanDiscoveredPeer> _candidatesFor(
+    TrustedLanDevice device, {
+    LanDiscoveredPeer? live,
+  }) {
+    final Map<int, List<String>> byPort = <int, List<String>>{};
+    for (final LanEndpoint endpoint
+        in _endpoints[device.deviceId] ?? const <LanEndpoint>[]) {
+      if (live != null &&
+          endpoint.port == live.port &&
+          (endpoint.host == live.host ||
+              live.candidateHosts.contains(endpoint.host))) {
+        continue;
+      }
+      (byPort[endpoint.port] ??= <String>[]).add(endpoint.host);
+    }
+    return <LanDiscoveredPeer>[
+      if (live != null) live,
+      for (final MapEntry<int, List<String>> entry in byPort.entries)
+        LanDiscoveredPeer(
+          deviceId: device.deviceId,
+          displayName: device.displayName,
+          host: entry.value.first,
+          candidateHosts: entry.value,
+          port: entry.key,
+          identityPublicKey: device.identityPublicKey,
+          identityFingerprint: device.identityFingerprint,
+          protocolVersion: device.protocolVersion,
+        ),
+    ];
+  }
+
+  /// Records an endpoint that reached an authenticated [deviceId].
+  void rememberEndpoint(String deviceId, LanEndpoint endpoint) {
+    if (deviceById(deviceId) == null) {
+      return;
+    }
+    final List<LanEndpoint> previous =
+        _endpoints[deviceId] ?? const <LanEndpoint>[];
+    if (previous.isNotEmpty && previous.first == endpoint) {
+      return;
+    }
+    final List<LanEndpoint> updated =
+        <LanEndpoint>[
+          endpoint,
+          ...previous.where((LanEndpoint entry) => entry != endpoint),
+        ].take(maxEndpointsPerDevice).toList();
+    _endpoints[deviceId] = updated;
+    if (_repository case final LanEndpointRepository repository) {
+      unawaited(
+        repository.saveEndpoints(deviceId, updated).catchError((Object error) {
+          _logSyncWarning('LAN endpoint save failed: $error');
+        }),
+      );
+    }
+  }
+
+  List<LanEndpoint> endpointsFor(String deviceId) =>
+      List<LanEndpoint>.unmodifiable(
+        _endpoints[deviceId] ?? const <LanEndpoint>[],
+      );
+
+  Future<int?> readListenPort() async => switch (_repository) {
+    final LanEndpointRepository repository => await repository.readListenPort(),
+    _ => null,
+  };
+
+  Future<void> saveListenPort(int port) async {
+    if (_repository case final LanEndpointRepository repository) {
+      await repository.saveListenPort(port);
+    }
+  }
+
+  void cancelRetries() {
+    for (final LanScheduledTask timer in _retryTimers.values) {
+      timer.cancel();
+    }
+    _retryTimers.clear();
+    _retryAttempts.clear();
+  }
+
+  /// After a network change or app resume: drop sessions that no longer answer,
+  /// forget the backoff and reconnect at once.
+  Future<void> refreshConnections({
+    Duration probeTimeout = const Duration(seconds: 8),
+  }) async {
+    if (!isEnabled) {
+      return;
+    }
+    cancelRetries();
+    final Future<void> offline = reconnectTrustedDiscoveredPeers();
+    await Future.wait(<Future<void>>[
+      offline,
+      for (final MapEntry<String, LanPeerSession> entry
+          in _sessions.entries.toList())
+        _probeSession(entry.key, entry.value, probeTimeout),
+    ]);
+  }
+
+  Future<void> _probeSession(
+    String deviceId,
+    LanPeerSession session,
+    Duration timeout,
+  ) async {
+    if (session is! LanProbeableSession ||
+        await (session as LanProbeableSession).probe(timeout) ||
+        !identical(_sessions[deviceId], session)) {
+      return;
+    }
+    _sessions.remove(deviceId);
+    // Closing a dead socket can take long; reconnect without waiting.
+    unawaited(session.close().catchError((Object _) {}));
+    _setConnection(
+      deviceId,
+      const LanConnectionSnapshot(LanPeerConnectionState.offline),
+    );
+    await _connectKnown(deviceId);
   }
 
   /// Cooldown (per device) for the active-broadcast auto-pairing, so repeated
@@ -2091,9 +2274,10 @@ class LanDeviceTrustService extends GetxController
   }
 
   Future<void> _connectTrustedPeer(
-    LanDiscoveredPeer peer,
+    List<LanDiscoveredPeer> candidates,
     TrustedLanDevice device,
   ) async {
+    LanDiscoveredPeer peer = candidates.first;
     _setConnection(
       peer.deviceId,
       const LanConnectionSnapshot(LanPeerConnectionState.connecting),
@@ -2104,13 +2288,27 @@ class LanDeviceTrustService extends GetxController
       if (credentials == null) {
         throw StateError('LAN credentials are unavailable');
       }
-      final LanPeerSession session = await _connector!.connect(
-        peer: peer,
-        accessToken: credentials.remoteAccessToken,
-        expectedIdentityPublicKey: device.identityPublicKey,
-        expectedIdentityFingerprint: device.identityFingerprint,
-      );
-      if (_disconnectRequested.remove(peer.deviceId)) {
+      LanPeerSession? connectedSession;
+      for (int index = 0; connectedSession == null; index++) {
+        peer = candidates[index];
+        try {
+          connectedSession = await _connector!.connect(
+            peer: peer,
+            accessToken: credentials.remoteAccessToken,
+            expectedIdentityPublicKey: device.identityPublicKey,
+            expectedIdentityFingerprint: device.identityFingerprint,
+          );
+        } on Object {
+          if (index == candidates.length - 1 ||
+              _disconnectRequested.contains(peer.deviceId) ||
+              !isEnabled) {
+            rethrow;
+          }
+        }
+      }
+      final LanPeerSession session = connectedSession;
+      if (_disconnectRequested.remove(peer.deviceId) ||
+          deviceById(peer.deviceId) == null) {
         await session.close();
         _setConnection(
           peer.deviceId,
@@ -2118,6 +2316,13 @@ class LanDeviceTrustService extends GetxController
         );
         return;
       }
+      rememberEndpoint(
+        peer.deviceId,
+        (session is LanEndpointSession
+                ? (session as LanEndpointSession).remoteEndpoint
+                : null) ??
+            LanEndpoint(host: peer.host, port: peer.port),
+      );
       _sessions[peer.deviceId] = session;
       _retryTimers.remove(peer.deviceId)?.cancel();
       _retryAttempts.remove(peer.deviceId);
@@ -2366,33 +2571,35 @@ class LanDeviceTrustService extends GetxController
     if (_retryTimers.containsKey(deviceId)) {
       return;
     }
+    // Trusted devices are never forgotten; a device that is not being
+    // announced is simply retried less often.
     final int attempt = (_retryAttempts[deviceId] ?? 0) + 1;
-    if (_lostPeerIds.contains(deviceId) && attempt > 5) {
-      _lostPeerIds.remove(deviceId);
-      _retryAttempts.remove(deviceId);
-      _discoveredPeers.remove(deviceId);
-      _discoveredAt.remove(deviceId);
-      return;
-    }
     _retryAttempts[deviceId] = attempt;
+    final bool unseen =
+        _lostPeerIds.contains(deviceId) ||
+        !_discoveredPeers.containsKey(deviceId);
     _retryTimers[deviceId] = _timerScheduler.schedule(
-      _retryDelayFor(attempt),
+      unseen && attempt > fastRetryAttempts
+          ? _slowRetryDelayFor(attempt - fastRetryAttempts)
+          : _retryDelayFor(attempt),
       () {
         _retryTimers.remove(deviceId);
-        final LanDiscoveredPeer? peer = _discoveredPeers[deviceId];
-        final TrustedLanDevice? device = deviceById(deviceId);
-        if (!isEnabled ||
-            peer == null ||
-            device == null ||
-            !device.autoConnect ||
-            _connector == null ||
-            _sessions.containsKey(deviceId) ||
-            _connecting.containsKey(deviceId)) {
-          return;
-        }
-        unawaited(handlePeerDiscovered(peer));
+        unawaited(_connectKnown(deviceId));
       },
     );
+  }
+
+  /// Doubles from [slowRetryDelay] to [maxSlowRetryDelay], with ±20% jitter so
+  /// devices on one network do not retry in step.
+  Duration _slowRetryDelayFor(int attempt) {
+    Duration delay = slowRetryDelay;
+    for (int i = 1; i < attempt && delay < maxSlowRetryDelay; i++) {
+      delay *= 2;
+    }
+    if (delay > maxSlowRetryDelay) {
+      delay = maxSlowRetryDelay;
+    }
+    return delay * (0.8 + 0.4 * _jitterRandom.nextDouble());
   }
 
   Duration _retryDelayFor(int attempt) {
