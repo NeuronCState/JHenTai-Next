@@ -12,7 +12,10 @@ class LanProtocolV2 {
   static const int version = 2;
   static const int legacyVersion = 1;
   static const int maxRecordPlaintextBytes = 64 * 1024;
+  static const int maxBinaryChunkBytes = 256 * 1024;
   static const int maxImageChunkBytes = 32 * 1024;
+  static const String binaryFramesCapability = 'binaryFramesV1';
+  static const String bidirectionalCapability = 'bidirectionalV1';
   static const String cipherSuite = 'X25519-HKDF-SHA256-XChaCha20-Poly1305';
 
   static const List<String> capabilities = <String>[
@@ -27,6 +30,8 @@ class LanProtocolV2 {
     'applicationSettingsV1',
     'indexedCacheUploadV1',
     'translationResultsV1',
+    binaryFramesCapability,
+    bidirectionalCapability,
   ];
 
   static String encodeBytes(List<int> bytes) =>
@@ -109,6 +114,13 @@ class LanProtocolNegotiation {
   }
 }
 
+class LanBinaryEnvelope {
+  final Map<String, dynamic> meta;
+  final Uint8List payload;
+
+  const LanBinaryEnvelope({required this.meta, required this.payload});
+}
+
 /// A bidirectional v2 record layer. Each direction has an independent key,
 /// nonce prefix and strictly increasing 64-bit sequence. A record with any
 /// sequence other than the next expected value is rejected before decryption,
@@ -116,6 +128,11 @@ class LanProtocolNegotiation {
 class LanSecureSession {
   static const int maxFragmentCount = 2048;
   static const int maxReassembledBytes = 96 * 1024 * 1024;
+  static const int _binaryHeaderLength = 16;
+  static const int _binaryMagic0 = 0x4A; // 'J'
+  static const int _binaryMagic1 = 0x48; // 'H'
+  static const int _binaryFlagSingle = 0x01;
+  static const int _binaryFlagChunked = 0x02;
   static final Xchacha20 _aead = Xchacha20.poly1305Aead();
 
   final SecretKey _sendKey;
@@ -131,6 +148,11 @@ class LanSecureSession {
   final List<int> _fragmentBuffer = <int>[];
   int _expectedFragmentTotal = 0;
   int _expectedFragmentIndex = 0;
+
+  // Receive-side fragment assembly for encrypted binary frames.
+  final BytesBuilder _binaryFragmentBuffer = BytesBuilder(copy: false);
+  int _expectedBinaryFragmentTotal = 0;
+  int _expectedBinaryFragmentIndex = 0;
 
   LanSecureSession._({
     required SecretKey sendKey,
@@ -381,6 +403,229 @@ class LanSecureSession {
       throw const LanProtocolException('LAN v2 payload must be an object');
     }
     return Map<String, dynamic>.from(decoded);
+  }
+
+  /// Encrypts a JSON metadata header paired with raw binary [payload] into
+  /// one or more WebSocket binary wire frames (each at most
+  /// [LanProtocolV2.maxBinaryChunkBytes] of plaintext), sharing the unified
+  /// sequence counter with text records for replay and order protection.
+  Future<List<Uint8List>> encryptBinaryChunked(
+    Map<String, dynamic> meta,
+    List<int> payload,
+  ) async {
+    _ensureOpen();
+    final List<int> metaBytes = utf8.encode(LanProtocolV2.canonicalJson(meta));
+    final int maxPlain = LanProtocolV2.maxBinaryChunkBytes;
+    if (4 + metaBytes.length > maxPlain) {
+      throw const LanProtocolException(
+        'LAN v2 binary frame metadata exceeds chunk limit',
+      );
+    }
+    if (4 + metaBytes.length + payload.length > maxReassembledBytes) {
+      throw const LanProtocolException(
+        'LAN v2 binary payload exceeds maximum size',
+      );
+    }
+    final int firstPayloadCap = maxPlain - (4 + metaBytes.length);
+    final List<Uint8List> chunks = <Uint8List>[];
+    if (payload.length <= firstPayloadCap) {
+      final BytesBuilder first = BytesBuilder(copy: false);
+      final ByteData lenBuf = ByteData(4)..setUint32(0, metaBytes.length);
+      first.add(lenBuf.buffer.asUint8List());
+      first.add(metaBytes);
+      first.add(payload);
+      chunks.add(first.takeBytes());
+    } else {
+      final BytesBuilder first = BytesBuilder(copy: false);
+      final ByteData lenBuf = ByteData(4)..setUint32(0, metaBytes.length);
+      first.add(lenBuf.buffer.asUint8List());
+      first.add(metaBytes);
+      first.add(payload.sublist(0, firstPayloadCap));
+      chunks.add(first.takeBytes());
+      int offset = firstPayloadCap;
+      while (offset < payload.length) {
+        final int end = min(offset + maxPlain, payload.length);
+        chunks.add(Uint8List.fromList(payload.sublist(offset, end)));
+        offset = end;
+      }
+    }
+    if (chunks.length > maxFragmentCount) {
+      throw const LanProtocolException(
+        'LAN v2 binary payload exceeds maximum fragment count',
+      );
+    }
+    final int total = chunks.length;
+    final int flags = total == 1 ? _binaryFlagSingle : _binaryFlagChunked;
+    final List<Uint8List> wireFrames = <Uint8List>[];
+    for (int index = 0; index < total; index++) {
+      final int sequence = _nextSendSequence;
+      _checkSequenceRange(sequence);
+      final Uint8List header = Uint8List(_binaryHeaderLength);
+      final ByteData hd = ByteData.sublistView(header);
+      header[0] = _binaryMagic0;
+      header[1] = _binaryMagic1;
+      header[2] = LanProtocolV2.version;
+      header[3] = flags;
+      hd.setUint64(4, sequence);
+      hd.setUint16(12, index);
+      hd.setUint16(14, total);
+      final SecretBox box = await _aead.encrypt(
+        chunks[index],
+        secretKey: _sendKey,
+        nonce: _nonce(_sendNoncePrefix, sequence),
+        aad: header,
+      );
+      _nextSendSequence++;
+      final Uint8List frame = Uint8List(
+        _binaryHeaderLength + box.cipherText.length + box.mac.bytes.length,
+      );
+      frame.setRange(0, _binaryHeaderLength, header);
+      frame.setRange(
+        _binaryHeaderLength,
+        _binaryHeaderLength + box.cipherText.length,
+        box.cipherText,
+      );
+      frame.setRange(
+        _binaryHeaderLength + box.cipherText.length,
+        frame.length,
+        box.mac.bytes,
+      );
+      wireFrames.add(frame);
+    }
+    return wireFrames;
+  }
+
+  /// Decrypts one WebSocket binary wire frame. Returns `null` for intermediate
+  /// chunks and returns the complete [LanBinaryEnvelope] on the final frame.
+  Future<LanBinaryEnvelope?> decryptBinaryFrame(Uint8List wireFrame) async {
+    _ensureOpen();
+    if (wireFrame.length < _binaryHeaderLength + 16) {
+      throw const LanProtocolException('LAN v2 binary frame is truncated');
+    }
+    final Uint8List header = Uint8List.sublistView(
+      wireFrame,
+      0,
+      _binaryHeaderLength,
+    );
+    if (header[0] != _binaryMagic0 || header[1] != _binaryMagic1) {
+      throw const LanProtocolException('LAN v2 binary frame magic mismatch');
+    }
+    if (header[2] != LanProtocolV2.version) {
+      throw const LanProtocolException('LAN v2 binary frame version mismatch');
+    }
+    final int flags = header[3];
+    if (flags != _binaryFlagSingle && flags != _binaryFlagChunked) {
+      throw const LanProtocolException('LAN v2 binary frame flags invalid');
+    }
+    final ByteData hd = ByteData.sublistView(header);
+    final int sequence = hd.getUint64(4);
+    if (sequence != _nextReceiveSequence) {
+      throw LanProtocolException(
+        'LAN v2 replay or out-of-order binary frame: '
+        'expected $_nextReceiveSequence, got $sequence',
+      );
+    }
+    final int fragIndex = hd.getUint16(12);
+    final int fragTotal = hd.getUint16(14);
+    if (flags == _binaryFlagSingle && (fragIndex != 0 || fragTotal != 1)) {
+      throw const LanProtocolException(
+        'LAN v2 single binary frame has invalid fragment indices',
+      );
+    }
+    final int cipherEnd = wireFrame.length - 16;
+    final SecretBox box = SecretBox(
+      Uint8List.sublistView(wireFrame, _binaryHeaderLength, cipherEnd),
+      nonce: _nonce(_receiveNoncePrefix, sequence),
+      mac: Mac(Uint8List.sublistView(wireFrame, cipherEnd)),
+    );
+    final List<int> clearText;
+    try {
+      clearText = await _aead.decrypt(
+        box,
+        secretKey: _receiveKey,
+        aad: header,
+      );
+    } on SecretBoxAuthenticationError {
+      throw const LanProtocolException(
+        'LAN v2 binary frame authentication failed',
+      );
+    }
+    _nextReceiveSequence++;
+
+    if (flags == _binaryFlagSingle) {
+      return _decodeBinaryEnvelope(Uint8List.fromList(clearText));
+    }
+    if (fragTotal == 0 ||
+        fragTotal > maxFragmentCount ||
+        fragIndex >= fragTotal ||
+        (_expectedBinaryFragmentTotal != 0 &&
+            fragIndex != _expectedBinaryFragmentIndex)) {
+      _resetBinaryAssembly();
+      throw LanProtocolException(
+        'LAN v2 binary fragment out of order: got $fragIndex/$fragTotal '
+        'expected $_expectedBinaryFragmentIndex/$_expectedBinaryFragmentTotal',
+      );
+    }
+    if (_expectedBinaryFragmentTotal == 0 || fragIndex == 0) {
+      _resetBinaryAssembly();
+      _expectedBinaryFragmentTotal = fragTotal;
+      _expectedBinaryFragmentIndex = 0;
+    }
+    if (fragTotal != _expectedBinaryFragmentTotal ||
+        fragIndex != _expectedBinaryFragmentIndex) {
+      _resetBinaryAssembly();
+      throw LanProtocolException(
+        'LAN v2 binary fragment out of order: got $fragIndex/$fragTotal '
+        'expected $_expectedBinaryFragmentIndex/$_expectedBinaryFragmentTotal',
+      );
+    }
+    if (_binaryFragmentBuffer.length + clearText.length > maxReassembledBytes) {
+      _resetBinaryAssembly();
+      throw const LanProtocolException(
+        'LAN v2 fragmented binary payload exceeds maximum size',
+      );
+    }
+    _binaryFragmentBuffer.add(clearText);
+    _expectedBinaryFragmentIndex++;
+    if (fragIndex < fragTotal - 1) {
+      return null;
+    }
+    final Uint8List assembled = _binaryFragmentBuffer.takeBytes();
+    _expectedBinaryFragmentTotal = 0;
+    _expectedBinaryFragmentIndex = 0;
+    return _decodeBinaryEnvelope(assembled);
+  }
+
+  void _resetBinaryAssembly() {
+    _expectedBinaryFragmentTotal = 0;
+    _expectedBinaryFragmentIndex = 0;
+    _binaryFragmentBuffer.clear();
+  }
+
+  static LanBinaryEnvelope _decodeBinaryEnvelope(Uint8List assembled) {
+    if (assembled.length < 4) {
+      throw const LanProtocolException('LAN v2 binary envelope is truncated');
+    }
+    final int metaLen = ByteData.sublistView(assembled, 0, 4).getUint32(0);
+    if (4 + metaLen > assembled.length) {
+      throw const LanProtocolException(
+        'LAN v2 binary envelope metadata is truncated',
+      );
+    }
+    final dynamic decoded = jsonDecode(
+      utf8.decode(Uint8List.sublistView(assembled, 4, 4 + metaLen)),
+    );
+    if (decoded is! Map) {
+      throw const LanProtocolException(
+        'LAN v2 binary envelope metadata must be an object',
+      );
+    }
+    return LanBinaryEnvelope(
+      meta: Map<String, dynamic>.from(decoded),
+      payload: Uint8List.fromList(
+        Uint8List.sublistView(assembled, 4 + metaLen),
+      ),
+    );
   }
 
   int get nextSendSequence => _nextSendSequence;

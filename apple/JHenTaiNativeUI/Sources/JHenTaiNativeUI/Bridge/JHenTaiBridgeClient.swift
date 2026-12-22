@@ -23,6 +23,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public private(set) var isGalleryTextAutoTranslateEnabled: Bool
     @Published public private(set) var galleryTextTranslations: [String: String] = [:]
     @Published public private(set) var favoriteRevision: Int = 0
+    @Published public private(set) var historyRevision: Int = 0
 
     private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
     private var eventTask: Task<Void, Never>?
@@ -186,7 +187,13 @@ public final class JHenTaiBridgeClient: ObservableObject {
     }
 
     public func refreshLanStatus() async {
-        cachedLanStatus = try? await getLanStatus()
+        let status = try? await getLanStatus()
+        cachedLanStatus = status
+        #if os(iOS)
+        if status?.trustedDevices.contains(where: { $0.connected == true }) == true {
+            NativeImageLoader.purgeDefaultDiskThumbnails()
+        }
+        #endif
     }
 
     /// Localized string helper driven by `bootstrapState.locale` + Dart `app.getLocalizedStrings`.
@@ -238,6 +245,9 @@ public final class JHenTaiBridgeClient: ObservableObject {
             }
             if changed.section == "lan" {
                 Task { [weak self] in await self?.refreshLanStatus() }
+            }
+            if changed.section == "history" {
+                historyRevision &+= 1
             }
             if changed.section == "security", changed.bootstrapState == nil {
                 if changed.key == "enableBiometricAuth" || changed.key == "enablePasswordAuth",

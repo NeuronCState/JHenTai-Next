@@ -947,7 +947,9 @@ public struct SearchView: View {
             }
         }
         .refreshable {
-            await executeSearch()
+            await Task { @MainActor in
+                await executeSearch()
+            }.value
         }
     }
 

@@ -10,18 +10,24 @@ class ReaderFloatingTranslationBall extends StatefulWidget {
     super.key,
     required this.isTranslating,
     required this.onTap,
+    this.onLongPress,
     this.positionStore,
+    this.defaultPosition,
     this.icon = Icons.translate,
     this.semanticLabel = 'Reader translation',
     this.ballSize = 48,
+    this.hideOnDesktop = false,
   });
 
   final bool isTranslating;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final ReaderFloatingBallPositionStore? positionStore;
+  final ReaderFloatingBallPosition? defaultPosition;
   final IconData icon;
   final String semanticLabel;
   final double ballSize;
+  final bool hideOnDesktop;
 
   @override
   State<ReaderFloatingTranslationBall> createState() =>
@@ -35,13 +41,18 @@ class _ReaderFloatingTranslationBallState
   final ReaderFloatingBallPositionStore _defaultStore =
       ReaderFloatingBallPositionStore();
   Orientation? _orientation;
-  ReaderFloatingBallPosition _position = const ReaderFloatingBallPosition(
-    x: 1,
-    y: 0.5,
-  );
+  late ReaderFloatingBallPosition _position;
   double _opacity = 0.52;
   Timer? _idleTimer;
   bool _dragging = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _position =
+        widget.defaultPosition ??
+        const ReaderFloatingBallPosition(x: 1, y: 0.5);
+  }
 
   ReaderFloatingBallPositionStore get _store =>
       widget.positionStore ?? _defaultStore;
@@ -117,10 +128,9 @@ class _ReaderFloatingTranslationBallState
 
   @override
   Widget build(BuildContext context) {
-    if (MediaQuery.of(context).size.shortestSide >= 600 &&
+    if (widget.hideOnDesktop &&
+        MediaQuery.of(context).size.shortestSide >= 600 &&
         Theme.of(context).platform == TargetPlatform.macOS) {
-      // The reader already has a desktop translation menu; the ball is a
-      // phone/tablet affordance and should not cover desktop controls.
       return const SizedBox.shrink();
     }
     return CustomSingleChildLayout(
@@ -139,6 +149,13 @@ class _ReaderFloatingTranslationBallState
             _wake();
             widget.onTap();
           },
+          onLongPress:
+              widget.onLongPress == null
+                  ? null
+                  : () {
+                    _wake();
+                    widget.onLongPress!();
+                  },
           onPanStart: _onDragStart,
           onPanUpdate: _onDragUpdate,
           onPanEnd: (_) => _onDragEnd(),

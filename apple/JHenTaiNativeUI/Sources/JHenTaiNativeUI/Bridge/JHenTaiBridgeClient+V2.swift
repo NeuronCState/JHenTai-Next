@@ -115,6 +115,25 @@ public extension JHenTaiBridgeClient {
         return try box.decode(ReaderCloseSessionResponse.self)
     }
 
+    func extractReaderPageSpeechText(
+        sessionId: String,
+        pageIndex: Int,
+        textSource: String? = nil
+    ) async throws -> ReaderPageSpeechTextResponse {
+        var args: [String: any Sendable] = [
+            "sessionId": sessionId,
+            "pageIndex": pageIndex,
+        ]
+        if let textSource, !textSource.isEmpty {
+            args["textSource"] = textSource
+        }
+        let box = try await transport.invoke(
+            method: "reader.extractPageSpeechText",
+            arguments: args
+        )
+        return try box.decode(ReaderPageSpeechTextResponse.self)
+    }
+
     // MARK: - Details Action v2 RPCs
 
     func rateGallery(

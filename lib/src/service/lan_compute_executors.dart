@@ -15,6 +15,7 @@ import 'engine/engine_registry.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_compute_scheduler.dart';
+import 'log.dart';
 import 'path_service.dart';
 
 /// Bounded in-memory LRU store for compute input/output artifacts keyed by
@@ -220,9 +221,19 @@ class LanOcrComputeExecutor implements LanComputeExecutor {
                   context.report(p.stage, p.fraction, message: p.message);
                 }
               });
-          final OcrResult ocr;
+          OcrResult ocr;
           try {
             ocr = await task.future;
+          } on EngineException catch (error) {
+            if (error.code == 'no_text') {
+              ocr = const OcrResult(blocks: <RecognizedTextBlock>[]);
+            } else {
+              log.warning('LAN host OCR compute failed: $error');
+              rethrow;
+            }
+          } on Object catch (error) {
+            log.warning('LAN host OCR compute failed: $error');
+            rethrow;
           } finally {
             await progressSub.cancel();
             await cancelSub.cancel();
@@ -445,6 +456,9 @@ class LanTranslationComputeExecutor implements LanComputeExecutor {
         final TranslationResult translation;
         try {
           translation = await task.future;
+        } on Object catch (error) {
+          log.warning('LAN host translation compute failed: $error');
+          rethrow;
         } finally {
           await progressSub.cancel();
           await cancelSub.cancel();

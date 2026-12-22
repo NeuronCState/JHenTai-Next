@@ -20,6 +20,7 @@ import 'package:jhentai/src/pages/setting/about/setting_about_page.dart';
 import 'package:jhentai/src/pages/setting/account/cookie/cookie_page.dart';
 import 'package:jhentai/src/pages/setting/account/login/login_page.dart';
 import 'package:jhentai/src/pages/setting/advanced/setting_advanced_page.dart';
+import 'package:jhentai/src/pages/setting/advanced/fish_audio/setting_fish_audio_page.dart';
 import 'package:jhentai/src/pages/setting/advanced/image_translation/setting_image_translation_page.dart';
 import 'package:jhentai/src/pages/setting/advanced/inference/setting_inference_page.dart';
 import 'package:jhentai/src/pages/setting/cloud/config_sync/config_sync_page.dart';
@@ -138,6 +139,7 @@ class Routes {
 
   static const String superResolution = "/setting_advanced/superResolution";
   static const String imageTranslation = "/setting_advanced/imageTranslation";
+  static const String fishAudio = "/setting_advanced/fishAudio";
   static const String inference = settingInference;
   static const String logList = "/setting_advanced/logList";
   static const String log = "/setting_advanced/logList/log";
@@ -479,6 +481,13 @@ class Routes {
     EHPage(
       name: imageTranslation,
       page: () => const SettingImageTranslationPage()
+          .withEscOrFifthButton2BackRightRoute(),
+      transition: defaultTransition,
+      offAllBefore: false,
+    ),
+    EHPage(
+      name: fishAudio,
+      page: () => const SettingFishAudioPage()
           .withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,

@@ -531,15 +531,19 @@ class ImageTranslationService extends GetxController
       }
       // Read the image bytes exactly once: they feed the persistent-cache
       // hash and the image-dimension fallback probe.
-      sourceBytes = await File(imagePath).readAsBytes();
+      sourceBytes =
+          request.imageBytes ?? await File(imagePath).readAsBytes();
 
       // Hashing the full image on the UI isolate drops frames on every page
       // (SHA-256 over a few MB is tens of ms); run it off-isolate. The single
       // hash names the persistent cache entry as well.
       final String imageHash = await compute(_sha256Hex, sourceBytes);
       final String persistentKey = _persistentCacheKey(request, imageHash);
+      final bool zeroStorage = lanSharingRuntime.isMobileZeroStorageActive;
       final ImageTranslationResult? cached =
-          force ? null : await _readPersistentResultForHash(request, imageHash);
+          (force || zeroStorage)
+              ? null
+              : await _readPersistentResultForHash(request, imageHash);
       if (_cancelRequested) {
         markCanceled(request.cacheKey);
         return null;
@@ -560,15 +564,17 @@ class ImageTranslationService extends GetxController
           return null;
         }
         if (remote != null) {
-          try {
-            await _writePersistentResult(
-              persistentKey,
-              remote.result,
-              sourceHash: imageHash,
-              targetLanguage: imageTranslationSetting.targetLanguage.value,
-            );
-          } on FileSystemException {
-            // Cache write failure must not block displaying the fetched result.
+          if (!zeroStorage) {
+            try {
+              await _writePersistentResult(
+                persistentKey,
+                remote.result,
+                sourceHash: imageHash,
+                targetLanguage: imageTranslationSetting.targetLanguage.value,
+              );
+            } on FileSystemException {
+              // Cache write failure must not block displaying the fetched result.
+            }
           }
           _set(request.cacheKey, remote.result.copyWith(fromCache: true));
           return null;
@@ -577,7 +583,8 @@ class ImageTranslationService extends GetxController
 
       final bool useBubbleDetection =
           imageTranslationSetting.autoMergeText.value &&
-          imageTranslationSetting.enableBubbleDetection.value;
+          imageTranslationSetting.enableBubbleDetection.value &&
+          !imagePath.startsWith('mem://');
       Future<_RecognizeResult> recognize() => _recognize(
         imagePath,
         sourceBytes: sourceBytes,
@@ -825,14 +832,11 @@ class ImageTranslationService extends GetxController
       }
       if (translation == null) {
         await engine.ensureReady();
-        final EngineCapabilityDecision capability =
-            engineRegistry.evaluateSelected();
-        if (!capability.supported) {
-          throw ImageTranslationException(
-            capability.reason.contains('not ready')
-                ? 'ENGINE_NOT_READY'
-                : 'UNSUPPORTED_COMBINATION',
-          );
+        if (!engine.descriptor.supports(currentEnginePlatform)) {
+          throw const ImageTranslationException('UNSUPPORTED_COMBINATION');
+        }
+        if (!engine.isReady) {
+          throw const ImageTranslationException('ENGINE_NOT_READY');
         }
         final EngineTask<TranslationResult> activeTask = engine.translate(
           engineRequest,
@@ -867,19 +871,31 @@ class ImageTranslationService extends GetxController
           imageHeight: recognized.imageHeight,
         ),
       );
-      try {
-        await _writePersistentResult(
-          recognized.persistentKey,
-          resultFor(request.cacheKey),
-          sourceHash: recognized.sourceHash,
-          targetLanguage: imageTranslationSetting.targetLanguage.value,
+      final ImageTranslationResult completed = resultFor(request.cacheKey);
+      if (lanSharingRuntime.isMobileZeroStorageActive) {
+        unawaited(
+          lanSharingRuntime.pushTranslationResult(
+            persistentKey: recognized.persistentKey,
+            sourceHash: recognized.sourceHash,
+            targetLanguage: imageTranslationSetting.targetLanguage.value,
+            result: completed,
+          ),
         );
-      } on FileSystemException catch (e, stack) {
-        // The visible result is already complete. A cache write failure must
-        // be reported in logs without converting a successful translation
-        // into a false translation failure.
-        log.warning('Failed to persist image translation: $e');
-        log.trace(stack);
+      } else {
+        try {
+          await _writePersistentResult(
+            recognized.persistentKey,
+            completed,
+            sourceHash: recognized.sourceHash,
+            targetLanguage: imageTranslationSetting.targetLanguage.value,
+          );
+        } on FileSystemException catch (e, stack) {
+          // The visible result is already complete. A cache write failure must
+          // be reported in logs without converting a successful translation
+          // into a false translation failure.
+          log.warning('Failed to persist image translation: $e');
+          log.trace(stack);
+        }
       }
       _setStage(ImageTranslationStage.done);
     } on ImageTranslationException catch (e, stack) {
@@ -1144,20 +1160,25 @@ class ImageTranslationService extends GetxController
 
   Future<bool> _hydrateResultInternal(ImageTranslationRequest request) async {
     final String? imagePath = request.imagePath;
-    if (imagePath == null) {
+    if (imagePath == null && request.imageBytes == null) {
       return false;
     }
     final Uint8List sourceBytes;
-    try {
-      sourceBytes = await File(imagePath).readAsBytes();
-    } on FileSystemException {
-      return false;
+    if (request.imageBytes != null) {
+      sourceBytes = request.imageBytes!;
+    } else {
+      try {
+        sourceBytes = await File(imagePath!).readAsBytes();
+      } on FileSystemException {
+        return false;
+      }
     }
     final String imageHash = await compute(_sha256Hex, sourceBytes);
-    final ImageTranslationResult? cached = await _readPersistentResultForHash(
-      request,
-      imageHash,
-    );
+    final bool zeroStorage = lanSharingRuntime.isMobileZeroStorageActive;
+    final ImageTranslationResult? cached =
+        zeroStorage
+            ? null
+            : await _readPersistentResultForHash(request, imageHash);
     if (cached != null) {
       _set(request.cacheKey, cached.copyWith(fromCache: true));
       return true;
@@ -1172,15 +1193,17 @@ class ImageTranslationService extends GetxController
     if (remote == null) {
       return false;
     }
-    try {
-      await _writePersistentResult(
-        persistentKey,
-        remote.result,
-        sourceHash: imageHash,
-        targetLanguage: imageTranslationSetting.targetLanguage.value,
-      );
-    } on FileSystemException {
-      // Best-effort cache persistence.
+    if (!zeroStorage) {
+      try {
+        await _writePersistentResult(
+          persistentKey,
+          remote.result,
+          sourceHash: imageHash,
+          targetLanguage: imageTranslationSetting.targetLanguage.value,
+        );
+      } on FileSystemException {
+        // Best-effort cache persistence.
+      }
     }
     _set(request.cacheKey, remote.result.copyWith(fromCache: true));
     return true;
@@ -1244,6 +1267,19 @@ class ImageTranslationService extends GetxController
 
   File get _hashIndexFile =>
       File(join(_translationCacheDirectory.path, 'hash-index.json'));
+
+  /// Stores a translation result uploaded by a LAN mobile peer on the host.
+  Future<void> storeSharedResult({
+    required String persistentKey,
+    required String sourceHash,
+    String? targetLanguage,
+    required ImageTranslationResult result,
+  }) => _writePersistentResult(
+    persistentKey,
+    result,
+    sourceHash: sourceHash,
+    targetLanguage: targetLanguage,
+  );
 
   Future<({String persistentKey, ImageTranslationResult result})?>
   findSharedResult({
@@ -1403,9 +1439,11 @@ class ImageTranslationService extends GetxController
     Uint8List? sourceBytes,
     String? sourceHash,
   }) async {
+    bool attemptedRemoteOcr = false;
     if (sourceBytes != null &&
         sourceHash != null &&
         lanSharingRuntime.hasReadyRemoteCompute(LanComputeCapability.ocr)) {
+      attemptedRemoteOcr = true;
       _setStage(ImageTranslationStage.recognizing);
       final EngineCancellationToken remoteCancelToken =
           EngineCancellationToken();
@@ -1435,6 +1473,11 @@ class ImageTranslationService extends GetxController
       }
     }
     final OcrEngine engine = engineRegistry.selectedOcr;
+    if (attemptedRemoteOcr && !engine.isReady) {
+      throw ImageTranslationException(
+        lanSharingRuntime.lastRemoteOcrTimedOut ? 'OCR_TIMEOUT' : 'OCR_FAILED',
+      );
+    }
     final EngineTask<OcrResult> task = engine.recognize(
       OcrEngineRequest(
         imagePath: imagePath,

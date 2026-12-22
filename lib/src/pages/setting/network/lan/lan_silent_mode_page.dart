@@ -91,6 +91,101 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
     }
   }
 
+  Future<void> _selectModel(String id, String area) async {
+    try {
+      await nativeBridgeService.v3Handlers.handleAISelectModel(
+        <String, dynamic>{'id': id, 'area': area},
+      );
+      await _refreshAll();
+    } catch (e) {
+      toast(e.toString());
+    }
+  }
+
+  List<EHAppleSettingsGroup> _buildCategorizedModelGroups() {
+    const List<({String area, String titleKey})> modules =
+        <({String area, String titleKey})>[
+          (area: 'ocr', titleKey: 'lanSilentModuleOcr'),
+          (area: 'detection', titleKey: 'lanSilentModuleDetection'),
+          (area: 'inpaint', titleKey: 'lanSilentModuleInpaint'),
+          (area: 'translation', titleKey: 'lanSilentModuleTranslation'),
+          (area: 'superResolution', titleKey: 'lanSilentModuleSuperRes'),
+          (area: 'voice', titleKey: 'lanSilentModuleVoice'),
+        ];
+
+    final List<EHAppleSettingsGroup> groups = <EHAppleSettingsGroup>[];
+    for (final module in modules) {
+      final List<Map<String, dynamic>> items =
+          _models.where((m) => m['area']?.toString() == module.area).toList();
+      if (items.isEmpty) {
+        continue;
+      }
+      groups.add(
+        EHAppleSettingsGroup(
+          title: module.titleKey.tr,
+          children: items.map((Map<String, dynamic> model) {
+            final String id = model['id']?.toString() ?? '';
+            final String area = model['area']?.toString() ?? '';
+            final String name = model['name']?.toString() ?? id;
+            final String? sizeLabel = model['sizeLabel']?.toString();
+            final String? recReason = model['recommendationReason']?.toString();
+            final bool installed = model['isInstalled'] == true;
+            final bool isSelected = model['isSelected'] == true && installed;
+            final bool downloading = model['isDownloading'] == true;
+            final double progress =
+                (model['progress'] as num?)?.toDouble() ?? 0.0;
+            final List<String> subParts = <String>[
+              if (sizeLabel != null && sizeLabel.isNotEmpty) sizeLabel,
+              if (recReason != null && recReason.isNotEmpty) recReason,
+            ];
+            return ListTile(
+              leading: Icon(
+                installed
+                    ? (isSelected
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked)
+                    : Icons.download_for_offline_outlined,
+                color: isSelected ? Theme.of(context).colorScheme.primary : null,
+              ),
+              title: Text(name),
+              subtitle: subParts.isNotEmpty ? Text(subParts.join(' · ')) : null,
+              onTap: installed && !isSelected
+                  ? () => _selectModel(id, area)
+                  : null,
+              trailing: installed
+                  ? (isSelected
+                      ? Text(
+                          'lanModelActiveBadge'.tr,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.primary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        )
+                      : OutlinedButton(
+                          onPressed: () => _selectModel(id, area),
+                          child: Text('lanModelUse'.tr),
+                        ))
+                  : (downloading
+                      ? SizedBox(
+                          width: 64,
+                          child: LinearProgressIndicator(
+                            value: progress > 0 && progress <= 1
+                                ? progress
+                                : null,
+                          ),
+                        )
+                      : FilledButton.tonal(
+                          onPressed: () => _downloadModel(id, area),
+                          child: Text('download'.tr),
+                        )),
+            );
+          }).toList(),
+        ),
+      );
+    }
+    return groups;
+  }
+
   Future<void> _exitSilentMode() async {
     if (_authenticatingExit) {
       return;
@@ -269,51 +364,7 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
                           );
                         }).toList(),
                 ),
-                EHAppleSettingsGroup(
-                  title: 'lanQuickModelDownloads'.tr,
-                  children: _models.map((Map<String, dynamic> model) {
-                    final String id = model['id']?.toString() ?? '';
-                    final String area = model['area']?.toString() ?? '';
-                    final String name = model['name']?.toString() ?? id;
-                    final String? sizeLabel = model['sizeLabel']?.toString();
-                    final bool installed = model['isInstalled'] == true;
-                    final bool downloading = model['isDownloading'] == true;
-                    final double progress =
-                        (model['progress'] as num?)?.toDouble() ?? 0.0;
-                    return ListTile(
-                      leading: Icon(
-                        installed
-                            ? Icons.check_circle_outline
-                            : Icons.download_for_offline_outlined,
-                        color: installed ? Colors.green : null,
-                      ),
-                      title: Text(name),
-                      subtitle: Text(
-                        sizeLabel != null && sizeLabel.isNotEmpty
-                            ? '$area · $sizeLabel'
-                            : area,
-                      ),
-                      trailing: installed
-                          ? Text(
-                              'lanModelInstalled'.tr,
-                              style: const TextStyle(color: Colors.green),
-                            )
-                          : (downloading
-                              ? SizedBox(
-                                  width: 64,
-                                  child: LinearProgressIndicator(
-                                    value: progress > 0 && progress <= 1
-                                        ? progress
-                                        : null,
-                                  ),
-                                )
-                              : FilledButton.tonal(
-                                  onPressed: () => _downloadModel(id, area),
-                                  child: Text('download'.tr),
-                                )),
-                    );
-                  }).toList(),
-                ),
+                ..._buildCategorizedModelGroups(),
               ],
             ),
       ),

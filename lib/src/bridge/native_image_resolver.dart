@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/service/gallery_download/download_path_resolver.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
+import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:path/path.dart' as p;
@@ -12,17 +14,20 @@ class NativeImageResolveResult {
   final String filePath;
   final bool cached;
   final String? mimeType;
+  final String? imageBase64;
 
   const NativeImageResolveResult({
     required this.filePath,
     required this.cached,
     this.mimeType,
+    this.imageBase64,
   });
 
   Map<String, dynamic> toMap() => <String, dynamic>{
         'filePath': filePath,
         'cached': cached,
         'mimeType': mimeType,
+        if (imageBase64 != null) 'imageBase64': imageBase64,
       };
 }
 
@@ -40,6 +45,11 @@ class NativeImageResolver {
   final NativeImageDownloadFn _downloadFn;
   final Future<String?> Function(int galleryId, int pageIndex)?
       _downloadedImagePathLookup;
+  final Future<({List<int> bytes, String? mimeType})?> Function(
+    String url,
+    bool forceRefresh,
+  )? _lanUrlImageFetcher;
+  final bool Function()? _isZeroStorageMode;
 
   final Map<String, Future<NativeImageResolveResult>> _inFlight =
       <String, Future<NativeImageResolveResult>>{};
@@ -49,11 +59,18 @@ class NativeImageResolver {
     NativeImageDownloadFn? downloadFn,
     Future<String?> Function(int galleryId, int pageIndex)?
         downloadedImagePathLookup,
+    Future<({List<int> bytes, String? mimeType})?> Function(
+      String url,
+      bool forceRefresh,
+    )? lanUrlImageFetcher,
+    bool Function()? isZeroStorageMode,
   })  : _cacheDirectoryProvider =
             cacheDirectoryProvider ?? _defaultCacheDirectory,
         _downloadFn = downloadFn ?? _defaultDownload,
         _downloadedImagePathLookup =
-            downloadedImagePathLookup ?? _defaultDownloadedImagePathLookup;
+            downloadedImagePathLookup ?? _defaultDownloadedImagePathLookup,
+        _lanUrlImageFetcher = lanUrlImageFetcher,
+        _isZeroStorageMode = isZeroStorageMode;
 
   static Future<Directory> _defaultCacheDirectory() async {
     final Directory dir = Directory(
@@ -147,14 +164,41 @@ class NativeImageResolver {
       throw ArgumentError('Image url cannot be empty');
     }
 
-    // 3. Apply EH host rewrite (`s.exhentai.org` -> `ehgt.org`) and check disk cache.
+    // 3. Apply EH host rewrite (`s.exhentai.org` -> `ehgt.org`).
     final String effectiveUrl = effectiveEHImageUrl(trimmed);
+    final String cacheKey = normalizedImageCacheKey(effectiveUrl);
+
+    // 3a. Mobile zero-storage mode: fetch via LAN host and return base64 in RAM
+    //     without persisting any image file to mobile flash storage.
+    final bool zeroStorage =
+        _isZeroStorageMode?.call() ?? lanSharingRuntime.isMobileZeroStorageActive;
+    if (zeroStorage) {
+      final Future<NativeImageResolveResult>? existingFuture =
+          _inFlight[cacheKey];
+      if (existingFuture != null && !forceRefresh) {
+        return existingFuture;
+      }
+      final Future<NativeImageResolveResult> remoteFuture =
+          _resolveZeroStorage(
+            effectiveUrl: effectiveUrl,
+            cacheKey: cacheKey,
+            headers: headers,
+            forceRefresh: forceRefresh,
+          );
+      _inFlight[cacheKey] = remoteFuture;
+      try {
+        return await remoteFuture;
+      } finally {
+        if (identical(_inFlight[cacheKey], remoteFuture)) {
+          _inFlight.remove(cacheKey);
+        }
+      }
+    }
+
     final Directory cacheDir = await _cacheDirectoryProvider();
     if (!await cacheDir.exists()) {
       await cacheDir.create(recursive: true);
     }
-
-    final String cacheKey = normalizedImageCacheKey(effectiveUrl);
 
     if (!forceRefresh) {
       final File? existing = await findCompatibleImageCacheFile(
@@ -189,6 +233,64 @@ class NativeImageResolver {
     } finally {
       if (identical(_inFlight[cacheKey], downloadFuture)) {
         _inFlight.remove(cacheKey);
+      }
+    }
+  }
+
+  Future<NativeImageResolveResult> _resolveZeroStorage({
+    required String effectiveUrl,
+    required String cacheKey,
+    Map<String, String>? headers,
+    required bool forceRefresh,
+  }) async {
+    final fetcher = _lanUrlImageFetcher ??
+        ((String url, bool refresh) =>
+            lanSharingRuntime.fetchUrlImageBytes(
+              url: url,
+              forceRefresh: refresh,
+            ));
+    final ({List<int> bytes, String? mimeType})? remote = await fetcher(
+      effectiveUrl,
+      forceRefresh,
+    );
+    if (remote != null && remote.bytes.isNotEmpty) {
+      return NativeImageResolveResult(
+        filePath: '',
+        cached: true,
+        mimeType: remote.mimeType ?? _guessMimeType(effectiveUrl),
+        imageBase64: base64Encode(remote.bytes),
+      );
+    }
+
+    // Fallback when host couldn't reach EH: fetch into a short-lived temp file,
+    // read bytes into RAM, immediately delete the temp file, and push to host.
+    final Directory tempDir = await Directory.systemTemp.createTemp(
+      'jh-lan-img-',
+    );
+    final String tempPath = p.join(tempDir.path, 'img');
+    try {
+      await _downloadFn(effectiveUrl, tempPath, headers);
+      final File tempFile = File(tempPath);
+      if (!await tempFile.exists() || await tempFile.length() == 0) {
+        throw const FileSystemException('Downloaded image file is empty');
+      }
+      final List<int> bytes = await tempFile.readAsBytes();
+      unawaited(
+        lanSharingRuntime.trustService.pushCacheFileToServer(cacheKey, bytes),
+      );
+      return NativeImageResolveResult(
+        filePath: '',
+        cached: false,
+        mimeType: _guessMimeType(effectiveUrl),
+        imageBase64: base64Encode(bytes),
+      );
+    } finally {
+      try {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      } on Object {
+        // Best-effort cleanup.
       }
     }
   }

@@ -46,9 +46,14 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               'fb044e93939a70469c905781334f5de1e6c8b608ced6cbc8c9249bd4127d9526',
           sources: <ModelSourceDescriptor>[
             ModelSourceDescriptor(
-              id: 'hf-mirror-pinned',
+              id: 'modelscope',
               url:
-                  'https://hf-mirror.com/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/167243f/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf?download=true',
+                  'https://modelscope.cn/models/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/master/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf',
+            ),
+            ModelSourceDescriptor(
+              id: 'huggingface',
+              url:
+                  'https://huggingface.co/bartowski/Qwen_Qwen3.5-0.8B-GGUF/resolve/167243f/Qwen_Qwen3.5-0.8B-Q4_K_M.gguf?download=true',
             ),
           ],
         ),
@@ -84,9 +89,14 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               'dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699',
           sources: <ModelSourceDescriptor>[
             ModelSourceDescriptor(
-              id: 'hf-mirror-pinned',
+              id: 'modelscope',
               url:
-                  'https://hf-mirror.com/tencent/Hy-MT2-1.8B-GGUF/resolve/1cd5208/Hy-MT2-1.8B-Q4_K_M.gguf?download=true',
+                  'https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/master/Hy-MT2-1.8B-Q4_K_M.gguf',
+            ),
+            ModelSourceDescriptor(
+              id: 'huggingface',
+              url:
+                  'https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/1cd5208/Hy-MT2-1.8B-Q4_K_M.gguf?download=true',
             ),
           ],
         ),
@@ -125,9 +135,9 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               'be3ccca13a9d1bc8b67165ea80bd103cd6151a37ad131183cc7ca388f78d9517',
           sources: <ModelSourceDescriptor>[
             ModelSourceDescriptor(
-              id: 'hf-mirror-pinned',
+              id: 'huggingface',
               url:
-                  'https://hf-mirror.com/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/cafbddc/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf?download=true',
+                  'https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/cafbddc/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf?download=true',
             ),
           ],
         ),
@@ -140,9 +150,9 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               'a86ac75fbd9a11d1883c688969d88a11d3d24a729cc7e181833fd2e1b3865c9d',
           sources: <ModelSourceDescriptor>[
             ModelSourceDescriptor(
-              id: 'hf-mirror-pinned',
+              id: 'huggingface',
               url:
-                  'https://hf-mirror.com/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/cafbddc/mmproj-Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-f16.gguf?download=true',
+                  'https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/cafbddc/mmproj-Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-f16.gguf?download=true',
             ),
           ],
         ),
@@ -181,9 +191,9 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               '79e28ecacf84e75b6056cf4059636d435aa9eb67795780f7b7dbc7d32a962741',
           sources: <ModelSourceDescriptor>[
             ModelSourceDescriptor(
-              id: 'hf-mirror-pinned',
+              id: 'huggingface',
               url:
-                  'https://hf-mirror.com/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/55e05ab/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf?download=true',
+                  'https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/55e05ab/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf?download=true',
             ),
           ],
         ),
@@ -197,9 +207,9 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               'a1e32e86ea99aa7a56f3dcfe7e63c1d0be9439d31fd07087099f15bc0fda0f22',
           sources: <ModelSourceDescriptor>[
             ModelSourceDescriptor(
-              id: 'hf-mirror-pinned',
+              id: 'huggingface',
               url:
-                  'https://hf-mirror.com/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/c124469/mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf?download=true',
+                  'https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/c124469/mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf?download=true',
             ),
           ],
         ),

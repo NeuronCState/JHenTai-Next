@@ -272,6 +272,20 @@ class LanComputeHostRuntime {
 
   int get activeTaskCount => _active.length;
 
+  List<LanComputeHostTaskSnapshot> get taskSnapshots =>
+      _active.values
+          .map(
+            (_LanComputeHostTask entry) => LanComputeHostTaskSnapshot(
+              taskId: entry.request.taskId,
+              remoteDeviceId: remoteDeviceId,
+              capability: entry.request.capability,
+              status: entry.status,
+              progress: entry.progress,
+              startedAt: entry.startedAt,
+            ),
+          )
+          .toList(growable: false);
+
   List<LanComputeCapabilityDescriptor> get descriptors =>
       LanComputeCapability.values.map(_descriptorFor).toList(growable: false);
 
@@ -523,6 +537,8 @@ class LanComputeHostRuntime {
     final _LanComputeHostTask entry = _LanComputeHostTask(
       request: request,
       execution: execution,
+      startedAt: clock(),
+      status: execution.wasQueued ? 'queued' : 'running',
     );
     _active[request.taskId] = entry;
     _audit(
@@ -551,6 +567,11 @@ class LanComputeHostRuntime {
           _closed ||
           !identical(_active[entry.request.taskId], entry)) {
         return;
+      }
+      entry.progress = p.fraction.clamp(0.0, 1.0).toDouble();
+      if (stage == LanComputeProgressStage.running ||
+          stage == LanComputeProgressStage.finalizing) {
+        entry.status = 'running';
       }
       unawaited(
         _sendProgress(
@@ -682,8 +703,10 @@ class LanComputeHostRuntime {
       case LanComputeSchedulerState.queued:
         // The host emits one queued event for every admitted request so the
         // wire lifecycle is deterministic even when a task starts at once.
+        _active[request.taskId]?.status = 'queued';
         break;
       case LanComputeSchedulerState.running:
+        _active[request.taskId]?.status = 'running';
         _audit(
           taskId: request.taskId,
           capability: request.capability.wireName,
@@ -864,15 +887,43 @@ class LanComputeHostRuntime {
       };
 }
 
+/// Read-only snapshot of an active or queued host-side compute task for the
+/// silent-mode dashboard.
+class LanComputeHostTaskSnapshot {
+  final String taskId;
+  final String remoteDeviceId;
+  final LanComputeCapability capability;
+  final String status; // 'running' | 'queued'
+  final double progress;
+  final DateTime startedAt;
+
+  const LanComputeHostTaskSnapshot({
+    required this.taskId,
+    required this.remoteDeviceId,
+    required this.capability,
+    required this.status,
+    required this.progress,
+    required this.startedAt,
+  });
+}
+
 class _LanComputeHostTask {
   final LanComputeTaskRequest request;
   final LanComputeScheduledExecution execution;
+  final DateTime startedAt;
+  String status;
+  double progress = 0.0;
   StreamSubscription<EngineTaskProgress>? progressSubscription;
   LanComputeScheduledTask? deadlineTimer;
   bool deadlineExceeded = false;
   bool cancelRequested = false;
 
-  _LanComputeHostTask({required this.request, required this.execution});
+  _LanComputeHostTask({
+    required this.request,
+    required this.execution,
+    required this.startedAt,
+    required this.status,
+  });
 }
 
 /// Client-side session surface exposed only after authenticated v2 setup.

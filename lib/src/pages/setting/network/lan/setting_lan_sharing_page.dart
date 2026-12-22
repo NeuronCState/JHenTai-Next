@@ -252,6 +252,23 @@ class SettingLanSharingPage extends StatelessWidget {
             builder:
                 (service) => EHAppleSettingsListView(
                   groups: [
+                    if (GetPlatform.isDesktop)
+                      EHAppleSettingsGroup(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.icon(
+                                key: const ValueKey('lan-standalone-silent-mode-button'),
+                                icon: const Icon(Icons.nights_stay),
+                                label: Text('lanEnterSilentMode'.tr),
+                                onPressed: () => toRoute(Routes.lanSilentMode),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     EHAppleSettingsGroup(
                       title: 'lanLocalDevice'.tr,
                       children: [

@@ -16,6 +16,7 @@ import 'inference/inference_safety.dart';
 import 'inference/onnx_model_store.dart';
 import 'inference/onnx_ocr_worker.dart';
 import 'inference/onnx_runtime.dart';
+import 'inference/onnx_super_resolution_engine.dart';
 import 'inference/onnx_super_resolution_worker.dart';
 import 'inference/super_resolution_inference_engine.dart';
 import 'jh_service.dart';
@@ -111,6 +112,9 @@ class InferenceService extends GetxController
   final RxnString _ocrSessionError = RxnString();
   final RxBool _srSessionsVerified = false.obs;
   final RxnString _srSessionError = RxnString();
+  /// Canary keys that already used their one accelerated probe in this
+  /// process; see [InferenceProviderPolicy.blocksAccelerator].
+  final Set<String> _probedCanaryKeys = <String>{};
   _InferenceCanaryEnvironment _canaryEnvironment =
       const _InferenceCanaryEnvironment(
         deviceModel: 'unknown',
@@ -368,10 +372,11 @@ class InferenceService extends GetxController
     );
   }
 
-  List<ort.OrtProvider> providersFor(InferenceDomain domain) {
+  /// Canary key of the configuration [domain] would use without a block.
+  InferenceCanaryKey? _candidateCanaryKey(InferenceDomain domain) {
     final InferenceBackend? backend = resolveBackendFor(domain);
     if (backend == null) {
-      return const <ort.OrtProvider>[];
+      return null;
     }
     final String modelHash =
         onnxModels.fingerprintOf(_manifestIdFor(domain)) ?? 'unknown';
@@ -387,23 +392,54 @@ class InferenceService extends GetxController
           enableCpuFallback: inferenceSetting.enableCpuFallback.value,
           canaryBlocked: false,
         );
-    final InferenceCanaryKey key = _canaryKey(
-      domain,
-      modelHash,
-      candidateProviders,
-      config,
-    );
-    final bool blocked = InferenceProviderPolicy.isCanaryBlocked(
+    return _canaryKey(domain, modelHash, candidateProviders, config);
+  }
+
+  List<ort.OrtProvider> providersFor(InferenceDomain domain) {
+    final InferenceCanaryKey? key = _candidateCanaryKey(domain);
+    if (key == null) {
+      return const <ort.OrtProvider>[];
+    }
+    final bool blocked = InferenceProviderPolicy.blocksAccelerator(
       key,
       inferenceSetting.canaryRecord.value,
+      _probedCanaryKeys,
     );
     return InferenceProviderPolicy.providers(
-      backend: backend.name,
+      backend: resolveBackendFor(domain)!.name,
       available: OnnxRuntime.instance.availableProviders,
       enableNnapi: inferenceSetting.enableNnapi.value,
       enableCpuFallback: inferenceSetting.enableCpuFallback.value,
       canaryBlocked: blocked,
     );
+  }
+
+  /// Backend that will actually serve [domain] right now, i.e. the resolved
+  /// backend unless the persisted canary keeps it on the CPU. Read-only,
+  /// unlike [providersFor], which may arm this launch's re-probe.
+  InferenceBackend? effectiveBackendFor(InferenceDomain domain) {
+    final InferenceBackend? backend = resolveBackendFor(domain);
+    if (backend == null || !InferenceProviderPolicy.isAccelerated(backend.name)) {
+      return backend;
+    }
+    final InferenceCanaryKey? key = _candidateCanaryKey(domain);
+    final bool blocked =
+        key != null &&
+        InferenceProviderPolicy.isCanaryBlocked(
+          key,
+          inferenceSetting.canaryRecord.value,
+        );
+    return blocked ? InferenceBackend.cpu : backend;
+  }
+
+  /// Result of the last accelerated probe, as shown by the settings page.
+  InferenceCanaryRecord? get canaryRecord => inferenceSetting.canaryRecord.value;
+
+  /// Forgets the last accelerated probe so the next request tries the
+  /// accelerator again.
+  Future<void> resetCanary() async {
+    await inferenceSetting.clearCanary();
+    updateSafely();
   }
 
   InferenceSessionSafetyConfig sessionConfigFor(
@@ -412,9 +448,21 @@ class InferenceService extends GetxController
   ) {
     final String backend = resolveBackendFor(domain)?.name ?? 'cpu';
     final bool mobile = GetPlatform.isAndroid || GetPlatform.isIOS;
+    final int srTileSize = OnnxSuperResolutionInferenceEngine.tileInputSize;
     return InferenceProviderPolicy.sessionConfig(
       backend: backend,
+      freeDimensionOverrides:
+          domain == InferenceDomain.superResolution
+              ? <String, int>{
+                'batch_size': 1,
+                'height': srTileSize,
+                'width': srTileSize,
+              }
+              : null,
       requireStaticShapes: switch (domain) {
+        // Dynamic input shapes make the CoreML EP fail at session creation
+        // with an Espresso compiler error, and every SR tile is a fixed-size
+        // square anyway.
         InferenceDomain.ocr ||
         InferenceDomain.superResolution ||
         InferenceDomain.detection => true,

@@ -19,6 +19,7 @@ import '../database/dao/super_resolution_info_dao.dart';
 import '../model/gallery_image.dart';
 import 'inference/inference_exception.dart';
 import 'inference/inference_task.dart';
+import 'inference/onnx_model_store.dart';
 import 'inference_service.dart';
 import 'engine/engine.dart' as engine_lib;
 import 'jh_service.dart';
@@ -640,13 +641,16 @@ class SuperResolutionService extends GetxController
     final String outputAbsolutePath = computeImageOutputAbsolutePath(
       rawImage.path!,
     );
+    final int scale = OnnxModelStore.instance.superResolutionScaleFor(
+      superResolutionSetting.onnxModelId.value,
+    );
     try {
       final engine_lib.EngineTask<String> task = engine.upscale(
         engine_lib.ImageProcessingRequest(
           imagePath: inputAbsolutePath,
           outputPath: outputAbsolutePath,
         ),
-        scale: 4,
+        scale: scale,
       );
       token.addListener(task.cancel);
       await task.future;

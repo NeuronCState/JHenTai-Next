@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show Size;
+
+import 'package:crypto/crypto.dart';
 
 import 'package:flutter/services.dart';
 import 'package:jhentai/src/bridge/native_image_resolver.dart';
@@ -18,11 +22,17 @@ import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/download_path_resolver.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
+import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/engine/engine_contract.dart';
+import 'package:jhentai/src/service/engine/engine_registry.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/setting/super_resolution_setting.dart';
+import 'package:jhentai/src/utils/convert_util.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
@@ -33,10 +43,12 @@ import 'package:jhentai/src/service/reader_page_super_resolution_service.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
+import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
 import 'package:jhentai/src/utils/file_util.dart';
+import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:path/path.dart' as p;
 
 class NativeReaderSession {
@@ -67,6 +79,10 @@ class NativeReaderSession {
   final Map<int, String> loadedPagePaths = {};
   final Map<int, GalleryImage> transientLanImages = {};
   final Map<int, Future<GalleryImage?>> transientLanRequests = {};
+  final LinkedHashMap<int, Uint8List> memoryPageBytes =
+      LinkedHashMap<int, Uint8List>();
+  final LinkedHashMap<int, Uint8List> memorySrBytes =
+      LinkedHashMap<int, Uint8List>();
   final Map<int, Future<void>> thumbnailRequests = {};
   final pendingPrefetchPages = <int, bool>{};
   final activePrefetchPages = <int>{};
@@ -379,6 +395,11 @@ class NativeReaderSessionManager {
             parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
           );
           final GalleryDetail detail = parsed.galleryDetails;
+          try {
+            unawaited(
+              historyService.record(galleryDetail2GalleryHistoryModel(detail)),
+            );
+          } catch (_) {}
           title =
               title.isEmpty ? (detail.japaneseTitle ?? detail.rawTitle) : title;
           totalPages = detail.pageCount;
@@ -550,12 +571,42 @@ class NativeReaderSessionManager {
     double? height;
     String? relativePathForOverlays;
 
+    final bool zeroStorage = lanSharingRuntime.isMobileZeroStorageActive;
+    Uint8List? inMemoryDisplayBytes;
+    Uint8List? inMemorySourceBytes;
+    String? translatedImageBase64;
     if (session.source == 'lan') {
       final cachedPath = session.loadedPagePaths[pageIndex];
-      if (!forceRefresh &&
+      if (zeroStorage &&
+          !forceRefresh &&
+          session.memoryPageBytes.containsKey(pageIndex)) {
+        inMemorySourceBytes = session.memoryPageBytes[pageIndex];
+        resolvedPath = 'mem://reader/${session.sessionId}/$pageIndex/orig';
+      } else if (!zeroStorage &&
+          !forceRefresh &&
           cachedPath != null &&
           await File(cachedPath).exists()) {
         resolvedPath = cachedPath;
+      } else if (zeroStorage) {
+        final mem = await lanSharingRuntime.fetchCachedImageBytes(
+          session.onlinePageHrefs[pageIndex] ?? '',
+          galleryUrl: session.galleryUrl,
+          pageIndex: pageIndex,
+          sourceDeviceId: session.sourceDeviceId,
+        );
+        if (mem != null && mem.bytes.isNotEmpty) {
+          _storeMemoryPageBytes(
+            session,
+            pageIndex,
+            Uint8List.fromList(mem.bytes),
+          );
+          inMemorySourceBytes = session.memoryPageBytes[pageIndex];
+          resolvedPath = 'mem://reader/${session.sessionId}/$pageIndex/orig';
+          width = mem.image.width;
+          height = mem.image.height;
+        } else {
+          throw PlatformException(code: 'LAN_PAGE_UNAVAILABLE');
+        }
       } else {
         final image = await (lanPageLoader ??
             lanSharingRuntime.fetchCachedImage)(
@@ -620,16 +671,46 @@ class NativeReaderSessionManager {
       imageUrl = image.url.isEmpty ? null : image.url;
       width = image.width;
       height = image.height;
+      if (resolvedPath.startsWith('mem://')) {
+        inMemorySourceBytes = session.memoryPageBytes[pageIndex];
+      }
     }
+    inMemoryDisplayBytes = inMemorySourceBytes;
 
     String finalPath = resolvedPath;
     bool isSuperResolved = false;
+    String? superResolutionLabel;
     bool isTranslated = false;
     List<Map<String, dynamic>>? translatedBlocks;
     int? translatedImageWidth;
     int? translatedImageHeight;
 
+    String? superResolutionError;
     if (preferSuperRes) {
+      final ReadMode readMode = switch (session.source) {
+        'downloaded' => ReadMode.downloaded,
+        'archive' => ReadMode.archive,
+        'local' => ReadMode.local,
+        _ => ReadMode.online,
+      };
+      final ReaderPageSuperResolutionService pageSr =
+          ReaderPageSuperResolutionService(
+        sourceResolver: (_, __, ___) async => finalPath,
+      );
+      final bool localSrReady =
+          engineRegistry.findSuperResolution('onnx-super-resolution')?.isReady ==
+          true;
+      final String preferredLanId =
+          advancedSetting.lanPreferredServerDeviceId.value.trim();
+      final bool hasPreferredLan =
+          preferredLanId.isNotEmpty &&
+          lanDeviceTrustService.connectionFor(preferredLanId).state ==
+              LanPeerConnectionState.connected;
+      final bool hasAnyConnectedLan = lanDeviceTrustService.trustedDevices.any(
+        (TrustedLanDevice d) =>
+            lanDeviceTrustService.connectionFor(d.deviceId).state ==
+            LanPeerConnectionState.connected,
+      );
       try {
         if (relativePathForOverlays != null) {
           final String srPath = superResolutionService
@@ -639,17 +720,66 @@ class NativeReaderSessionManager {
             isSuperResolved = true;
           }
         }
-        if (!isSuperResolved) {
-          final ReaderPageSuperResolutionService pageSr =
-              ReaderPageSuperResolutionService(
-            sourceResolver: (_, __, ___) async => finalPath,
-          );
-          final ReadMode readMode = switch (session.source) {
-            'downloaded' => ReadMode.downloaded,
-            'archive' => ReadMode.archive,
-            'local' => ReadMode.local,
-            _ => ReadMode.online,
-          };
+        if (!isSuperResolved &&
+            !advancedSetting.lanServerMode.value &&
+            (hasPreferredLan || (!localSrReady && hasAnyConnectedLan))) {
+          if (zeroStorage) {
+            final Uint8List? cachedSr =
+                forceRefresh ? null : session.memorySrBytes[pageIndex];
+            if (cachedSr != null && cachedSr.isNotEmpty) {
+              inMemoryDisplayBytes = cachedSr;
+              finalPath = 'mem://reader/${session.sessionId}/$pageIndex/sr';
+              isSuperResolved = true;
+            } else {
+              final List<int> inputBytes =
+                  inMemorySourceBytes ?? await File(finalPath).readAsBytes();
+              final List<int>? upscaledBytes =
+                  await lanSharingRuntime.trustService.requestRemoteSuperResolve(
+                deviceId: hasPreferredLan ? preferredLanId : null,
+                params: <String, dynamic>{
+                  'imageBytes': inputBytes,
+                  'modelId': superResolutionSetting.onnxModelId.value,
+                },
+              );
+              if (upscaledBytes != null && upscaledBytes.isNotEmpty) {
+                final Uint8List srData = Uint8List.fromList(upscaledBytes);
+                _storeMemorySrBytes(session, pageIndex, srData);
+                inMemoryDisplayBytes = srData;
+                finalPath = 'mem://reader/${session.sessionId}/$pageIndex/sr';
+                isSuperResolved = true;
+              }
+            }
+          } else {
+            final String remoteOutPath = pageSr.outputPathFor(
+              galleryKey: '${session.bookmarkGalleryKey}|lan:${hasPreferredLan ? preferredLanId : 'auto'}',
+              pageIndex: pageIndex,
+              image: GalleryImage(url: imageUrl ?? '', path: finalPath),
+            );
+            final File remoteOutFile = File(remoteOutPath);
+            if (await remoteOutFile.exists() &&
+                await remoteOutFile.length() > 0) {
+              finalPath = remoteOutFile.path;
+              isSuperResolved = true;
+            } else {
+              final List<int> inputBytes = await File(finalPath).readAsBytes();
+              final List<int>? upscaledBytes =
+                  await lanSharingRuntime.trustService.requestRemoteSuperResolve(
+                deviceId: hasPreferredLan ? preferredLanId : null,
+                params: <String, dynamic>{
+                  'imageBytes': inputBytes,
+                  'modelId': superResolutionSetting.onnxModelId.value,
+                },
+              );
+              if (upscaledBytes != null && upscaledBytes.isNotEmpty) {
+                await remoteOutFile.parent.create(recursive: true);
+                await remoteOutFile.writeAsBytes(upscaledBytes, flush: true);
+                finalPath = remoteOutFile.path;
+                isSuperResolved = true;
+              }
+            }
+          }
+        }
+        if (!isSuperResolved && !zeroStorage) {
           final String? upscaledPath = await pageSr.upscale(
             galleryKey: session.bookmarkGalleryKey,
             pageIndex: pageIndex,
@@ -663,12 +793,26 @@ class NativeReaderSessionManager {
             isSuperResolved = true;
           }
         }
-      } catch (_) {}
+      } catch (error) {
+        log.warning('Reader page super-resolution failed: $error');
+      }
+      if (isSuperResolved) {
+        superResolutionLabel = _formatSuperResolutionBadge(
+          superResolutionSetting.onnxModelId.value,
+        );
+      }
+      if (!isSuperResolved) {
+        superResolutionError =
+            (!localSrReady && !hasPreferredLan && !hasAnyConnectedLan)
+                ? 'SR_NOT_CONFIGURED'
+                : 'SR_FAILED';
+      }
     }
 
     String? translationError;
     String? translatedImagePath;
     bool translationImageEmbedded = false;
+    String? ocrText;
     if (!_isOpen(session)) {
       throw PlatformException(code: 'SESSION_NOT_FOUND');
     }
@@ -680,6 +824,7 @@ class NativeReaderSessionManager {
             'native:${session.sessionId}:$pageIndex:${_translationService.configurationKey}:$input',
         imagePath: input,
         sourceUrl: imageUrl,
+        imageBytes: inMemoryDisplayBytes,
       );
       final next = _translationTail.then((_) async {
         if (!_isOpen(session)) {
@@ -694,6 +839,10 @@ class NativeReaderSessionManager {
             return;
           }
           final tr = _translationService.resultFor(request.cacheKey);
+          final String trimmedSource = tr.sourceText.trim();
+          if (trimmedSource.isNotEmpty) {
+            ocrText = trimmedSource;
+          }
           if (tr.status != ImageTranslationStatus.success) {
             translationError = tr.errorMessage ?? 'TRANSLATION_FAILED';
             return;
@@ -709,43 +858,68 @@ class NativeReaderSessionManager {
           final mode = imageTranslationSetting.imageProcessingDisplayMode.value;
           if (mode ==
               ImageProcessingDisplayMode.repairedBackgroundEmbeddedText) {
-            bool repairTimedOut = false;
-            final repair = await _inpaintingService
-                .detectAndRepair(
-                  requestKey: request.cacheKey,
-                  sourcePath: input,
-                  translation: tr,
-                  force: forceRefresh,
-                  isCancelled: () => repairTimedOut || !_isOpen(session),
-                )
-                .whenComplete(
-                  () => _inpaintingService.forgetResult(request.cacheKey),
-                )
-                .timeout(
-                  const Duration(minutes: 2),
-                  onTimeout: () {
-                    repairTimedOut = true;
-                    _inpaintingService.cancel(request.cacheKey);
-                    return const InpaintingResult(
-                      status: InpaintingStatus.failed,
-                      errorCode: 'timeout',
+            if (zeroStorage) {
+              final Uint8List? inputBytes = inMemoryDisplayBytes;
+              if (inputBytes != null && inputBytes.isNotEmpty) {
+                final String sourceHash =
+                    sha256.convert(inputBytes).toString();
+                final ({List<int> bytes, bool embedded})? remoteRepair =
+                    await lanSharingRuntime.requestRemoteInpaintEmbed(
+                      imageBytes: inputBytes,
+                      sourceHash: sourceHash,
+                      translation: tr,
+                      force: forceRefresh,
                     );
-                  },
-                );
-            if (!_isOpen(session)) {
-              return;
-            }
-            final path = repair.translatedImagePath ?? repair.outputPath;
-            if (repair.status == InpaintingStatus.success &&
-                path != null &&
-                await File(path).exists()) {
-              translatedImagePath = path;
-              translationImageEmbedded = repair.translatedImagePath != null;
-              if (repair.fallbackToOverlay) {
+                if (remoteRepair != null && remoteRepair.bytes.isNotEmpty) {
+                  translatedImagePath =
+                      'mem://reader/${session.sessionId}/$pageIndex/translated';
+                  translatedImageBase64 = base64Encode(remoteRepair.bytes);
+                  translationImageEmbedded = remoteRepair.embedded;
+                } else {
+                  translationError = 'INPAINT_FALLBACK';
+                }
+              } else {
                 translationError = 'INPAINT_FALLBACK';
               }
             } else {
-              translationError = 'INPAINT_FALLBACK';
+              bool repairTimedOut = false;
+              final repair = await _inpaintingService
+                  .detectAndRepair(
+                    requestKey: request.cacheKey,
+                    sourcePath: input,
+                    translation: tr,
+                    force: forceRefresh,
+                    isCancelled: () => repairTimedOut || !_isOpen(session),
+                  )
+                  .whenComplete(
+                    () => _inpaintingService.forgetResult(request.cacheKey),
+                  )
+                  .timeout(
+                    const Duration(minutes: 2),
+                    onTimeout: () {
+                      repairTimedOut = true;
+                      _inpaintingService.cancel(request.cacheKey);
+                      return const InpaintingResult(
+                        status: InpaintingStatus.failed,
+                        errorCode: 'timeout',
+                      );
+                    },
+                  );
+              if (!_isOpen(session)) {
+                return;
+              }
+              final path = repair.translatedImagePath ?? repair.outputPath;
+              if (repair.status == InpaintingStatus.success &&
+                  path != null &&
+                  await File(path).exists()) {
+                translatedImagePath = path;
+                translationImageEmbedded = repair.translatedImagePath != null;
+                if (repair.fallbackToOverlay) {
+                  translationError = 'INPAINT_FALLBACK';
+                }
+              } else {
+                translationError = 'INPAINT_FALLBACK';
+              }
             }
           }
         } catch (_) {
@@ -775,10 +949,20 @@ class NativeReaderSessionManager {
       'height': height,
       'imageUrl': imageUrl,
       'isSuperResolved': isSuperResolved,
+      if (superResolutionLabel != null)
+        'superResolutionLabel': superResolutionLabel,
       'isTranslated': isTranslated,
       'source': session.source,
-      'mimeType': _guessMimeType(finalPath),
+      'mimeType':
+          finalPath.startsWith('mem://')
+              ? _guessMimeType(imageUrl ?? finalPath)
+              : _guessMimeType(finalPath),
+      if (inMemoryDisplayBytes != null)
+        'imageBase64': base64Encode(inMemoryDisplayBytes),
+      if (translatedImageBase64 != null)
+        'translatedImageBase64': translatedImageBase64,
       if (translatedBlocks != null) 'translatedBlocks': translatedBlocks,
+      if (ocrText != null) 'ocrText': ocrText,
       if (translationError != null) 'translationError': translationError,
       if (translatedImagePath != null)
         'translatedImagePath': translatedImagePath,
@@ -786,6 +970,161 @@ class NativeReaderSessionManager {
         'translationImageEmbedded': translationImageEmbedded,
       if (translatedImageWidth != null) 'imageWidth': translatedImageWidth,
       if (translatedImageHeight != null) 'imageHeight': translatedImageHeight,
+      if (superResolutionError != null)
+        'superResolutionError': superResolutionError,
+    };
+  }
+
+  Future<Map<String, dynamic>> extractPageSpeechText(
+    Map<String, dynamic> args,
+  ) async {
+    final NativeReaderSession session = _requireSession(args);
+    final int? pageIndex = (args['pageIndex'] as num?)?.toInt();
+    if (pageIndex == null ||
+        pageIndex < 0 ||
+        (session.totalPages > 0 && pageIndex >= session.totalPages)) {
+      throw PlatformException(
+        code: 'OUT_OF_RANGE',
+        message:
+            'Invalid pageIndex: $pageIndex (totalPages: ${session.totalPages})',
+      );
+    }
+    final String textSource =
+        args['textSource']?.toString().trim().isNotEmpty == true
+            ? args['textSource'].toString().trim()
+            : fishAudioSetting.textSource.value.name;
+
+    String? imagePath = session.loadedPagePaths[pageIndex];
+    Uint8List? memBytes = session.memoryPageBytes[pageIndex];
+    final bool hasValidPath =
+        imagePath != null &&
+        ((imagePath.startsWith('mem://') && memBytes != null) ||
+            await File(imagePath).exists());
+    if (!hasValidPath) {
+      final Map<String, dynamic> pageMap = await getPageImage(<String, dynamic>{
+        'sessionId': session.sessionId,
+        'pageIndex': pageIndex,
+        'preferSuperResolution': false,
+        'preferTranslation': false,
+        'forceRefresh': false,
+      });
+      imagePath = pageMap['filePath']?.toString();
+      memBytes = session.memoryPageBytes[pageIndex];
+    }
+    if (imagePath == null || imagePath.isEmpty) {
+      return <String, dynamic>{
+        'ok': true,
+        'text': '',
+        'source': 'none',
+        'error': 'IMAGE_SOURCE_UNAVAILABLE',
+      };
+    }
+
+    final ImageTranslationRequest request = ImageTranslationRequest(
+      cacheKey:
+          'native:${session.sessionId}:$pageIndex:${_translationService.configurationKey}:$imagePath',
+      imagePath: imagePath,
+      imageBytes: memBytes,
+    );
+    ImageTranslationResult existing = _translationService.resultFor(
+      request.cacheKey,
+    );
+    if (existing.status != ImageTranslationStatus.success) {
+      await _translationService.hydrateResult(request);
+      existing = _translationService.resultFor(request.cacheKey);
+    }
+    if (existing.status == ImageTranslationStatus.success) {
+      if (textSource == 'ocrOriginal' && existing.sourceText.trim().isNotEmpty) {
+        return <String, dynamic>{
+          'ok': true,
+          'text': existing.sourceText.trim(),
+          'source': 'ocr',
+        };
+      }
+      if (textSource != 'ocrOriginal' &&
+          existing.translatedText.trim().isNotEmpty) {
+        return <String, dynamic>{
+          'ok': true,
+          'text': existing.translatedText.trim(),
+          'source': 'translated',
+        };
+      }
+    }
+
+    String outText = '';
+    String outSource = 'none';
+    String? outError;
+    final next = _translationTail.then((_) async {
+      if (!_isOpen(session)) {
+        outError = 'SESSION_NOT_FOUND';
+        return;
+      }
+      session.translationKeys.add(request.cacheKey);
+      _translationOwner = session.sessionId;
+      _activeTranslationKey = request.cacheKey;
+      try {
+        final RecognizedImage? recognized = await _translationService
+            .recognizeImage(request, force: false);
+        if (!_isOpen(session)) {
+          outError = 'SESSION_NOT_FOUND';
+          return;
+        }
+        if (recognized != null) {
+          if (textSource == 'ocrOriginal') {
+            outText = recognized.sourceText.trim();
+            outSource = outText.isEmpty ? 'none' : 'ocr';
+            return;
+          }
+          await _translationService.translateRecognizedText(
+            request,
+            recognized,
+          );
+          final ImageTranslationResult afterTr = _translationService.resultFor(
+            request.cacheKey,
+          );
+          if (afterTr.translatedText.trim().isNotEmpty) {
+            outText = afterTr.translatedText.trim();
+            outSource = 'translated';
+          } else if (recognized.sourceText.trim().isNotEmpty) {
+            outText = recognized.sourceText.trim();
+            outSource = 'ocr';
+          } else {
+            outError = afterTr.errorMessage ?? 'NO_TEXT';
+          }
+          return;
+        }
+        final ImageTranslationResult tr = _translationService.resultFor(
+          request.cacheKey,
+        );
+        if (textSource == 'ocrOriginal' && tr.sourceText.trim().isNotEmpty) {
+          outText = tr.sourceText.trim();
+          outSource = 'ocr';
+        } else if (tr.translatedText.trim().isNotEmpty) {
+          outText = tr.translatedText.trim();
+          outSource = 'translated';
+        } else if (tr.sourceText.trim().isNotEmpty) {
+          outText = tr.sourceText.trim();
+          outSource = 'ocr';
+        } else {
+          outError = tr.errorMessage ?? 'NO_TEXT';
+        }
+      } catch (error) {
+        outError = error.toString();
+      } finally {
+        _translationOwner = null;
+        _activeTranslationKey = null;
+      }
+    });
+    _translationTail = next.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace __) {},
+    );
+    await next;
+    return <String, dynamic>{
+      'ok': true,
+      'text': outText,
+      'source': outSource,
+      if (outError != null) 'error': outError,
     };
   }
 
@@ -809,13 +1148,75 @@ class NativeReaderSessionManager {
         throw PlatformException(code: 'SESSION_NOT_FOUND');
       }
       final cached = session.onlineImages[pageIndex];
+      final bool zeroStorage = lanSharingRuntime.isMobileZeroStorageActive;
       if (!forceRefresh &&
           cached != null &&
-          await File(cached.path!).exists()) {
+          cached.path != null &&
+          ((cached.path!.startsWith('mem://') &&
+                  session.memoryPageBytes.containsKey(pageIndex)) ||
+              await File(cached.path!).exists())) {
         return cached;
       }
 
       final href = await _resolveOnlinePageHref(session, pageIndex);
+      if (zeroStorage && session.source == 'online') {
+        final memHost = await _runtime.fetchCachedImageBytes(
+          href,
+          galleryUrl: session.galleryUrl,
+          pageIndex: pageIndex,
+        );
+        if (!_isOpen(session)) {
+          throw PlatformException(code: 'SESSION_NOT_FOUND');
+        }
+        if (memHost != null && memHost.bytes.isNotEmpty) {
+          _storeMemoryPageBytes(
+            session,
+            pageIndex,
+            Uint8List.fromList(memHost.bytes),
+          );
+          final memImage = memHost.image.copyWith(
+            path: 'mem://reader/${session.sessionId}/$pageIndex/orig',
+          );
+          session.onlineImages[pageIndex] = memImage;
+          return memImage;
+        }
+        final GalleryImage parsedImage = await _fetchOnlinePage(
+          href,
+          forceRefresh: forceRefresh,
+          reloadKey: forceRefresh ? session.lastReloadKeys[pageIndex] : null,
+        );
+        final String? latestReloadKey = parsedImage.reloadKey?.trim();
+        if (latestReloadKey != null && latestReloadKey.isNotEmpty) {
+          session.lastReloadKeys[pageIndex] = latestReloadKey;
+        }
+        final NativeImageResolveResult resolved = await _imageResolver
+            .resolveImagePath(
+              url: parsedImage.url,
+              galleryId: session.gid,
+              pageIndex: pageIndex,
+              forceRefresh: forceRefresh,
+            );
+        final String? b64 = resolved.imageBase64;
+        if (b64 != null && b64.isNotEmpty) {
+          final Uint8List bytes = base64Decode(b64);
+          _storeMemoryPageBytes(session, pageIndex, bytes);
+          final memImage = parsedImage.copyWith(
+            path: 'mem://reader/${session.sessionId}/$pageIndex/orig',
+          );
+          session.onlineImages[pageIndex] = memImage;
+          unawaited(_runtime.recordImagePage(href, parsedImage));
+          return memImage;
+        }
+      }
+      if (!forceRefresh) {
+        final GalleryImage? localLanCached = await _runtime
+            .lookupLocalCachedImage(href);
+        if (localLanCached?.path != null &&
+            await File(localLanCached!.path!).exists()) {
+          session.onlineImages[pageIndex] = localLanCached;
+          return localLanCached.copyWith(url: '');
+        }
+      }
       final hostImage =
           session.source == 'online'
               ? await _fetchOnlineLanImage(session, pageIndex, href)
@@ -878,6 +1279,34 @@ class NativeReaderSessionManager {
         final image = parsedImage.copyWith(path: result.filePath);
         session.onlineImages[pageIndex] = image;
         unawaited(_runtime.recordImagePage(href, parsedImage));
+        if (advancedSetting.enableLanSharing.value &&
+            !advancedSetting.lanServerMode.value &&
+            _runtime.trustService.hasConnectedDevice) {
+          unawaited(
+            () async {
+              try {
+                final File cacheFile = File(result.filePath);
+                if (!await cacheFile.exists()) {
+                  return;
+                }
+                final List<int> bytes = await cacheFile.readAsBytes();
+                if (bytes.isEmpty) {
+                  return;
+                }
+                await _runtime.trustService.pushIndexedCacheFileToServer(
+                  key: normalizedImageCacheKey(
+                    effectiveEHImageUrl(parsedImage.url),
+                  ),
+                  bytes: bytes,
+                  imagePageHref: href,
+                  image: parsedImage.toJson()..['path'] = null,
+                );
+              } on Object catch (error) {
+                log.warning('Live LAN cache push failed: $error');
+              }
+            }(),
+          );
+        }
         return image;
       }
     }();
@@ -959,6 +1388,32 @@ class NativeReaderSessionManager {
         session.transientLanRequests.remove(pageIndex);
       }
     });
+  }
+
+  static const int _maxMemoryReaderPages = 12;
+
+  void _storeMemoryPageBytes(
+    NativeReaderSession session,
+    int pageIndex,
+    Uint8List bytes,
+  ) {
+    session.memoryPageBytes.remove(pageIndex);
+    while (session.memoryPageBytes.length >= _maxMemoryReaderPages) {
+      session.memoryPageBytes.remove(session.memoryPageBytes.keys.first);
+    }
+    session.memoryPageBytes[pageIndex] = bytes;
+  }
+
+  void _storeMemorySrBytes(
+    NativeReaderSession session,
+    int pageIndex,
+    Uint8List bytes,
+  ) {
+    session.memorySrBytes.remove(pageIndex);
+    while (session.memorySrBytes.length >= _maxMemoryReaderPages) {
+      session.memorySrBytes.remove(session.memorySrBytes.keys.first);
+    }
+    session.memorySrBytes[pageIndex] = bytes;
   }
 
   void _deleteTransientImage(String filePath) {
@@ -1132,6 +1587,8 @@ class NativeReaderSessionManager {
       _deleteTransientImage(image.path!);
     }
     removed.transientLanImages.clear();
+    removed.memoryPageBytes.clear();
+    removed.memorySrBytes.clear();
     if (_translationOwner == sessionId) {
       final key = _activeTranslationKey!;
       _translationService.cancelActiveRequest(key);
@@ -1420,6 +1877,30 @@ class NativeReaderSessionManager {
           'text': text,
         },
     ];
+  }
+
+  static String _formatSuperResolutionBadge(String modelId) {
+    final String lower = modelId.toLowerCase();
+    final int scale = OnnxModelStore.instance.superResolutionScaleFor(modelId);
+    final String prefix;
+    if (lower.contains('span')) {
+      prefix = 'SPAN';
+    } else if (lower.contains('realesr')) {
+      prefix = 'RealESR';
+    } else if (lower.contains('dat2')) {
+      prefix = 'DAT2';
+    } else if (lower.contains('dat')) {
+      prefix = 'DAT';
+    } else if (lower.contains('hat')) {
+      prefix = 'HAT';
+    } else if (lower.contains('plksr')) {
+      prefix = 'PLKSR';
+    } else if (lower.contains('janai')) {
+      prefix = 'JaNai';
+    } else {
+      prefix = 'SR';
+    }
+    return '$prefix ×$scale';
   }
 
   String? _guessMimeType(String pathStr) {

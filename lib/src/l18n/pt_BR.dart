@@ -574,6 +574,14 @@ class pt_BR {
       'inferenceEnableCpuFallback': 'Fallback para CPU',
       'inferenceEnableCpuFallbackHint':
           'Usa CPU quando o backend selecionado não estiver disponível.',
+      'inferenceCpuFallbackActive': 'CPU reserva',
+      'inferenceCanaryTitle': 'Teste do acelerador',
+      'inferenceCanaryNone': 'Ainda não executado',
+      'inferenceCanarySucceeded': 'Aprovado, usando',
+      'inferenceCanaryFailed': 'Falhou, a inferência usa a CPU',
+      'inferenceCanaryInterrupted':
+          'Interrompido pelo reinício do app, a inferência usa a CPU',
+      'inferenceCanaryReset': 'Testar novamente',
       'inferenceEngineOcr': 'Tradução de imagem/texto',
       'inferenceEngineSuperResolution': 'Upscaling de imagem',
       'inferenceModelReady': 'Pronto',

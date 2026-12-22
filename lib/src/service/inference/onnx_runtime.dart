@@ -224,6 +224,7 @@ class OnnxRuntime {
         mlComputeUnits: safetyConfig?.mlComputeUnits,
         requireStaticShapes: safetyConfig?.requireStaticShapes,
         inputShape: safetyConfig?.inputShape,
+        freeDimensionOverrides: safetyConfig?.freeDimensionOverrides,
         memoryBudgetBytes: safetyConfig?.memoryBudgetBytes,
       );
       final ort.OrtSession created = await _engine!.createSession(

@@ -11,6 +11,7 @@ import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/setting/read_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
@@ -134,6 +135,7 @@ class _ImageTranslationConfigSheetState
               shrinkWrap: true,
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
               children: [
+                _buildTranslationFloatingBallToggle(),
                 _buildBubbleDetection(),
                 _buildBubbleDetectionModelTile(),
                 _buildOcrEngine(),
@@ -276,6 +278,21 @@ class _ImageTranslationConfigSheetState
             child: Text('imageTranslationDisplayCtdMigan'.tr),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildTranslationFloatingBallToggle() {
+    return Obx(
+      () => EHAppleSwitchListTile(
+        key: const ValueKey('image-translation-floating-ball-toggle'),
+        title: Text('imageTranslationFloatingBall'.tr),
+        subtitle: Text(
+          'imageTranslationFloatingBallHint'.tr,
+          style: const TextStyle(fontSize: 12),
+        ),
+        value: readSetting.enableTranslationFloatingBall.value,
+        onChanged: readSetting.saveEnableTranslationFloatingBall,
       ),
     );
   }

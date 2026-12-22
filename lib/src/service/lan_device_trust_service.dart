@@ -16,6 +16,7 @@ import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 import 'jh_service.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
+import 'lan_device_identity_resolver.dart';
 import 'lan_trust_repository.dart';
 import 'lan_unified_state_service.dart';
 import 'log.dart';
@@ -122,6 +123,13 @@ abstract interface class LanTranslationResultsSession {
     String? persistentKey,
     String? targetLanguage,
   });
+
+  Future<bool> pushTranslationResult({
+    required String persistentKey,
+    required String sourceHash,
+    String? targetLanguage,
+    required Map<String, dynamic> result,
+  }) async => false;
 }
 
 abstract interface class LanComputeArtifactSession {
@@ -132,6 +140,29 @@ abstract interface class LanComputeArtifactSession {
   });
 
   Future<List<int>?> getComputeArtifact({required String hash});
+}
+
+abstract interface class LanModelManagementSession {
+  Future<List<Map<String, dynamic>>?> listRemoteModels();
+
+  Future<bool> requestDownloadModel({required String id, required String area});
+
+  Future<bool> requestDeleteModel({required String id, String? area});
+
+  Future<bool> requestSelectModel({required String id, required String area});
+
+  Future<List<int>?> requestRemoteTts(Map<String, dynamic> params);
+
+  Future<List<int>?> requestRemoteSuperResolve(Map<String, dynamic> params);
+
+  Future<({List<int> bytes, String? mimeType})?> requestUrlImage({
+    required String url,
+    bool forceRefresh = false,
+  }) async => null;
+
+  Future<({List<int> bytes, bool embedded})?> requestRemoteInpaintEmbed(
+    Map<String, dynamic> params,
+  ) async => null;
 }
 
 abstract interface class LanPeerBroadcaster {
@@ -231,9 +262,17 @@ class LanDeviceTrustService extends GetxController
   static const String identityChangedId = 'lanLocalIdentity';
   static const String trafficChangedId = 'lanTraffic';
   static const String connectionIdPrefix = 'lanConnection';
-  static const Duration retryCooldown = Duration(seconds: 10);
-  static const Duration maxRetryCooldown = Duration(minutes: 5);
+  static const Duration retryCooldown = Duration(seconds: 3);
+  static const Duration maxRetryCooldown = Duration(seconds: 30);
   static const Duration peerRequestTimeout = Duration(seconds: 3);
+  static const Duration modelRequestTimeout = Duration(seconds: 10);
+  static const Duration remoteTtsTimeout = Duration(seconds: 180);
+  static const Duration remoteSuperResolveTimeout = Duration(seconds: 60);
+  static const Duration remoteInpaintTimeout = Duration(seconds: 120);
+  static const Duration remoteUrlImageTimeout = Duration(seconds: 30);
+
+  /// Optional callback invoked whenever a peer transitions to connected.
+  void Function(String deviceId)? onPeerConnected;
   static const Duration incomingPairingTimeout = Duration(minutes: 2);
 
   final LanTrustRepository? _repositoryOverride;
@@ -244,6 +283,7 @@ class LanDeviceTrustService extends GetxController
   LanPeerBroadcaster? _broadcaster;
   StreamSubscription<LanDiscoveredPeer>? _discoverySubscription;
   final Map<String, LanPeerSession> _sessions = {};
+  final Map<String, int> _inboundSessionCounts = <String, int>{};
   final Map<String, Future<void>> _connecting = {};
   final Map<String, LanScheduledTask> _retryTimers = {};
   final Map<String, int> _retryAttempts = {};
@@ -272,6 +312,7 @@ class LanDeviceTrustService extends GetxController
   final Set<String> _disconnectRequested = {};
   final Future<LanTrustDecision?> Function(LanDiscoveredPeer peer)
   _trustDialogPresenter;
+  final Future<LanDeviceIdentityInfo> Function() _deviceIdentityResolver;
   bool _globalDialogReady = false;
 
   late LanTrustRepository _repository;
@@ -310,6 +351,7 @@ class LanDeviceTrustService extends GetxController
     Duration incomingPairingDelay = incomingPairingTimeout,
     Future<LanTrustDecision?> Function(LanDiscoveredPeer peer)?
     trustDialogPresenter,
+    Future<LanDeviceIdentityInfo> Function()? deviceIdentityResolver,
     bool registerWithGet = true,
   }) : _repositoryOverride = repository,
        _unifiedStateOverride = unifiedState,
@@ -322,7 +364,9 @@ class LanDeviceTrustService extends GetxController
        _retryDelay = retryDelay,
        _maxRetryDelay = maxRetryDelay,
        _incomingPairingDelay = incomingPairingDelay,
-       _trustDialogPresenter = trustDialogPresenter ?? showLanTrustDialog;
+       _trustDialogPresenter = trustDialogPresenter ?? showLanTrustDialog,
+       _deviceIdentityResolver =
+           deviceIdentityResolver ?? resolveLanDeviceIdentity;
 
   @override
   List<JHLifeCircleBean> get initDependencies => [
@@ -343,13 +387,33 @@ class LanDeviceTrustService extends GetxController
           ),
         );
     await _repository.init();
-    localDeviceId = await _repository.ensureLocalDeviceId(_generateDeviceId);
+    final LanDeviceIdentityInfo identityInfo = await _deviceIdentityResolver();
+    localDeviceId = await _repository.ensureLocalDeviceId(
+      () =>
+          deriveDeviceBoundLanId(
+            platform: Platform.operatingSystem,
+            hardwareIdentifier: identityInfo.hardwareIdentifier,
+          ) ??
+          _generateDeviceId(),
+    );
     isEnabled = advancedSetting.enableLanSharing.value;
     if (isEnabled) {
       await _loadOrCreateLocalIdentity();
     }
-    localDisplayName =
-        await _repository.readLocalDeviceName() ?? _defaultDisplayName();
+    final String? savedName = await _repository.readLocalDeviceName();
+    final String? modelName = identityInfo.deviceModelName?.trim();
+    final bool hasCustomSavedName =
+        savedName != null && !isGenericLanHostname(savedName);
+    if (hasCustomSavedName) {
+      localDisplayName = savedName.trim();
+    } else if (modelName != null && !isGenericLanHostname(modelName)) {
+      localDisplayName = modelName;
+      if (savedName != null && isGenericLanHostname(savedName)) {
+        await _repository.saveLocalDeviceName(localDisplayName);
+      }
+    } else {
+      localDisplayName = _defaultDisplayName();
+    }
     trustedDevices
       ..clear()
       ..addAll(await _repository.loadDevices());
@@ -372,8 +436,132 @@ class LanDeviceTrustService extends GetxController
 
   String connectionId(String deviceId) => '$connectionIdPrefix::$deviceId';
 
-  LanConnectionSnapshot connectionFor(String deviceId) {
+  bool hasOutboundSession(String deviceId) => _sessions.containsKey(deviceId);
+
+  /// Registers an already-authenticated bidirectional peer-to-peer WebSocket
+  /// session accepted on the server listener so the server side can initiate
+  /// requests and stream binary frames back over the **single** socket.
+  void registerBidirectionalSession(String deviceId, LanPeerSession session) {
+    final TrustedLanDevice? device = deviceById(deviceId);
+    if (device == null) {
+      return;
+    }
     if (_sessions.containsKey(deviceId)) {
+      log.debug(
+        'LAN bidirectional session already active for $deviceId; keeping existing',
+      );
+      return;
+    }
+    _sessions[deviceId] = session;
+    _retryTimers.remove(deviceId)?.cancel();
+    _retryAttempts.remove(deviceId);
+    final DateTime connectedAt = _now;
+    final TrustedLanDevice connected = device.copyWith(
+      lastSeenAt: connectedAt,
+      lastConnectedAt: connectedAt,
+    );
+    _replaceDevice(connected, notify: false);
+    _setConnection(
+      deviceId,
+      const LanConnectionSnapshot(LanPeerConnectionState.connected),
+    );
+    update([devicesChangedId, connectionId(deviceId)]);
+    unawaited(_repository.updateDevice(connected));
+    unawaited(_syncUnifiedStateFrom(deviceId));
+    unawaited(
+      session.closed.whenComplete(() {
+        if (identical(_sessions[deviceId], session)) {
+          _sessions.remove(deviceId);
+          if ((_inboundSessionCounts[deviceId] ?? 0) == 0 &&
+              !_connecting.containsKey(deviceId)) {
+            _setConnection(
+              deviceId,
+              const LanConnectionSnapshot(
+                LanPeerConnectionState.failed,
+                errorMessage: 'LAN_SESSION_CLOSED',
+              ),
+            );
+            _scheduleRetry(deviceId);
+          }
+        }
+      }),
+    );
+  }
+
+  Future<void> ensureOutboundSessionForInboundPeer({
+    required String deviceId,
+    required String host,
+    required int port,
+  }) async {
+    if (!isEnabled ||
+        _connector == null ||
+        host.trim().isEmpty ||
+        port <= 0 ||
+        _sessions.containsKey(deviceId) ||
+        _connecting.containsKey(deviceId)) {
+      return;
+    }
+    final TrustedLanDevice? device = deviceById(deviceId);
+    if (device == null) {
+      return;
+    }
+    final LanDiscoveredPeer peer = LanDiscoveredPeer(
+      deviceId: device.deviceId,
+      displayName: device.displayName,
+      host: host.trim(),
+      port: port,
+      protocolVersion: device.protocolVersion,
+      identityFingerprint: device.identityFingerprint,
+      identityPublicKey: device.identityPublicKey,
+    );
+    log.info(
+      'LAN establishing reverse outbound session to inbound peer: '
+      '$deviceId ($host:$port)',
+    );
+    await handlePeerDiscovered(peer, connectNow: true);
+  }
+
+  void registerInboundSession(String deviceId) {
+    final TrustedLanDevice? existing = deviceById(deviceId);
+    if (existing == null) {
+      return;
+    }
+    _inboundSessionCounts[deviceId] = (_inboundSessionCounts[deviceId] ?? 0) + 1;
+    _retryTimers.remove(deviceId)?.cancel();
+    _retryAttempts.remove(deviceId);
+    final DateTime now = _now;
+    _replaceDevice(
+      existing.copyWith(lastSeenAt: now, lastConnectedAt: now),
+      notify: false,
+    );
+    _setConnection(
+      deviceId,
+      const LanConnectionSnapshot(LanPeerConnectionState.connected),
+    );
+    update([devicesChangedId, connectionId(deviceId)]);
+  }
+
+  void unregisterInboundSession(String deviceId) {
+    final int current = _inboundSessionCounts[deviceId] ?? 0;
+    if (current <= 1) {
+      _inboundSessionCounts.remove(deviceId);
+    } else {
+      _inboundSessionCounts[deviceId] = current - 1;
+    }
+    if (!_sessions.containsKey(deviceId) &&
+        (_inboundSessionCounts[deviceId] ?? 0) == 0 &&
+        !_connecting.containsKey(deviceId)) {
+      _setConnection(
+        deviceId,
+        const LanConnectionSnapshot(LanPeerConnectionState.offline),
+      );
+    }
+    update([devicesChangedId, connectionId(deviceId)]);
+  }
+
+  LanConnectionSnapshot connectionFor(String deviceId) {
+    if (_sessions.containsKey(deviceId) ||
+        (_inboundSessionCounts[deviceId] ?? 0) > 0) {
       return const LanConnectionSnapshot(LanPeerConnectionState.connected);
     }
     if (_connecting.containsKey(deviceId)) {
@@ -485,6 +673,133 @@ class LanDeviceTrustService extends GetxController
       ));
     }
     return result;
+  }
+
+  Future<bool> pushTranslationResult({
+    required String persistentKey,
+    required String sourceHash,
+    String? targetLanguage,
+    required Map<String, dynamic> result,
+    String? targetDeviceId,
+  }) async {
+    final String? preferred =
+        targetDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
+    final Iterable<MapEntry<String, LanPeerSession>> entries =
+        preferred == null || preferred.isEmpty
+            ? _sessions.entries
+            : _sessions.entries.where((entry) => entry.key == preferred);
+    for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.translationResults)) {
+        continue;
+      }
+      final LanPeerSession session = entry.value;
+      if (session is! LanTranslationResultsSession) {
+        continue;
+      }
+      try {
+        final bool ok = await (session as LanTranslationResultsSession)
+            .pushTranslationResult(
+              persistentKey: persistentKey,
+              sourceHash: sourceHash,
+              targetLanguage: targetLanguage,
+              result: result,
+            )
+            .timeout(peerRequestTimeout, onTimeout: () => false);
+        if (ok) {
+          return true;
+        }
+      } on Object catch (error) {
+        log.warning('LAN upload translation result failed: $error');
+      }
+    }
+    return false;
+  }
+
+  Future<({List<int> bytes, String? mimeType})?> requestUrlImage({
+    required String url,
+    bool forceRefresh = false,
+    String? deviceId,
+  }) async {
+    final String preferred =
+        deviceId?.trim().isNotEmpty == true
+            ? deviceId!.trim()
+            : advancedSetting.lanPreferredServerDeviceId.value.trim();
+    if (_sessions.isEmpty ||
+        (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await reconnectTrustedDiscoveredPeers();
+    }
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _sessions.entries.toList();
+    if (preferred.isNotEmpty) {
+      entries.sort((a, b) {
+        if (a.key == preferred && b.key != preferred) return -1;
+        if (b.key == preferred && a.key != preferred) return 1;
+        return 0;
+      });
+    }
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      if (!allowsSync(entry.key, LanSharePermission.imageCache) &&
+          !allowsSync(entry.key, LanSharePermission.downloads)) {
+        continue;
+      }
+      final LanPeerSession session = entry.value;
+      if (session is! LanModelManagementSession) {
+        continue;
+      }
+      try {
+        final ({List<int> bytes, String? mimeType})? res = await (session
+                as LanModelManagementSession)
+            .requestUrlImage(url: url, forceRefresh: forceRefresh)
+            .timeout(remoteUrlImageTimeout, onTimeout: () => null);
+        if (res != null && res.bytes.isNotEmpty) {
+          return res;
+        }
+      } on Object catch (error) {
+        log.warning('LAN fetch_url_image failed for ${entry.key}: $error');
+      }
+    }
+    return null;
+  }
+
+  Future<({List<int> bytes, bool embedded})?> requestRemoteInpaintEmbed({
+    String? deviceId,
+    required Map<String, dynamic> params,
+  }) async {
+    final String preferred =
+        deviceId?.trim().isNotEmpty == true
+            ? deviceId!.trim()
+            : advancedSetting.lanPreferredServerDeviceId.value.trim();
+    if (_sessions.isEmpty ||
+        (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await reconnectTrustedDiscoveredPeers();
+    }
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _sessions.entries.toList();
+    if (preferred.isNotEmpty) {
+      entries.sort((a, b) {
+        if (a.key == preferred && b.key != preferred) return -1;
+        if (b.key == preferred && a.key != preferred) return 1;
+        return 0;
+      });
+    }
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      final LanPeerSession session = entry.value;
+      if (session is! LanModelManagementSession) {
+        continue;
+      }
+      try {
+        final ({List<int> bytes, bool embedded})? res = await (session
+                as LanModelManagementSession)
+            .requestRemoteInpaintEmbed(params)
+            .timeout(remoteInpaintTimeout, onTimeout: () => null);
+        if (res != null && res.bytes.isNotEmpty) {
+          return res;
+        }
+      } on Object catch (error) {
+        log.warning('LAN remote inpaint/embed failed for ${entry.key}: $error');
+      }
+    }
+    return null;
   }
 
   Future<LanSharedTranslationResult?> requestTranslationResult({
@@ -755,6 +1070,165 @@ class LanDeviceTrustService extends GetxController
       return accepted;
     } on Object catch (error) {
       log.warning('LAN remote download request failed for $deviceId: $error');
+      return false;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>?> listRemoteModels(String deviceId) async {
+    LanPeerSession? session = _sessions[deviceId];
+    if (session == null) {
+      await reconnectTrustedDiscoveredPeers();
+      session = _sessions[deviceId];
+    }
+    if (session is! LanModelManagementSession) {
+      return null;
+    }
+    try {
+      return await (session as LanModelManagementSession)
+          .listRemoteModels()
+          .timeout(modelRequestTimeout, onTimeout: () => null);
+    } on Object catch (error) {
+      log.warning('LAN list remote models failed for $deviceId: $error');
+      return null;
+    }
+  }
+
+  Future<bool> requestRemoteModelSelect(
+    String deviceId, {
+    required String id,
+    required String area,
+  }) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session is! LanModelManagementSession) {
+      return false;
+    }
+    try {
+      return await (session as LanModelManagementSession)
+          .requestSelectModel(id: id, area: area)
+          .timeout(modelRequestTimeout, onTimeout: () => false);
+    } on Object catch (error) {
+      log.warning('LAN remote model select failed for $deviceId: $error');
+      return false;
+    }
+  }
+
+  Future<List<int>?> requestRemoteTts({
+    String? deviceId,
+    required Map<String, dynamic> params,
+  }) async {
+    final String preferred =
+        deviceId?.trim().isNotEmpty == true
+            ? deviceId!.trim()
+            : advancedSetting.lanPreferredServerDeviceId.value.trim();
+    if (_sessions.isEmpty ||
+        (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await reconnectTrustedDiscoveredPeers();
+    }
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _sessions.entries.toList();
+    if (preferred.isNotEmpty) {
+      entries.sort((a, b) {
+        if (a.key == preferred && b.key != preferred) return -1;
+        if (b.key == preferred && a.key != preferred) return 1;
+        return 0;
+      });
+    }
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      final LanPeerSession session = entry.value;
+      if (session is! LanModelManagementSession) {
+        continue;
+      }
+      try {
+        final List<int>? audio = await (session as LanModelManagementSession)
+            .requestRemoteTts(params)
+            .timeout(remoteTtsTimeout, onTimeout: () => null);
+        if (audio != null && audio.isNotEmpty) {
+          return audio;
+        }
+      } on Object catch (error) {
+        log.warning('LAN remote TTS failed for ${entry.key}: $error');
+      }
+    }
+    return null;
+  }
+
+  Future<List<int>?> requestRemoteSuperResolve({
+    String? deviceId,
+    required Map<String, dynamic> params,
+  }) async {
+    final String preferred =
+        deviceId?.trim().isNotEmpty == true
+            ? deviceId!.trim()
+            : advancedSetting.lanPreferredServerDeviceId.value.trim();
+    if (_sessions.isEmpty ||
+        (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await reconnectTrustedDiscoveredPeers();
+    }
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _sessions.entries.toList();
+    if (preferred.isNotEmpty) {
+      entries.sort((a, b) {
+        if (a.key == preferred && b.key != preferred) return -1;
+        if (b.key == preferred && a.key != preferred) return 1;
+        return 0;
+      });
+    }
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      final LanPeerSession session = entry.value;
+      if (session is! LanModelManagementSession) {
+        continue;
+      }
+      try {
+        final List<int>? imageBytes = await (session
+                as LanModelManagementSession)
+            .requestRemoteSuperResolve(params)
+            .timeout(remoteSuperResolveTimeout, onTimeout: () => null);
+        if (imageBytes != null && imageBytes.isNotEmpty) {
+          return imageBytes;
+        }
+      } on Object catch (error) {
+        log.warning(
+          'LAN remote super-resolution failed for ${entry.key}: $error',
+        );
+      }
+    }
+    return null;
+  }
+
+  Future<bool> requestRemoteModelDownload(
+    String deviceId, {
+    required String id,
+    required String area,
+  }) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session is! LanModelManagementSession) {
+      return false;
+    }
+    try {
+      return await (session as LanModelManagementSession)
+          .requestDownloadModel(id: id, area: area)
+          .timeout(peerRequestTimeout, onTimeout: () => false);
+    } on Object catch (error) {
+      log.warning('LAN remote model download failed for $deviceId: $error');
+      return false;
+    }
+  }
+
+  Future<bool> requestRemoteModelDelete(
+    String deviceId, {
+    required String id,
+    String? area,
+  }) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session is! LanModelManagementSession) {
+      return false;
+    }
+    try {
+      return await (session as LanModelManagementSession)
+          .requestDeleteModel(id: id, area: area)
+          .timeout(peerRequestTimeout, onTimeout: () => false);
+    } on Object catch (error) {
+      log.warning('LAN remote model delete failed for $deviceId: $error');
       return false;
     }
   }
@@ -1183,6 +1657,9 @@ class LanDeviceTrustService extends GetxController
         syncSelectionReviewed: syncSelectionReviewed,
       );
       pending.completer.complete(acceptance);
+      if (autoConnect && _connector != null) {
+        unawaited(handlePeerDiscovered(pending.request.peer));
+      }
     } on Object catch (error, stack) {
       pending.completer.completeError(error, stack);
       Error.throwWithStackTrace(error, stack);
@@ -1275,6 +1752,7 @@ class LanDeviceTrustService extends GetxController
     await disconnect(deviceId);
     await _repository.revokeDevice(deviceId);
     trustedDevices.removeWhere((device) => device.deviceId == deviceId);
+    _inboundSessionCounts.remove(deviceId);
     _connectionStates.remove(deviceId);
     _retryTimers.remove(deviceId)?.cancel();
     _retryAttempts.remove(deviceId);
@@ -1363,6 +1841,10 @@ class LanDeviceTrustService extends GetxController
       }
       return;
     }
+    final LanDiscoveredPeer? previousPeer = _discoveredPeers[peer.deviceId];
+    final bool endpointChanged =
+        previousPeer != null &&
+        (previousPeer.host != peer.host || previousPeer.port != peer.port);
     _rememberDiscoveredPeer(peer);
     _lostPeerIds.remove(peer.deviceId);
     final TrustedLanDevice? device = deviceById(peer.deviceId);
@@ -1407,23 +1889,26 @@ class LanDeviceTrustService extends GetxController
       lastSeenAt: now,
       protocolVersion: peer.protocolVersion,
     );
+    final bool metadataChanged =
+        seen.displayName != device.displayName ||
+        seen.protocolVersion != device.protocolVersion;
     // A routine heartbeat only bumps lastSeenAt — update the list silently so
     // the page does not rebuild the whole trusted-devices section on every
     // broadcast; the connection-tile refresh below re-reads the list. A change
-    // the user can see (name / protocol) still triggers the full rebuild.
-    _replaceDevice(
-      seen,
-      notify:
-          seen.displayName != device.displayName ||
-          seen.protocolVersion != device.protocolVersion,
-    );
-    if (now.difference(device.lastSeenAt).abs() > const Duration(minutes: 5)) {
+    // the user can see (name / protocol) still triggers the full rebuild and
+    // persists immediately so renames survive restarts.
+    _replaceDevice(seen, notify: metadataChanged);
+    if (metadataChanged ||
+        now.difference(device.lastSeenAt).abs() > const Duration(minutes: 5)) {
       await _repository.updateDevice(seen);
     }
     if ((!seen.autoConnect && !connectNow) ||
         _connector == null ||
         _sessions.containsKey(peer.deviceId) ||
-        _connecting.containsKey(peer.deviceId)) {
+        _connecting.containsKey(peer.deviceId) ||
+        (_retryTimers.containsKey(peer.deviceId) &&
+            !connectNow &&
+            !endpointChanged)) {
       if (seen.autoConnect &&
           _connector != null &&
           !_sessions.containsKey(peer.deviceId)) {
@@ -1436,7 +1921,8 @@ class LanDeviceTrustService extends GetxController
       return;
     }
     if (_retryTimers.containsKey(peer.deviceId)) {
-      return;
+      _retryTimers.remove(peer.deviceId)?.cancel();
+      _retryAttempts.remove(peer.deviceId);
     }
     log.info(
       'LAN auto-connecting to trusted peer: ${peer.deviceId} '
@@ -1446,6 +1932,23 @@ class LanDeviceTrustService extends GetxController
       peer.deviceId,
       () => _connectTrustedPeer(peer, seen),
     );
+  }
+
+  /// Triggers auto-connect attempts for any discovered trusted peer that is
+  /// currently offline.
+  Future<void> reconnectTrustedDiscoveredPeers() async {
+    if (!isEnabled || _connector == null) {
+      return;
+    }
+    for (final LanDiscoveredPeer peer in _discoveredPeers.values.toList()) {
+      final TrustedLanDevice? device = deviceById(peer.deviceId);
+      if (device != null &&
+          device.autoConnect &&
+          !_sessions.containsKey(peer.deviceId) &&
+          !_connecting.containsKey(peer.deviceId)) {
+        await handlePeerDiscovered(peer);
+      }
+    }
   }
 
   /// Cooldown (per device) for the active-broadcast auto-pairing, so repeated
@@ -1913,11 +2416,14 @@ class LanDeviceTrustService extends GetxController
   void _setConnection(String deviceId, LanConnectionSnapshot snapshot) {
     final wasConnected =
         _connectionStates[deviceId]?.state == LanPeerConnectionState.connected;
+    final isConnected = snapshot.state == LanPeerConnectionState.connected;
     _connectionStates[deviceId] = snapshot;
+    if (!wasConnected && isConnected) {
+      onPeerConnected?.call(deviceId);
+    }
     update([
       connectionId(deviceId),
-      if (wasConnected != (snapshot.state == LanPeerConnectionState.connected))
-        devicesChangedId,
+      if (wasConnected != isConnected) devicesChangedId,
     ]);
   }
 
@@ -2014,7 +2520,7 @@ class LanDeviceTrustService extends GetxController
   String _defaultDisplayName() {
     try {
       final String name = Platform.localHostname.trim();
-      if (name.isNotEmpty) {
+      if (!isGenericLanHostname(name)) {
         return name;
       }
     } on Object {

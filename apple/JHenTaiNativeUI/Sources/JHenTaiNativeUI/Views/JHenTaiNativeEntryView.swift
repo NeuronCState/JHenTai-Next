@@ -17,12 +17,14 @@ public struct JHenTaiNativeEntryView: View {
     private let imageLoader: NativeImageLoader
     private let readerHooks: NativeReaderHostHooks?
     private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
+    private let onClientReady: (@MainActor @Sendable (JHenTaiBridgeClient) -> Void)?
 
     public init(
         transport: any NativeBridgeTransport,
         initialBootstrap: NativeBootstrapState? = nil,
         readerHooks: NativeReaderHostHooks? = nil,
-        onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)? = nil
+        onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)? = nil,
+        onClientReady: (@MainActor @Sendable (JHenTaiBridgeClient) -> Void)? = nil
     ) {
         _bridgeClient = StateObject(
             wrappedValue: JHenTaiBridgeClient(
@@ -34,6 +36,7 @@ public struct JHenTaiNativeEntryView: View {
         self.imageLoader = NativeImageLoader(transport: transport)
         self.readerHooks = readerHooks
         self.onRequestSwitchToFlutter = onRequestSwitchToFlutter
+        self.onClientReady = onClientReady
     }
 
     public var body: some View {
@@ -60,6 +63,7 @@ public struct JHenTaiNativeEntryView: View {
                 }
                 .onAppear {
                     bridgeClient.start()
+                    onClientReady?(bridgeClient)
                 }
             } else {
                 let l10n = bridgeClient.l10n
@@ -205,6 +209,17 @@ public struct JHenTaiRootView: View {
                 reconcileSheets()
             }
         }
+        .onChange(of: navModel.isLanSilentModePresented) { _, presented in
+            if presented {
+                navModel.isQuickSearchPresented = false
+                navModel.isUserProfileSheetPresented = false
+                isQuickLanSheetPresented = false
+                isUnauthLanAlertPresented = false
+                presentedSheet = nil
+            } else {
+                reconcileSheets()
+            }
+        }
         .sheet(item: presentedSheetBinding, content: rootSheet)
         #if os(iOS)
         .fullScreenCover(isPresented: lockCoverPresented) {
@@ -253,6 +268,23 @@ public struct JHenTaiRootView: View {
 
     private var shell: some View {
         ZStack {
+            #if os(macOS)
+            if navModel.isLanSilentModePresented {
+                LanSilentModeView(
+                    client: client,
+                    onExit: {
+                        navModel.isLanSilentModePresented = false
+                    }
+                )
+                .transition(.opacity)
+            } else if !client.isEngineReady {
+                engineBootPlaceholder
+            } else if duo.layoutMode.usesSplitView {
+                splitViewShell
+            } else {
+                compactTabShell
+            }
+            #else
             if !client.isEngineReady {
                 engineBootPlaceholder
             } else if duo.layoutMode.usesSplitView {
@@ -260,6 +292,7 @@ public struct JHenTaiRootView: View {
             } else {
                 compactTabShell
             }
+            #endif
 
             if let readerRequest = navModel.activeReaderRequest {
                 ReaderView(
@@ -274,20 +307,9 @@ public struct JHenTaiRootView: View {
                 .transition(.opacity)
             }
 
+            #if !os(iOS)
             ToastSnackOverlayView(client: client)
                 .zIndex(60)
-
-            #if os(macOS)
-            if navModel.isLanSilentModePresented {
-                LanSilentModeView(
-                    client: client,
-                    onExit: {
-                        navModel.isLanSilentModePresented = false
-                    }
-                )
-                .zIndex(65)
-                .transition(.opacity)
-            }
             #endif
 
             #if os(macOS)
@@ -310,6 +332,9 @@ public struct JHenTaiRootView: View {
             #if os(iOS)
             noteScenePhase(newPhase)
             #endif
+            if newPhase == .active {
+                Task { await client.refreshLanStatus() }
+            }
         }
         #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -410,6 +435,12 @@ public struct JHenTaiRootView: View {
     }
 
     private func reconcileSheets() {
+        #if os(macOS)
+        guard !navModel.isLanSilentModePresented else {
+            presentedSheet = nil
+            return
+        }
+        #endif
         guard AppLockPresentation.shouldPresentSheet(isLocked: client.isLocked, sourcePresented: true) else {
             presentedSheet = nil
             return
@@ -449,14 +480,47 @@ public struct JHenTaiRootView: View {
             UserProfileSheetView(client: client, navModel: navModel)
         case .quickLan:
             NavigationStack {
-                LanSharingSettingsView(client: client, navModel: navModel)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(client.t("done")) {
-                                isQuickLanSheetPresented = false
+                VStack(spacing: 0) {
+                    #if os(macOS)
+                    HStack(spacing: 12) {
+                        Button {
+                            Task {
+                                do {
+                                    _ = try await client.setLanEnabled(true)
+                                    _ = try await client.setLanSilentMode(true)
+                                    isQuickLanSheetPresented = false
+                                    navModel.isLanSilentModePresented = true
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
                             }
+                        } label: {
+                            Label(client.t("lanEnterSilentMode"), systemImage: "moon.stars.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+                    #endif
+                    LanSharingSettingsView(
+                        client: client,
+                        navModel: navModel,
+                        onEnterSilentMode: {
+                            isQuickLanSheetPresented = false
+                            navModel.isLanSilentModePresented = true
+                        }
+                    )
+                }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(client.t("done")) {
+                            isQuickLanSheetPresented = false
                         }
                     }
+                }
             }
         case .pairing(let request):
             LanSyncOptionsSheet(client: client, request: request) { _ in

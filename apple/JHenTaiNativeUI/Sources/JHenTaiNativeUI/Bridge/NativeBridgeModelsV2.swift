@@ -185,6 +185,11 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
     public let translatedImagePath: String?
     public let translationImageEmbedded: Bool?
     public let translatedBlocks: [TranslatedTextBlockDTO]?
+    public let ocrText: String?
+    public let superResolutionError: String?
+    public let superResolutionLabel: String?
+    public let imageBase64: String?
+    public let translatedImageBase64: String?
 
     func displayPath(showTranslation: Bool) -> String {
         showTranslation ? translatedImagePath ?? filePath : filePath
@@ -196,7 +201,8 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
 
     var originalImage: ReaderPageImageDTO {
         ReaderPageImageDTO(pageIndex: pageIndex, filePath: filePath, width: width, height: height,
-                           imageUrl: imageUrl, isSuperResolved: isSuperResolved, source: source, mimeType: mimeType)
+                           imageUrl: imageUrl, isSuperResolved: isSuperResolved, source: source, mimeType: mimeType,
+                           imageBase64: imageBase64)
     }
 
     public var resolvedAspectRatio: CGFloat? {
@@ -224,7 +230,12 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
         translatedBlocks: [TranslatedTextBlockDTO]? = nil,
         translationError: String? = nil,
         translatedImagePath: String? = nil,
-        translationImageEmbedded: Bool? = nil
+        translationImageEmbedded: Bool? = nil,
+        ocrText: String? = nil,
+        superResolutionError: String? = nil,
+        imageBase64: String? = nil,
+        translatedImageBase64: String? = nil,
+        superResolutionLabel: String? = nil
     ) {
         self.pageIndex = pageIndex
         self.filePath = filePath
@@ -241,7 +252,19 @@ public struct ReaderPageImageDTO: Sendable, Equatable, Codable {
         self.translationError = translationError
         self.translatedImagePath = translatedImagePath
         self.translationImageEmbedded = translationImageEmbedded
+        self.ocrText = ocrText
+        self.superResolutionError = superResolutionError
+        self.superResolutionLabel = superResolutionLabel
+        self.imageBase64 = imageBase64
+        self.translatedImageBase64 = translatedImageBase64
     }
+}
+
+public struct ReaderPageSpeechTextResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let text: String
+    public let source: String?
+    public let error: String?
 }
 
 public struct ReaderPrefetchResponse: Sendable, Equatable, Codable {

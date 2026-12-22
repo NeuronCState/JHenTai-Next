@@ -578,6 +578,14 @@ class ru_RU {
       'inferenceEnableCpuFallback': 'Откат на CPU',
       'inferenceEnableCpuFallbackHint':
           'Использовать CPU, если выбранный бэкенд недоступен.',
+      'inferenceCpuFallbackActive': 'резервный CPU',
+      'inferenceCanaryTitle': 'Проверка ускорителя',
+      'inferenceCanaryNone': 'Ещё не запускалась',
+      'inferenceCanarySucceeded': 'Пройдена, используется',
+      'inferenceCanaryFailed': 'Не пройдена, инференс идёт на CPU',
+      'inferenceCanaryInterrupted':
+          'Прервана перезапуском приложения, инференс идёт на CPU',
+      'inferenceCanaryReset': 'Проверить снова',
       'inferenceEngineOcr': 'Перевод изображений/текста',
       'inferenceEngineSuperResolution': 'Апскейлинг изображений',
       'inferenceModelReady': 'Готов',

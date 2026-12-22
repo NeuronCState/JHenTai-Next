@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 /// Lifecycle of one page in the translation pipeline.
 ///
 /// [failed] is retained for compatibility with callers that only know about a
@@ -231,6 +233,10 @@ class ImageTranslationRequest {
   final String? imagePath;
   final String? sourceUrl;
 
+  /// Transient in-memory image bytes used in mobile zero-storage LAN mode so
+  /// OCR/translation never writes page files to local disk.
+  final Uint8List? imageBytes;
+
   /// A request is a durable description of where the source image lives. It
   /// must not own a page-sized byte buffer because read-page state outlives an
   /// OCR/translation attempt and may keep hundreds of requests alive. Online
@@ -240,17 +246,20 @@ class ImageTranslationRequest {
     required this.cacheKey,
     this.imagePath,
     this.sourceUrl,
+    this.imageBytes,
   });
 
   ImageTranslationRequest copyWith({
     String? cacheKey,
     String? imagePath,
     String? sourceUrl,
+    Uint8List? imageBytes,
   }) {
     return ImageTranslationRequest(
       cacheKey: cacheKey ?? this.cacheKey,
       imagePath: imagePath ?? this.imagePath,
       sourceUrl: sourceUrl ?? this.sourceUrl,
+      imageBytes: imageBytes ?? this.imageBytes,
     );
   }
 }

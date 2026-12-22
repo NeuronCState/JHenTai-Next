@@ -48,6 +48,12 @@ if(USE_SYSTEM_ONNXRUNTIME)
 endif()
 
 # Option 2: Download ONNX Runtime if not using system installed version
+option(FLUTTER_ONNXRUNTIME_ENABLE_DIRECTML
+       "Bundle Microsoft.ML.OnnxRuntime.DirectML on Windows x64 for GPU acceleration" ON)
+set(DIRECTML_VERSION
+    "1.15.4"
+    CACHE STRING "Microsoft.AI.DirectML NuGet version matching ONNX Runtime")
+
 if(NOT USE_SYSTEM_ONNXRUNTIME)
   include(FetchContent)
 
@@ -75,26 +81,35 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
     set(ONNXRUNTIME_ARCH "x86")
   endif()
 
+  set(ONNXRUNTIME_USE_DIRECTML OFF)
+  if(FLUTTER_ONNXRUNTIME_ENABLE_DIRECTML AND ONNXRUNTIME_ARCH STREQUAL "x64")
+    set(ONNXRUNTIME_USE_DIRECTML ON)
+    set(ONNXRUNTIME_NUGET_PKG "microsoft.ml.onnxruntime.directml")
+    set(ONNXRUNTIME_DIR_PREFIX "onnxruntime-dml-win")
+  else()
+    set(ONNXRUNTIME_NUGET_PKG "microsoft.ml.onnxruntime")
+    set(ONNXRUNTIME_DIR_PREFIX "onnxruntime-win")
+  endif()
+
   # Set download URL with correct naming pattern for Windows
   set(ONNXRUNTIME_URL
-      "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg"
+      "https://api.nuget.org/v3-flatcontainer/${ONNXRUNTIME_NUGET_PKG}/${ONNXRUNTIME_VERSION}/${ONNXRUNTIME_NUGET_PKG}.${ONNXRUNTIME_VERSION}.nupkg"
   )
 
   message(STATUS "Downloading ONNX Runtime from: ${ONNXRUNTIME_URL}")
 
   # Create a directory for the downloaded library
   set(ONNXRUNTIME_DOWNLOAD_DIR "${CMAKE_CURRENT_BINARY_DIR}/onnxruntime")
+  set(ONNXRUNTIME_TARGET_DIR
+      "${ONNXRUNTIME_DOWNLOAD_DIR}/${ONNXRUNTIME_DIR_PREFIX}-${ONNXRUNTIME_ARCH}-${ONNXRUNTIME_VERSION}")
 
   # Download and extract ONNX Runtime - using file(DOWNLOAD) for more direct control
-  if(NOT
-     EXISTS
-     "${ONNXRUNTIME_DOWNLOAD_DIR}/onnxruntime-win-${ONNXRUNTIME_ARCH}-${ONNXRUNTIME_VERSION}/include/onnxruntime_cxx_api.h"
-  )
+  if(NOT EXISTS "${ONNXRUNTIME_TARGET_DIR}/include/onnxruntime_cxx_api.h")
     message(STATUS "Downloading ONNX Runtime...")
     file(MAKE_DIRECTORY ${ONNXRUNTIME_DOWNLOAD_DIR})
 
     # Download the NuGet package (official GitHub release URLs return 404)
-    set(ONNXRUNTIME_NUPKG "${ONNXRUNTIME_DOWNLOAD_DIR}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg")
+    set(ONNXRUNTIME_NUPKG "${ONNXRUNTIME_DOWNLOAD_DIR}/${ONNXRUNTIME_NUGET_PKG}.${ONNXRUNTIME_VERSION}.nupkg")
     file(DOWNLOAD ${ONNXRUNTIME_URL} ${ONNXRUNTIME_NUPKG}
          SHOW_PROGRESS
          STATUS ONNXRUNTIME_DOWNLOAD_STATUS)
@@ -104,8 +119,7 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
       message(FATAL_ERROR "Failed to download ONNX Runtime from ${ONNXRUNTIME_URL}: ${ONNXRUNTIME_DOWNLOAD_ERROR}")
     endif()
 
-    set(ONNXRUNTIME_NUPKG_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/nupkg-${ONNXRUNTIME_VERSION}")
-    set(ONNXRUNTIME_TARGET_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/onnxruntime-win-${ONNXRUNTIME_ARCH}-${ONNXRUNTIME_VERSION}")
+    set(ONNXRUNTIME_NUPKG_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/nupkg-${ONNXRUNTIME_NUGET_PKG}-${ONNXRUNTIME_VERSION}")
     if(ONNXRUNTIME_ARCH STREQUAL "arm64" OR ONNXRUNTIME_ARCH STREQUAL "ARM64")
       set(ONNXRUNTIME_NUGET_RID "win-arm64")
     else()
@@ -135,8 +149,49 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
     file(REMOVE_RECURSE "${ONNXRUNTIME_NUPKG_DIR}" "${ONNXRUNTIME_NUPKG}")
   endif()
 
+  # Download DirectML.dll redistributable when DirectML EP is enabled on x64
+  set(DIRECTML_DLL "")
+  if(ONNXRUNTIME_USE_DIRECTML)
+    if(NOT EXISTS "${ONNXRUNTIME_TARGET_DIR}/lib/DirectML.dll")
+      set(DIRECTML_URL
+          "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/${DIRECTML_VERSION}/microsoft.ai.directml.${DIRECTML_VERSION}.nupkg"
+      )
+      set(DIRECTML_NUPKG "${ONNXRUNTIME_DOWNLOAD_DIR}/microsoft.ai.directml.${DIRECTML_VERSION}.nupkg")
+      set(DIRECTML_NUPKG_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/nupkg-directml-${DIRECTML_VERSION}")
+      message(STATUS "Downloading Microsoft.AI.DirectML from: ${DIRECTML_URL}")
+      file(DOWNLOAD ${DIRECTML_URL} ${DIRECTML_NUPKG}
+           SHOW_PROGRESS
+           STATUS DIRECTML_DOWNLOAD_STATUS)
+      list(GET DIRECTML_DOWNLOAD_STATUS 0 DIRECTML_DOWNLOAD_CODE)
+      if(NOT DIRECTML_DOWNLOAD_CODE EQUAL 0)
+        list(GET DIRECTML_DOWNLOAD_STATUS 1 DIRECTML_DOWNLOAD_ERROR)
+        message(FATAL_ERROR "Failed to download DirectML from ${DIRECTML_URL}: ${DIRECTML_DOWNLOAD_ERROR}")
+      endif()
+      file(REMOVE_RECURSE "${DIRECTML_NUPKG_DIR}")
+      file(MAKE_DIRECTORY "${DIRECTML_NUPKG_DIR}")
+      execute_process(COMMAND ${CMAKE_COMMAND} -E tar xf ${DIRECTML_NUPKG}
+                      WORKING_DIRECTORY ${DIRECTML_NUPKG_DIR}
+                      RESULT_VARIABLE DIRECTML_EXTRACT_RESULT)
+      if(NOT DIRECTML_EXTRACT_RESULT EQUAL 0)
+        message(FATAL_ERROR "Failed to extract DirectML package ${DIRECTML_NUPKG}")
+      endif()
+      file(GLOB_RECURSE DIRECTML_CANDIDATES "${DIRECTML_NUPKG_DIR}/*x64*/DirectML.dll")
+      if(NOT DIRECTML_CANDIDATES)
+        file(GLOB_RECURSE DIRECTML_CANDIDATES "${DIRECTML_NUPKG_DIR}/DirectML.dll")
+      endif()
+      if(NOT DIRECTML_CANDIDATES)
+        message(FATAL_ERROR "Could not locate DirectML.dll inside ${DIRECTML_NUPKG}")
+      endif()
+      list(GET DIRECTML_CANDIDATES 0 DIRECTML_EXTRACTED_DLL)
+      file(COPY "${DIRECTML_EXTRACTED_DLL}" DESTINATION "${ONNXRUNTIME_TARGET_DIR}/lib")
+      file(REMOVE_RECURSE "${DIRECTML_NUPKG_DIR}" "${DIRECTML_NUPKG}")
+    endif()
+    set(DIRECTML_DLL "${ONNXRUNTIME_TARGET_DIR}/lib/DirectML.dll")
+    message(STATUS "Found DirectML DLL: ${DIRECTML_DLL}")
+  endif()
+
   # Set paths to the extracted files
-  set(ONNXRUNTIME_EXTRACT_DIR "${ONNXRUNTIME_DOWNLOAD_DIR}/onnxruntime-win-${ONNXRUNTIME_ARCH}-${ONNXRUNTIME_VERSION}")
+  set(ONNXRUNTIME_EXTRACT_DIR "${ONNXRUNTIME_TARGET_DIR}")
 
   # Verify the directory exists
   if(NOT EXISTS ${ONNXRUNTIME_EXTRACT_DIR})
@@ -180,6 +235,9 @@ if(NOT USE_SYSTEM_ONNXRUNTIME)
 
   # Add to bundled libraries for distribution
   set(flutter_onnxruntime_bundled_libraries ${ONNXRUNTIME_DLL})
+  if(DIRECTML_DLL)
+    list(APPEND flutter_onnxruntime_bundled_libraries ${DIRECTML_DLL})
+  endif()
 endif()
 
 # Define Windows-specific preprocessor macros
@@ -200,6 +258,9 @@ apply_standard_settings(${PLUGIN_NAME})
 # removed; any symbols that should be exported should be explicitly exported with the FLUTTER_PLUGIN_EXPORT macro.
 set_target_properties(${PLUGIN_NAME} PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
+if(ONNXRUNTIME_USE_DIRECTML)
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_ONNXRUNTIME_DIRECTML=1)
+endif()
 
 # Add WINDOWS_EXPORT_ALL_SYMBOLS to ensure the generation of the import library (.lib file)
 set_target_properties(${PLUGIN_NAME} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -251,13 +312,20 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE ${ONNXRUNTIME_LIBRARIES})
 # Link against Windows Shell API library for PathRemoveFileSpecW
 target_link_libraries(${PLUGIN_NAME} PRIVATE Shlwapi)
 
-# Copy over ONNX Runtime DLL to the build directory
+# Copy over ONNX Runtime DLL (and DirectML.dll when enabled) to the build directory
 if(NOT USE_SYSTEM_ONNXRUNTIME AND ONNXRUNTIME_DLL)
   add_custom_command(
     TARGET ${PLUGIN_NAME}
     POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ONNXRUNTIME_DLL} $<TARGET_FILE_DIR:${PLUGIN_NAME}>
     COMMENT "Copying ONNX Runtime DLL to build directory")
+endif()
+if(NOT USE_SYSTEM_ONNXRUNTIME AND DIRECTML_DLL)
+  add_custom_command(
+    TARGET ${PLUGIN_NAME}
+    POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DIRECTML_DLL} $<TARGET_FILE_DIR:${PLUGIN_NAME}>
+    COMMENT "Copying DirectML DLL to build directory")
 endif()
 
 # List of absolute paths to libraries that should be bundled with the plugin. This list could contain prebuilt

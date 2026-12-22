@@ -32,6 +32,10 @@ class PathService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   /// Documents/JHTData/TranslationModel.
   late Directory jhTranslationModelDir;
 
+  /// Fish Audio 3 & 2 voice inference models:
+  /// Documents/JHTData/FishAudioModel.
+  late Directory jhFishAudioModelDir;
+
   /// Gallery download directory: Documents/JHTData/download.
   late Directory jhDownloadDir;
 
@@ -91,6 +95,7 @@ class PathService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     jhSrModelDir = Directory(join(jhDataDir.path, 'SRmodel'));
     jhOcrModelDir = Directory(join(jhDataDir.path, 'OCRmodel'));
     jhTranslationModelDir = Directory(join(jhDataDir.path, 'TranslationModel'));
+    jhFishAudioModelDir = Directory(join(jhDataDir.path, 'FishAudioModel'));
     jhDownloadDir = Directory(join(jhDataDir.path, 'download'));
     jhLanDir = Directory(join(jhDataDir.path, 'lan'));
     jhLanSecretDir = Directory(
@@ -106,6 +111,7 @@ class PathService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       jhSrModelDir.create(recursive: true),
       jhOcrModelDir.create(recursive: true),
       jhTranslationModelDir.create(recursive: true),
+      jhFishAudioModelDir.create(recursive: true),
       jhDownloadDir.create(recursive: true),
       jhLanDir.create(recursive: true),
       jhLanSecretDir.create(recursive: true),

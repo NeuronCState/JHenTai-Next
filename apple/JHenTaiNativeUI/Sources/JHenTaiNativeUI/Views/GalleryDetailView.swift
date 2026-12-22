@@ -73,8 +73,13 @@ public struct GalleryDetailView: View {
 
     @State private var detail: GalleryDetailDTO?
     @State private var thumbnails: [ThumbnailDTO] = []
+    @State private var thumbnailsByPage: [Int: [ThumbnailDTO]] = [:]
+    @State private var thumbnailsPerPage: Int = 20
     @State private var comments: [CommentDTO] = []
     @State private var currentThumbPage: Int = 0
+    @State private var nextForwardThumbPage: Int = 1
+    @State private var nextReverseThumbPage: Int = -1
+    @State private var isThumbnailsReversed: Bool = false
     @State private var isLoading: Bool = true
     @State private var isLoadingMoreThumbs: Bool = false
     @State private var isTogglingFavorite: Bool = false
@@ -179,7 +184,9 @@ public struct GalleryDetailView: View {
             .padding(.vertical, 16)
         }
         .refreshable {
-            await loadDetail(useCacheIfAvailable: false)
+            await Task { @MainActor in
+                await loadDetail(useCacheIfAvailable: false)
+            }.value
         }
         .background(alignment: .top) {
             // Edge-to-edge ambient hero background that never widens the ScrollView.
@@ -431,6 +438,33 @@ public struct GalleryDetailView: View {
                     .accessibilityLabel(isFavorite ? client.t("favorited") : client.t("favorite"))
 
                     Menu {
+                        #if os(iOS)
+                        if let lan = client.cachedLanStatus,
+                           lan.enabled, lan.hostRoleEnabled == false, lan.hasActiveHost == true,
+                           let hostId = lan.downloadHostDeviceId {
+                            Button {
+                                Task { await triggerRemoteDownload(original: false, hostId: hostId) }
+                            } label: {
+                                Label(client.t("lanDownloadToHost"), systemImage: "externaldrive.badge.plus")
+                            }
+                            Button {
+                                Task { await triggerRemoteDownload(original: true, hostId: hostId) }
+                            } label: {
+                                Label(client.t("lanDownloadOriginalToHost"), systemImage: "externaldrive.badge.plus")
+                            }
+                        } else {
+                            Button {
+                                Task { await triggerGalleryDownload(original: false) }
+                            } label: {
+                                Label(client.t("downloadGallery"), systemImage: "arrow.down.circle")
+                            }
+                            Button {
+                                Task { await triggerGalleryDownload(original: true) }
+                            } label: {
+                                Label(client.t("downloadOriginalImages"), systemImage: "arrow.down.circle.fill")
+                            }
+                        }
+                        #else
                         Button {
                             Task { await triggerGalleryDownload(original: false) }
                         } label: {
@@ -456,6 +490,7 @@ public struct GalleryDetailView: View {
                                 Label(client.t("lanDownloadOriginalToHost"), systemImage: "externaldrive.badge.plus")
                             }
                         }
+                        #endif
                     } label: {
                         Image(systemName: "arrow.down.circle")
                             .font(.body.weight(.semibold))
@@ -469,6 +504,14 @@ public struct GalleryDetailView: View {
                     .glassEffect(.regular.interactive(), in: Circle())
                     .accessibilityLabel(client.t("download"))
 
+                    #if os(iOS)
+                    let hideLocalArchive = (client.cachedLanStatus?.enabled == true &&
+                        client.cachedLanStatus?.hostRoleEnabled == false &&
+                        client.cachedLanStatus?.hasActiveHost == true)
+                    #else
+                    let hideLocalArchive = false
+                    #endif
+                    if !hideLocalArchive {
                     Menu {
                         Button {
                             Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: false) }
@@ -497,6 +540,7 @@ public struct GalleryDetailView: View {
                     .menuIndicator(.hidden)
                     .glassEffect(.regular.interactive(), in: Circle())
                     .accessibilityLabel(client.t("archive"))
+                    }
 
                     Button {
                         activeSheet = .comments
@@ -553,11 +597,30 @@ public struct GalleryDetailView: View {
 
     private func thumbnailsSection(_ detail: GalleryDetailDTO) -> some View {
         LazyVStack(alignment: .leading, spacing: 12) {
+            let displayThumbnails = displayThumbnailEntries(detail: detail)
+            let loadedCount = thumbnailsByPage.values.reduce(0) { $0 + $1.count }
             HStack {
                 Text(client.t("thumbnails"))
                     .font(.title3.weight(.semibold))
                 Spacer()
-                Text("\(thumbnails.count) / \(detail.pageCount)")
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isThumbnailsReversed.toggle()
+                    }
+                    if isThumbnailsReversed {
+                        let lastPage = max(0, detail.thumbnailsPageCount - 1)
+                        if thumbnailsByPage[lastPage] == nil {
+                            Task { await loadThumbnailsPage(lastPage) }
+                        }
+                    }
+                } label: {
+                    Label(isThumbnailsReversed ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(isThumbnailsReversed ? .accentColor : .secondary)
+                Text("\(max(thumbnails.count, loadedCount)) / \(detail.pageCount)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -567,7 +630,9 @@ public struct GalleryDetailView: View {
                 count: max(3, duo.recommendedGridColumns + 1)
             )
             LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(Array(thumbnails.enumerated()), id: \.element.id) { index, thumb in
+                ForEach(Array(displayThumbnails.enumerated()), id: \.element.thumb.id) { displayPos, item in
+                    let index = item.globalIndex
+                    let thumb = item.thumb
                     Button {
                         launchReader(at: index)
                     } label: {
@@ -590,12 +655,16 @@ public struct GalleryDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .onAppear {
-                        triggerLoadMoreThumbsIfNeeded(visibleIndex: index, detail: detail)
+                        triggerLoadMoreThumbsIfNeeded(
+                            displayPosition: displayPos,
+                            displayCount: displayThumbnails.count,
+                            detail: detail
+                        )
                     }
                 }
             }
 
-            if currentThumbPage + 1 < detail.thumbnailsPageCount {
+            if hasMoreThumbsToLoad(detail: detail) {
                 if isLoadingMoreThumbs {
                     HStack(spacing: 8) {
                         Spacer()
@@ -747,8 +816,21 @@ public struct GalleryDetailView: View {
 
     private func launchReader(at index: Int?) {
         var thumbMap: [Int: ThumbnailDTO] = [:]
-        for (idx, thumb) in thumbnails.enumerated() where !thumb.thumbUrl.isEmpty {
-            thumbMap[idx] = thumb
+        if let detail {
+            let lastPage = max(0, detail.thumbnailsPageCount - 1)
+            for (page, pageThumbs) in thumbnailsByPage {
+                let start = page == lastPage
+                    ? max(0, detail.pageCount - pageThumbs.count)
+                    : page * thumbnailsPerPage
+                for (offset, thumb) in pageThumbs.enumerated() where !thumb.thumbUrl.isEmpty {
+                    thumbMap[start + offset] = thumb
+                }
+            }
+        }
+        if thumbMap.isEmpty {
+            for (idx, thumb) in thumbnails.enumerated() where !thumb.thumbUrl.isEmpty {
+                thumbMap[idx] = thumb
+            }
         }
         onOpenReader(
             ReaderLaunchRequest(
@@ -784,6 +866,10 @@ public struct GalleryDetailView: View {
             _ = thumbPageGeneration.begin()
             detail = fetched
             thumbnails = fetched.thumbnails
+            thumbnailsByPage = [0: fetched.thumbnails]
+            thumbnailsPerPage = max(1, fetched.thumbnails.count)
+            nextForwardThumbPage = 1
+            nextReverseThumbPage = max(0, fetched.thumbnailsPageCount - 1)
             comments = fetched.comments
             isFavorite = fetched.isFavorite
             favoriteTagIndex = fetched.favoriteTagIndex
@@ -843,11 +929,62 @@ public struct GalleryDetailView: View {
         client.showLocalToast(client.t("copiedGalleryLink"))
     }
 
-    private func triggerLoadMoreThumbsIfNeeded(visibleIndex: Int, detail: GalleryDetailDTO) {
-        let hasMoreThumbs = currentThumbPage + 1 < detail.thumbnailsPageCount
+    private func displayThumbnailEntries(detail: GalleryDetailDTO) -> [(globalIndex: Int, thumb: ThumbnailDTO)] {
+        let lastPage = max(0, detail.thumbnailsPageCount - 1)
+        var entries: [(globalIndex: Int, thumb: ThumbnailDTO)] = []
+        if isThumbnailsReversed {
+            for page in stride(from: lastPage, through: 0, by: -1) {
+                guard let pageThumbs = thumbnailsByPage[page] else { break }
+                let pageStart = page == lastPage
+                    ? max(0, detail.pageCount - pageThumbs.count)
+                    : page * thumbnailsPerPage
+                for (offset, thumb) in pageThumbs.enumerated().reversed() {
+                    entries.append((globalIndex: pageStart + offset, thumb: thumb))
+                }
+            }
+        } else {
+            for page in 0..<detail.thumbnailsPageCount {
+                guard let pageThumbs = thumbnailsByPage[page] else { break }
+                let pageStart = page == lastPage
+                    ? max(0, detail.pageCount - pageThumbs.count)
+                    : page * thumbnailsPerPage
+                for (offset, thumb) in pageThumbs.enumerated() {
+                    entries.append((globalIndex: pageStart + offset, thumb: thumb))
+                }
+            }
+        }
+        return entries
+    }
+
+    private func nextThumbPageToLoad(detail: GalleryDetailDTO) -> Int? {
+        if isThumbnailsReversed {
+            var page = min(nextReverseThumbPage, max(0, detail.thumbnailsPageCount - 1))
+            while page >= 0 && thumbnailsByPage[page] != nil {
+                page -= 1
+            }
+            return page >= 0 ? page : nil
+        } else {
+            var page = nextForwardThumbPage
+            while page < detail.thumbnailsPageCount && thumbnailsByPage[page] != nil {
+                page += 1
+            }
+            return page < detail.thumbnailsPageCount ? page : nil
+        }
+    }
+
+    private func hasMoreThumbsToLoad(detail: GalleryDetailDTO) -> Bool {
+        nextThumbPageToLoad(detail: detail) != nil
+    }
+
+    private func triggerLoadMoreThumbsIfNeeded(
+        displayPosition: Int,
+        displayCount: Int,
+        detail: GalleryDetailDTO
+    ) {
+        let hasMoreThumbs = hasMoreThumbsToLoad(detail: detail)
         guard NativePaginationTrigger.shouldAutoLoadMore(
-            visibleIndex: visibleIndex,
-            totalCount: thumbnails.count,
+            visibleIndex: displayPosition,
+            totalCount: displayCount,
             hasMore: hasMoreThumbs,
             isLoading: isLoadingMoreThumbs,
             hasError: loadMoreThumbsError != nil,
@@ -859,10 +996,12 @@ public struct GalleryDetailView: View {
     }
 
     private func loadNextThumbnailsPage() async {
-        guard !isLoadingMoreThumbs else { return }
-        if let totalPages = detail?.thumbnailsPageCount, currentThumbPage + 1 >= totalPages {
-            return
-        }
+        guard let detail, let targetPage = nextThumbPageToLoad(detail: detail) else { return }
+        await loadThumbnailsPage(targetPage)
+    }
+
+    private func loadThumbnailsPage(_ targetPage: Int) async {
+        guard !isLoadingMoreThumbs, thumbnailsByPage[targetPage] == nil else { return }
         let detailToken = detailGeneration.current
         let pageToken = thumbPageGeneration.current
         isLoadingMoreThumbs = true
@@ -873,20 +1012,28 @@ public struct GalleryDetailView: View {
             }
         }
 
-        let nextPage = currentThumbPage + 1
         do {
             let response = try await client.fetchThumbnails(
                 gid: gallery.gid,
                 token: gallery.token,
-                pageIndex: nextPage,
+                pageIndex: targetPage,
                 galleryUrl: gallery.galleryUrl
             )
             guard detailGeneration.accepts(detailToken), thumbPageGeneration.accepts(pageToken),
                   !Task.isCancelled else { return }
-            let existing = Set(thumbnails.map(\.href))
-            let newThumbs = response.thumbnails.filter { !existing.contains($0.href) }
-            thumbnails.append(contentsOf: newThumbs)
-            currentThumbPage = response.pageIndex
+            thumbnailsByPage[response.pageIndex] = response.thumbnails
+            if response.pageIndex == 0 && !response.thumbnails.isEmpty {
+                thumbnailsPerPage = response.thumbnails.count
+            }
+            if isThumbnailsReversed {
+                nextReverseThumbPage = min(nextReverseThumbPage, response.pageIndex - 1)
+            } else {
+                nextForwardThumbPage = max(nextForwardThumbPage, response.pageIndex + 1)
+                currentThumbPage = max(currentThumbPage, response.pageIndex)
+                let existing = Set(thumbnails.map(\.href))
+                let newThumbs = response.thumbnails.filter { !existing.contains($0.href) }
+                thumbnails.append(contentsOf: newThumbs)
+            }
         } catch {
             guard detailGeneration.accepts(detailToken), thumbPageGeneration.accepts(pageToken),
                   !Task.isCancelled else { return }
@@ -1198,6 +1345,11 @@ public struct CommentsSheetView: View {
         }
         .jhSettingsSheet()
         .presentationDetents([.medium, .large])
+        #if os(macOS)
+        .overlay {
+            ToastSnackOverlayView(client: client)
+        }
+        #endif
         .task {
             await refreshComments()
         }

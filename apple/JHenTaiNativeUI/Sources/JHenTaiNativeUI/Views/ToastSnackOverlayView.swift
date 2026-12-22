@@ -16,20 +16,18 @@ public struct ToastSnackOverlayView: View {
         Color.clear
             .allowsHitTesting(false)
             .overlay(alignment: .top) {
-                if let snack = client.activeSnack {
-                    snackBanner(snack)
-                        .padding(.top, 12)
-                        .padding(.horizontal, 16)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                VStack(spacing: 8) {
+                    if let snack = client.activeSnack {
+                        snackBanner(snack)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    if let toast = client.activeToast {
+                        toastPill(toast)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-            }
-            .overlay(alignment: client.activeToast?.isCenter == true ? .center : .bottom) {
-                if let toast = client.activeToast {
-                    toastPill(toast)
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, toast.isCenter ? 0 : 28)
-                        .transition(.scale(scale: 0.94).combined(with: .opacity))
-                }
+                .padding(.top, 10)
+                .padding(.horizontal, 16)
             }
             .animation(.spring(duration: 0.28), value: client.activeToast?.id)
             .animation(.spring(duration: 0.30), value: client.activeSnack?.id)
@@ -39,11 +37,14 @@ public struct ToastSnackOverlayView: View {
         Text(toast.message)
             .font(.subheadline.weight(.medium))
             .multilineTextAlignment(.center)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .jhGlassCapsule()
-            .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-            .contentShape(Capsule())
+            .lineLimit(4)
+            .truncationMode(.tail)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .frame(maxWidth: 440)
+            .jhGlassCard(cornerRadius: 16, interactive: true)
+            .shadow(color: .black.opacity(0.14), radius: 14, y: 5)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .onTapGesture {
                 client.dismissToast()
             }

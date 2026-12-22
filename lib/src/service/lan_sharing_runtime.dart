@@ -39,6 +39,7 @@ import '../utils/eh_spider_parser.dart';
 import '../utils/image_cache_util.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
+import 'image_inpainting_service.dart';
 import 'image_translation_service.dart';
 import 'inference_service.dart';
 import 'jh_service.dart';
@@ -52,6 +53,7 @@ import 'log.dart';
 import 'path_service.dart';
 import '../database/database.dart';
 import 'engine/engine_contract.dart';
+import 'inference/onnx_model_store.dart';
 
 LanSharingRuntime lanSharingRuntime = LanSharingRuntime(
   registerDefaultComputeExecutors: true,
@@ -186,6 +188,100 @@ class LanSharingRuntime
   final LanComputeArtifactStore _computeArtifacts;
   final Set<Future<void> Function()> _activeComputeAdvertisers =
       <Future<void> Function()>{};
+  final Set<LanComputeHostRuntime> _activeComputeRuntimes =
+      <LanComputeHostRuntime>{};
+
+  Future<List<Map<String, dynamic>>> Function()? remoteModelListHandler;
+  Future<bool> Function(String id, String area)? remoteModelDownloadHandler;
+  Future<bool> Function(String id, String? area)? remoteModelDeleteHandler;
+  Future<bool> Function(String id, String area)? remoteModelSelectHandler;
+  Future<List<int>?> Function(Map<String, dynamic> params)?
+  remoteTtsSynthesizeHandler;
+  Future<List<int>?> Function(Map<String, dynamic> params)?
+  remoteSuperResolveHandler;
+  void Function(String deviceId, String requestId)?
+  remoteSuperResolveCancelHandler;
+  void Function(String deviceId)? onPeerSessionClosed;
+  Future<({List<int> bytes, bool embedded})?> Function(
+    Map<String, dynamic> params,
+  )?
+  remoteInpaintEmbedHandler;
+  bool? _mobileZeroStorageOverride;
+  bool lastRemoteOcrTimedOut = false;
+
+  bool get isMobilePlatform => Platform.isIOS || Platform.isAndroid;
+
+  /// True when this mobile client is connected to a LAN host so all images,
+  /// downloads, translation caches, TTS WAV caches, and AI models live on the
+  /// host rather than mobile flash storage.
+  bool get isMobileZeroStorageActive {
+    final bool? override = _mobileZeroStorageOverride;
+    if (override != null) {
+      return override;
+    }
+    if (!isMobilePlatform ||
+        advancedSetting.lanServerMode.value ||
+        !advancedSetting.enableLanSharing.value) {
+      return false;
+    }
+    return trustService.connectedOffloadPeer(
+          permissions: const {
+            LanSharePermission.imageCache,
+            LanSharePermission.downloads,
+          },
+        ) !=
+        null;
+  }
+
+  void setMobileZeroStorageForTesting(bool? value) {
+    _mobileZeroStorageOverride = value;
+  }
+
+  /// Purges local image, reader SR, translation, inpainting, and TTS caches on
+  /// mobile once connected to a LAN host.
+  Future<void> purgeMobileLocalImageAndAiCaches() async {
+    if (!isMobilePlatform && _mobileZeroStorageOverride != true) {
+      return;
+    }
+    final List<Directory> dirs = <Directory>[
+      Directory(path.join(pathService.tempDir.path, PathService.smartCacheFolderName)),
+      _transientReaderDirectory,
+      Directory(path.join(pathService.tempDir.path, 'reader-super-resolution')),
+      Directory(path.join(pathService.tempDir.path, 'fish_audio_cache')),
+      Directory(path.join(pathService.jhOcrModelDir.path, 'cache')),
+    ];
+    for (final Directory dir in dirs) {
+      try {
+        if (await dir.exists()) {
+          await for (final FileSystemEntity entity in dir.list()) {
+            try {
+              await entity.delete(recursive: true);
+            } on Object {
+              // Best-effort cleanup of individual cache files.
+            }
+          }
+        }
+      } on Object {
+        // Ignore uninitialized directories in tests.
+      }
+    }
+    try {
+      await imageInpaintingService.clearCache();
+    } on Object {
+      // Ignore uninitialized service in tests.
+    }
+  }
+
+  /// Snapshot of all currently running or queued compute tasks served across
+  /// active authenticated LAN client sessions.
+  List<LanComputeHostTaskSnapshot> get activeComputeTasks {
+    final List<LanComputeHostTaskSnapshot> tasks = <LanComputeHostTaskSnapshot>[];
+    for (final LanComputeHostRuntime runtime in _activeComputeRuntimes) {
+      tasks.addAll(runtime.taskSnapshots);
+    }
+    tasks.sort((a, b) => a.startedAt.compareTo(b.startedAt));
+    return tasks;
+  }
   final List<Worker> _computeSettingsWorkers = <Worker>[];
   Future<void> _lifecycleTail = Future<void>.value();
   final String _computeExecutorId;
@@ -218,6 +314,7 @@ class LanSharingRuntime
   BonsoirBroadcast? _broadcast;
   BonsoirDiscovery? _discovery;
   StreamSubscription<BonsoirDiscoveryEvent>? _discoverySubscription;
+  Timer? _reconnectKeepaliveTimer;
   bool _started = false;
 
   LanSharingRuntime({
@@ -345,6 +442,61 @@ class LanSharingRuntime
     }
   }
 
+  Future<bool> pushTranslationResult({
+    required String persistentKey,
+    required String sourceHash,
+    String? targetLanguage,
+    required ImageTranslationResult result,
+    String? targetDeviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return false;
+    }
+    return trustService.pushTranslationResult(
+      persistentKey: persistentKey,
+      sourceHash: sourceHash,
+      targetLanguage: targetLanguage,
+      result: result.toJson(),
+      targetDeviceId: targetDeviceId,
+    );
+  }
+
+  Future<({List<int> bytes, String? mimeType})?> fetchUrlImageBytes({
+    required String url,
+    bool forceRefresh = false,
+    String? deviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    return trustService.requestUrlImage(
+      url: url,
+      forceRefresh: forceRefresh,
+      deviceId: deviceId,
+    );
+  }
+
+  Future<({List<int> bytes, bool embedded})?> requestRemoteInpaintEmbed({
+    required List<int> imageBytes,
+    required String sourceHash,
+    required ImageTranslationResult translation,
+    bool force = false,
+    String? deviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled || imageBytes.isEmpty) {
+      return null;
+    }
+    return trustService.requestRemoteInpaintEmbed(
+      deviceId: deviceId,
+      params: <String, dynamic>{
+        'imageData': base64UrlEncode(imageBytes).replaceAll('=', ''),
+        'sourceHash': sourceHash,
+        'translation': translation.toJson(),
+        'force': force,
+      },
+    );
+  }
+
   bool hasReadyRemoteCompute(LanComputeCapability capability) {
     if (!_started ||
         !trustService.isEnabled ||
@@ -360,9 +512,10 @@ class LanSharingRuntime
   executeRemoteOcr({
     required List<int> imageBytes,
     required String sourceHash,
-    Duration timeout = const Duration(seconds: 45),
+    Duration timeout = const Duration(seconds: 60),
     EngineCancellationToken? cancellationToken,
   }) async {
+    lastRemoteOcrTimedOut = false;
     if (!_started || !trustService.isEnabled || imageBytes.isEmpty) {
       return null;
     }
@@ -460,6 +613,9 @@ class LanSharingRuntime
       } on Object catch (error) {
         if (cancellationToken?.isCancelled ?? false) {
           return null;
+        }
+        if (error is TimeoutException) {
+          lastRemoteOcrTimedOut = true;
         }
         log.warning(
           'LAN remote OCR failed on ${candidate.deviceId}: $error',
@@ -615,6 +771,29 @@ class LanSharingRuntime
   Directory get _transientReaderDirectory =>
       Directory(path.join(pathService.tempDir.path, 'lan-reader'));
 
+  /// Fetches a cached image from a LAN peer strictly in memory without writing
+  /// any transient file to mobile disk.
+  Future<({GalleryImage image, List<int> bytes})?> fetchCachedImageBytes(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+    String? sourceDeviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    final LanSharedImage? shared = await trustService.requestImageCache(
+      imagePageHref,
+      galleryUrl: galleryUrl,
+      pageIndex: pageIndex,
+      sourceDeviceId: sourceDeviceId,
+    );
+    if (shared == null || shared.bytes.isEmpty) {
+      return null;
+    }
+    return (image: GalleryImage.fromJson(shared.image), bytes: shared.bytes);
+  }
+
   Future<GalleryImage?> fetchCachedImage(
     String imagePageHref, {
     String? galleryUrl,
@@ -706,6 +885,32 @@ class LanSharingRuntime
       await recordImagePage(imagePageHref, image);
     }
     return returnLocalPath ? image.copyWith(path: target.path) : image;
+  }
+
+  /// Looks up an image previously received via LAN `upload_cache` or recorded
+  /// in the local page manifest and still present on disk.
+  Future<GalleryImage?> lookupLocalCachedImage(String imagePageHref) async {
+    final String canonical = _canonicalImagePageKey(imagePageHref);
+    if (canonical.isEmpty) {
+      return null;
+    }
+    final GalleryImage? entry = _imagePageManifest[canonical];
+    if (entry == null) {
+      return null;
+    }
+    final String? cacheDirectory =
+        _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory;
+    if (cacheDirectory == null || cacheDirectory.isEmpty) {
+      return null;
+    }
+    final File? file = await findCompatibleImageCacheFile(
+      directory: cacheDirectory,
+      url: effectiveEHImageUrl(entry.url),
+    );
+    if (file == null || !await file.exists()) {
+      return null;
+    }
+    return entry.copyWith(path: file.path);
   }
 
   Future<void> recordImagePage(
@@ -849,6 +1054,7 @@ class LanSharingRuntime
           imageTranslationSetting.targetLanguage,
           imageTranslationSetting.appleLiveTextLanguage,
           imageTranslationSetting.enableThinking,
+          OnnxModelStore.instance.installStates,
         ], (_) => unawaited(refreshComputeCapabilities())),
       );
     } on Object {
@@ -907,6 +1113,15 @@ class LanSharingRuntime
     );
     _started = true;
     _registerComputeSettingsListeners();
+    _reconnectKeepaliveTimer?.cancel();
+    _reconnectKeepaliveTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) {
+        if (_started && trustService.isEnabled) {
+          unawaited(trustService.reconnectTrustedDiscoveredPeers());
+        }
+      },
+    );
     try {
       if (useServiceDiscovery) {
         await _startServiceDiscovery();
@@ -921,8 +1136,11 @@ class LanSharingRuntime
 
   Future<void> _stopInternal() async {
     _started = false;
+    _reconnectKeepaliveTimer?.cancel();
+    _reconnectKeepaliveTimer = null;
     _disposeComputeSettingsListeners();
     _activeComputeAdvertisers.clear();
+    _activeComputeRuntimes.clear();
     _computeArtifacts.clear();
     await _discoverySubscription?.cancel();
     _discoverySubscription = null;
@@ -1378,10 +1596,12 @@ class LanSharingRuntime
       );
       socket.add(
         jsonEncode(
-          await secureSession.encrypt({
+          await secureSession.encrypt(<String, dynamic>{
             'type': 'auth',
             'deviceId': trustService.localDeviceId,
             'accessToken': accessToken,
+            if (_server != null && _server!.port > 0)
+              'serverPort': _server!.port,
           }),
         ),
       );
@@ -1392,18 +1612,48 @@ class LanSharingRuntime
       if (ack['type'] != 'auth_ack') {
         throw const FormatException('LAN v2 authentication failed');
       }
+      final Set<String> negotiatedCaps =
+          (ack['capabilities'] as List? ?? const [])
+              .whereType<String>()
+              .toSet();
+      final bool supportsBinary = negotiatedCaps.contains(
+        LanProtocolV2.binaryFramesCapability,
+      );
+      final bool supportsBidirectional = negotiatedCaps.contains(
+        LanProtocolV2.bidirectionalCapability,
+      );
+      final _LanV2SocketChannel channel = _LanV2SocketChannel(
+        socket: socket,
+        iterator: iterator,
+        secureSession: secureSession,
+        supportsBinaryFrames: supportsBinary,
+      );
+      final _LanComputeSessionArtifacts peerArtifacts =
+          _LanComputeSessionArtifacts();
       return _WebSocketLanPeerSession(
         socket,
         iterator,
         onBytesReceived: (int bytes) =>
             trustService.recordTrafficReceived(bytes, deviceId: peer.deviceId),
         supportsImageCache: true,
-        capabilities:
-            (ack['capabilities'] as List? ?? const [])
-                .whereType<String>()
-                .toSet(),
+        capabilities: negotiatedCaps,
         timerScheduler: _timerScheduler,
         secureSession: secureSession,
+        secureChannel: channel,
+        onIncomingRequest:
+            supportsBidirectional
+                ? (
+                  Map<String, dynamic> message,
+                  Uint8List? binaryPayload,
+                  _LanV2SocketChannel ch,
+                ) => _dispatchV2Request(
+                  channel: ch,
+                  deviceId: peer.deviceId,
+                  message: message,
+                  binaryPayload: binaryPayload,
+                  sessionArtifacts: peerArtifacts,
+                )
+                : null,
       );
     } on Object {
       ephemeral.destroy();
@@ -1517,6 +1767,7 @@ class LanSharingRuntime
   }
 
   Future<void> _handleSessionRequest(HttpRequest request) async {
+    final String? remoteHost = request.connectionInfo?.remoteAddress.address;
     final WebSocket socket = await WebSocketTransformer.upgrade(request);
     socket.pingInterval = const Duration(seconds: 20);
     final StreamIterator<dynamic> iterator = StreamIterator(socket);
@@ -1526,7 +1777,12 @@ class LanSharingRuntime
           (auth['versions'] as List? ?? const []).whereType<num>().any(
             (num version) => version.toInt() == LanProtocolV2.version,
           )) {
-        await _handleV2Session(socket, iterator, auth);
+        await _handleV2Session(
+          socket,
+          iterator,
+          auth,
+          remoteHost: remoteHost,
+        );
         return;
       }
       throw const FormatException('LAN_PROTOCOL_UPGRADE_REQUIRED');
@@ -1540,8 +1796,9 @@ class LanSharingRuntime
   Future<void> _handleV2Session(
     WebSocket socket,
     StreamIterator<dynamic> iterator,
-    Map<String, dynamic> clientHello,
-  ) async {
+    Map<String, dynamic> clientHello, {
+    String? remoteHost,
+  }) async {
     final String deviceId = clientHello['deviceId'] as String? ?? '';
     final TrustedLanDevice? device = trustService.deviceById(deviceId);
     final Map<String, dynamic> unsignedClient = Map<String, dynamic>.from(
@@ -1572,6 +1829,7 @@ class LanSharingRuntime
     final SimpleKeyPair ephemeral = await X25519().newKeyPair();
     LanComputeHostRuntime? computeRuntime;
     Future<void> Function()? computeAdvertiser;
+    bool inboundRegistered = false;
     final _LanComputeSessionArtifacts sessionArtifacts =
         _LanComputeSessionArtifacts();
     try {
@@ -1634,23 +1892,50 @@ class LanSharingRuntime
         await socket.close(WebSocketStatus.policyViolation, 'auth_failed');
         return;
       }
+      final Set<String> negotiatedCaps =
+          (serverHello['capabilities'] as List? ?? const [])
+              .whereType<String>()
+              .toSet();
+      final bool supportsBinary = negotiatedCaps.contains(
+        LanProtocolV2.binaryFramesCapability,
+      );
+      final bool supportsBidirectional = negotiatedCaps.contains(
+        LanProtocolV2.bidirectionalCapability,
+      );
       final _LanV2SocketChannel channel = _LanV2SocketChannel(
         socket: socket,
         iterator: iterator,
         secureSession: secureSession,
+        supportsBinaryFrames: supportsBinary,
       );
       await channel.send(<String, dynamic>{
         'type': 'auth_ack',
         'capabilities': serverHello['capabilities'],
       });
+      trustService.registerInboundSession(deviceId);
+      inboundRegistered = true;
       log.info(
         'LAN server session accepted: $deviceId '
         'version=${negotiation.version} '
         'caps=${(serverHello['capabilities'] as List? ?? const []).join(',')}',
       );
-      if ((serverHello['capabilities'] as List? ?? const [])
-          .whereType<String>()
-          .contains(LanComputeRuntime.sessionCapability)) {
+      if (!supportsBidirectional) {
+        final int? peerServerPort = (auth['serverPort'] as num?)?.toInt();
+        if (remoteHost != null &&
+            remoteHost.isNotEmpty &&
+            peerServerPort != null &&
+            peerServerPort > 0 &&
+            !trustService.hasOutboundSession(deviceId)) {
+          unawaited(
+            trustService.ensureOutboundSessionForInboundPeer(
+              deviceId: deviceId,
+              host: remoteHost,
+              port: peerServerPort,
+            ),
+          );
+        }
+      }
+      if (negotiatedCaps.contains(LanComputeRuntime.sessionCapability)) {
         final LanComputeExecutorIdentity hostIdentity =
             LanComputeExecutorIdentity(
               deviceId: trustService.localDeviceId,
@@ -1687,142 +1972,473 @@ class LanSharingRuntime
             computeRuntime!.advertise(sendComputeMessage);
         computeAdvertiser = advertiseNow;
         _activeComputeAdvertisers.add(advertiseNow);
+        _activeComputeRuntimes.add(computeRuntime);
         await advertiseNow();
       }
-      while (true) {
-        final Map<String, dynamic>? message = await channel.receive();
-        if (message == null) {
-          break;
-        }
-        if (message['type'] == LanComputeRuntime.envelopeType) {
-          if (computeRuntime == null) {
-            await channel.send(
-              LanComputeRuntime.envelope(
-                LanComputeRuntime.unsupportedFor(message),
-              ),
-            );
-          } else {
-            await computeRuntime.handleEnvelope(
-              message,
-              (LanComputeMessage response) async {
-                if (response is LanComputeTerminalResult) {
-                  sessionArtifacts.recordReadable(
-                    response.output.hash,
-                    response.output.kind,
-                    response.output.sizeBytes,
-                    uploadedByPeer: false,
-                  );
-                }
-                await channel.send(LanComputeRuntime.envelope(response));
-              },
-            );
+      if (supportsBidirectional) {
+        final _WebSocketLanPeerSession bidirSession = _WebSocketLanPeerSession(
+          socket,
+          iterator,
+          onBytesReceived: (int bytes) =>
+              trustService.recordTrafficReceived(bytes, deviceId: deviceId),
+          supportsImageCache: true,
+          capabilities: negotiatedCaps,
+          timerScheduler: _timerScheduler,
+          secureSession: secureSession,
+          secureChannel: channel,
+          onIncomingRequest: (
+            Map<String, dynamic> message,
+            Uint8List? binaryPayload,
+            _LanV2SocketChannel ch,
+          ) => _dispatchV2Request(
+            channel: ch,
+            deviceId: deviceId,
+            message: message,
+            binaryPayload: binaryPayload,
+            sessionArtifacts: sessionArtifacts,
+          ),
+          onIncomingComputeEnvelope:
+              computeRuntime == null
+                  ? null
+                  : (Map<String, dynamic> message, _LanV2SocketChannel ch) async {
+                    await computeRuntime!.handleEnvelope(
+                      message,
+                      (LanComputeMessage response) async {
+                        if (response is LanComputeTerminalResult) {
+                          sessionArtifacts.recordReadable(
+                            response.output.hash,
+                            response.output.kind,
+                            response.output.sizeBytes,
+                            uploadedByPeer: false,
+                          );
+                        }
+                        await ch.send(LanComputeRuntime.envelope(response));
+                      },
+                    );
+                  },
+        );
+        trustService.registerBidirectionalSession(deviceId, bidirSession);
+        await bidirSession.closed;
+      } else {
+        while (true) {
+          final ({Map<String, dynamic> meta, Uint8List? payload})? frame =
+              await channel.receiveFrame();
+          if (frame == null) {
+            break;
           }
-          continue;
-        }
-        if (message['type'] != 'request') {
-          continue;
-        }
-        final String requestId = message['id'] as String? ?? '';
-        final String operation = message['op'] as String? ?? '';
-        if (requestId.isEmpty) {
-          // A malformed request must not tear down the whole session.
-          await channel.send(<String, dynamic>{
-            'type': 'response',
-            'id': requestId,
-            'op': operation,
-            'ok': false,
-            'error': 'invalid_request',
-          });
-          continue;
-        }
-        try {
-          if (operation == 'list_galleries') {
-            await _handleV2ListGalleries(channel, deviceId, requestId, message);
-          } else if (operation == 'gallery_manifest') {
-            await _handleV2GalleryManifest(
-              channel,
-              deviceId,
-              requestId,
-              message,
-            );
-          } else if (operation == 'cache_image') {
-            unawaited(
-              _imageTasks
-                  .run(
-                    () => _handleV2Image(channel, deviceId, requestId, message),
-                  )
-                  // A mid-transfer failure (peer dropped the socket, read
-                  // error) must not surface as an unhandled zone error.
-                  .catchError(_logV2HandlerFailure),
-            );
-          } else if (operation == 'login_state') {
-            await _handleV2LoginState(channel, deviceId, requestId);
-          } else if (operation == 'application_history') {
-            await _handleV2ApplicationHistory(channel, deviceId, requestId);
-          } else if (operation == 'application_settings') {
-            await _handleV2ApplicationSettings(channel, deviceId, requestId);
-          } else if (operation == 'download_gallery') {
-            await _handleV2DownloadGallery(channel, deviceId, requestId, message);
-          } else if (operation == 'upload_cache') {
-            await _handleV2UploadCache(channel, deviceId, requestId, message);
-          } else if (operation == 'push_history') {
-            await _handleV2PushHistory(channel, deviceId, requestId, message);
-          } else if (operation == 'push_login_state') {
-            await _handleV2PushLoginState(channel, deviceId, requestId, message);
-          } else if (operation == 'translation_result') {
-            await _handleV2TranslationResult(
-              channel,
-              deviceId,
-              requestId,
-              message,
-            );
-          } else if (operation == 'compute_put_artifact') {
-            await _handleV2ComputePutArtifact(
-              channel,
-              deviceId,
-              requestId,
-              message,
-              sessionArtifacts,
-            );
-          } else if (operation == 'compute_get_artifact') {
-            await _handleV2ComputeGetArtifact(
-              channel,
-              deviceId,
-              requestId,
-              message,
-              sessionArtifacts,
-            );
-          } else {
-            log.debug(
-              'LAN unknown v2 op from $deviceId: $operation '
-              '(type=${message['type']})',
-            );
+          final Map<String, dynamic> message = frame.meta;
+          if (message['type'] == LanComputeRuntime.envelopeType) {
+            if (computeRuntime == null) {
+              await channel.send(
+                LanComputeRuntime.envelope(
+                  LanComputeRuntime.unsupportedFor(message),
+                ),
+              );
+            } else {
+              await computeRuntime.handleEnvelope(
+                message,
+                (LanComputeMessage response) async {
+                  if (response is LanComputeTerminalResult) {
+                    sessionArtifacts.recordReadable(
+                      response.output.hash,
+                      response.output.kind,
+                      response.output.sizeBytes,
+                      uploadedByPeer: false,
+                    );
+                  }
+                  await channel.send(LanComputeRuntime.envelope(response));
+                },
+              );
+            }
+            continue;
           }
-        } on Object catch (error) {
-          // One failing handler must not close the session on the peer —
-          // report the request as failed and keep serving the rest.
-          _logV2HandlerFailure(error);
-          try {
-            await channel.send(<String, dynamic>{
-              'type': 'response',
-              'id': requestId,
-              'op': operation,
-              'ok': false,
-              'error': 'handler_failed',
-            });
-          } on Object {
-            // The socket is already gone; the receive loop exits on its own.
+          if (message['type'] != 'request') {
+            continue;
           }
+          await _dispatchV2Request(
+            channel: channel,
+            deviceId: deviceId,
+            message: message,
+            binaryPayload: frame.payload,
+            sessionArtifacts: sessionArtifacts,
+          );
         }
       }
       log.info('LAN server session closed: $deviceId');
       secureSession.close();
     } finally {
+      if (inboundRegistered) {
+        onPeerSessionClosed?.call(deviceId);
+        trustService.unregisterInboundSession(deviceId);
+      }
       if (computeAdvertiser != null) {
         _activeComputeAdvertisers.remove(computeAdvertiser);
       }
+      if (computeRuntime != null) {
+        _activeComputeRuntimes.remove(computeRuntime);
+      }
       await computeRuntime?.close();
       ephemeral.destroy();
+    }
+  }
+
+  Future<void> _dispatchV2Request({
+    required _LanV2SocketChannel channel,
+    required String deviceId,
+    required Map<String, dynamic> message,
+    Uint8List? binaryPayload,
+    required _LanComputeSessionArtifacts sessionArtifacts,
+  }) async {
+    final String requestId = message['id'] as String? ?? '';
+    final String operation = message['op'] as String? ?? '';
+    if (requestId.isEmpty) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': operation,
+        'ok': false,
+        'error': 'invalid_request',
+      });
+      return;
+    }
+    try {
+      if (operation == 'list_galleries') {
+        await _handleV2ListGalleries(channel, deviceId, requestId, message);
+      } else if (operation == 'gallery_manifest') {
+        await _handleV2GalleryManifest(channel, deviceId, requestId, message);
+      } else if (operation == 'cache_image') {
+        unawaited(
+          _imageTasks
+              .run(() => _handleV2Image(channel, deviceId, requestId, message))
+              .catchError(_logV2HandlerFailure),
+        );
+      } else if (operation == 'login_state') {
+        await _handleV2LoginState(channel, deviceId, requestId);
+      } else if (operation == 'application_history') {
+        await _handleV2ApplicationHistory(channel, deviceId, requestId);
+      } else if (operation == 'application_settings') {
+        await _handleV2ApplicationSettings(channel, deviceId, requestId);
+      } else if (operation == 'download_gallery') {
+        await _handleV2DownloadGallery(channel, deviceId, requestId, message);
+      } else if (operation == 'upload_cache') {
+        await _handleV2UploadCache(channel, deviceId, requestId, message);
+      } else if (operation == 'push_history') {
+        await _handleV2PushHistory(channel, deviceId, requestId, message);
+      } else if (operation == 'push_login_state') {
+        await _handleV2PushLoginState(channel, deviceId, requestId, message);
+      } else if (operation == 'translation_result') {
+        await _handleV2TranslationResult(
+          channel,
+          deviceId,
+          requestId,
+          message,
+        );
+      } else if (operation == 'upload_translation_result') {
+        await _handleV2UploadTranslationResult(
+          channel,
+          deviceId,
+          requestId,
+          message,
+        );
+      } else if (operation == 'fetch_url_image') {
+        unawaited(
+          _imageTasks
+              .run(
+                () => _handleV2FetchUrlImage(
+                  channel,
+                  deviceId,
+                  requestId,
+                  message,
+                ),
+              )
+              .catchError(_logV2HandlerFailure),
+        );
+      } else if (operation == 'inpaint_and_embed') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        if (binaryPayload != null && binaryPayload.isNotEmpty) {
+          params['imageBytes'] = binaryPayload;
+          trustService.recordTrafficReceived(
+            binaryPayload.length,
+            deviceId: deviceId,
+          );
+        } else {
+          final String incomingEncoded = params['imageData']?.toString() ?? '';
+          if (incomingEncoded.isNotEmpty) {
+            trustService.recordTrafficReceived(
+              incomingEncoded.length,
+              deviceId: deviceId,
+            );
+          }
+        }
+        unawaited(
+          (() async {
+            final ({List<int> bytes, bool embedded})? result =
+                remoteInpaintEmbedHandler != null
+                    ? await remoteInpaintEmbedHandler!(params)
+                    : null;
+            final bool ok = result != null && result.bytes.isNotEmpty;
+            if (ok) {
+              trustService.recordTrafficSent(
+                result.bytes.length,
+                deviceId: deviceId,
+              );
+            }
+            if (ok && channel.supportsBinaryFrames) {
+              await channel.sendBinary(
+                <String, dynamic>{
+                  'type': 'response',
+                  'id': requestId,
+                  'op': operation,
+                  'ok': true,
+                  'data': <String, dynamic>{'embedded': result.embedded},
+                },
+                result.bytes,
+              );
+            } else {
+              await channel.send(<String, dynamic>{
+                'type': 'response',
+                'id': requestId,
+                'op': operation,
+                'ok': ok,
+                if (ok)
+                  'data': <String, dynamic>{
+                    'imageData': base64UrlEncode(
+                      result.bytes,
+                    ).replaceAll('=', ''),
+                    'embedded': result.embedded,
+                  },
+              });
+            }
+          })().catchError(_logV2HandlerFailure),
+        );
+      } else if (operation == 'compute_put_artifact') {
+        await _handleV2ComputePutArtifact(
+          channel,
+          deviceId,
+          requestId,
+          message,
+          sessionArtifacts,
+          binaryPayload: binaryPayload,
+        );
+      } else if (operation == 'compute_get_artifact') {
+        await _handleV2ComputeGetArtifact(
+          channel,
+          deviceId,
+          requestId,
+          message,
+          sessionArtifacts,
+        );
+      } else if (operation == 'list_ai_models') {
+        final List<Map<String, dynamic>> models =
+            remoteModelListHandler != null
+                ? await remoteModelListHandler!()
+                : const <Map<String, dynamic>>[];
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': remoteModelListHandler != null,
+          'data': <String, dynamic>{'models': models},
+        });
+      } else if (operation == 'download_ai_model') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        final String id = params['id']?.toString() ?? '';
+        final String area = params['area']?.toString() ?? '';
+        final bool ok =
+            remoteModelDownloadHandler != null &&
+            id.isNotEmpty &&
+            area.isNotEmpty &&
+            await remoteModelDownloadHandler!(id, area);
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': ok,
+        });
+      } else if (operation == 'delete_ai_model') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        final String id = params['id']?.toString() ?? '';
+        final String? area = params['area']?.toString();
+        final bool ok =
+            remoteModelDeleteHandler != null &&
+            id.isNotEmpty &&
+            await remoteModelDeleteHandler!(id, area);
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': ok,
+        });
+      } else if (operation == 'select_ai_model') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        final String id = params['id']?.toString() ?? '';
+        final String area = params['area']?.toString() ?? '';
+        final bool ok =
+            remoteModelSelectHandler != null &&
+            id.isNotEmpty &&
+            area.isNotEmpty &&
+            await remoteModelSelectHandler!(id, area);
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': ok,
+        });
+      } else if (operation == 'tts_synthesize') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        final int reqBytes = utf8.encode(jsonEncode(params)).length;
+        if (reqBytes > 0) {
+          trustService.recordTrafficReceived(reqBytes, deviceId: deviceId);
+        }
+        unawaited(
+          (() async {
+            final List<int>? audioBytes =
+                remoteTtsSynthesizeHandler != null
+                    ? await remoteTtsSynthesizeHandler!(params)
+                    : null;
+            final bool ok = audioBytes != null && audioBytes.isNotEmpty;
+            if (ok) {
+              trustService.recordTrafficSent(
+                audioBytes.length,
+                deviceId: deviceId,
+              );
+            }
+            if (ok && channel.supportsBinaryFrames) {
+              await channel.sendBinary(
+                <String, dynamic>{
+                  'type': 'response',
+                  'id': requestId,
+                  'op': operation,
+                  'ok': true,
+                  'data': <String, dynamic>{},
+                },
+                audioBytes,
+              );
+            } else {
+              await channel.send(<String, dynamic>{
+                'type': 'response',
+                'id': requestId,
+                'op': operation,
+                'ok': ok,
+                if (ok)
+                  'data': <String, dynamic>{
+                    'audio': base64UrlEncode(audioBytes).replaceAll('=', ''),
+                  },
+              });
+            }
+          })().catchError(_logV2HandlerFailure),
+        );
+      } else if (operation == 'cancel_super_resolve') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        final String targetRequestId = params['requestId']?.toString() ?? '';
+        if (targetRequestId.isNotEmpty) {
+          remoteSuperResolveCancelHandler?.call(deviceId, targetRequestId);
+        }
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': true,
+        });
+      } else if (operation == 'super_resolve_image') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        )
+          ..['_deviceId'] = deviceId
+          ..['_requestId'] = requestId;
+        if (binaryPayload != null && binaryPayload.isNotEmpty) {
+          params['imageBytes'] = binaryPayload;
+          trustService.recordTrafficReceived(
+            binaryPayload.length,
+            deviceId: deviceId,
+          );
+        } else {
+          final String incomingEncoded = params['imageData']?.toString() ?? '';
+          if (incomingEncoded.isNotEmpty) {
+            trustService.recordTrafficReceived(
+              incomingEncoded.length,
+              deviceId: deviceId,
+            );
+          }
+        }
+        unawaited(
+          (() async {
+            final List<int>? imageBytes =
+                remoteSuperResolveHandler != null
+                    ? await remoteSuperResolveHandler!(params)
+                    : null;
+            final bool ok = imageBytes != null && imageBytes.isNotEmpty;
+            if (ok) {
+              trustService.recordTrafficSent(
+                imageBytes.length,
+                deviceId: deviceId,
+              );
+            }
+            if (ok && channel.supportsBinaryFrames) {
+              await channel.sendBinary(
+                <String, dynamic>{
+                  'type': 'response',
+                  'id': requestId,
+                  'op': operation,
+                  'ok': true,
+                  'data': <String, dynamic>{},
+                },
+                imageBytes,
+              );
+            } else {
+              await channel.send(<String, dynamic>{
+                'type': 'response',
+                'id': requestId,
+                'op': operation,
+                'ok': ok,
+                if (ok)
+                  'data': <String, dynamic>{
+                    'imageData': base64UrlEncode(
+                      imageBytes,
+                    ).replaceAll('=', ''),
+                  },
+              });
+            }
+          })().catchError(_logV2HandlerFailure),
+        );
+      } else {
+        log.debug(
+          'LAN unknown v2 op from $deviceId: $operation '
+          '(type=${message['type']})',
+        );
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': false,
+          'error': 'unsupported_op',
+        });
+      }
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
+      try {
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': false,
+          'error': 'handler_failed',
+        });
+      } on Object {
+        // The socket is already gone; the receive loop exits on its own.
+      }
     }
   }
 
@@ -2253,6 +2869,206 @@ class LanSharingRuntime
     });
   }
 
+  Future<void> _handleV2UploadTranslationResult(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null ||
+        !device.permissions.contains(LanSharePermission.translationResults)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_translation_result',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final String persistentKey = params['persistentKey'] as String? ?? '';
+    final String sourceHash = params['sourceHash'] as String? ?? '';
+    final String? targetLanguage = params['targetLanguage'] as String?;
+    final Object? rawResult = params['result'];
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(persistentKey) ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(sourceHash) ||
+        rawResult is! Map) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_translation_result',
+        'ok': false,
+        'error': 'invalid_request',
+      });
+      return;
+    }
+    try {
+      final ImageTranslationResult parsed =
+          ImageTranslationResult.successFromJson(
+            Map<String, dynamic>.from(rawResult),
+          );
+      await imageTranslationService.storeSharedResult(
+        persistentKey: persistentKey,
+        sourceHash: sourceHash,
+        targetLanguage: targetLanguage,
+        result: parsed,
+      );
+      trustService.recordTrafficReceived(
+        utf8.encode(jsonEncode(rawResult)).length,
+        deviceId: deviceId,
+      );
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_translation_result',
+        'ok': true,
+      });
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_translation_result',
+        'ok': false,
+        'error': 'store_failed',
+      });
+    }
+  }
+
+  Future<void> _handleV2FetchUrlImage(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null ||
+        (!device.permissions.contains(LanSharePermission.imageCache) &&
+            !device.permissions.contains(LanSharePermission.downloads))) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'fetch_url_image',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final String rawUrl = params['url'] as String? ?? '';
+    final bool forceRefresh = params['forceRefresh'] == true;
+    final String? cacheDirectory =
+        _imageCacheDirectoryOverride ??
+        extendedImageDiskCacheDirectory ??
+        await getExtendedImageDiskCacheDirectory();
+    if (rawUrl.trim().isEmpty || cacheDirectory == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'fetch_url_image',
+        'ok': false,
+        'error': 'invalid_request',
+      });
+      return;
+    }
+    final String effectiveUrl = effectiveEHImageUrl(rawUrl.trim());
+    try {
+      List<int>? bytes;
+      if (!forceRefresh) {
+        final File? existing = await findCompatibleImageCacheFile(
+          directory: cacheDirectory,
+          url: effectiveUrl,
+        );
+        if (existing != null && await existing.length() > 0) {
+          bytes = await existing.readAsBytes();
+        }
+      }
+      if (bytes == null || bytes.isEmpty) {
+        bytes = await _downloadImageBytes(effectiveUrl);
+        if (bytes != null && bytes.isNotEmpty) {
+          final String cacheKey = normalizedImageCacheKey(effectiveUrl);
+          final File target = File(path.join(cacheDirectory, cacheKey));
+          await target.parent.create(recursive: true);
+          final File temp = File(
+            '${target.path}.lan-${DateTime.now().microsecondsSinceEpoch}',
+          );
+          try {
+            await temp.writeAsBytes(bytes, flush: true);
+            await temp.rename(target.path);
+          } finally {
+            if (await temp.exists()) {
+              await temp.delete();
+            }
+          }
+        }
+      }
+      if (bytes == null || bytes.isEmpty) {
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': 'fetch_url_image',
+          'ok': false,
+          'error': 'not_found',
+        });
+        return;
+      }
+      final String lower = effectiveUrl.toLowerCase();
+      final String? mimeType =
+          lower.contains('.png')
+              ? 'image/png'
+              : lower.contains('.webp')
+              ? 'image/webp'
+              : lower.contains('.gif')
+              ? 'image/gif'
+              : lower.contains('.avif')
+              ? 'image/avif'
+              : (lower.contains('.jpg') || lower.contains('.jpeg'))
+              ? 'image/jpeg'
+              : null;
+      trustService.recordTrafficSent(bytes.length, deviceId: deviceId);
+      if (channel.supportsBinaryFrames) {
+        await channel.sendBinary(
+          <String, dynamic>{
+            'type': 'response',
+            'id': requestId,
+            'op': 'fetch_url_image',
+            'ok': true,
+            'data': <String, dynamic>{
+              if (mimeType != null) 'mimeType': mimeType,
+            },
+          },
+          bytes,
+        );
+      } else {
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': 'fetch_url_image',
+          'ok': true,
+          'data': <String, dynamic>{
+            'imageData': base64UrlEncode(bytes).replaceAll('=', ''),
+            if (mimeType != null) 'mimeType': mimeType,
+          },
+        });
+      }
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'fetch_url_image',
+        'ok': false,
+        'error': 'fetch_failed',
+      });
+    }
+  }
+
   Future<LanSharedTranslationResult?> _resolveLocalTranslationResult({
     required String sourceHash,
     String? persistentKey,
@@ -2278,8 +3094,9 @@ class LanSharingRuntime
     String deviceId,
     String requestId,
     Map<String, dynamic> request,
-    _LanComputeSessionArtifacts sessionArtifacts,
-  ) async {
+    _LanComputeSessionArtifacts sessionArtifacts, {
+    Uint8List? binaryPayload,
+  }) async {
     final TrustedLanDevice? device = trustService.deviceById(deviceId);
     final Map<String, dynamic> params = Map<String, dynamic>.from(
       request['params'] as Map? ?? const <String, dynamic>{},
@@ -2287,12 +3104,13 @@ class LanSharingRuntime
     final String kindWire = params['kind'] as String? ?? '';
     final String hash = params['hash'] as String? ?? '';
     final String encoded = params['data'] as String? ?? '';
+    final bool hasBinary = binaryPayload != null && binaryPayload.isNotEmpty;
     final LanComputeArtifactKind? kind = LanComputeArtifactKind.values
         .where((LanComputeArtifactKind item) => item.wireName == kindWire)
         .firstOrNull;
     if (kind == null ||
         !RegExp(r'^[0-9a-f]{64}$').hasMatch(hash) ||
-        encoded.isEmpty) {
+        (!hasBinary && encoded.isEmpty)) {
       await channel.send(<String, dynamic>{
         'type': 'response',
         'id': requestId,
@@ -2316,7 +3134,7 @@ class LanSharingRuntime
       });
       return;
     }
-    final List<int> bytes = _decodeBytes(encoded);
+    final List<int> bytes = hasBinary ? binaryPayload : _decodeBytes(encoded);
     if (!sessionArtifacts.canUpload(hash, bytes.length)) {
       await channel.send(<String, dynamic>{
         'type': 'response',
@@ -2405,16 +3223,29 @@ class LanSharingRuntime
       });
       return;
     }
-    await channel.send(<String, dynamic>{
-      'type': 'response',
-      'id': requestId,
-      'op': 'compute_get_artifact',
-      'ok': true,
-      'data': <String, dynamic>{
-        'hash': hash,
-        'data': _encodeBytes(bytes),
-      },
-    });
+    if (channel.supportsBinaryFrames) {
+      await channel.sendBinary(
+        <String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': 'compute_get_artifact',
+          'ok': true,
+          'data': <String, dynamic>{'hash': hash},
+        },
+        bytes,
+      );
+    } else {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'compute_get_artifact',
+        'ok': true,
+        'data': <String, dynamic>{
+          'hash': hash,
+          'data': _encodeBytes(bytes),
+        },
+      });
+    }
     trustService.recordTrafficSent(bytes.length, deviceId: deviceId);
   }
 
@@ -2544,7 +3375,9 @@ class LanSharingRuntime
     final String imagePageHref = params['imagePageHref'] as String? ?? '';
     final Object? rawImage = params['image'];
     final String? cacheDirectory =
-        _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory;
+        _imageCacheDirectoryOverride ??
+        extendedImageDiskCacheDirectory ??
+        await getExtendedImageDiskCacheDirectory();
     if (key.isEmpty ||
         key.contains('/') ||
         key.contains('..') ||
@@ -2780,9 +3613,11 @@ class LanSharingRuntime
     GalleryImage? image = _imagePageManifest[_canonicalImagePageKey(href)];
     if (image == null) {
       final pageUrl = GalleryImagePageUrl.tryParse(href);
+      final bool isHost =
+          advancedSetting.lanServerMode.value ||
+          advancedSetting.lanActAsServer.value;
       if (pageUrl == null ||
-          (!advancedSetting.lanServerMode.value &&
-              !await ehRequest.hasCachedImagePage(pageUrl.url))) {
+          (!isHost && !await ehRequest.hasCachedImagePage(pageUrl.url))) {
         return null;
       }
       image = await ehRequest.requestImagePage<GalleryImage>(
@@ -2808,10 +3643,11 @@ class LanSharingRuntime
         bytes: await file.readAsBytes(),
       );
     }
-    // Server mode: this device is the storage for browsing peers. Download the
+    // Host mode: this device is the storage for browsing peers. Download the
     // missing image and cache it HERE, so the peer keeps no cache of its own
     // and later requests for the same page hit without the network.
-    if (advancedSetting.lanServerMode.value) {
+    if (advancedSetting.lanServerMode.value ||
+        advancedSetting.lanActAsServer.value) {
       final List<int>? bytes = await _downloadImageBytes(effectiveUrl);
       if (bytes != null && bytes.isNotEmpty) {
         final String cacheKey = normalizedImageCacheKey(effectiveUrl);
@@ -3160,12 +3996,14 @@ class _LanV2SocketChannel {
   final WebSocket socket;
   final StreamIterator<dynamic> iterator;
   final LanSecureSession secureSession;
+  final bool supportsBinaryFrames;
   Future<void> _sendTail = Future<void>.value();
 
   _LanV2SocketChannel({
     required this.socket,
     required this.iterator,
     required this.secureSession,
+    this.supportsBinaryFrames = false,
   });
 
   Future<void> send(Map<String, dynamic> payload) {
@@ -3180,15 +4018,40 @@ class _LanV2SocketChannel {
     return next;
   }
 
-  Future<Map<String, dynamic>?> receive() async {
+  Future<void> sendBinary(Map<String, dynamic> meta, List<int> payload) {
+    final Future<void> next = _sendTail.then((_) async {
+      final List<Uint8List> frames = await secureSession.encryptBinaryChunked(
+        meta,
+        payload,
+      );
+      for (final Uint8List frame in frames) {
+        socket.add(frame);
+      }
+    });
+    _sendTail = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<({Map<String, dynamic> meta, Uint8List? payload})?>
+  receiveFrame() async {
     while (true) {
       if (!await iterator.moveNext()) {
         return null;
       }
-      if (iterator.current is! String) {
-        throw const FormatException('LAN v2 record must be JSON text');
+      final dynamic current = iterator.current;
+      if (current is List<int>) {
+        final LanBinaryEnvelope? env = await secureSession.decryptBinaryFrame(
+          current is Uint8List ? current : Uint8List.fromList(current),
+        );
+        if (env != null) {
+          return (meta: env.meta, payload: env.payload);
+        }
+        continue;
       }
-      final dynamic decoded = jsonDecode(iterator.current as String);
+      if (current is! String) {
+        throw const FormatException('LAN v2 record must be JSON text or binary');
+      }
+      final dynamic decoded = jsonDecode(current);
       if (decoded is! Map) {
         throw const FormatException('LAN v2 record must be an object');
       }
@@ -3196,10 +4059,15 @@ class _LanV2SocketChannel {
         Map<String, dynamic>.from(decoded),
       );
       if (payload != null) {
-        return payload;
+        return (meta: payload, payload: null);
       }
-      // Intermediate fragment — keep reading until the payload is assembled.
     }
+  }
+
+  Future<Map<String, dynamic>?> receive() async {
+    final ({Map<String, dynamic> meta, Uint8List? payload})? frame =
+        await receiveFrame();
+    return frame?.meta;
   }
 }
 
@@ -3212,7 +4080,8 @@ class _WebSocketLanPeerSession
         LanApplicationSettingsSession,
         LanTranslationResultsSession,
         LanComputeArtifactSession,
-        LanComputeSession {
+        LanComputeSession,
+        LanModelManagementSession {
   final WebSocket _socket;
   final StreamIterator<dynamic> _iterator;
   final bool _supportsImageCache;
@@ -3230,9 +4099,29 @@ class _WebSocketLanPeerSession
   final LanPendingRequestRegistry<LanSharedTranslationResult?>
       _pendingTranslationResults;
   final LanPendingRequestRegistry<List<int>?> _pendingComputeArtifacts;
+  final LanPendingRequestRegistry<List<Map<String, dynamic>>?>
+      _pendingRemoteModels;
+  final LanPendingRequestRegistry<List<int>?> _pendingRemoteTts;
+  final LanPendingRequestRegistry<List<int>?> _pendingRemoteSuperResolve;
+  final LanPendingRequestRegistry<({List<int> bytes, String? mimeType})?>
+      _pendingUrlImages;
+  final LanPendingRequestRegistry<({List<int> bytes, bool embedded})?>
+      _pendingRemoteInpaint;
   final LanPendingRequestRegistry<bool> _pendingDownloads;
   final LanPendingRequestRegistry<bool> _pendingUploads;
   final LanSecureSession? _secureSession;
+  final _LanV2SocketChannel? _secureChannel;
+  final Future<void> Function(
+    Map<String, dynamic> message,
+    Uint8List? binaryPayload,
+    _LanV2SocketChannel channel,
+  )?
+  _onIncomingRequest;
+  final Future<void> Function(
+    Map<String, dynamic> message,
+    _LanV2SocketChannel channel,
+  )?
+  _onIncomingComputeEnvelope;
   late final LanComputeClientRuntime _computeRuntime;
   int _nextRequestId = 0;
   String? _pendingBinaryRequestId;
@@ -3248,10 +4137,25 @@ class _WebSocketLanPeerSession
     required Set<String> capabilities,
     required LanTimerScheduler timerScheduler,
     LanSecureSession? secureSession,
+    _LanV2SocketChannel? secureChannel,
+    Future<void> Function(
+      Map<String, dynamic> message,
+      Uint8List? binaryPayload,
+      _LanV2SocketChannel channel,
+    )?
+    onIncomingRequest,
+    Future<void> Function(
+      Map<String, dynamic> message,
+      _LanV2SocketChannel channel,
+    )?
+    onIncomingComputeEnvelope,
   }) : _supportsImageCache = supportsImageCache,
        _capabilities = Set.unmodifiable(capabilities),
        _onBytesReceived = onBytesReceived,
        _secureSession = secureSession,
+       _secureChannel = secureChannel,
+       _onIncomingRequest = onIncomingRequest,
+       _onIncomingComputeEnvelope = onIncomingComputeEnvelope,
        _pending = LanPendingRequestRegistry<LanSharedImage?>(
          timerScheduler: timerScheduler,
          timeout: LanSharingRuntime.pendingRequestTimeout,
@@ -3288,6 +4192,31 @@ class _WebSocketLanPeerSession
          timerScheduler: timerScheduler,
          timeout: LanSharingRuntime.uploadRequestTimeout,
        ),
+       _pendingRemoteModels =
+           LanPendingRequestRegistry<List<Map<String, dynamic>>?>(
+             timerScheduler: timerScheduler,
+             timeout: const Duration(seconds: 10),
+           ),
+       _pendingRemoteTts = LanPendingRequestRegistry<List<int>?>(
+         timerScheduler: timerScheduler,
+         timeout: const Duration(seconds: 180),
+       ),
+       _pendingRemoteSuperResolve = LanPendingRequestRegistry<List<int>?>(
+         timerScheduler: timerScheduler,
+         timeout: const Duration(seconds: 60),
+       ),
+       _pendingUrlImages = LanPendingRequestRegistry<
+         ({List<int> bytes, String? mimeType})?
+       >(
+         timerScheduler: timerScheduler,
+         timeout: const Duration(seconds: 30),
+       ),
+       _pendingRemoteInpaint = LanPendingRequestRegistry<
+         ({List<int> bytes, bool embedded})?
+       >(
+         timerScheduler: timerScheduler,
+         timeout: const Duration(seconds: 120),
+       ),
        _pendingDownloads = LanPendingRequestRegistry<bool>(
          timerScheduler: timerScheduler,
          timeout: LanSharingRuntime.pendingRequestTimeout,
@@ -3317,8 +4246,20 @@ class _WebSocketLanPeerSession
       while (await _iterator.moveNext()) {
         final dynamic message = _iterator.current;
         if (_secureSession != null) {
+          if (message is List<int>) {
+            final LanBinaryEnvelope? env = await _secureSession
+                .decryptBinaryFrame(
+                  message is Uint8List ? message : Uint8List.fromList(message),
+                );
+            if (env != null) {
+              await _handleSecureMessage(env.meta, binaryPayload: env.payload);
+            }
+            continue;
+          }
           if (message is! String) {
-            throw const FormatException('LAN v2 response must be JSON text');
+            throw const FormatException(
+              'LAN v2 response must be JSON text or binary',
+            );
           }
           final dynamic decoded = jsonDecode(message);
           if (decoded is! Map) {
@@ -3399,6 +4340,11 @@ class _WebSocketLanPeerSession
       _pendingApplicationSettings.completeAll(null);
       _pendingTranslationResults.completeAll(null);
       _pendingComputeArtifacts.completeAll(null);
+      _pendingRemoteModels.completeAll(null);
+      _pendingRemoteTts.completeAll(null);
+      _pendingRemoteSuperResolve.completeAll(null);
+      _pendingUrlImages.completeAll(null);
+      _pendingRemoteInpaint.completeAll(null);
       _pendingDownloads.completeAll(false);
       _pendingUploads.completeAll(false);
       await _computeRuntime.close();
@@ -3577,6 +4523,310 @@ class _WebSocketLanPeerSession
         'params': request.toJson(),
       },
       onError: () => _pendingDownloads.complete(id, false),
+    );
+    return future;
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>?> listRemoteModels() async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String id = 'm${++_nextRequestId}';
+    final Future<List<Map<String, dynamic>>?> future = _pendingRemoteModels
+        .register(id, timeoutValue: null);
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'list_ai_models',
+      },
+      onError: () => _pendingRemoteModels.complete(id, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> requestDownloadModel({
+    required String id,
+    required String area,
+  }) async {
+    if (_secureSession == null || id.isEmpty || area.isEmpty) {
+      return false;
+    }
+    final String reqId = 'md${++_nextRequestId}';
+    final Future<bool> future = _pendingDownloads.register(
+      reqId,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'download_ai_model',
+        'params': <String, dynamic>{'id': id, 'area': area},
+      },
+      onError: () => _pendingDownloads.complete(reqId, false),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> requestDeleteModel({required String id, String? area}) async {
+    if (_secureSession == null || id.isEmpty) {
+      return false;
+    }
+    final String reqId = 'mx${++_nextRequestId}';
+    final Future<bool> future = _pendingDownloads.register(
+      reqId,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'delete_ai_model',
+        'params': <String, dynamic>{'id': id, 'area': area},
+      },
+      onError: () => _pendingDownloads.complete(reqId, false),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> requestSelectModel({
+    required String id,
+    required String area,
+  }) async {
+    if (_secureSession == null || id.isEmpty || area.isEmpty) {
+      return false;
+    }
+    final String reqId = 'ms${++_nextRequestId}';
+    final Future<bool> future = _pendingDownloads.register(
+      reqId,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'select_ai_model',
+        'params': <String, dynamic>{'id': id, 'area': area},
+      },
+      onError: () => _pendingDownloads.complete(reqId, false),
+    );
+    return future;
+  }
+
+  @override
+  Future<List<int>?> requestRemoteTts(Map<String, dynamic> params) async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String reqId = 'tts${++_nextRequestId}';
+    final Future<List<int>?> future = _pendingRemoteTts.register(
+      reqId,
+      timeoutValue: null,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'tts_synthesize',
+        'params': params,
+      },
+      onSent: () => _pendingRemoteTts.touch(reqId),
+      onError: () => _pendingRemoteTts.complete(reqId, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<List<int>?> requestRemoteSuperResolve(
+    Map<String, dynamic> params,
+  ) async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String reqId = 'sr${++_nextRequestId}';
+    final Future<List<int>?> future = _pendingRemoteSuperResolve.register(
+      reqId,
+      timeoutValue: null,
+      onTimeout: () => _sendCancelSuperResolve(reqId),
+    );
+    final bool useBinary = _capabilities.contains(
+      LanProtocolV2.binaryFramesCapability,
+    );
+    List<int>? rawBytes;
+    final Object? providedBytes = params['imageBytes'];
+    if (providedBytes is List<int> && providedBytes.isNotEmpty) {
+      rawBytes = providedBytes;
+    } else if (useBinary) {
+      final String encoded = params['imageData']?.toString() ?? '';
+      if (encoded.isNotEmpty) {
+        try {
+          rawBytes = _decodeBytes(encoded);
+        } on FormatException {
+          rawBytes = null;
+        }
+      }
+    }
+    if (useBinary && rawBytes != null && rawBytes.isNotEmpty) {
+      final Map<String, dynamic> metaParams = Map<String, dynamic>.from(params)
+        ..remove('imageBytes')
+        ..remove('imageData');
+      _sendSecureBinaryRequest(
+        <String, dynamic>{
+          'type': 'request',
+          'id': reqId,
+          'op': 'super_resolve_image',
+          'params': metaParams,
+        },
+        rawBytes,
+        onSent: () => _pendingRemoteSuperResolve.touch(reqId),
+        onError: () => _pendingRemoteSuperResolve.complete(reqId, null),
+      );
+      return future;
+    }
+    final Map<String, dynamic> jsonParams = Map<String, dynamic>.from(params);
+    if (providedBytes is List<int> && providedBytes.isNotEmpty) {
+      jsonParams
+        ..remove('imageBytes')
+        ..['imageData'] = base64UrlEncode(providedBytes).replaceAll('=', '');
+    }
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'super_resolve_image',
+        'params': jsonParams,
+      },
+      onSent: () => _pendingRemoteSuperResolve.touch(reqId),
+      onError: () => _pendingRemoteSuperResolve.complete(reqId, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<({List<int> bytes, String? mimeType})?> requestUrlImage({
+    required String url,
+    bool forceRefresh = false,
+  }) async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String reqId = 'ui${++_nextRequestId}';
+    final Future<({List<int> bytes, String? mimeType})?> future =
+        _pendingUrlImages.register(reqId, timeoutValue: null);
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'fetch_url_image',
+        'params': <String, dynamic>{
+          'url': url,
+          'forceRefresh': forceRefresh,
+        },
+      },
+      onSent: () => _pendingUrlImages.touch(reqId),
+      onError: () => _pendingUrlImages.complete(reqId, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<({List<int> bytes, bool embedded})?> requestRemoteInpaintEmbed(
+    Map<String, dynamic> params,
+  ) async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String reqId = 'ie${++_nextRequestId}';
+    final Future<({List<int> bytes, bool embedded})?> future =
+        _pendingRemoteInpaint.register(reqId, timeoutValue: null);
+    final bool useBinary = _capabilities.contains(
+      LanProtocolV2.binaryFramesCapability,
+    );
+    List<int>? rawBytes;
+    final Object? providedBytes = params['imageBytes'];
+    if (providedBytes is List<int> && providedBytes.isNotEmpty) {
+      rawBytes = providedBytes;
+    } else if (useBinary) {
+      final String encoded = params['imageData']?.toString() ?? '';
+      if (encoded.isNotEmpty) {
+        try {
+          rawBytes = _decodeBytes(encoded);
+        } on FormatException {
+          rawBytes = null;
+        }
+      }
+    }
+    if (useBinary && rawBytes != null && rawBytes.isNotEmpty) {
+      final Map<String, dynamic> metaParams = Map<String, dynamic>.from(params)
+        ..remove('imageBytes')
+        ..remove('imageData');
+      _sendSecureBinaryRequest(
+        <String, dynamic>{
+          'type': 'request',
+          'id': reqId,
+          'op': 'inpaint_and_embed',
+          'params': metaParams,
+        },
+        rawBytes,
+        onSent: () => _pendingRemoteInpaint.touch(reqId),
+        onError: () => _pendingRemoteInpaint.complete(reqId, null),
+      );
+      return future;
+    }
+    final Map<String, dynamic> jsonParams = Map<String, dynamic>.from(params);
+    if (providedBytes is List<int> && providedBytes.isNotEmpty) {
+      jsonParams
+        ..remove('imageBytes')
+        ..['imageData'] = base64UrlEncode(providedBytes).replaceAll('=', '');
+    }
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'inpaint_and_embed',
+        'params': jsonParams,
+      },
+      onSent: () => _pendingRemoteInpaint.touch(reqId),
+      onError: () => _pendingRemoteInpaint.complete(reqId, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> pushTranslationResult({
+    required String persistentKey,
+    required String sourceHash,
+    String? targetLanguage,
+    required Map<String, dynamic> result,
+  }) async {
+    if (_secureSession == null) {
+      return false;
+    }
+    final String reqId = 'ut${++_nextRequestId}';
+    final Future<bool> future = _pendingUploads.register(
+      reqId,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'upload_translation_result',
+        'params': <String, dynamic>{
+          'persistentKey': persistentKey,
+          'sourceHash': sourceHash,
+          if (targetLanguage != null && targetLanguage.isNotEmpty)
+            'targetLanguage': targetLanguage,
+          'result': result,
+        },
+      },
+      onSent: () => _pendingUploads.touch(reqId),
+      onError: () => _pendingUploads.complete(reqId, false),
     );
     return future;
   }
@@ -3791,6 +5041,20 @@ class _WebSocketLanPeerSession
       id,
       timeoutValue: false,
     );
+    if (_capabilities.contains(LanProtocolV2.binaryFramesCapability)) {
+      _sendSecureBinaryRequest(
+        <String, dynamic>{
+          'type': 'request',
+          'id': id,
+          'op': 'compute_put_artifact',
+          'params': <String, dynamic>{'kind': kind.wireName, 'hash': hash},
+        },
+        bytes,
+        onSent: () => _pendingUploads.touch(id),
+        onError: () => _pendingUploads.complete(id, false),
+      );
+      return future;
+    }
     _sendSecureRequest(
       <String, dynamic>{
         'type': 'request',
@@ -3831,6 +5095,20 @@ class _WebSocketLanPeerSession
     return future;
   }
 
+  void _sendCancelSuperResolve(String targetRequestId) {
+    if (_secureSession == null || targetRequestId.isEmpty) {
+      return;
+    }
+    unawaited(
+      _sendSecure(<String, dynamic>{
+        'type': 'request',
+        'id': 'csr${++_nextRequestId}',
+        'op': 'cancel_super_resolve',
+        'params': <String, dynamic>{'requestId': targetRequestId},
+      }).catchError((Object _) {}),
+    );
+  }
+
   void _sendSecureRequest(
     Map<String, dynamic> payload, {
     VoidCallback? onSent,
@@ -3850,7 +5128,31 @@ class _WebSocketLanPeerSession
     );
   }
 
+  void _sendSecureBinaryRequest(
+    Map<String, dynamic> meta,
+    List<int> payload, {
+    VoidCallback? onSent,
+    required VoidCallback onError,
+  }) {
+    unawaited(
+      _sendSecureBinary(meta, payload).then(
+        (_) => onSent?.call(),
+        onError: (Object _) {
+          try {
+            onError();
+          } on Object {
+            // Ignore duplicate completion on already-settled pending requests.
+          }
+        },
+      ),
+    );
+  }
+
   Future<void> _sendSecure(Map<String, dynamic> payload) {
+    final _LanV2SocketChannel? channel = _secureChannel;
+    if (channel != null) {
+      return channel.send(payload);
+    }
     final Future<void> next = _secureSendTail.then((_) async {
       final List<Map<String, dynamic>> records = await _secureSession!
           .encryptChunked(payload);
@@ -3862,8 +5164,48 @@ class _WebSocketLanPeerSession
     return next;
   }
 
-  Future<void> _handleSecureMessage(Map<String, dynamic> message) async {
+  Future<void> _sendSecureBinary(Map<String, dynamic> meta, List<int> payload) {
+    final _LanV2SocketChannel? channel = _secureChannel;
+    if (channel != null) {
+      return channel.sendBinary(meta, payload);
+    }
+    final Future<void> next = _secureSendTail.then((_) async {
+      final List<Uint8List> frames = await _secureSession!.encryptBinaryChunked(
+        meta,
+        payload,
+      );
+      for (final Uint8List frame in frames) {
+        _socket.add(frame);
+      }
+    });
+    _secureSendTail = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _handleSecureMessage(
+    Map<String, dynamic> message, {
+    Uint8List? binaryPayload,
+  }) async {
+    if (message['type'] == 'request') {
+      final _LanV2SocketChannel? channel = _secureChannel;
+      if (_onIncomingRequest != null && channel != null) {
+        await _onIncomingRequest(message, binaryPayload, channel);
+      }
+      return;
+    }
     if (message['type'] == LanComputeRuntime.envelopeType) {
+      final _LanV2SocketChannel? channel = _secureChannel;
+      if (_onIncomingComputeEnvelope != null && channel != null) {
+        final Map<String, dynamic>? inner =
+            message['message'] is Map
+                ? Map<String, dynamic>.from(message['message'] as Map)
+                : null;
+        final String? innerType = inner?['type'] as String?;
+        if (innerType == 'taskRequest' || innerType == 'cancel') {
+          await _onIncomingComputeEnvelope(message, channel);
+          return;
+        }
+      }
       await _computeRuntime.handleEnvelope(message);
       return;
     }
@@ -3930,11 +5272,26 @@ class _WebSocketLanPeerSession
         _pendingTranslationResults.complete(id, null);
       } else if (op == 'compute_get_artifact') {
         _pendingComputeArtifacts.complete(id, null);
-      } else if (op == 'upload_cache' || op == 'compute_put_artifact') {
+      } else if (op == 'list_ai_models') {
+        _pendingRemoteModels.complete(id, null);
+      } else if (op == 'tts_synthesize') {
+        _pendingRemoteTts.complete(id, null);
+      } else if (op == 'super_resolve_image') {
+        _pendingRemoteSuperResolve.complete(id, null);
+      } else if (op == 'fetch_url_image') {
+        _pendingUrlImages.complete(id, null);
+      } else if (op == 'inpaint_and_embed') {
+        _pendingRemoteInpaint.complete(id, null);
+      } else if (op == 'upload_cache' ||
+          op == 'compute_put_artifact' ||
+          op == 'upload_translation_result') {
         _pendingUploads.complete(id, false);
       } else if (op == 'download_gallery' ||
           op == 'push_history' ||
-          op == 'push_login_state') {
+          op == 'push_login_state' ||
+          op == 'download_ai_model' ||
+          op == 'delete_ai_model' ||
+          op == 'select_ai_model') {
         _pendingDownloads.complete(id, false);
       }
       return;
@@ -3987,18 +5344,121 @@ class _WebSocketLanPeerSession
           message['data'] is Map
               ? Map<String, dynamic>.from(message['data'] as Map)
               : null;
-      final String? encoded = data?['data'] as String?;
       final List<int>? bytes =
-          encoded != null && encoded.isNotEmpty ? _decodeBytes(encoded) : null;
+          binaryPayload != null && binaryPayload.isNotEmpty
+              ? binaryPayload
+              : (() {
+                final String? encoded = data?['data'] as String?;
+                return encoded != null && encoded.isNotEmpty
+                    ? _decodeBytes(encoded)
+                    : null;
+              })();
       if (bytes != null) {
         _onBytesReceived(bytes.length);
       }
       _pendingComputeArtifacts.complete(id, bytes);
-    } else if (op == 'upload_cache' || op == 'compute_put_artifact') {
+    } else if (op == 'upload_cache' ||
+        op == 'compute_put_artifact' ||
+        op == 'upload_translation_result') {
       _pendingUploads.complete(id, true);
+    } else if (op == 'list_ai_models') {
+      final Map<String, dynamic> data = Map<String, dynamic>.from(
+        message['data'] as Map? ?? const {},
+      );
+      final List<Map<String, dynamic>> models =
+          (data['models'] as List? ?? const [])
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList(growable: false);
+      _pendingRemoteModels.complete(id, models);
+    } else if (op == 'tts_synthesize') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final List<int>? bytes =
+          binaryPayload != null && binaryPayload.isNotEmpty
+              ? binaryPayload
+              : (() {
+                final String? encoded = data?['audio'] as String?;
+                return encoded != null && encoded.isNotEmpty
+                    ? _decodeBytes(encoded)
+                    : null;
+              })();
+      if (bytes != null) {
+        _onBytesReceived(bytes.length);
+      }
+      _pendingRemoteTts.complete(id, bytes);
+    } else if (op == 'super_resolve_image') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final List<int>? bytes =
+          binaryPayload != null && binaryPayload.isNotEmpty
+              ? binaryPayload
+              : (() {
+                final String? encoded = data?['imageData'] as String?;
+                return encoded != null && encoded.isNotEmpty
+                    ? _decodeBytes(encoded)
+                    : null;
+              })();
+      if (bytes != null) {
+        _onBytesReceived(bytes.length);
+      }
+      _pendingRemoteSuperResolve.complete(id, bytes);
+    } else if (op == 'fetch_url_image') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final List<int>? bytes =
+          binaryPayload != null && binaryPayload.isNotEmpty
+              ? binaryPayload
+              : (() {
+                final String? encoded = data?['imageData'] as String?;
+                return encoded != null && encoded.isNotEmpty
+                    ? _decodeBytes(encoded)
+                    : null;
+              })();
+      if (bytes != null) {
+        _onBytesReceived(bytes.length);
+      }
+      _pendingUrlImages.complete(
+        id,
+        bytes != null && bytes.isNotEmpty
+            ? (bytes: bytes, mimeType: data?['mimeType'] as String?)
+            : null,
+      );
+    } else if (op == 'inpaint_and_embed') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final List<int>? bytes =
+          binaryPayload != null && binaryPayload.isNotEmpty
+              ? binaryPayload
+              : (() {
+                final String? encoded = data?['imageData'] as String?;
+                return encoded != null && encoded.isNotEmpty
+                    ? _decodeBytes(encoded)
+                    : null;
+              })();
+      if (bytes != null) {
+        _onBytesReceived(bytes.length);
+      }
+      _pendingRemoteInpaint.complete(
+        id,
+        bytes != null && bytes.isNotEmpty
+            ? (bytes: bytes, embedded: data?['embedded'] == true)
+            : null,
+      );
     } else if (op == 'download_gallery' ||
         op == 'push_history' ||
-        op == 'push_login_state') {
+        op == 'push_login_state' ||
+        op == 'download_ai_model' ||
+        op == 'delete_ai_model' ||
+        op == 'select_ai_model') {
       _pendingDownloads.complete(id, true);
     }
   }

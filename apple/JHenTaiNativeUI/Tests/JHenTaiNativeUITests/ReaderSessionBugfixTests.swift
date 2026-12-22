@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import JHenTaiNativeUI
 
@@ -282,5 +283,215 @@ struct ReaderSessionBugfixTests {
         #expect(!ReaderAutoTurnAdvance.hasForwardTarget(
             pageIndex: 0, totalPages: 1, mode: .vertical, displayFirstPageAlone: true
         ))
+    }
+
+    @Test("Viewport zoom math clamps scale and offset to viewport bounds")
+    func viewportZoomClamping() {
+        #expect(ReaderViewportZoomMath.clampedScale(0.5) == 1.0)
+        #expect(ReaderViewportZoomMath.clampedScale(2.2) == 2.2)
+        #expect(ReaderViewportZoomMath.clampedScale(6.0) == 4.0)
+
+        let size = CGSize(width: 400, height: 800)
+        #expect(ReaderViewportZoomMath.clampedOffset(
+            CGSize(width: 120, height: -80), scale: 1.0, viewportSize: size
+        ) == .zero)
+        #expect(ReaderViewportZoomMath.clampedOffset(
+            CGSize(width: 120, height: -80), scale: 1.0005, viewportSize: size
+        ) == .zero)
+
+        let clamped = ReaderViewportZoomMath.clampedOffset(
+            CGSize(width: 300, height: -600), scale: 2.0, viewportSize: size
+        )
+        #expect(clamped == CGSize(width: 200, height: -400))
+    }
+
+    @Test("Viewport zoom preserves focal point when zooming from non-center anchor")
+    func viewportZoomAnchoredOffset() {
+        let size = CGSize(width: 400, height: 800)
+        let anchor = UnitPoint(x: 0.75, y: 0.25)
+        // Center-relative anchor point p = (100, -200).
+        // Zooming 1.0 -> 2.0: o2 = 0 * 2 + p * (1 - 2) = (-100, 200), within bounds (±200, ±400).
+        let next = ReaderViewportZoomMath.anchoredOffset(
+            currentOffset: .zero,
+            currentScale: 1.0,
+            nextScale: 2.0,
+            anchor: anchor,
+            viewportSize: size
+        )
+        #expect(abs(next.width - (-100)) < 0.001)
+        #expect(abs(next.height - 200) < 0.001)
+
+        // Zooming 1.0 -> 2.0 from corner (1, 1): raw (-200, -400), right on bounds.
+        let corner = ReaderViewportZoomMath.anchoredOffset(
+            currentOffset: .zero,
+            currentScale: 1.0,
+            nextScale: 2.0,
+            anchor: UnitPoint(x: 1.0, y: 1.0),
+            viewportSize: size
+        )
+        #expect(abs(corner.width - (-200)) < 0.001)
+        #expect(abs(corner.height - (-400)) < 0.001)
+
+        // Extreme offset is clamped to max bounds.
+        let overshot = ReaderViewportZoomMath.anchoredOffset(
+            currentOffset: CGSize(width: 500, height: -900),
+            currentScale: 2.0,
+            nextScale: 3.0,
+            anchor: UnitPoint(x: 0.0, y: 1.0),
+            viewportSize: size
+        )
+        #expect(overshot == CGSize(width: 400, height: -800))
+    }
+
+    @Test("Double-tap zoom respects configured scale up to max and resets when zoomed")
+    func viewportDoubleTapTargetScale() {
+        #expect(ReaderViewportZoomMath.doubleTapTargetScale(currentScale: 1.0, configuredScale: 2.5) == 2.5)
+        #expect(ReaderViewportZoomMath.doubleTapTargetScale(currentScale: 1.0, configuredScale: 3.0) == 3.0)
+        #expect(ReaderViewportZoomMath.doubleTapTargetScale(currentScale: 1.0, configuredScale: 5.5) == 4.0)
+        #expect(ReaderViewportZoomMath.doubleTapTargetScale(currentScale: 1.0, configuredScale: 1.1) == 1.5)
+        #expect(ReaderViewportZoomMath.doubleTapTargetScale(currentScale: 1.2, configuredScale: 2.5) == 1.0)
+        #expect(ReaderViewportZoomMath.doubleTapTargetScale(currentScale: 2.5, configuredScale: 2.5) == 1.0)
+    }
+
+    @Test("Continuous pan delta lets ScrollView own primary axis except at edges")
+    func viewportContinuousPanFiltering() {
+        // Paged mode passes full translation.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 30, height: 80),
+            axis: .paged,
+            isAtScrollStart: false,
+            isAtScrollEnd: false
+        ) == CGSize(width: 30, height: 80))
+
+        // Vertical continuous: mostly vertical drag mid-scroll produces zero pan.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 10, height: -60),
+            axis: .verticalContinuous,
+            isAtScrollStart: false,
+            isAtScrollEnd: false
+        ) == .zero)
+
+        // Vertical continuous: horizontal drag pans X only mid-scroll.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: -50, height: 20),
+            axis: .verticalContinuous,
+            isAtScrollStart: false,
+            isAtScrollEnd: false
+        ) == CGSize(width: -50, height: 0))
+
+        // Vertical continuous: at start edge dragging down allows Y reveal; dragging up does not.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 5, height: 40),
+            axis: .verticalContinuous,
+            isAtScrollStart: true,
+            isAtScrollEnd: false
+        ) == CGSize(width: 0, height: 40))
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 5, height: -40),
+            axis: .verticalContinuous,
+            isAtScrollStart: true,
+            isAtScrollEnd: false
+        ) == .zero)
+
+        // Vertical continuous: at end edge dragging up allows Y reveal.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 5, height: -40),
+            axis: .verticalContinuous,
+            isAtScrollStart: false,
+            isAtScrollEnd: true
+        ) == CGSize(width: 0, height: -40))
+
+        // Horizontal continuous: mostly horizontal drag mid-scroll produces zero pan.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: -60, height: 10),
+            axis: .horizontalContinuous,
+            isAtScrollStart: false,
+            isAtScrollEnd: false
+        ) == .zero)
+
+        // Horizontal continuous: vertical drag pans Y only mid-scroll.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 15, height: -45),
+            axis: .horizontalContinuous,
+            isAtScrollStart: false,
+            isAtScrollEnd: false
+        ) == CGSize(width: 0, height: -45))
+
+        // Horizontal continuous: edge reveal at start/end.
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: 35, height: 5),
+            axis: .horizontalContinuous,
+            isAtScrollStart: true,
+            isAtScrollEnd: false
+        ) == CGSize(width: 35, height: 0))
+        #expect(ReaderViewportZoomMath.continuousPanDelta(
+            translation: CGSize(width: -35, height: 5),
+            axis: .horizontalContinuous,
+            isAtScrollStart: false,
+            isAtScrollEnd: true
+        ) == CGSize(width: -35, height: 0))
+    }
+
+    @MainActor
+    @Test("Viewport zoom controller emits onZoomedChanged only on zoomed state transitions")
+    func viewportZoomControllerTransitions() {
+        let controller = ReaderViewportZoomController()
+        let size = CGSize(width: 400, height: 800)
+        var events: [Bool] = []
+        controller.onZoomedChanged = { events.append($0) }
+
+        controller.applyIncrementalZoom(factor: 1.5, location: CGPoint(x: 200, y: 400), in: size)
+        controller.applyIncrementalZoom(factor: 1.2, location: CGPoint(x: 200, y: 400), in: size)
+        controller.commitPinch(magnification: 1.1, anchor: .center, in: size)
+        #expect(events == [true])
+        #expect(controller.isZoomed)
+
+        controller.reset(animated: false)
+        controller.reset(animated: false)
+        #expect(events == [true, false])
+        #expect(!controller.isZoomed)
+    }
+
+    @MainActor
+    @Test("Live pinch shrink from 2.5x to 1.0x finishes cleanly without snapping back to 2.5x")
+    func viewportLivePinchShrinkFinishesCleanly() {
+        let controller = ReaderViewportZoomController()
+        let size = CGSize(width: 400, height: 800)
+        var events: [Bool] = []
+        controller.onZoomedChanged = { events.append($0) }
+
+        // Zoom in to 2.5x from an off-center anchor and finish.
+        controller.updatePinch(
+            baseScale: 1.0,
+            baseOffset: .zero,
+            magnification: 2.5,
+            anchor: UnitPoint(x: 0.75, y: 0.25),
+            in: size
+        )
+        #expect(controller.scale == 2.5)
+        #expect(events.isEmpty) // Mid-pinch must not emit zoomed transitions.
+        controller.finishPinch()
+        #expect(events == [true])
+        #expect(controller.isZoomed)
+
+        // Pinch down from 2.5x to 1.0x.
+        let baseScale = controller.scale
+        let baseOffset = controller.offset
+        controller.updatePinch(
+            baseScale: baseScale,
+            baseOffset: baseOffset,
+            magnification: 0.4,
+            anchor: .center,
+            in: size
+        )
+        #expect(controller.scale == 1.0)
+        #expect(controller.offset == .zero)
+        #expect(events == [true])
+
+        controller.finishPinch()
+        #expect(controller.scale == 1.0)
+        #expect(controller.offset == .zero)
+        #expect(!controller.isZoomed)
+        #expect(events == [true, false])
     }
 }

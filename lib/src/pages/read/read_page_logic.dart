@@ -57,8 +57,11 @@ import '../../routes/routes.dart';
 import '../../service/local_config_service.dart';
 import '../../service/log.dart';
 import '../../service/lan_sharing_runtime.dart';
+import '../../service/lan_device_trust_service.dart';
+import '../../service/fish_audio_speech_service.dart';
 import '../../service/gallery_download/gallery_images_retainer.dart';
 import '../../service/read_progress_service.dart';
+import '../../setting/fish_audio_setting.dart';
 import '../../setting/image_translation_setting.dart';
 import '../../setting/preference_setting.dart';
 import '../../setting/performance_setting.dart';
@@ -69,8 +72,10 @@ import '../../utils/toast_util.dart';
 import '../../widget/auto_mode_interval_dialog.dart';
 import '../../widget/eh_image.dart';
 import '../../widget/image_translation_config_sheet.dart';
+import '../../widget/reader_voice_config_sheet.dart';
 import '../../widget/loading_state_indicator.dart';
 import '../home_page.dart';
+import '../setting/advanced/fish_audio/setting_fish_audio_page.dart';
 import '../setting/advanced/image_translation/setting_image_translation_page.dart';
 import '../setting/read/setting_read_page.dart';
 import '../setting/read/tap_zone/setting_tap_zone_page.dart';
@@ -210,6 +215,8 @@ class ReadPageLogic extends GetxController
   late final ReaderFloatingBallPositionStore readerFloatingBallPositionStore;
   late final ReaderFloatingBallPositionStore
       readerBookmarkFloatingBallPositionStore;
+  late final ReaderFloatingBallPositionStore
+      readerVoiceFloatingBallPositionStore;
 
   bool inited = false;
   Completer<void> delayInitCompleter = Completer<void>();
@@ -225,6 +232,9 @@ class ReadPageLogic extends GetxController
     readerFloatingBallPositionStore = ReaderFloatingBallPositionStore();
     readerBookmarkFloatingBallPositionStore = ReaderFloatingBallPositionStore(
       storagePrefix: 'bookmark',
+    );
+    readerVoiceFloatingBallPositionStore = ReaderFloatingBallPositionStore(
+      storagePrefix: 'voice',
     );
     readerPerformanceGovernor = ReaderPerformanceGovernor(
       onPolicyChanged: _applyReaderPerformancePolicy,
@@ -621,6 +631,7 @@ class ReadPageLogic extends GetxController
     // Leaving the gallery must stop any in-flight translation batch so the
     // OCR/API work is not carried on in the background.
     imageTranslationService.cancelBatch();
+    unawaited(fishAudioSpeechService.stop());
     _cancelInpaintingTasks();
     for (final ImageTranslationRequest request
         in state.imageTranslationRequests.values) {
@@ -2040,6 +2051,136 @@ class ReadPageLogic extends GetxController
     } else {
       await _pushReadSettingPage();
     }
+  }
+
+  Future<void> toggleTranslationFloatingBall() async {
+    await readSetting.saveEnableTranslationFloatingBall(
+      !readSetting.enableTranslationFloatingBall.value,
+    );
+    updateSafely([translationMenuId, readerFloatingBallId]);
+  }
+
+  Future<void> toggleVoiceFloatingBall() async {
+    await fishAudioSetting.saveEnableVoiceFloatingBall(
+      !fishAudioSetting.enableVoiceFloatingBall.value,
+    );
+  }
+
+  Future<void> toggleSpeakCurrentPage(
+    BuildContext context, {
+    bool forceRegenerate = false,
+  }) async {
+    if (fishAudioSpeechService.isBusy && !forceRegenerate) {
+      await fishAudioSpeechService.stop();
+      return;
+    }
+    final bool isMobile = GetPlatform.isAndroid || GetPlatform.isIOS;
+    if (isMobile && !lanDeviceTrustService.hasConnectedDevice) {
+      toast('fishAudioMobileHostRequired'.tr);
+      return;
+    }
+    final int pageIndex = state.readPageInfo.currentImageIndex;
+    final ImageTranslationRequest? request =
+        state.imageTranslationRequests[pageIndex];
+    final String cacheKey = request?.cacheKey ?? _batchPageKey(pageIndex);
+    final ImageTranslationResult result = imageTranslationService.resultFor(
+      cacheKey,
+    );
+    final String text = switch (fishAudioSetting.textSource.value) {
+      FishAudioTextSource.translatedFirst =>
+        result.translatedText.trim().isNotEmpty
+            ? result.translatedText
+            : result.sourceText,
+      FishAudioTextSource.ocrOriginal => result.sourceText,
+      FishAudioTextSource.vlmScript =>
+        result.translatedText.trim().isNotEmpty
+            ? result.translatedText
+            : result.sourceText,
+    };
+    if (text.trim().isEmpty) {
+      toast('readerVoiceNoText'.tr);
+      return;
+    }
+    await fishAudioSpeechService.speakText(
+      pageIndex: pageIndex,
+      text: text,
+      forceRegenerate: forceRegenerate,
+    );
+  }
+
+  Future<void> openFishAudioVoiceConfig(BuildContext context) async {
+    restoreImmersiveMode();
+    if (styleSetting.isInDesktopLayout || styleSetting.isInTabletLayout) {
+      await _showFishAudioVoiceDrawer(context);
+    } else {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (sheetContext) => const FractionallySizedBox(
+          heightFactor: 0.92,
+          child: ReaderVoiceConfigSheet(),
+        ),
+      );
+    }
+    applyCurrentImmersiveMode();
+    state.focusNode.requestFocus();
+  }
+
+  Future<void> _showFishAudioVoiceDrawer(BuildContext context) async {
+    final GlobalKey<NavigatorState> configNavigatorKey =
+        GlobalKey<NavigatorState>();
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierColor: Colors.black.withValues(alpha: 0.4),
+      builder: (dialogContext) {
+        double width = MediaQuery.of(context).size.width * 0.55;
+        if (width < 360) {
+          width = 360;
+        }
+        if (width > 600) {
+          width = 600;
+        }
+        final Widget content = Navigator(
+          key: configNavigatorKey,
+          initialRoute: '/',
+          onGenerateRoute: (settings) {
+            if (settings.name == '/') {
+              return _buildDrawerRoute(
+                settings: settings,
+                useCupertino: preferenceSetting.enableSwipeBackGesture.isTrue,
+                builder: (_) => ReaderVoiceConfigSheet(
+                  onClose: () => Navigator.of(dialogContext).pop(),
+                  onOpenAdvancedSettings: () =>
+                      configNavigatorKey.currentState?.pushNamed('/advanced'),
+                ),
+              );
+            }
+            if (settings.name == '/advanced') {
+              return _buildDrawerRoute(
+                settings: settings,
+                useCupertino: preferenceSetting.enableSwipeBackGesture.isTrue,
+                builder: (_) => const SettingFishAudioPage(),
+              );
+            }
+            return null;
+          },
+        );
+        return Align(
+          alignment: Alignment.centerRight,
+          child: SizedBox(
+            width: width,
+            height: double.infinity,
+            child: Material(
+              elevation: 16,
+              color: Colors.transparent,
+              child: content,
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Future<void> openImageTranslationConfig(BuildContext context) async {

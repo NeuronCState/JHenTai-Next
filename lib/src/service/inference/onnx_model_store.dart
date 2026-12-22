@@ -1,14 +1,17 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:get/get.dart' hide Response;
+import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 import 'package:path/path.dart';
 
+import '../engine/aria2_downloader.dart';
 import 'onnx_runtime.dart';
 
 enum OnnxModelSource { modelScope, huggingFace, github, gitee }
@@ -48,6 +51,9 @@ class OnnxModelStore extends GetxController {
   /// 6 x 64), x4, identical [0,1] RGB contract — a fast/light anime preset.
   static const String superResolutionFastManifestId =
       'realesrgan-x4plus-anime-4b32f';
+
+  /// Ultra-lightweight SPAN x4 super-resolution model (1.7 MB, opset 17).
+  static const String spanX4ManifestId = 'span-x4-nomosuni';
 
   static const String miganInpaintManifestId = 'migan-pipeline-v2';
   static const String ctdDetectionManifestId = 'comic-text-detector-beta-0.3';
@@ -172,6 +178,7 @@ class OnnxModelStore extends GetxController {
     OnnxModelManifest(
       id: superResolutionManifestId,
       kind: 'superResolution',
+      architecture: 'CNN',
       version: 'Real-ESRGAN-v0.2.2.4-onnx-deepghs-35e0ed8',
       displayName: 'Real-ESRGAN x4plus-anime-6B',
       description: 'onnxModelDescRealEsrgan6B',
@@ -199,6 +206,7 @@ class OnnxModelStore extends GetxController {
     OnnxModelManifest(
       id: superResolutionFastManifestId,
       kind: 'superResolution',
+      architecture: 'CNN',
       version: 'Real-ESRGAN-v0.2.5.0-anime-4B32F',
       displayName: 'Real-ESRGAN anime 4B32F（快速档）',
       description: 'onnxModelDescRealEsrgan4B32F',
@@ -219,6 +227,355 @@ class OnnxModelStore extends GetxController {
                 'https://www.modelscope.cn/models/deepghs/imgutils-models/resolve/master/real_esrgan/RealESRGAN_x4plus_anime_4B32F.onnx',
             OnnxModelSource.huggingFace:
                 'https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_4B32F.onnx?download=true',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: spanX4ManifestId,
+      kind: 'superResolution',
+      architecture: 'SPAN',
+      version: 'NomosUni-SPAN-x4-fp32-opset17',
+      displayName: 'SPAN x4 · NomosUni (超轻量高速)',
+      description: '1.7 MB · 低分辨率老图 / 高压缩网图（4 倍，ModelScope 直连）',
+      licenseName: 'CC0-1.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomosUni_span_multijpg_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomosUni_span_multijpg_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '4xNomosUni_span_multijpg_fp32_opset17.onnx',
+          sizeBytes: 1717409,
+          sha256:
+              'a435b009109e72c50ce95927dab0a6dde63e594cf57ba5a18ba63da67355698a',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/4xNomosUni_span_multijpg_fp32_opset17/resolve/master/4xNomosUni_span_multijpg_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    // HAT (Hybrid Attention Transformer — desktop host quality tier)
+    OnnxModelManifest(
+      id: 'hat-s-nomos8k-x4',
+      kind: 'superResolution',
+      architecture: 'HAT',
+      scale: 4,
+      version: 'Nomos8kSCHAT-S-fp32-opset17',
+      displayName: 'Nomos8k HAT-S (x4)',
+      description: '111 MB · 画集、高精度 CG（主机推荐）',
+      licenseName: 'Apache-2.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomos8kSCHAT-S_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomos8kSCHAT-S_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '4xNomos8kSCHAT-S_fp32_opset17.onnx',
+          sizeBytes: 116353993,
+          sha256:
+              '13a11e6fcde018402a742d088f957a10c5347d769996e0d37b3e39a8699c6882',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/4xNomos8kSCHAT-S_fp32_opset17/resolve/master/4xNomos8kSCHAT-S_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'hat-l-nomos8k-x4',
+      kind: 'superResolution',
+      architecture: 'HAT',
+      scale: 4,
+      version: 'Nomos8kHAT-L-otf-fp32-opset17',
+      displayName: 'Nomos8k HAT-L (x4)',
+      description: '304 MB · 顶级画集与精细插画（仅建议桌面主机）',
+      licenseName: 'Apache-2.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomos8kHAT-L_otf_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomos8kHAT-L_otf_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '4xNomos8kHAT-L_otf_fp32_opset17.onnx',
+          sizeBytes: 319037798,
+          sha256:
+              'fa7091cf780af277f446a21f73928e9a177d37d4b703c53c5ad9f772535a1862',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/4xNomos8kHAT-L_otf_fp32_opset17/resolve/master/4xNomos8kHAT-L_otf_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    // DAT / DAT2 (Dual Aggregation Transformer)
+    OnnxModelManifest(
+      id: 'dat2-evangelion-x2',
+      kind: 'superResolution',
+      architecture: 'DAT',
+      scale: 2,
+      version: 'Evangelion-DAT2-fp32-op17',
+      displayName: 'Evangelion DAT2 (x2)',
+      description: '45.9 MB · 动漫、彩漫、二次元 CG / 插画',
+      licenseName: 'Apache-2.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xEvangelion_dat2_fp32_op17_optim',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xEvangelion_dat2_fp32_op17_optim',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '2xEvangelion_dat2_fp32_op17_optim.onnx',
+          sizeBytes: 48169592,
+          sha256:
+              '6ad7486778754a710fa3a3acf0f53cce395561119d4b67500245feb7f9ad5f33',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/2xEvangelion_dat2_fp32_op17_optim/resolve/master/2xEvangelion_dat2_fp32_op17_optim.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'dat2-nomosuni-multijpg-x4',
+      kind: 'superResolution',
+      architecture: 'DAT',
+      scale: 4,
+      version: 'NomosUniDAT2-multijpg-fp32-opset17',
+      displayName: 'NomosUni DAT2 MultiJPG (x4)',
+      description: '46.5 MB · 高压缩扫描图、网图、复杂纹理修复',
+      licenseName: 'CC0-1.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomosUniDAT2_multijpg_ldl_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomosUniDAT2_multijpg_ldl_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '4xNomosUniDAT2_multijpg_ldl_fp32_opset17.onnx',
+          sizeBytes: 48752245,
+          sha256:
+              'd40110d49c940d9a9dbccde029b02d56eaea442461f0edf74f3750e9b96257a9',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/4xNomosUniDAT2_multijpg_ldl_fp32_opset17/resolve/master/4xNomosUniDAT2_multijpg_ldl_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    // PLKSR (Balanced tier)
+    OnnxModelManifest(
+      id: 'plksr-nomoswebphoto-x4',
+      kind: 'superResolution',
+      architecture: 'PLKSR',
+      scale: 4,
+      version: 'NomosWebPhoto-RealPLKSR-fp32-opset17',
+      displayName: 'NomosWebPhoto RealPLKSR (x4)',
+      description: '28.4 MB · 写实画集、同人本扫描、混合图文',
+      licenseName: 'CC0-1.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomosWebPhoto_RealPLKSR_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/4xNomosWebPhoto_RealPLKSR_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '4xNomosWebPhoto_RealPLKSR_fp32_opset17.onnx',
+          sizeBytes: 29805849,
+          sha256:
+              '146669e66cd3b22a4b97b0cf83f9bb2bcf20cd4ffd51fe76f91b95a4a8002df6',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/4xNomosWebPhoto_RealPLKSR_fp32_opset17/resolve/master/4xNomosWebPhoto_RealPLKSR_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    // SPAN (On-device recommended fast tier)
+    OnnxModelManifest(
+      id: 'span-hfa2k-x2',
+      kind: 'superResolution',
+      architecture: 'SPAN',
+      scale: 2,
+      version: 'HFA2kSPAN-fp32-opset17',
+      displayName: 'HFA2k SPAN (x2)',
+      description: '1.6 MB · 干净二次元 CG、插画、高清彩漫',
+      licenseName: 'CC0-1.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xHFA2kSPAN_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xHFA2kSPAN_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '2xHFA2kSPAN_fp32_opset17.onnx',
+          sizeBytes: 1655053,
+          sha256:
+              'c2a18389b5dbf67fd83825db076d88c6d0b0a52974d974dd1c32e7fa50e1558b',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/2xHFA2kSPAN_fp32_opset17/resolve/master/2xHFA2kSPAN_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'span-hfa2k-ludvae-x2',
+      kind: 'superResolution',
+      architecture: 'SPAN',
+      scale: 2,
+      version: 'HFA2k-LUDVAE-SPAN-fp32-opset17',
+      displayName: 'HFA2k LUDVAE SPAN (x2)',
+      description: '1.6 MB · 柔和光影 CG、彩漫、视觉小说',
+      licenseName: 'CC0-1.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xHFA2k_LUDVAE_SPAN_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xHFA2k_LUDVAE_SPAN_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '2xHFA2k_LUDVAE_SPAN_fp32_opset17.onnx',
+          sizeBytes: 1655053,
+          sha256:
+              '9302e8bdacfb66da0c83d6121cb55b39f34341896fc6b7141133640f9c0f85b4',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/2xHFA2k_LUDVAE_SPAN_fp32_opset17/resolve/master/2xHFA2k_LUDVAE_SPAN_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'span-nomosuni-x2',
+      kind: 'superResolution',
+      architecture: 'SPAN',
+      scale: 2,
+      version: 'NomosUni-SPAN-x2-fp32-opset17',
+      displayName: 'NomosUni SPAN MultiJPG (x2)',
+      description: '1.6 MB · 中轻度压缩漫画 / 扫描图去 JPEG 噪点',
+      licenseName: 'CC0-1.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xNomosUni_span_multijpg_fp32_opset17',
+      sourceProjectUrl:
+          'https://www.modelscope.cn/models/nesaorg/2xNomosUni_span_multijpg_fp32_opset17',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '2xNomosUni_span_multijpg_fp32_opset17.onnx',
+          sizeBytes: 1655053,
+          sha256:
+              '4c088922fcb40584a95a1b98009e3042a61ada46f237a9e72e8a2ed127832004',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/nesaorg/2xNomosUni_span_multijpg_fp32_opset17/resolve/master/2xNomosUni_span_multijpg_fp32_opset17.onnx',
+          },
+        ),
+      ],
+    ),
+    // CNN (Ultra-fast & manga halftone specialists)
+    OnnxModelManifest(
+      id: 'animejanai-v2-suc-x2',
+      kind: 'superResolution',
+      architecture: 'CNN',
+      scale: 2,
+      version: 'AnimeJaNai-V2-SUC-100k-op18',
+      displayName: 'AnimeJaNai V2 SuperUltraCompact (x2)',
+      description: '0.18 MB · 移动端实时翻页超分、彩漫线条极速增强',
+      licenseName: 'MIT',
+      licenseUrl:
+          'https://www.modelscope.cn/models/OndeviceKit/ondevice-kit-superres',
+      sourceProjectUrl: 'https://github.com/the-database/mpv-AnimeJaNai',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '2x_AnimeJaNai_V2_SuperUltraCompact_100k_op18_clamp.onnx',
+          sizeBytes: 185002,
+          sha256:
+              '3ec10bbfddfe5bbbb2ed16a745e5752b8aa42d1839fc988649c90237d5d67aaf',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/OndeviceKit/ondevice-kit-superres/resolve/master/2x_AnimeJaNai_V2_SuperUltraCompact_100k_op18_clamp.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'realcugan-pro-conservative-x2',
+      kind: 'superResolution',
+      architecture: 'CNN',
+      scale: 2,
+      version: 'RealCUGAN-pro-conservative-2x-op18',
+      displayName: 'Real-CUGAN Pro Conservative (x2)',
+      description: '4.9 MB · 黑白日漫正文、细网点保真',
+      licenseName: 'MIT',
+      licenseUrl:
+          'https://www.modelscope.cn/models/OndeviceKit/ondevice-kit-superres',
+      sourceProjectUrl: 'https://github.com/bilibili/ailab',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: 'cugan_pro-conservative-up2x_op18_clamp_colorfix.onnx',
+          sizeBytes: 5164960,
+          sha256:
+              '72ed47c1b049092529285610efb69452d71c9ae408b1779d1320a0830f033f42',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/OndeviceKit/ondevice-kit-superres/resolve/master/cugan_pro-conservative-up2x_op18_clamp_colorfix.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'mangajanai-v1-1600p-x2',
+      kind: 'superResolution',
+      architecture: 'CNN',
+      scale: 2,
+      version: 'MangaJaNai-V1-1600p-ESRGAN-90k',
+      displayName: 'MangaJaNai V1 1600p (x2)',
+      description: '64.1 MB · 黑白漫画正文与精细网点（2 倍，HF 镜像）',
+      licenseName: 'MIT',
+      licenseUrl: 'https://github.com/the-database/MangaJaNai',
+      sourceProjectUrl: 'https://huggingface.co/haesslerian/MangaJaNai_V1_ONNX',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '2x_MangaJaNai_1600p_V1_ESRGAN_90k.onnx',
+          sizeBytes: 67191396,
+          sha256:
+              '214a387e64a71c1e41751453269ee2ff1ee9f33b32429c615dc7ea91238d9ee0',
+          urls: {
+            OnnxModelSource.huggingFace:
+                'https://hf-mirror.com/haesslerian/MangaJaNai_V1_ONNX/resolve/main/2x_MangaJaNai_1600p_V1_ESRGAN_90k.onnx?download=true',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: 'mangajanai-v1-1600p-x4',
+      kind: 'superResolution',
+      architecture: 'CNN',
+      scale: 4,
+      version: 'MangaJaNai-V1-1600p-ESRGAN-70k',
+      displayName: 'MangaJaNai V1 1600p (x4)',
+      description: '64.1 MB · 黑白漫画正文与精细网点（4 倍，HF 镜像）',
+      licenseName: 'MIT',
+      licenseUrl: 'https://github.com/the-database/MangaJaNai',
+      sourceProjectUrl: 'https://huggingface.co/haesslerian/MangaJaNai_V1_ONNX',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: '4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx',
+          sizeBytes: 67167193,
+          sha256:
+              '96889eba011e903e8fe9927ca44aaa51c6452774328cfdd253906e516f37d4e0',
+          urls: {
+            OnnxModelSource.huggingFace:
+                'https://hf-mirror.com/haesslerian/MangaJaNai_V1_ONNX/resolve/main/4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx?download=true',
           },
         ),
       ],
@@ -343,8 +700,9 @@ class OnnxModelStore extends GetxController {
       followRedirects: true,
     ),
   );
-  Future<void>? _activeDownload;
-  CancelToken? _downloadCancelToken;
+  final Map<String, Future<void>> _activeDownloads = <String, Future<void>>{};
+  final Map<String, CancelToken> _downloadCancelTokens =
+      <String, CancelToken>{};
 
   Directory rootDir() =>
       Directory(join(pathService.jhOcrModelDir.path, 'onnx'));
@@ -367,6 +725,9 @@ class OnnxModelStore extends GetxController {
       .where((OnnxModelManifest manifest) => manifest.kind == kind)
       .toList();
 
+  int superResolutionScaleFor(String manifestId) =>
+      manifestOf(manifestId)?.scale ?? 4;
+
   List<OnnxModelSource> availableSources(String manifestId) =>
       manifestOf(manifestId)?.availableSources ?? const [];
 
@@ -384,6 +745,9 @@ class OnnxModelStore extends GetxController {
     }
     if (sources.isEmpty) {
       throw StateError('no model source for $manifestId');
+    }
+    if (sources.contains(OnnxModelSource.modelScope)) {
+      return OnnxModelSource.modelScope;
     }
     return sources.first;
   }
@@ -498,21 +862,19 @@ class OnnxModelStore extends GetxController {
     OnnxModelSource? source,
     void Function(String fileId, int receivedBytes, int totalBytes)? onProgress,
   }) {
-    final Future<void>? active = _activeDownload;
-    if (active != null) {
-      return Future<void>.error(
-        StateError('another ONNX model download is active'),
-      );
+    final Future<void>? existing = _activeDownloads[manifestId];
+    if (existing != null) {
+      return existing;
     }
     final Future<void> task = _downloadManifest(
       manifestId,
       source: preferredSource(manifestId, requested: source),
       onProgress: onProgress,
     );
-    _activeDownload = task;
+    _activeDownloads[manifestId] = task;
     return task.whenComplete(() {
-      if (identical(_activeDownload, task)) {
-        _activeDownload = null;
+      if (identical(_activeDownloads[manifestId], task)) {
+        _activeDownloads.remove(manifestId);
       }
     });
   }
@@ -541,7 +903,7 @@ class OnnxModelStore extends GetxController {
     );
     await staging.create(recursive: true);
     final CancelToken cancelToken = CancelToken();
-    _downloadCancelToken = cancelToken;
+    _downloadCancelTokens[manifestId] = cancelToken;
     downloadState.value = LoadingState.loading;
     downloadingManifestId.value = manifestId;
     downloadProgress.value = '0%';
@@ -556,34 +918,137 @@ class OnnxModelStore extends GetxController {
         update();
         final String url = file.urls[source]!;
         final File target = File(join(staging.path, file.fileName));
-        final Response<ResponseBody> response = await _dio.get<ResponseBody>(
-          url,
-          cancelToken: cancelToken,
-          options: Options(
-            responseType: ResponseType.stream,
-            validateStatus: (int? status) =>
-                status != null && status >= 200 && status < 400,
-          ),
-        );
-        final IOSink sink = target.openWrite();
-        int received = 0;
-        try {
-          await for (final List<int> chunk in response.data!.stream) {
-            received += chunk.length;
-            if (received > file.sizeBytes) {
-              throw StateError('model exceeds declared size: ${file.fileName}');
-            }
-            sink.add(chunk);
-            final int overall = completedBytes + received;
-            downloadProgress.value =
-                '${(overall / totalBytes * 100).toStringAsFixed(1)}%';
-            onProgress?.call(file.id, overall, totalBytes);
-            update();
+        final bool useAria2 =
+            await Aria2Downloader.resolveBinaryPath() != null;
+        bool downloadedWithAria2 = false;
+        if (useAria2) {
+          final Uri? parsedUri = Uri.tryParse(url);
+          final bool bypassProxy =
+              parsedUri != null &&
+              parsedUri.host.toLowerCase().contains('modelscope.cn');
+          try {
+            await Aria2Downloader.downloadFile(
+              uri: Uri.parse(url),
+              targetFile: target,
+              threads: 4,
+              bypassProxy: bypassProxy,
+              expectedTotalBytes: file.sizeBytes,
+              isCancelled: () => cancelToken.isCancelled,
+              onProgress: (int rec, int _, double __) {
+                final int overall = completedBytes + rec;
+                downloadProgress.value =
+                    '${(overall / totalBytes * 100).toStringAsFixed(1)}%';
+                onProgress?.call(file.id, overall, totalBytes);
+                update();
+              },
+            );
+            downloadedWithAria2 = true;
+          } on Aria2DownloadCancelled {
+            cancelToken.cancel('cancelled by user');
+            rethrow;
+          } on Object {
+            // Fall back to resilient Dio Range retry download.
           }
-          await sink.flush();
-        } finally {
-          await sink.close();
         }
+        if (!downloadedWithAria2) {
+          const int maxAttempts = 8;
+          DateTime lastEmit = DateTime.fromMillisecondsSinceEpoch(0);
+          Object? lastErr;
+          bool ok = false;
+          for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            if (cancelToken.isCancelled) {
+              throw DioException(
+                requestOptions: RequestOptions(path: url),
+                type: DioExceptionType.cancel,
+              );
+            }
+            final int existing =
+                await target.exists() ? await target.length() : 0;
+            if (existing == file.sizeBytes) {
+              ok = true;
+              break;
+            }
+            try {
+              final Response<ResponseBody> response =
+                  await _dio.get<ResponseBody>(
+                    url,
+                    cancelToken: cancelToken,
+                    options: Options(
+                      responseType: ResponseType.stream,
+                      headers: <String, dynamic>{
+                        if (existing > 0) 'Range': 'bytes=$existing-',
+                      },
+                      validateStatus:
+                          (int? status) =>
+                              status != null && status >= 200 && status < 400,
+                    ),
+                  );
+              final bool appending =
+                  existing > 0 && response.statusCode == HttpStatus.partialContent;
+              final IOSink sink = target.openWrite(
+                mode: appending ? FileMode.append : FileMode.writeOnly,
+              );
+              int received = appending ? existing : 0;
+              try {
+                await for (final List<int> chunk
+                    in response.data!.stream.timeout(
+                      const Duration(seconds: 20),
+                    )) {
+                  received += chunk.length;
+                  if (received > file.sizeBytes) {
+                    throw StateError(
+                      'model exceeds declared size: ${file.fileName}',
+                    );
+                  }
+                  sink.add(chunk);
+                  final DateTime now = DateTime.now();
+                  if (received >= file.sizeBytes ||
+                      now.difference(lastEmit).inMilliseconds >= 250) {
+                    lastEmit = now;
+                    final int overall = completedBytes + received;
+                    downloadProgress.value =
+                        '${(overall / totalBytes * 100).toStringAsFixed(1)}%';
+                    onProgress?.call(file.id, overall, totalBytes);
+                    update();
+                  }
+                }
+                await sink.flush();
+              } finally {
+                await sink.close();
+              }
+              if (received != file.sizeBytes) {
+                throw TimeoutException(
+                  'model incomplete: ${file.fileName}, $received != ${file.sizeBytes}',
+                );
+              }
+              ok = true;
+              break;
+            } on DioException catch (e) {
+              if (CancelToken.isCancel(e) ||
+                  e.response?.statusCode == 401 ||
+                  e.response?.statusCode == 403 ||
+                  e.response?.statusCode == 404) {
+                rethrow;
+              }
+              lastErr = e;
+            } on StateError {
+              rethrow;
+            } on Object catch (e) {
+              lastErr = e;
+            }
+            if (attempt + 1 < maxAttempts) {
+              await Future<void>.delayed(
+                Duration(seconds: (1 << attempt).clamp(1, 8)),
+              );
+            }
+          }
+          if (!ok) {
+            throw StateError(
+              'ONNX download failed for ${file.fileName}: $lastErr',
+            );
+          }
+        }
+        final int received = await target.length();
         if (received != file.sizeBytes) {
           throw StateError(
             'model size mismatch: ${file.fileName}, $received != ${file.sizeBytes}',
@@ -625,6 +1090,9 @@ class OnnxModelStore extends GetxController {
       );
       installStates[manifestId] = OnnxModelInstallState.ready;
       downloadState.value = LoadingState.success;
+      try {
+        unawaited(lanSharingRuntime.refreshComputeCapabilities());
+      } catch (_) {}
       log.info(
         'ONNX model installed: ${manifest.displayName} from ${source.displayName}',
       );
@@ -645,24 +1113,38 @@ class OnnxModelStore extends GetxController {
       if (await staging.exists()) {
         await staging.delete(recursive: true);
       }
-      if (identical(_downloadCancelToken, cancelToken)) {
-        _downloadCancelToken = null;
+      if (identical(_downloadCancelTokens[manifestId], cancelToken)) {
+        _downloadCancelTokens.remove(manifestId);
       }
-      downloadingManifestId.value = null;
-      downloadingFileId.value = null;
+      if (_downloadCancelTokens.isEmpty) {
+        downloadingManifestId.value = null;
+        downloadingFileId.value = null;
+        if (downloadState.value == LoadingState.loading) {
+          downloadState.value = LoadingState.idle;
+        }
+      } else {
+        downloadingManifestId.value = _downloadCancelTokens.keys.first;
+      }
       update();
     }
   }
 
-  void cancelDownload() {
-    _downloadCancelToken?.cancel('cancelled by user');
+  void cancelDownload([String? manifestId]) {
+    if (manifestId != null) {
+      _downloadCancelTokens[manifestId]?.cancel('cancelled by user');
+      return;
+    }
+    for (final CancelToken token in _downloadCancelTokens.values.toList()) {
+      token.cancel('cancelled by user');
+    }
   }
 
   Future<void> deleteManifest(String manifestId) async {
-    if (downloadingManifestId.value == manifestId) {
-      cancelDownload();
+    final Future<void>? active = _activeDownloads[manifestId];
+    if (active != null) {
+      cancelDownload(manifestId);
       try {
-        await _activeDownload;
+        await active;
       } catch (_) {}
     }
     final OnnxModelManifest? manifest = manifestOf(manifestId);
@@ -682,6 +1164,9 @@ class OnnxModelStore extends GetxController {
       await dir.delete(recursive: true);
     }
     installStates[manifestId] = OnnxModelInstallState.notInstalled;
+    try {
+      unawaited(lanSharingRuntime.refreshComputeCapabilities());
+    } catch (_) {}
     update();
   }
 
@@ -722,6 +1207,8 @@ class OnnxModelManifest {
     required this.licenseUrl,
     required this.sourceProjectUrl,
     required this.files,
+    this.scale = 4,
+    this.architecture,
   });
 
   final String id;
@@ -737,6 +1224,8 @@ class OnnxModelManifest {
   final String licenseUrl;
   final String sourceProjectUrl;
   final List<OnnxModelFile> files;
+  final int scale;
+  final String? architecture;
 
   int get totalBytes => files.fold<int>(
     0,

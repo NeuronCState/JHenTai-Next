@@ -3,11 +3,16 @@
 /// 框架阶段所有引擎都是 [InferenceNotReadyException] 的占位；接入真实模型
 /// 后，引擎实现会改为抛出更具体的错误。
 class InferenceNotReadyException implements Exception {
-  const InferenceNotReadyException(this.engineName);
+  const InferenceNotReadyException(this.engineName, {this.reason});
 
   /// 引擎标识，用于日志与 UI 定位。
   final String engineName;
 
+  /// 已知的未就绪原因（如原生会话创建失败的原文），仅用于诊断。
+  final String? reason;
+
   @override
-  String toString() => 'InferenceNotReadyException: $engineName not ready';
+  String toString() =>
+      'InferenceNotReadyException: $engineName not ready'
+      '${reason == null ? '' : ' ($reason)'}';
 }

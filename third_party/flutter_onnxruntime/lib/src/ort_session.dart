@@ -128,6 +128,9 @@ class OrtSessionOptions {
   // Dart-side guards forwarded for native diagnostics/future hard guards.
   final List<int>? inputShape;
   final int? memoryBudgetBytes;
+  // Free dynamic dimension overrides (e.g. {'batch_size': 1, 'height': 432, 'width': 432})
+  // forwarded to ORT C/C++ AddFreeDimensionOverrideByName so CoreML/ANE can compile static graphs.
+  final Map<String, int>? freeDimensionOverrides;
 
   OrtSessionOptions({
     this.intraOpNumThreads,
@@ -141,6 +144,7 @@ class OrtSessionOptions {
     this.requireStaticShapes,
     this.inputShape,
     this.memoryBudgetBytes,
+    this.freeDimensionOverrides,
   });
 
   Map<String, dynamic> toMap() {
@@ -159,6 +163,8 @@ class OrtSessionOptions {
         'requireStaticShapes': requireStaticShapes,
       if (inputShape != null) 'inputShape': inputShape,
       if (memoryBudgetBytes != null) 'memoryBudgetBytes': memoryBudgetBytes,
+      if (freeDimensionOverrides != null && freeDimensionOverrides!.isNotEmpty)
+        'freeDimensionOverrides': freeDimensionOverrides,
     };
   }
 }

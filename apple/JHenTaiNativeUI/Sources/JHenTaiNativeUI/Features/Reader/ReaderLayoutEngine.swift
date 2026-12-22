@@ -299,7 +299,11 @@ public enum ReaderPageTranslationMerge {
             // failure instead of showing a stale translation as a success.
             translationError: incoming.translationError ?? existing.translationError,
             translatedImagePath: existing.translatedImagePath,
-            translationImageEmbedded: existing.translationImageEmbedded
+            translationImageEmbedded: existing.translationImageEmbedded,
+            ocrText: existing.ocrText,
+            superResolutionError: incoming.superResolutionError,
+            imageBase64: incoming.imageBase64,
+            translatedImageBase64: existing.translatedImageBase64
         )
     }
 }

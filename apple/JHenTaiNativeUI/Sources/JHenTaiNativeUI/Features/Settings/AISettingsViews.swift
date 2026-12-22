@@ -27,8 +27,8 @@ enum SuperResolutionModelType: String, CaseIterable, Sendable {
         }
     }
 
-    /// Dart `SuperResolutionEngine.ncnnVulkan` is the persisted default.
-    static let defaultEngine = "ncnnVulkan"
+    /// Dart `SuperResolutionEngine.onnx` is the unified default.
+    static let defaultEngine = "onnx"
 }
 
 /// Progressive-disclosure Inference Backend settings mirroring Flutter's `setting_inference_page.dart`.
@@ -49,6 +49,8 @@ public struct InferenceSettingsView: View {
         let currentMode = status.inference["mode"]?.stringValue ?? "auto"
         let ocrInstalled = models.contains { $0.area == "ocr" && $0.isInstalled }
         let srInstalled = models.contains { $0.area == "superResolution" && $0.isInstalled }
+        let voiceConfigured = status.fishAudio["selectedModelId"]?.stringValue?.isEmpty == false ||
+            models.contains { $0.area == "voice" && $0.isSelected && $0.isInstalled }
 
         JHSettingsForm {
             if let loadError {
@@ -87,6 +89,16 @@ public struct InferenceSettingsView: View {
 
             // Section 3 — Device & Backend Detection
             Section(l10n.t("deviceAndBackendDetection")) {
+                let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+                Picker(
+                    l10n.t("aiInferenceDevice"),
+                    selection: stringBinding("inferenceDeviceId", defaultValue: "")
+                ) {
+                    Text(l10n.t("aiLocalDevice")).tag("")
+                    ForEach(connectedDevices) { device in
+                        Text(device.name).tag(device.deviceId)
+                    }
+                }
                 LabeledContent(
                     l10n.t("detectedDevice"),
                     value: status.inference["detectedDeviceLabel"]?.stringValue ?? "Apple Silicon"
@@ -107,6 +119,12 @@ public struct InferenceSettingsView: View {
 
             // Section 4 — Models & Feature Entry Links
             Section(l10n.t("modelsAndFeatures")) {
+                NavigationLink {
+                    AIModelManagementView(client: client)
+                } label: {
+                    Label(l10n.t("aiModelManagement"), systemImage: "internaldrive")
+                }
+
                 NavigationLink {
                     ImageTranslationSettingsView(client: client, values: $status.imageTranslation)
                 } label: {
@@ -130,6 +148,18 @@ public struct InferenceSettingsView: View {
                             .foregroundStyle(srInstalled ? .green : .secondary)
                     }
                 }
+
+                NavigationLink {
+                    FishAudioSettingsView(client: client, values: $status.fishAudio)
+                } label: {
+                    HStack {
+                        Label(l10n.t("aiVoice"), systemImage: "waveform")
+                        Spacer()
+                        Text(voiceConfigured ? l10n.t("aiVoiceConfigured") : l10n.t("aiVoiceNotConfigured"))
+                            .font(.caption)
+                            .foregroundStyle(voiceConfigured ? .green : .secondary)
+                    }
+                }
             }
         }
         .navigationTitle(l10n.t("aiTranslationSuperRes"))
@@ -139,13 +169,34 @@ public struct InferenceSettingsView: View {
             }
         }
         .task { await loadStatus() }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "ai", change?.key == "inferenceDeviceSwitched" else { return }
+            Task { await loadStatus() }
+        }
     }
 
     private func loadStatus() async {
         defer { isLoading = false }
+        await client.refreshLanStatus()
         do {
             status = try await client.getAIStatus()
-            models = try await client.listAIModels()
+            let preferredId = status.inference["inferenceDeviceId"]?.stringValue ?? ""
+            let connected = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+            let targetDeviceId: String? = {
+                if !preferredId.isEmpty && connected.contains(where: { $0.deviceId == preferredId }) {
+                    return preferredId
+                }
+                #if os(iOS)
+                return connected.first?.deviceId
+                #else
+                return nil
+                #endif
+            }()
+            var loaded = try await client.listAIModels(deviceId: targetDeviceId)
+            if targetDeviceId != nil, loaded.isEmpty {
+                loaded = try await client.listAIModels()
+            }
+            models = loaded
             loadError = nil
         } catch {
             loadError = error.localizedDescription
@@ -186,7 +237,7 @@ public struct InferenceSettingsView: View {
 /// Progressive-disclosure AI Image Translation settings mirroring Flutter's `setting_image_translation_page.dart`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ImageTranslationSettingsView: View {
-    private static let defaultOcrEngine = "appleLiveText"
+    private static let defaultOcrEngine = "onnx"
     private static let defaultTranslatorEngine = "appleOnDevice"
 
     @ObservedObject var client: JHenTaiBridgeClient
@@ -199,6 +250,7 @@ public struct ImageTranslationSettingsView: View {
     @State private var isSavingAPI: Bool = false
     @State private var configSaveTask: Task<Void, Never>?
     @State private var modelsLoadError: String?
+    @State private var inferenceDeviceId: String = ""
 
     public init(client: JHenTaiBridgeClient, values: Binding<[String: JSONValue]>) {
         self.client = client
@@ -207,13 +259,55 @@ public struct ImageTranslationSettingsView: View {
 
     public var body: some View {
         let l10n = client.l10n
-        let ocrEngine = values["ocrEngine"]?.stringValue ?? Self.defaultOcrEngine
         let translatorEngine = values["translatorEngine"]?.stringValue ?? Self.defaultTranslatorEngine
         let displayMode = values["imageProcessingDisplayMode"]?.stringValue ?? "overlay"
         let bubbleEnabled = values["enableBubbleDetection"]?.boolValue ?? true
+        let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+        let activeDeviceId: String? = {
+            if !inferenceDeviceId.isEmpty && connectedDevices.contains(where: { $0.deviceId == inferenceDeviceId }) {
+                return inferenceDeviceId
+            }
+            return nil
+        }()
 
         JHSettingsForm {
-            // Section 1 — Text Recognition (OCR)
+            // Section 0 — Inference Device (Local vs LAN)
+            Section(l10n.t("aiInferenceDevice")) {
+                Picker(
+                    l10n.t("aiInferenceDevice"),
+                    selection: Binding(
+                        get: { inferenceDeviceId },
+                        set: { next in
+                            let prev = inferenceDeviceId
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { inferenceDeviceId = next },
+                                restore: { inferenceDeviceId = prev },
+                                save: {
+                                    try await client.updateAIConfig(
+                                        area: "inference",
+                                        values: ["inferenceDeviceId": .string(next)]
+                                    )
+                                }
+                            )
+                        }
+                    )
+                ) {
+                    Text(l10n.t("aiLocalDevice")).tag("")
+                    ForEach(connectedDevices) { device in
+                        Text(device.name).tag(device.deviceId)
+                    }
+                }
+                #if os(iOS)
+                if activeDeviceId == nil && !connectedDevices.isEmpty {
+                    Text("切换到已连接的 Mac 主机后，将直接显示并使用主机已安装的模型。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                #endif
+            }
+
+            // Section 1 — Text Recognition (Unified PP-OCRv6 small)
             Section(l10n.t("ocrSectionTitle")) {
                 Toggle(
                     l10n.t("enableBubbleDetection"),
@@ -225,48 +319,45 @@ public struct ImageTranslationSettingsView: View {
                         $0.id.lowercased().contains("bubble") || $0.id.lowercased().contains("yolo")
                     }
                     ForEach(bubbleModels) { model in
-                        AIModelInlineRow(client: client, model: model) {
+                        AIModelInlineRow(client: client, model: model, targetDeviceId: activeDeviceId) {
                             await reloadModels()
                         }
                     }
                 }
 
+                let currentOcrEngine = values["ocrEngine"]?.stringValue ?? "onnx"
                 Picker(
                     l10n.t("ocrEngine"),
-                    selection: stringBinding("ocrEngine", defaultValue: Self.defaultOcrEngine)
+                    selection: stringBinding("ocrEngine", defaultValue: "onnx")
                 ) {
-                    Text(l10n.t("ocrAppleLiveText")).tag("appleLiveText")
-                    Text(l10n.t("ocrOnnx")).tag("onnx")
-                    Text(l10n.t("ocrMangaOcr")).tag("mangaOcr")
+                    Text("Apple Live Text").tag("appleLiveText")
+                    Text("PP-OCR v6").tag("onnx")
                 }
 
-                if ocrEngine == "appleLiveText" {
+                if currentOcrEngine == "appleLiveText" {
                     Picker(
-                        l10n.t("sourceLanguage"),
+                        l10n.t("appleLiveTextLanguage"),
                         selection: stringBinding("appleLiveTextLanguage", defaultValue: "auto")
                     ) {
-                        Text(l10n.t("sourceLangAuto")).tag("auto")
-                        Text("日本語").tag("ja-JP")
-                        Text("English").tag("en-US")
-                        Text("日本語 + English").tag("ja-JP,en-US")
+                        Text(l10n.t("auto")).tag("auto")
+                        Text("日本語").tag("ja")
                         Text("简体中文").tag("zh-Hans")
                         Text("繁體中文").tag("zh-Hant")
-                        Text("한국어").tag("ko-KR")
-                        if let language = values["appleLiveTextLanguage"]?.stringValue,
-                           !["auto", "ja-JP", "en-US", "ja-JP,en-US", "zh-Hans", "zh-Hant", "ko-KR"].contains(language) {
-                            Text(language).tag(language)
-                        }
+                        Text("English").tag("en")
+                        Text("한국어").tag("ko")
                     }
-                } else if ocrEngine == "onnx" || ocrEngine == "mangaOcr" {
+                } else {
+                    Picker(
+                        l10n.t("model"),
+                        selection: stringBinding("onnxModelId", defaultValue: "rapidocr-ppocrv6-small-multilingual")
+                    ) {
+                        Text("PP-OCRv6 small（多语言）").tag("rapidocr-ppocrv6-small-multilingual")
+                        Text("PP-OCRv6 tiny（轻量多语言）").tag("rapidocr-ppocrv6-tiny-multilingual")
+                    }
+
                     let ocrModels = models.filter { $0.area == "ocr" }
-                    if ocrEngine == "onnx", let selected = values["onnxModelId"]?.stringValue, !ocrModels.isEmpty {
-                        Picker(l10n.t("modelName"), selection: stringBinding("onnxModelId", defaultValue: selected)) {
-                            if !ocrModels.contains(where: { $0.id == selected }) { Text(selected).tag(selected) }
-                            ForEach(ocrModels) { Text($0.name).tag($0.id) }
-                        }
-                    }
                     ForEach(ocrModels) { model in
-                        AIModelInlineRow(client: client, model: model) {
+                        AIModelInlineRow(client: client, model: model, targetDeviceId: activeDeviceId) {
                             await reloadModels()
                         }
                     }
@@ -378,7 +469,7 @@ public struct ImageTranslationSettingsView: View {
                             }
                         }
                         ForEach(localModels) { model in
-                            AIModelInlineRow(client: client, model: model) {
+                            AIModelInlineRow(client: client, model: model, targetDeviceId: activeDeviceId) {
                                 await reloadModels()
                             }
                         }
@@ -424,7 +515,7 @@ public struct ImageTranslationSettingsView: View {
                         return id.contains("comic-text-detector")
                     }
                     ForEach(inpaintModels) { model in
-                        AIModelInlineRow(client: client, model: model) {
+                        AIModelInlineRow(client: client, model: model, targetDeviceId: activeDeviceId) {
                             await reloadModels()
                         }
                     }
@@ -442,14 +533,69 @@ public struct ImageTranslationSettingsView: View {
         .onChange(of: values["translatorModel"]) { old, new in
             if apiModel == (old?.stringValue ?? "gpt-4.1-mini") { apiModel = new?.stringValue ?? "gpt-4.1-mini" }
         }
+        .onChange(of: inferenceDeviceId) { _, _ in
+            Task { await reloadModels() }
+        }
+        .onChange(of: client.aiModelProgress) { oldValue, newValue in
+            let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+            let isLocal = inferenceDeviceId.isEmpty || !connectedDevices.contains(where: { $0.deviceId == inferenceDeviceId })
+            guard isLocal, Self.hasTerminalTransition(from: oldValue, to: newValue) else { return }
+            Task { await reloadModels() }
+        }
+        .task(id: inferenceDeviceId) {
+            await client.refreshLanStatus()
+            let connected = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+            if !inferenceDeviceId.isEmpty && connected.contains(where: { $0.deviceId == inferenceDeviceId }) {
+                await reloadModels()
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    if Task.isCancelled { break }
+                    await reloadModels()
+                }
+            } else {
+                await reloadModels()
+            }
+        }
         .task {
+            await client.refreshLanStatus()
+            if let aiStatus = try? await client.getAIStatus() {
+                inferenceDeviceId = aiStatus.inference["inferenceDeviceId"]?.stringValue ?? ""
+                values = aiStatus.imageTranslation
+            }
             await reloadModels()
+        }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "ai", change?.key == "inferenceDeviceSwitched" else { return }
+            Task {
+                if let aiStatus = try? await client.getAIStatus() {
+                    inferenceDeviceId = aiStatus.inference["inferenceDeviceId"]?.stringValue ?? ""
+                    values = aiStatus.imageTranslation
+                }
+                await reloadModels()
+            }
         }
     }
 
+    private static func hasTerminalTransition(
+        from old: [String: AIModelProgressEvent],
+        to new: [String: AIModelProgressEvent]
+    ) -> Bool {
+        for (key, event) in new {
+            if ["installed", "failed", "not_installed"].contains(event.status),
+               old[key]?.status != event.status {
+                return true
+            }
+        }
+        return false
+    }
+
     private func reloadModels() async {
+        let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+        let deviceId: String? = (!inferenceDeviceId.isEmpty && connectedDevices.contains(where: { $0.deviceId == inferenceDeviceId }))
+            ? inferenceDeviceId
+            : nil
         do {
-            models = try await client.listAIModels()
+            models = try await client.listAIModels(deviceId: deviceId)
             modelsLoadError = nil
         } catch {
             modelsLoadError = error.localizedDescription
@@ -533,6 +679,172 @@ public struct ImageTranslationSettingsView: View {
     }
 }
 
+private let srArchitectureOrder: [String] = ["HAT", "DAT", "PLKSR", "SPAN", "CNN"]
+
+private func srArchitectureTitle(_ arch: String) -> String {
+    switch arch {
+    case "HAT": return "HAT · 极致画质（主机推荐）"
+    case "DAT": return "DAT / DAT2 · 高画质"
+    case "PLKSR": return "PLKSR · 均衡档"
+    case "SPAN": return "SPAN · 端侧推荐"
+    case "CNN": return "CNN · 极速与漫画网点"
+    default: return arch
+    }
+}
+
+private func isDisplayableModelDescription(_ description: String?) -> Bool {
+    guard let description = description?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !description.isEmpty else {
+        return false
+    }
+    return !description.hasPrefix("onnxModelDesc")
+}
+
+/// Model management page supporting both Local and connected LAN devices for download & deletion.
+@available(iOS 26.0, macOS 26.0, *)
+public struct AIModelManagementView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @State private var selectedDeviceId: String = ""
+    @State private var didInitializeDevice = false
+    @State private var models: [AIModelItemDTO] = []
+    @State private var isLoading = true
+    @State private var expandedSrArchs: Set<String> = ["SPAN", "CNN"]
+
+    private static let areaOrder: [(area: String, titleKey: String)] = [
+        ("ocr", "lanSilentModuleOcr"),
+        ("detection", "lanSilentModuleDetection"),
+        ("inpaint", "lanSilentModuleInpaint"),
+        ("translation", "lanSilentModuleTranslation"),
+        ("superResolution", "lanSilentModuleSuperRes"),
+        ("voice", "lanSilentModuleVoice"),
+    ]
+
+    public init(client: JHenTaiBridgeClient) {
+        self.client = client
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+        let targetDeviceId: String? = selectedDeviceId.isEmpty ? nil : selectedDeviceId
+
+        JHSettingsForm {
+            Section(l10n.t("aiTargetDevice")) {
+                Picker(l10n.t("aiTargetDevice"), selection: $selectedDeviceId) {
+                    Text(l10n.t("aiLocalDevice")).tag("")
+                    ForEach(connectedDevices) { device in
+                        Text(device.name).tag(device.deviceId)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            if models.isEmpty && isLoading {
+                Section { ProgressView(l10n.t("loading")) }
+            } else {
+                ForEach(Self.areaOrder, id: \.area) { entry in
+                    let group = models.filter { $0.area == entry.area }
+                    if !group.isEmpty {
+                        Section(l10n.t(entry.titleKey)) {
+                            if entry.area == "superResolution" {
+                                ForEach(srArchitectureOrder, id: \.self) { arch in
+                                    let archModels = group.filter { ($0.architecture ?? "CNN") == arch }
+                                    if !archModels.isEmpty {
+                                        DisclosureGroup(
+                                            isExpanded: Binding(
+                                                get: { expandedSrArchs.contains(arch) },
+                                                set: { open in
+                                                    if open { expandedSrArchs.insert(arch) }
+                                                    else { expandedSrArchs.remove(arch) }
+                                                }
+                                            )
+                                        ) {
+                                            ForEach(archModels) { model in
+                                                AIModelInlineRow(
+                                                    client: client,
+                                                    model: model,
+                                                    targetDeviceId: targetDeviceId
+                                                ) {
+                                                    await reloadModels()
+                                                }
+                                            }
+                                        } label: {
+                                            Text("\(srArchitectureTitle(arch)) (\(archModels.count))")
+                                                .font(.subheadline.weight(.semibold))
+                                        }
+                                    }
+                                }
+                            } else {
+                                ForEach(group) { model in
+                                    AIModelInlineRow(
+                                        client: client,
+                                        model: model,
+                                        targetDeviceId: targetDeviceId
+                                    ) {
+                                        await reloadModels()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(l10n.t("aiModelManagement"))
+        .task(id: selectedDeviceId) {
+            await client.refreshLanStatus()
+            #if os(iOS)
+            if !didInitializeDevice {
+                didInitializeDevice = true
+                if selectedDeviceId.isEmpty {
+                    let connected = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+                    if let aiStatus = try? await client.getAIStatus(),
+                       let preferred = aiStatus.inference["inferenceDeviceId"]?.stringValue,
+                       !preferred.isEmpty,
+                       connected.contains(where: { $0.deviceId == preferred }) {
+                        selectedDeviceId = preferred
+                        return
+                    }
+                    if let first = connected.first?.deviceId {
+                        selectedDeviceId = first
+                        return
+                    }
+                }
+            }
+            #else
+            didInitializeDevice = true
+            #endif
+            await reloadModels()
+            guard !selectedDeviceId.isEmpty else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if Task.isCancelled { break }
+                await reloadModels()
+            }
+        }
+        .onChange(of: client.aiModelProgress) { oldValue, newValue in
+            guard selectedDeviceId.isEmpty else { return }
+            let changed = newValue.contains { key, event in
+                ["installed", "failed", "not_installed"].contains(event.status)
+                    && oldValue[key]?.status != event.status
+            }
+            if changed {
+                Task { await reloadModels() }
+            }
+        }
+    }
+
+    private func reloadModels() async {
+        defer { isLoading = false }
+        let deviceId: String? = selectedDeviceId.isEmpty ? nil : selectedDeviceId
+        do {
+            models = try await client.listAIModels(deviceId: deviceId)
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+}
+
 /// Progressive-disclosure Super-Resolution settings mirroring Flutter's `setting_super_resolution_page.dart`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct SuperResolutionSettingsView: View {
@@ -540,21 +852,74 @@ public struct SuperResolutionSettingsView: View {
     @Binding var values: [String: JSONValue]
 
     @State private var models: [AIModelItemDTO] = []
+    @State private var expandedArchs: Set<String> = ["SPAN", "CNN"]
+    @State private var inferenceDeviceId: String = ""
 
     public init(client: JHenTaiBridgeClient, values: Binding<[String: JSONValue]>) {
         self.client = client
         self._values = values
     }
 
+    private var activeDeviceId: String? {
+        let connected = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+        if !inferenceDeviceId.isEmpty && connected.contains(where: { $0.deviceId == inferenceDeviceId }) {
+            return inferenceDeviceId
+        }
+        return nil
+    }
+
     public var body: some View {
         let l10n = client.l10n
+        #if os(iOS)
+        let currentEngine = "onnx"
+        #else
         let currentEngine = values["engine"]?.stringValue ?? SuperResolutionModelType.defaultEngine
+        #endif
         let selectedModel = SuperResolutionModelType.fromPersistedIndex(
             values["model"]?.intValue ?? SuperResolutionModelType.CUGAN.persistedIndex
         )
+        let activeOnnxId = values["onnxModelId"]?.stringValue ?? ""
+        let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+        let targetId = activeDeviceId
 
         JHSettingsForm {
+            Section(l10n.t("aiInferenceDevice")) {
+                Picker(
+                    l10n.t("aiInferenceDevice"),
+                    selection: Binding(
+                        get: { inferenceDeviceId },
+                        set: { next in
+                            let prev = inferenceDeviceId
+                            SettingsWrite.commit(
+                                client: client,
+                                apply: { inferenceDeviceId = next },
+                                restore: { inferenceDeviceId = prev },
+                                save: {
+                                    try await client.updateAIConfig(
+                                        area: "inference",
+                                        values: ["inferenceDeviceId": .string(next)]
+                                    )
+                                }
+                            )
+                        }
+                    )
+                ) {
+                    Text(l10n.t("aiLocalDevice")).tag("")
+                    ForEach(connectedDevices) { device in
+                        Text(device.name).tag(device.deviceId)
+                    }
+                }
+                #if os(iOS)
+                if targetId == nil && !connectedDevices.isEmpty {
+                    Text("切换到已连接的 Mac 主机后，超分辨率将直接使用主机模型与算力。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                #endif
+            }
+
             Section(l10n.t("engineAndModel")) {
+                #if !os(iOS)
                 Picker(
                     l10n.t("superResEngine"),
                     selection: Binding(
@@ -570,15 +935,74 @@ public struct SuperResolutionSettingsView: View {
                         }
                     )
                 ) {
-                    Text(l10n.t("superResEngineVulkan")).tag("ncnnVulkan")
                     Text(l10n.t("superResEngineOnnx")).tag("onnx")
+                    Text(l10n.t("superResEngineVulkan")).tag("ncnnVulkan")
                 }
+                #endif
 
                 if currentEngine == "onnx" {
                     let srModels = models.filter { $0.area == "superResolution" }
-                    ForEach(srModels) { model in
-                        AIModelInlineRow(client: client, model: model) {
-                            await reloadModels()
+                    ForEach(srArchitectureOrder, id: \.self) { arch in
+                        let archModels = srModels.filter { ($0.architecture ?? "CNN") == arch }
+                        if !archModels.isEmpty {
+                            DisclosureGroup(
+                                isExpanded: Binding(
+                                    get: { expandedArchs.contains(arch) },
+                                    set: { open in
+                                        if open { expandedArchs.insert(arch) }
+                                        else { expandedArchs.remove(arch) }
+                                    }
+                                )
+                            ) {
+                                ForEach(archModels) { model in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        AIModelInlineRow(client: client, model: model, targetDeviceId: targetId) {
+                                            await reloadModels()
+                                        }
+                                        let live = targetId == nil ? client.aiModelProgress["\(model.area):\(model.id)"] : nil
+                                        let isInstalled: Bool = {
+                                            if let live {
+                                                if live.status == "installed" { return true }
+                                                if live.status == "not_installed" { return false }
+                                            }
+                                            return model.isInstalled
+                                        }()
+                                        if isInstalled {
+                                            let isSelected = targetId == nil
+                                                ? (!activeOnnxId.isEmpty ? activeOnnxId == model.id : model.isSelected)
+                                                : model.isSelected
+                                            HStack {
+                                                Spacer()
+                                                if isSelected {
+                                                    Text(l10n.t("lanModelActiveBadge"))
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(Color.accentColor)
+                                                } else {
+                                                    Button(l10n.t("lanModelUse")) {
+                                                        values["onnxModelId"] = .string(model.id)
+                                                        models = models.map {
+                                                            $0.area == model.area ? $0.withSelected($0.id == model.id) : $0
+                                                        }
+                                                        Task {
+                                                            do {
+                                                                _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetId)
+                                                            } catch {
+                                                                client.showLocalToast(error.localizedDescription)
+                                                            }
+                                                            await reloadModels()
+                                                        }
+                                                    }
+                                                    .buttonStyle(.bordered)
+                                                    .controlSize(.mini)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text("\(srArchitectureTitle(arch)) (\(archModels.count))")
+                                    .font(.subheadline.weight(.semibold))
+                            }
                         }
                     }
                 } else {
@@ -628,14 +1052,51 @@ public struct SuperResolutionSettingsView: View {
             }
         }
         .navigationTitle(l10n.t("superResolution"))
-        .task {
+        .onChange(of: inferenceDeviceId) { _, _ in
+            Task { await reloadModels() }
+        }
+        .onChange(of: client.aiModelProgress) { oldValue, newValue in
+            guard activeDeviceId == nil else { return }
+            let changed = newValue.contains { key, event in
+                ["installed", "failed", "not_installed"].contains(event.status)
+                    && oldValue[key]?.status != event.status
+            }
+            if changed {
+                Task { await reloadModels() }
+            }
+        }
+        .task(id: activeDeviceId) {
+            guard activeDeviceId != nil else { return }
             await reloadModels()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if Task.isCancelled { break }
+                await reloadModels()
+            }
+        }
+        .task {
+            await client.refreshLanStatus()
+            if let aiStatus = try? await client.getAIStatus() {
+                inferenceDeviceId = aiStatus.inference["inferenceDeviceId"]?.stringValue ?? ""
+                values = aiStatus.superResolution
+            }
+            await reloadModels()
+        }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "ai", change?.key == "inferenceDeviceSwitched" else { return }
+            Task {
+                if let aiStatus = try? await client.getAIStatus() {
+                    inferenceDeviceId = aiStatus.inference["inferenceDeviceId"]?.stringValue ?? ""
+                    values = aiStatus.superResolution
+                }
+                await reloadModels()
+            }
         }
     }
 
     private func reloadModels() async {
         do {
-            models = try await client.listAIModels()
+            models = try await client.listAIModels(deviceId: activeDeviceId)
         } catch {
             client.showLocalToast(error.localizedDescription)
         }
@@ -647,18 +1108,31 @@ public struct SuperResolutionSettingsView: View {
 public struct AIModelInlineRow: View {
     @ObservedObject var client: JHenTaiBridgeClient
     public let model: AIModelItemDTO
+    public let targetDeviceId: String?
     public let onMutated: () async -> Void
 
-    public init(client: JHenTaiBridgeClient, model: AIModelItemDTO, onMutated: @escaping () async -> Void) {
+    public init(
+        client: JHenTaiBridgeClient,
+        model: AIModelItemDTO,
+        targetDeviceId: String? = nil,
+        onMutated: @escaping () async -> Void
+    ) {
         self.client = client
         self.model = model
+        self.targetDeviceId = targetDeviceId
         self.onMutated = onMutated
     }
 
     public var body: some View {
         let l10n = client.l10n
-        let live = client.aiModelProgress["\(model.area):\(model.id)"]
-        let isInstalled = (live?.status == "installed") || (live == nil && model.isInstalled)
+        let live = targetDeviceId == nil ? client.aiModelProgress["\(model.area):\(model.id)"] : nil
+        let isInstalled: Bool = {
+            if let live {
+                if live.status == "installed" { return true }
+                if live.status == "not_installed" { return false }
+            }
+            return model.isInstalled
+        }()
         let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
         let progress = live?.progress ?? model.progress
 
@@ -677,19 +1151,31 @@ public struct AIModelInlineRow: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    if isDisplayableModelDescription(model.description), let desc = model.description {
+                        Text(desc)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
 
                 if isDownloading {
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if let speed = live?.formattedSpeed {
+                            Text(speed)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.blue)
+                        }
+                    }
                 } else if isInstalled {
                     Button(l10n.t("modelDeleteAction"), role: .destructive) {
                         Task {
                             do {
-                                _ = try await client.deleteAIModel(id: model.id, area: model.area)
+                                _ = try await client.deleteAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
                             } catch {
                                 client.showLocalToast(error.localizedDescription)
                             }
@@ -699,10 +1185,30 @@ public struct AIModelInlineRow: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 } else {
+                    #if os(iOS)
+                    if targetDeviceId == nil && model.area == "voice" {
+                        Text(l10n.t("lanVoiceHostOnly"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button(l10n.t("modelDownloadAction")) {
+                            Task {
+                                do {
+                                    _ = try await client.downloadAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
+                                await onMutated()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    #else
                     Button(l10n.t("modelDownloadAction")) {
                         Task {
                             do {
-                                _ = try await client.downloadAIModel(id: model.id, area: model.area)
+                                _ = try await client.downloadAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
                             } catch {
                                 client.showLocalToast(error.localizedDescription)
                             }
@@ -711,6 +1217,7 @@ public struct AIModelInlineRow: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    #endif
                 }
             }
 
@@ -725,5 +1232,334 @@ public struct AIModelInlineRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Fish Audio 3 & 2 voice inference configuration & model manager.
+/// Mobile (iOS) requires an active LAN host connection; desktop (macOS) exposes
+/// Recommended (expanded) and All (collapsed) model groups with single-select activation.
+@available(iOS 26.0, macOS 26.0, *)
+public struct FishAudioSettingsView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @Binding var values: [String: JSONValue]
+
+    @State private var models: [AIModelItemDTO] = []
+    @State private var showRecommended = true
+    @State private var showAll = false
+    @State private var isLoading = true
+    @State private var inferenceDeviceId: String = ""
+
+    public init(client: JHenTaiBridgeClient, values: Binding<[String: JSONValue]>) {
+        self.client = client
+        self._values = values
+    }
+
+    private var activeVoiceHostId: String? {
+        let connected = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+        if !inferenceDeviceId.isEmpty && connected.contains(where: { $0.deviceId == inferenceDeviceId }) {
+            return inferenceDeviceId
+        }
+        #if os(iOS)
+        return connected.first?.deviceId
+        #else
+        return nil
+        #endif
+    }
+
+    public var body: some View {
+        let l10n = client.l10n
+        let voiceModels = models.filter { $0.area == "voice" }
+        let recommendedModels = voiceModels.filter(\.recommended)
+        let hostId = activeVoiceHostId
+        let isHostConnected = hostId != nil
+
+        JHSettingsForm {
+            #if os(iOS)
+            if !isHostConnected {
+                Section(l10n.t("aiVoice")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(l10n.t("aiVoiceMobileHostRequired"), systemImage: "wifi.exclamationmark")
+                            .font(.headline)
+                        Text(l10n.t("aiVoiceMobileHostRequiredHint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else {
+                Section(l10n.t("aiVoice")) {
+                    Toggle(l10n.t("aiVoice"), isOn: boolBinding("enabled", defaultValue: false))
+                    TextField(l10n.t("aiVoiceEndpoint"), text: stringBinding("endpointUrl", defaultValue: "http://127.0.0.1:8080"))
+                }
+
+                Section {
+                    DisclosureGroup(isExpanded: $showRecommended) {
+                        if recommendedModels.isEmpty && isLoading {
+                            ProgressView()
+                        } else {
+                            ForEach(recommendedModels) { model in
+                                voiceModelRow(model, targetDeviceId: hostId, l10n: l10n)
+                            }
+                        }
+                    } label: {
+                        Label("\(l10n.t("aiVoiceRecommended")) (\(recommendedModels.count))", systemImage: "sparkles")
+                            .font(.headline)
+                    }
+                }
+
+                Section {
+                    DisclosureGroup(isExpanded: $showAll) {
+                        ForEach(voiceModels) { model in
+                            voiceModelRow(model, targetDeviceId: hostId, l10n: l10n)
+                        }
+                    } label: {
+                        Label("\(l10n.t("aiVoiceAllModels")) (\(voiceModels.count))", systemImage: "list.bullet")
+                            .font(.headline)
+                    }
+                }
+            }
+            #else
+            Section(l10n.t("aiVoice")) {
+                Toggle(l10n.t("aiVoice"), isOn: boolBinding("enabled", defaultValue: false))
+                TextField(l10n.t("aiVoiceEndpoint"), text: stringBinding("endpointUrl", defaultValue: "http://127.0.0.1:8080"))
+                Picker(l10n.t("aiVoiceDownloadThreads"), selection: intBinding("downloadThreads", defaultValue: 6)) {
+                    ForEach([2, 4, 6, 8, 12, 16], id: \.self) { count in
+                        Text("\(count)").tag(count)
+                    }
+                }
+            }
+
+            Section {
+                DisclosureGroup(isExpanded: $showRecommended) {
+                    if recommendedModels.isEmpty && isLoading {
+                        ProgressView()
+                    } else {
+                        ForEach(recommendedModels) { model in
+                            voiceModelRow(model, targetDeviceId: nil, l10n: l10n)
+                        }
+                    }
+                } label: {
+                    Label("\(l10n.t("aiVoiceRecommended")) (\(recommendedModels.count))", systemImage: "sparkles")
+                        .font(.headline)
+                }
+            }
+
+            Section {
+                DisclosureGroup(isExpanded: $showAll) {
+                    ForEach(voiceModels) { model in
+                        voiceModelRow(model, targetDeviceId: nil, l10n: l10n)
+                    }
+                } label: {
+                    Label("\(l10n.t("aiVoiceAllModels")) (\(voiceModels.count))", systemImage: "list.bullet")
+                        .font(.headline)
+                }
+            }
+            #endif
+        }
+        .navigationTitle(l10n.t("aiVoice"))
+        .onChange(of: client.aiModelProgress) { oldValue, newValue in
+            guard activeVoiceHostId == nil else { return }
+            let changed = newValue.contains { key, event in
+                ["installed", "failed", "not_installed"].contains(event.status)
+                    && oldValue[key]?.status != event.status
+            }
+            if changed {
+                Task { await loadModels() }
+            }
+        }
+        .task(id: activeVoiceHostId) {
+            guard activeVoiceHostId != nil else { return }
+            await loadModels()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if Task.isCancelled { break }
+                await loadModels()
+            }
+        }
+        .task {
+            await client.refreshLanStatus()
+            if let aiStatus = try? await client.getAIStatus() {
+                inferenceDeviceId = aiStatus.inference["inferenceDeviceId"]?.stringValue ?? ""
+                values = aiStatus.fishAudio
+            }
+            await loadModels()
+        }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "ai", change?.key == "inferenceDeviceSwitched" else { return }
+            Task {
+                if let aiStatus = try? await client.getAIStatus() {
+                    inferenceDeviceId = aiStatus.inference["inferenceDeviceId"]?.stringValue ?? ""
+                    values = aiStatus.fishAudio
+                }
+                await loadModels()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func voiceModelRow(_ model: AIModelItemDTO, targetDeviceId: String?, l10n: JHL10n) -> some View {
+        let live = targetDeviceId == nil ? client.aiModelProgress["\(model.area):\(model.id)"] : nil
+        let isInstalled: Bool = {
+            if let live {
+                if live.status == "installed" { return true }
+                if live.status == "not_installed" { return false }
+            }
+            return model.isInstalled
+        }()
+        let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
+        let isFailed = live?.status == "failed"
+        let progress = live?.progress ?? model.progress
+        let selectedId = values["selectedModelId"]?.stringValue ?? ""
+        let isSelected = targetDeviceId == nil
+            ? (!selectedId.isEmpty ? selectedId == model.id : model.isSelected)
+            : model.isSelected
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                if isInstalled {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                } else {
+                    Image(systemName: isFailed ? "exclamationmark.circle" : "arrow.down.circle")
+                        .foregroundStyle(isFailed ? .red : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.name)
+                        .font(.subheadline.weight(.medium))
+                    Text([model.sizeLabel, model.recommendationReason].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if isDownloading {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if let speed = live?.formattedSpeed {
+                            Text(speed)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.blue)
+                        }
+                    }
+                } else if isInstalled {
+                    if isSelected {
+                        Text(l10n.t("lanModelActiveBadge"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        Button(l10n.t("lanModelUse")) {
+                            values["selectedModelId"] = .string(model.id)
+                            values["enabled"] = .bool(true)
+                            models = models.map {
+                                $0.area == "voice" ? $0.withSelected($0.id == model.id) : $0
+                            }
+                            Task {
+                                do {
+                                    _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
+                                await loadModels()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else {
+                    Button(l10n.t(isFailed ? "retry" : "download")) {
+                        Task {
+                            do {
+                                _ = try await client.downloadAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
+                            await loadModels()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+
+            if isDownloading {
+                ProgressView(value: min(1.0, max(0.0, progress)))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard isInstalled, !isSelected else { return }
+            values["selectedModelId"] = .string(model.id)
+            values["enabled"] = .bool(true)
+            models = models.map {
+                $0.area == "voice" ? $0.withSelected($0.id == model.id) : $0
+            }
+            Task {
+                do {
+                    _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+                } catch {
+                    client.showLocalToast(error.localizedDescription)
+                }
+                await loadModels()
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func loadModels() async {
+        defer { isLoading = false }
+        do {
+            models = try await client.listAIModels(deviceId: activeVoiceHostId)
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func boolBinding(_ key: String, defaultValue: Bool) -> Binding<Bool> {
+        Binding(
+            get: { values[key]?.boolValue ?? defaultValue },
+            set: { next in
+                let prev = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .bool(next) },
+                    restore: { values[key] = prev },
+                    save: { try await client.updateAIConfig(area: "fishAudio", values: [key: .bool(next)]) }
+                )
+            }
+        )
+    }
+
+    private func stringBinding(_ key: String, defaultValue: String) -> Binding<String> {
+        Binding(
+            get: { values[key]?.stringValue ?? defaultValue },
+            set: { next in
+                let prev = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .string(next) },
+                    restore: { values[key] = prev },
+                    save: { try await client.updateAIConfig(area: "fishAudio", values: [key: .string(next)]) }
+                )
+            }
+        )
+    }
+
+    private func intBinding(_ key: String, defaultValue: Int) -> Binding<Int> {
+        Binding(
+            get: { values[key]?.intValue ?? defaultValue },
+            set: { next in
+                let prev = values[key]
+                SettingsWrite.commit(
+                    client: client,
+                    apply: { values[key] = .int(next) },
+                    restore: { values[key] = prev },
+                    save: { try await client.updateAIConfig(area: "fishAudio", values: [key: .int(next)]) }
+                )
+            }
+        )
     }
 }

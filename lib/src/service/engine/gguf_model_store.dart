@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../path_service.dart';
+import 'aria2_downloader.dart';
 import 'engine_contract.dart';
 import 'local_translation_model_catalog.dart';
 import 'model_catalog.dart';
@@ -56,6 +59,7 @@ class GgufModelStore {
     GgufDiskSpaceProbe? diskSpaceProbe,
   }) : catalog = catalog ?? LocalTranslationModelCatalog(),
        _rootDirectory = rootDirectory,
+       _usesInjectedClient = client != null,
        _client = client ?? HttpClient(),
        _diskSpaceProbe = diskSpaceProbe ?? _defaultDiskSpaceProbe;
 
@@ -66,11 +70,32 @@ class GgufModelStore {
 
   final ModelCatalog catalog;
   final Directory? _rootDirectory;
+  final bool _usesInjectedClient;
   final HttpClient _client;
+  HttpClient? _directClient;
   final GgufDiskSpaceProbe _diskSpaceProbe;
+
+  HttpClient _clientForUrl(String url) {
+    if (_usesInjectedClient) {
+      return _client;
+    }
+    final Uri? uri = Uri.tryParse(url);
+    if (uri != null && uri.host.toLowerCase().contains('modelscope.cn')) {
+      return _directClient ??=
+          (HttpClient()..findProxy = (Uri _) => 'DIRECT');
+    }
+    return _client;
+  }
   final Map<String, Set<HttpClientRequest>> _activeRequests =
       <String, Set<HttpClientRequest>>{};
+  final Map<String, Set<Process>> _activeProcesses = <String, Set<Process>>{};
   final Set<String> _cancelledModels = <String>{};
+
+  static const int _maxRetryAttempts = 12;
+  static const Duration _stallTimeout = Duration(seconds: 20);
+
+  Duration _backoffForAttempt(int attempt) =>
+      Duration(seconds: math.min(10, 1 << math.min(attempt, 3)));
 
   /// Maximum parallel range connections per artifact. Small files drop below
   /// this automatically (see [_chunkCountFor]) so short downloads stay simple.
@@ -186,17 +211,38 @@ class GgufModelStore {
     await partial.create(recursive: true);
     final List<_ArtifactPlan> plans = <_ArtifactPlan>[];
     for (final ModelArtifactDescriptor artifact in model.artifacts) {
-      final ModelSourceDescriptor source = _source(artifact, sourceId);
-      final File part = File(p.join(partial.path, '${artifact.fileName}.part'));
-      final int total =
-          artifact.sizeBytes > 0
-              ? artifact.sizeBytes
-              : await _resolveRemoteLength(source.url);
-      if (total <= 0) {
-        throw StateError(
-          'The source did not expose a usable Content-Length: ${source.url}',
-        );
+      final List<ModelSourceDescriptor> candidates = _candidateSources(
+        artifact,
+        sourceId,
+      );
+      ModelSourceDescriptor? selectedSource;
+      int total = artifact.sizeBytes;
+      if (total > 0) {
+        selectedSource = candidates.first;
+      } else {
+        Object? lastError;
+        for (final ModelSourceDescriptor candidate in candidates) {
+          try {
+            final int length = await _resolveRemoteLength(candidate.url);
+            if (length > 0) {
+              selectedSource = candidate;
+              total = length;
+              break;
+            }
+          } on Object catch (error) {
+            lastError = error;
+          }
+        }
+        if (selectedSource == null) {
+          if (lastError != null) {
+            throw lastError;
+          }
+          throw StateError(
+            'The source did not expose a usable Content-Length: ${candidates.first.url}',
+          );
+        }
       }
+      final File part = File(p.join(partial.path, '${artifact.fileName}.part'));
       final int existing = await _existingDownloadedBytes(
         partial,
         artifact.fileName,
@@ -205,7 +251,7 @@ class GgufModelStore {
       plans.add(
         _ArtifactPlan(
           artifact: artifact,
-          source: source,
+          source: selectedSource,
           part: part,
           existingBytes: existing > total ? 0 : existing,
           totalBytes: total,
@@ -315,6 +361,16 @@ class GgufModelStore {
         request.abort('model download cancelled');
       }
     }
+    final Set<Process>? processes = _activeProcesses.remove(modelId);
+    if (processes != null) {
+      for (final Process proc in processes.toList()) {
+        try {
+          proc.kill(ProcessSignal.sigterm);
+        } on Object {
+          // Ignore already-exited processes.
+        }
+      }
+    }
   }
 
   Future<void> delete(String modelId) async {
@@ -341,6 +397,43 @@ class GgufModelStore {
       onProgress(total);
       return;
     }
+
+    if (!_usesInjectedClient &&
+        await Aria2Downloader.resolveBinaryPath() != null) {
+      final Uri? uri = Uri.tryParse(plan.source.url);
+      final bool bypassProxy =
+          uri != null && uri.host.toLowerCase().contains('modelscope.cn');
+      Process? startedProc;
+      try {
+        await Aria2Downloader.downloadFile(
+          uri: Uri.parse(plan.source.url),
+          targetFile: plan.part,
+          threads: _parallelChunks,
+          bypassProxy: bypassProxy,
+          expectedTotalBytes: total,
+          isCancelled: () => _cancelledModels.contains(modelId),
+          onProcessStarted: (Process proc) {
+            startedProc = proc;
+            _activeProcesses
+                .putIfAbsent(modelId, () => <Process>{})
+                .add(proc);
+          },
+          onProgress: (int received, int _, double __) {
+            onProgress(received);
+          },
+        );
+        return;
+      } on Aria2DownloadCancelled {
+        throw const GgufModelDownloadCancelled();
+      } on Object {
+        // Fall back seamlessly to built-in resilient Dart Range downloader.
+      } finally {
+        if (startedProc != null) {
+          _activeProcesses[modelId]?.remove(startedProc);
+        }
+      }
+    }
+
     final int chunkCount = _chunkCountFor(total);
     final List<_ChunkPlan> chunks = _buildChunks(plan, chunkCount);
     int sharedReceived = 0;
@@ -348,6 +441,7 @@ class GgufModelStore {
       sharedReceived += await chunk.existingLength();
     }
     onProgress(sharedReceived);
+    DateTime lastEmit = DateTime.fromMillisecondsSinceEpoch(0);
     await Future.wait(
       chunks.map(
         (_ChunkPlan chunk) => _downloadChunk(
@@ -356,7 +450,12 @@ class GgufModelStore {
           chunk,
           onBytes: (int n) {
             sharedReceived += n;
-            onProgress(sharedReceived);
+            final DateTime now = DateTime.now();
+            if (sharedReceived >= total ||
+                now.difference(lastEmit).inMilliseconds >= 250) {
+              lastEmit = now;
+              onProgress(sharedReceived);
+            }
           },
         ),
       ),
@@ -370,66 +469,103 @@ class GgufModelStore {
     _ChunkPlan chunk, {
     required void Function(int bytes) onBytes,
   }) async {
-    final int existing = await chunk.existingLength();
-    if (existing >= chunk.length) {
-      return;
-    }
-    final int start = chunk.start + existing;
-    final int end = chunk.end;
-    final HttpClientRequest request = await _client.getUrl(
-      Uri.parse(source.url),
-    );
-    request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-${end - 1}');
     final Set<HttpClientRequest> pool =
         _activeRequests.putIfAbsent(modelId, () => <HttpClientRequest>{});
-    pool.add(request);
-    try {
-      final HttpClientResponse response = await request.close();
-      final bool partial = response.statusCode == HttpStatus.partialContent;
-      final bool full = response.statusCode == HttpStatus.ok;
-      if (!partial && !full) {
-        await response.drain<void>();
-        throw StateError(
-          'HTTP ${response.statusCode} while downloading chunk $start-$end.',
-        );
+    Object? lastError;
+    for (int attempt = 0; attempt < _maxRetryAttempts; attempt++) {
+      if (_cancelledModels.contains(modelId)) {
+        throw const GgufModelDownloadCancelled();
       }
-      // A 200 (Range ignored) is only usable for a fresh first chunk; any
-      // other chunk would duplicate already-downloaded bytes.
-      if (full && start > 0) {
-        await response.drain<void>();
-        throw StateError('Server ignored the range request for chunk $start.');
+      final int existing = await chunk.existingLength();
+      if (existing >= chunk.length) {
+        return;
       }
-      final IOSink sink = chunk.file.openWrite(mode: FileMode.append);
-      int received = existing;
+      final int start = chunk.start + existing;
+      final int end = chunk.end;
+      HttpClientRequest? request;
       try {
-        await for (final List<int> data in response) {
-          if (_cancelledModels.contains(modelId)) {
-            throw const GgufModelDownloadCancelled();
-          }
-          final int take = received + data.length <= chunk.length
-              ? data.length
-              : chunk.length - received;
-          if (take > 0) {
-            sink.add(data.sublist(0, take));
-            received += take;
-            onBytes(take);
-          }
-          if (received >= chunk.length) {
-            break;
-          }
-        }
-        await sink.flush();
-      } finally {
-        await sink.close();
-      }
-      if (received < chunk.length) {
-        throw StateError(
-          'Incomplete chunk ${chunk.file.path}: $received/${chunk.length}.',
+        request = await _clientForUrl(source.url)
+            .getUrl(Uri.parse(source.url))
+            .timeout(_stallTimeout);
+        request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-${end - 1}');
+        pool.add(request);
+        final HttpClientResponse response = await request.close().timeout(
+          _stallTimeout,
         );
+        final bool partial = response.statusCode == HttpStatus.partialContent;
+        final bool full = response.statusCode == HttpStatus.ok;
+        if (response.statusCode == HttpStatus.unauthorized ||
+            response.statusCode == HttpStatus.forbidden ||
+            response.statusCode == HttpStatus.notFound) {
+          await response.drain<void>();
+          throw StateError(
+            'HTTP ${response.statusCode} while downloading chunk $start-$end.',
+          );
+        }
+        if (!partial && !full) {
+          await response.drain<void>();
+          throw _GgufRetryableException(
+            'HTTP ${response.statusCode} while downloading chunk $start-$end.',
+          );
+        }
+        // A 200 (Range ignored) is only usable for a fresh first chunk; any
+        // other chunk would duplicate already-downloaded bytes.
+        if (full && start > 0) {
+          await response.drain<void>();
+          throw StateError(
+            'Server ignored the range request for chunk $start.',
+          );
+        }
+        final IOSink sink = chunk.file.openWrite(mode: FileMode.append);
+        int received = existing;
+        try {
+          await for (final List<int> data in response.timeout(_stallTimeout)) {
+            if (_cancelledModels.contains(modelId)) {
+              throw const GgufModelDownloadCancelled();
+            }
+            final int take =
+                received + data.length <= chunk.length
+                    ? data.length
+                    : chunk.length - received;
+            if (take > 0) {
+              sink.add(take == data.length ? data : data.sublist(0, take));
+              received += take;
+              onBytes(take);
+            }
+            if (received >= chunk.length) {
+              break;
+            }
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
+        if (received < chunk.length) {
+          throw _GgufRetryableException(
+            'Incomplete chunk ${chunk.file.path}: $received/${chunk.length}.',
+          );
+        }
+        return;
+      } on GgufModelDownloadCancelled {
+        rethrow;
+      } on StateError {
+        rethrow;
+      } on Object catch (error) {
+        lastError = error;
+        if (attempt + 1 >= _maxRetryAttempts ||
+            _cancelledModels.contains(modelId)) {
+          break;
+        }
+        await Future<void>.delayed(_backoffForAttempt(attempt));
+      } finally {
+        if (request != null) {
+          pool.remove(request);
+        }
       }
-    } finally {
-      pool.remove(request);
     }
+    throw StateError(
+      'Failed to download chunk ${chunk.file.path} after $_maxRetryAttempts attempts: $lastError',
+    );
   }
 
   int _chunkCountFor(int total) {
@@ -512,7 +648,8 @@ class GgufModelStore {
   }
 
   Future<int> _resolveRemoteLength(String url) async {
-    final HttpClientRequest head = await _client.openUrl(
+    final HttpClient client = _clientForUrl(url);
+    final HttpClientRequest head = await client.openUrl(
       'HEAD',
       Uri.parse(url),
     );
@@ -524,7 +661,7 @@ class GgufModelStore {
         headLength > 0) {
       return headLength;
     }
-    final HttpClientRequest probe = await _client.getUrl(Uri.parse(url));
+    final HttpClientRequest probe = await client.getUrl(Uri.parse(url));
     probe.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
     final HttpClientResponse probeResponse = await probe.close();
     final int? fromRange = _contentRangeTotal(
@@ -567,22 +704,36 @@ class GgufModelStore {
       catalog.find(modelId) ??
       (throw ArgumentError.value(modelId, 'modelId', 'Unknown GGUF model.'));
 
-  ModelSourceDescriptor _source(
+  List<ModelSourceDescriptor> _candidateSources(
     ModelArtifactDescriptor artifact,
     String? sourceId,
   ) {
     if (artifact.sources.isEmpty) {
       throw StateError('No verified source for ${artifact.fileName}.');
     }
-    if (sourceId == null) return artifact.sources.first;
-    return artifact.sources.firstWhere(
-      (ModelSourceDescriptor source) => source.id == sourceId,
-      orElse:
-          () =>
-              throw StateError(
-                'Unknown source $sourceId for ${artifact.fileName}.',
-              ),
-    );
+    if (sourceId != null) {
+      return <ModelSourceDescriptor>[
+        artifact.sources.firstWhere(
+          (ModelSourceDescriptor source) => source.id == sourceId,
+          orElse:
+              () =>
+                  throw StateError(
+                    'Unknown source $sourceId for ${artifact.fileName}.',
+                  ),
+        ),
+      ];
+    }
+    final List<ModelSourceDescriptor> modelScopeSources =
+        <ModelSourceDescriptor>[];
+    final List<ModelSourceDescriptor> otherSources = <ModelSourceDescriptor>[];
+    for (final ModelSourceDescriptor source in artifact.sources) {
+      if (source.id == 'modelscope' || source.url.contains('modelscope.cn')) {
+        modelScopeSources.add(source);
+      } else {
+        otherSources.add(source);
+      }
+    }
+    return <ModelSourceDescriptor>[...modelScopeSources, ...otherSources];
   }
 
   Directory _finalDirectory(String modelId) =>
@@ -739,4 +890,12 @@ class GgufModelDownloadManager implements ModelDownloadManager {
 
   @override
   Future<void> delete(String modelId) => _store.delete(modelId);
+}
+
+class _GgufRetryableException implements Exception {
+  const _GgufRetryableException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
 }

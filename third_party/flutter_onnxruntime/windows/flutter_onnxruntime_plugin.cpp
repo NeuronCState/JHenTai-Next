@@ -28,6 +28,10 @@
 
 #include "include/flutter_onnxruntime/export.h"
 
+#if defined(FLUTTER_ONNXRUNTIME_DIRECTML) && __has_include(<dml_provider_factory.h>)
+#include <dml_provider_factory.h>
+#endif
+
 namespace flutter_onnxruntime {
 
 // Private implementation class to hold managers
@@ -513,6 +517,32 @@ void FlutterOnnxruntimePlugin::HandleCreateSession(
         }
       }
 
+      auto free_dims_it = options_map.find(flutter::EncodableValue("freeDimensionOverrides"));
+      if (free_dims_it != options_map.end() &&
+          std::holds_alternative<flutter::EncodableMap>(free_dims_it->second)) {
+        const auto &free_dims = std::get<flutter::EncodableMap>(free_dims_it->second);
+        for (const auto &entry : free_dims) {
+          if (!std::holds_alternative<std::string>(entry.first)) {
+            continue;
+          }
+          const std::string &dim_name = std::get<std::string>(entry.first);
+          int64_t dim_value = 0;
+          if (std::holds_alternative<int32_t>(entry.second)) {
+            dim_value = std::get<int32_t>(entry.second);
+          } else if (std::holds_alternative<int64_t>(entry.second)) {
+            dim_value = std::get<int64_t>(entry.second);
+          } else {
+            result->Error("INVALID_ARGUMENT", "freeDimensionOverrides must contain positive integers", nullptr);
+            return;
+          }
+          if (dim_name.empty() || dim_value <= 0) {
+            result->Error("INVALID_ARGUMENT", "freeDimensionOverrides must contain positive integers", nullptr);
+            return;
+          }
+          session_options.AddFreeDimensionOverrideByName(dim_name.c_str(), dim_value);
+        }
+      }
+
       // Get the device ID, if not provided, set to 0
       int device_id = 0;
       auto device_id_it = options_map.find(flutter::EncodableValue("deviceId"));
@@ -584,6 +614,23 @@ void FlutterOnnxruntimePlugin::HandleCreateSession(
 
             // Append CUDA execution provider to session options
             session_options.AppendExecutionProvider_CUDA_V2(*cuda_options_ptr);
+          } else if (provider == "DIRECT_ML") {
+#if defined(FLUTTER_ONNXRUNTIME_DIRECTML) && __has_include(<dml_provider_factory.h>)
+            // DirectML requires sequential execution and disabled memory patterns.
+            session_options.DisableMemPattern();
+            session_options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+            OrtStatus *status = SessionOptionsAppendExecutionProvider_DML(session_options, device_id);
+            if (status != nullptr) {
+              std::string error_message = "Failed to append DirectML execution provider: ";
+              error_message += Ort::GetApi().GetErrorMessage(status);
+              Ort::GetApi().ReleaseStatus(status);
+              result->Error("PROVIDER_ERROR", error_message.c_str(), nullptr);
+              return;
+            }
+#else
+            result->Error("PROVIDER_ERROR", "DirectML execution provider is not built into this binary", nullptr);
+            return;
+#endif
           } else if (provider == "TENSOR_RT") {
             // Use TensorRT if available
             // This is just a placeholder - actual implementation would depend on TensorRT availability

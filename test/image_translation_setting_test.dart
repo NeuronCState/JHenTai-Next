@@ -16,16 +16,17 @@ class _MemoryImageTranslationSetting extends ImageTranslationSetting {
 }
 
 void main() {
-  test('Apple defaults use on-device OCR and translation', () async {
+  test('Apple defaults use unified PP-OCRv6 small OCR and on-device translation', () async {
     final setting = _MemoryImageTranslationSetting(isApplePlatform: true);
 
-    expect(setting.ocrEngine.value, ImageOcrEngine.appleLiveText);
+    expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
     expect(
       setting.translatorEngine.value,
       ImageTranslationEngine.appleOnDevice,
     );
 
     await setting.doAfterBeanReady();
+    expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
     expect(setting.appleLiveTextAutoSelected.value, isTrue);
     expect(setting.saveCount, 1);
   });
@@ -37,7 +38,7 @@ void main() {
 
     expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
     expect(setting.translatorEngine.value, ImageTranslationEngine.api);
-    expect(setting.saveCount, 0);
+    expect(setting.saveCount, 1);
   });
 
   for (final ocrAlreadyMigrated in [false, true]) {
@@ -57,7 +58,7 @@ void main() {
 
         await setting.doAfterBeanReady();
 
-        expect(setting.ocrEngine.value, ImageOcrEngine.appleLiveText);
+        expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
         expect(
           setting.translatorEngine.value,
           ImageTranslationEngine.appleOnDevice,

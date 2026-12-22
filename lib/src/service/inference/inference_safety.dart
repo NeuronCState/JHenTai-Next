@@ -65,6 +65,19 @@ class InferenceCanaryKey {
   int get hashCode => stableId.hashCode;
 }
 
+/// Readable bits of a recorded [InferenceCanaryKey] for the settings page.
+extension InferenceCanaryKeyBackend on InferenceCanaryKey {
+  /// `backend` field of the recorded EP configuration, when readable.
+  String? get backendName {
+    try {
+      final Object? decoded = jsonDecode(epConfig);
+      return decoded is Map ? decoded['backend']?.toString() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 /// One persisted canary result. Only the last attempted configuration is
 /// retained; a changed model hash or EP configuration gets a new key.
 class InferenceCanaryRecord {
@@ -194,6 +207,7 @@ class InferenceSessionSafetyConfig {
     this.mlComputeUnits,
     this.requireStaticShapes,
     this.inputShape,
+    this.freeDimensionOverrides,
     required this.memoryBudgetBytes,
     required this.maxInputPixels,
   });
@@ -204,6 +218,7 @@ class InferenceSessionSafetyConfig {
   final String? mlComputeUnits;
   final bool? requireStaticShapes;
   final List<int>? inputShape;
+  final Map<String, int>? freeDimensionOverrides;
   final int memoryBudgetBytes;
   final int maxInputPixels;
 
@@ -214,6 +229,8 @@ class InferenceSessionSafetyConfig {
     'mlComputeUnits': mlComputeUnits,
     'requireStaticShapes': requireStaticShapes,
     'inputShape': inputShape,
+    if (freeDimensionOverrides != null && freeDimensionOverrides!.isNotEmpty)
+      'freeDimensionOverrides': freeDimensionOverrides,
     'memoryBudgetBytes': memoryBudgetBytes,
     'maxInputPixels': maxInputPixels,
   });
@@ -225,6 +242,8 @@ class InferenceSessionSafetyConfig {
     'mlComputeUnits': mlComputeUnits,
     'requireStaticShapes': requireStaticShapes,
     'inputShape': inputShape,
+    if (freeDimensionOverrides != null)
+      'freeDimensionOverrides': freeDimensionOverrides,
     'memoryBudgetBytes': memoryBudgetBytes,
     'maxInputPixels': maxInputPixels,
   };
@@ -262,6 +281,15 @@ class InferenceSessionSafetyConfig {
       mlComputeUnits: map['mlComputeUnits']?.toString(),
       requireStaticShapes: map['requireStaticShapes'] as bool?,
       inputShape: (map['inputShape'] as List?)?.whereType<int>().toList(),
+      freeDimensionOverrides:
+          map['freeDimensionOverrides'] is Map
+              ? <String, int>{
+                for (final MapEntry<dynamic, dynamic> entry
+                    in (map['freeDimensionOverrides'] as Map).entries)
+                  if (entry.key is String && entry.value is num)
+                    entry.key as String: (entry.value as num).toInt(),
+              }
+              : null,
       memoryBudgetBytes:
           (map['memoryBudgetBytes'] as num?)?.toInt() ?? 128 * 1024 * 1024,
       maxInputPixels:
@@ -305,6 +333,27 @@ class InferenceProviderPolicy {
       record.key == key &&
       record.status != InferenceCanaryStatus.succeeded;
 
+  /// Whether [key] has to stay on the CPU provider in this process.
+  ///
+  /// An interrupted `running` record is the signature of a native crash Dart
+  /// could not catch, so it blocks until the key changes. A `failed` record
+  /// came from a catchable error: it blocks for the rest of the process, but
+  /// the first request of a launch probes the accelerator once more (that
+  /// request still has its CPU fallback), so one transient failure cannot park
+  /// a device on the CPU forever. [probedKeys] remembers the keys that already
+  /// used their probe.
+  static bool blocksAccelerator(
+    InferenceCanaryKey key,
+    InferenceCanaryRecord? record,
+    Set<String> probedKeys,
+  ) {
+    if (!isCanaryBlocked(key, record) || record == null) {
+      return false;
+    }
+    return !(record.status == InferenceCanaryStatus.failed &&
+        probedKeys.add(key.stableId));
+  }
+
   static List<ort.OrtProvider> providers({
     required String backend,
     required List<ort.OrtProvider> available,
@@ -332,6 +381,7 @@ class InferenceProviderPolicy {
     required int maxInputPixels,
     required int memoryBudgetBytes,
     List<int>? inputShape,
+    Map<String, int>? freeDimensionOverrides,
     bool? requireStaticShapes,
   }) {
     final bool coreMl = backend == 'coreml';
@@ -355,6 +405,7 @@ class InferenceProviderPolicy {
       mlComputeUnits: coreMl ? 'ALL' : null,
       requireStaticShapes: coreMl ? (requireStaticShapes ?? true) : null,
       inputShape: inputShape,
+      freeDimensionOverrides: freeDimensionOverrides,
       memoryBudgetBytes: memoryBudgetBytes,
       maxInputPixels: maxInputPixels,
     );

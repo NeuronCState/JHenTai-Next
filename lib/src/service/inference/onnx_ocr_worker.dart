@@ -112,7 +112,7 @@ class OnnxOcrWorker {
     required OnnxOcrModelInfo model,
     required List<ort.OrtProvider> providers,
     required String imagePath,
-    int maxDimension = 2200,
+    int maxDimension = 1280,
     required InferenceCancellationToken cancellationToken,
     InferenceProgressCallback? onProgress,
     required InferenceSessionSafetyConfig safetyConfig,
@@ -320,7 +320,7 @@ class OnnxOcrIsolateEngine implements OcrInferenceEngine {
   @override
   Future<OcrInferenceResult> recognize(
     String imagePath, {
-    int maxDimension = 2200,
+    int maxDimension = 1280,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) => _inferenceQueue.run(
@@ -334,7 +334,7 @@ class OnnxOcrIsolateEngine implements OcrInferenceEngine {
 
   Future<OcrInferenceResult> _recognize(
     String imagePath, {
-    int maxDimension = 2200,
+    int maxDimension = 1280,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) async {
@@ -590,7 +590,7 @@ Future<void> _handleRecognize(
     );
     final OcrInferenceResult result = await engine.recognize(
       message['imagePath'] as String,
-      maxDimension: message['maxDimension'] as int? ?? 2200,
+      maxDimension: message['maxDimension'] as int? ?? 1280,
       cancellationToken: token,
       onProgress:
           (double progress) =>

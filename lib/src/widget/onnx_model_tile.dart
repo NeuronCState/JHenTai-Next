@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
-import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
 class OnnxModelTile extends StatelessWidget {
@@ -23,9 +22,6 @@ class OnnxModelTile extends StatelessWidget {
     return GetBuilder<OnnxModelStore>(
       builder: (OnnxModelStore store) {
         final OnnxModelManifest manifest = store.manifestOf(manifestId)!;
-        final List<OnnxModelSource> sources = store.availableSources(
-          manifestId,
-        );
         final OnnxModelSource selected = store.preferredSource(manifestId);
         final bool downloaded = store.isManifestDownloaded(manifestId);
         final bool downloading =
@@ -60,24 +56,6 @@ class OnnxModelTile extends StatelessWidget {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              if (sources.length > 1)
-                EHCodexStyleDropdown<OnnxModelSource>(
-                  value: selected,
-                  items: sources
-                      .map(
-                        (OnnxModelSource source) => DropdownMenuItem(
-                          value: source,
-                          child: Text(source.displayName),
-                        ),
-                      )
-                      .toList(growable: false),
-                  enabled: !downloading && !anotherDownload,
-                  onChanged: (OnnxModelSource? source) {
-                    if (source != null) {
-                      store.selectSource(manifestId, source);
-                    }
-                  },
-                ),
               if (downloading)
                 EHAppleIconButton(
                   tooltip: 'cancel'.tr,

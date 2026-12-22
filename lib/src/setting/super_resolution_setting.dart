@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
@@ -18,7 +19,7 @@ class SuperResolutionSetting
 
   /// 超分引擎：ncnn-vulkan 外部二进制或 AI Core 的 ONNX 分块推理。
   Rx<SuperResolutionEngine> engine = Rx<SuperResolutionEngine>(
-    SuperResolutionEngine.ncnnVulkan,
+    SuperResolutionEngine.onnx,
   );
 
   /// The active ONNX super-resolution model manifest id. Both current models
@@ -39,13 +40,25 @@ class SuperResolutionSetting
     gpuId.value = map['gpuId'] ?? gpuId.value;
     engine.value = SuperResolutionEngine.values.firstWhere(
       (value) => value.name == map['engine'],
-      orElse: () => SuperResolutionEngine.ncnnVulkan,
+      orElse: () => SuperResolutionEngine.onnx,
     );
+    if (Platform.isIOS) {
+      engine.value = SuperResolutionEngine.onnx;
+    } else if (map['engine'] == SuperResolutionEngine.ncnnVulkan.name &&
+        (modelDirectoryPath.value == null ||
+            modelDirectoryPath.value!.trim().isEmpty)) {
+      engine.value = SuperResolutionEngine.onnx;
+    }
     final String? savedOnnxModelId = map['onnxModelId'];
     if (savedOnnxModelId != null &&
+        savedOnnxModelId != 'omnisr-hfa2k-x2' &&
         OnnxModelStore.instance.manifestOf(savedOnnxModelId)?.kind ==
             'superResolution') {
       onnxModelId.value = savedOnnxModelId;
+    } else if (savedOnnxModelId == 'omnisr-hfa2k-x2' ||
+        OnnxModelStore.instance.manifestOf(onnxModelId.value)?.kind !=
+            'superResolution') {
+      onnxModelId.value = 'span-hfa2k-x2';
     }
   }
 

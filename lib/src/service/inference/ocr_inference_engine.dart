@@ -32,7 +32,7 @@ abstract class OcrInferenceEngine {
   /// 未就绪时抛 [InferenceNotReadyException]。
   Future<OcrInferenceResult> recognize(
     String imagePath, {
-    int maxDimension = 2200,
+    int maxDimension = 1280,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   });
@@ -51,7 +51,7 @@ class NotConfiguredOcrInferenceEngine implements OcrInferenceEngine {
   @override
   Future<OcrInferenceResult> recognize(
     String imagePath, {
-    int maxDimension = 2200,
+    int maxDimension = 1280,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) {

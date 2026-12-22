@@ -10,6 +10,7 @@ import 'package:jhentai/src/mixin/scroll_status_listener_state.dart';
 import 'package:jhentai/src/mixin/window_widget_mixin.dart';
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
+import 'package:jhentai/src/model/reader_floating_ball_position.dart';
 import 'package:jhentai/src/model/tap_zone_config.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_list/horizontal_list_layout.dart';
 import 'package:jhentai/src/pages/read/layout/horizontal_page/horizontal_page_layout.dart';
@@ -17,6 +18,7 @@ import 'package:jhentai/src/pages/read/read_page_logic.dart';
 import 'package:jhentai/src/pages/read/read_page_state.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
+import 'package:jhentai/src/service/fish_audio_speech_service.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_mouse_button_listener.dart';
@@ -28,6 +30,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../config/ui_config.dart';
 import '../../config/theme_config.dart';
 import '../../service/gallery_download/gallery_download_service.dart';
+import '../../setting/fish_audio_setting.dart';
 import '../../setting/keyboard_shortcut_setting.dart';
 import '../../setting/read_setting.dart';
 import '../../utils/route_util.dart';
@@ -45,7 +48,16 @@ import 'layout/vertical_list/vertical_list_layout.dart';
 
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 /// Actions offered by the read-page top-right translate button dropdown.
-enum _ImageTranslationMenuAction { start, retranslate, settings, toggleOverlay }
+enum _ImageTranslationMenuAction {
+  start,
+  retranslate,
+  settings,
+  toggleOverlay,
+  toggleFloatingBall,
+}
+
+/// Actions offered by the read-page top-right voice button dropdown.
+enum _VoiceMenuAction { speak, respeak, toggleFloatingBall, settings }
 
 /// Hosts the read page of one gallery, and replaces it with the one of another gallery when user switches to the previous or next
 /// gallery, so that the route is kept and there is no page transition.
@@ -127,6 +139,9 @@ class _ReadPageBodyState extends State<_ReadPageBody>
 
   /// Anchors the image-translation dropdown menu below the top-right button.
   final GlobalKey _imageTranslationMenuKey = GlobalKey();
+
+  /// Anchors the voice dropdown menu below the top-right voice button.
+  final GlobalKey _voiceMenuKey = GlobalKey();
 
   @override
   ScrollStatusListerState get scrollStatusListerState => state;
@@ -218,6 +233,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                       buildTranslationProgress(context),
                       buildBottomMenu(context),
                       buildFloatingTranslationBall(context),
+                      buildFloatingVoiceBall(context),
                       buildFloatingBookmarkBall(context),
                     ],
                   ),
@@ -692,6 +708,25 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                                     _ImageTranslationMenuAction.toggleOverlay,
                                   ),
                                 ),
+                                GlassMenuItem(
+                                  title: (readSetting
+                                          .enableTranslationFloatingBall.value
+                                      ? 'imageTranslationFloatingBallHide'
+                                      : 'imageTranslationFloatingBallShow')
+                                      .tr,
+                                  icon: Icon(
+                                    readSetting
+                                            .enableTranslationFloatingBall.value
+                                        ? Icons.radio_button_checked
+                                        : Icons.radio_button_unchecked,
+                                  ),
+                                  onTap: () =>
+                                      _handleImageTranslationMenuAction(
+                                    context,
+                                    _ImageTranslationMenuAction
+                                        .toggleFloatingBall,
+                                  ),
+                                ),
                               ],
                             )
                           : EHAppleElevatedButton(
@@ -716,6 +751,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   );
                 },
               ),
+              _buildVoiceTopBarButton(context),
               if (readSetting.enableBottomMenu.isFalse)
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -790,6 +826,16 @@ class _ReadPageBodyState extends State<_ReadPageBody>
               ? 'imageTranslationHide'.tr
               : 'imageTranslationShow'.tr,
         ),
+        _translationMenuItem(
+          _ImageTranslationMenuAction.toggleFloatingBall,
+          readSetting.enableTranslationFloatingBall.value
+              ? Icons.radio_button_checked
+              : Icons.radio_button_unchecked,
+          (readSetting.enableTranslationFloatingBall.value
+                  ? 'imageTranslationFloatingBallHide'
+                  : 'imageTranslationFloatingBallShow')
+              .tr,
+        ),
       ],
     );
     if (selected == null) {
@@ -815,7 +861,192 @@ class _ReadPageBodyState extends State<_ReadPageBody>
       case _ImageTranslationMenuAction.toggleOverlay:
         logic.toggleImageTranslationOverlay();
         break;
+      case _ImageTranslationMenuAction.toggleFloatingBall:
+        logic.toggleTranslationFloatingBall();
+        break;
     }
+  }
+
+  Widget _buildVoiceTopBarButton(BuildContext context) {
+    return GetBuilder<FishAudioSpeechService>(
+      init: fishAudioSpeechService,
+      global: false,
+      id: FishAudioSpeechService.speechStateId,
+      builder: (FishAudioSpeechService speech) => Obx(() {
+        final bool ballVisible = fishAudioSetting.enableVoiceFloatingBall.value;
+        final bool busy = speech.isBusy;
+        return Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: UIConfig.readPageTopMenuActionHPadding,
+          ),
+          child: Tooltip(
+            message: 'readerVoiceSettings'.tr,
+            child: ThemeConfig.isApple
+                ? EHGlassMenu(
+                    triggerBuilder: (context, toggle) => EHAppleElevatedButton(
+                      key: _voiceMenuKey,
+                      onPressed: toggle,
+                      style: ElevatedButton.styleFrom(
+                        elevation: 0,
+                        padding: const EdgeInsets.all(0),
+                        surfaceTintColor: Colors.transparent,
+                        backgroundColor: Colors.transparent,
+                        shadowColor: Colors.transparent,
+                        minimumSize: const Size(40, 40),
+                      ),
+                      child: Icon(
+                        busy ? Icons.stop_circle : Icons.record_voice_over,
+                        size: 24,
+                        color: UIConfig.readPageButtonColor,
+                      ),
+                    ),
+                    items: [
+                      GlassMenuItem(
+                        title: (busy ? 'readerVoiceStop' : 'readerVoiceSpeak')
+                            .tr,
+                        icon: Icon(busy ? Icons.stop : Icons.play_arrow),
+                        onTap: () => _handleVoiceMenuAction(
+                          context,
+                          _VoiceMenuAction.speak,
+                        ),
+                      ),
+                      GlassMenuItem(
+                        title: 'readerVoiceRespeak'.tr,
+                        icon: const Icon(Icons.refresh),
+                        onTap: () => _handleVoiceMenuAction(
+                          context,
+                          _VoiceMenuAction.respeak,
+                        ),
+                      ),
+                      GlassMenuItem(
+                        title: (ballVisible
+                                ? 'readerVoiceFloatingBallHide'
+                                : 'readerVoiceFloatingBallShow')
+                            .tr,
+                        icon: Icon(
+                          ballVisible
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_unchecked,
+                        ),
+                        onTap: () => _handleVoiceMenuAction(
+                          context,
+                          _VoiceMenuAction.toggleFloatingBall,
+                        ),
+                      ),
+                      GlassMenuItem(
+                        title: 'readerVoiceSettings'.tr,
+                        icon: const Icon(Icons.settings),
+                        onTap: () => _handleVoiceMenuAction(
+                          context,
+                          _VoiceMenuAction.settings,
+                        ),
+                      ),
+                    ],
+                  )
+                : EHAppleElevatedButton(
+                    key: _voiceMenuKey,
+                    onPressed: () => _showVoiceMenu(context),
+                    style: ElevatedButton.styleFrom(
+                      elevation: 0,
+                      padding: const EdgeInsets.all(0),
+                      surfaceTintColor: Colors.transparent,
+                      backgroundColor: Colors.transparent,
+                      shadowColor: Colors.transparent,
+                      minimumSize: const Size(40, 40),
+                    ),
+                    child: Icon(
+                      busy ? Icons.stop_circle : Icons.record_voice_over,
+                      size: 24,
+                      color: UIConfig.readPageButtonColor,
+                    ),
+                  ),
+          ),
+        );
+      }),
+    );
+  }
+
+  Future<void> _showVoiceMenu(BuildContext context) async {
+    final RenderBox buttonBox =
+        _voiceMenuKey.currentContext!.findRenderObject()! as RenderBox;
+    final Rect buttonRect =
+        buttonBox.localToGlobal(Offset.zero) & buttonBox.size;
+    final bool busy = fishAudioSpeechService.isBusy;
+    final bool ballVisible = fishAudioSetting.enableVoiceFloatingBall.value;
+
+    final _VoiceMenuAction? selected = await showMenu<_VoiceMenuAction>(
+      context: context,
+      useRootNavigator: true,
+      position: RelativeRect.fromRect(
+        buttonRect,
+        Offset.zero & MediaQuery.sizeOf(context),
+      ),
+      items: [
+        _voiceMenuItem(
+          _VoiceMenuAction.speak,
+          busy ? Icons.stop : Icons.play_arrow,
+          (busy ? 'readerVoiceStop' : 'readerVoiceSpeak').tr,
+        ),
+        _voiceMenuItem(
+          _VoiceMenuAction.respeak,
+          Icons.refresh,
+          'readerVoiceRespeak'.tr,
+        ),
+        _voiceMenuItem(
+          _VoiceMenuAction.toggleFloatingBall,
+          ballVisible
+              ? Icons.radio_button_checked
+              : Icons.radio_button_unchecked,
+          (ballVisible
+                  ? 'readerVoiceFloatingBallHide'
+                  : 'readerVoiceFloatingBallShow')
+              .tr,
+        ),
+        _voiceMenuItem(
+          _VoiceMenuAction.settings,
+          Icons.settings,
+          'readerVoiceSettings'.tr,
+        ),
+      ],
+    );
+    if (selected == null) {
+      return;
+    }
+    _handleVoiceMenuAction(context, selected);
+  }
+
+  void _handleVoiceMenuAction(BuildContext context, _VoiceMenuAction action) {
+    switch (action) {
+      case _VoiceMenuAction.speak:
+        logic.toggleSpeakCurrentPage(context);
+        break;
+      case _VoiceMenuAction.respeak:
+        logic.toggleSpeakCurrentPage(context, forceRegenerate: true);
+        break;
+      case _VoiceMenuAction.toggleFloatingBall:
+        logic.toggleVoiceFloatingBall();
+        break;
+      case _VoiceMenuAction.settings:
+        logic.openFishAudioVoiceConfig(context);
+        break;
+    }
+  }
+
+  PopupMenuItem<_VoiceMenuAction> _voiceMenuItem(
+    _VoiceMenuAction action,
+    IconData icon,
+    String label,
+  ) {
+    return PopupMenuItem(
+      value: action,
+      child: Row(
+        children: [
+          Icon(icon, size: 20),
+          const SizedBox(width: 10),
+          Text(label),
+        ],
+      ),
+    );
   }
 
   PopupMenuItem<_ImageTranslationMenuAction> _translationMenuItem(
@@ -903,7 +1134,6 @@ class _ReadPageBodyState extends State<_ReadPageBody>
   }
 
   Widget buildFloatingTranslationBall(BuildContext context) {
-    if (GetPlatform.isDesktop) return const SizedBox.shrink();
     return Obx(
       () => readSetting.enableTranslationFloatingBall.isFalse
           ? const SizedBox.shrink()
@@ -913,6 +1143,28 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                 isTranslating: imageTranslationService.isBatchTranslating,
                 positionStore: logic.readerFloatingBallPositionStore,
                 onTap: () => logic.toggleFloatingTranslation(context),
+              ),
+            ),
+    );
+  }
+
+  Widget buildFloatingVoiceBall(BuildContext context) {
+    return Obx(
+      () => fishAudioSetting.enableVoiceFloatingBall.isFalse
+          ? const SizedBox.shrink()
+          : GetBuilder<FishAudioSpeechService>(
+              init: fishAudioSpeechService,
+              global: false,
+              id: FishAudioSpeechService.speechStateId,
+              builder: (FishAudioSpeechService speech) =>
+                  ReaderFloatingTranslationBall(
+                isTranslating: speech.isSynthesizing,
+                icon: speech.isPlaying ? Icons.stop : Icons.record_voice_over,
+                semanticLabel: 'readerVoiceSettings'.tr,
+                defaultPosition: const ReaderFloatingBallPosition(x: 1, y: 0.66),
+                positionStore: logic.readerVoiceFloatingBallPositionStore,
+                onTap: () => logic.toggleSpeakCurrentPage(context),
+                onLongPress: () => logic.openFishAudioVoiceConfig(context),
               ),
             ),
     );

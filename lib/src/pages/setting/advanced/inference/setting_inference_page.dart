@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/inference/inference_safety.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/engine/fish_audio_model_catalog.dart';
 import 'package:jhentai/src/service/inference_service.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/setting/inference_setting.dart';
 import 'package:jhentai/src/setting/super_resolution_setting.dart';
@@ -53,6 +57,7 @@ class SettingInferencePage extends StatelessWidget {
                 _buildResolvedBackend(InferenceDomain.superResolution),
                 if (GetPlatform.isAndroid) _buildEnableNnapi(),
                 _buildEnableCpuFallback(),
+                _buildCanary(),
               ],
             ),
             EHAppleSettingsGroup(
@@ -70,6 +75,7 @@ class SettingInferencePage extends StatelessWidget {
                   InferenceDomain.superResolution,
                   () => toRoute(Routes.superResolution),
                 ),
+                _buildFishAudioEntry(),
                 if (inferenceSetting.benchmarkSummary.value != null)
                   _buildBenchmark(),
               ],
@@ -162,17 +168,88 @@ class SettingInferencePage extends StatelessWidget {
         domain == InferenceDomain.ocr
             ? 'inferenceDomainOcr'.tr
             : 'inferenceDomainSuperResolution'.tr;
-    return Obx(
-      () => ListTile(
+    return Obx(() {
+      inferenceSetting.canaryRecord.value;
+      final InferenceBackend? resolved = inferenceService.resolveBackendFor(
+        domain,
+      );
+      final InferenceBackend? effective = inferenceService.effectiveBackendFor(
+        domain,
+      );
+      // The resolved backend is what the settings ask for; the effective one
+      // is what the next inference will use. They differ only when a failed
+      // probe keeps this configuration on the CPU.
+      final bool onCpuFallback =
+          resolved != null &&
+          effective != null &&
+          resolved != effective &&
+          effective == InferenceBackend.cpu;
+      return ListTile(
         title: Text(domainLabel),
         subtitle: Text(
-          inferenceService.resolveBackendFor(domain)?.label ??
-              'inferenceDeviceNotDetected'.tr,
+          effective == null
+              ? 'inferenceDeviceNotDetected'.tr
+              : onCpuFallback
+              ? '${effective.label} · ${'inferenceCpuFallbackActive'.tr}'
+              : effective.label,
           style: const TextStyle(fontSize: 12),
         ),
         trailing: const Icon(Icons.memory, size: 18),
-      ),
-    );
+      );
+    });
+  }
+
+  Widget _buildCanary() {
+    return Obx(() {
+      final InferenceCanaryRecord? record = inferenceSetting.canaryRecord.value;
+      final StringBuffer status = StringBuffer();
+      bool canReset = false;
+      if (record == null) {
+        status.write('inferenceCanaryNone'.tr);
+      } else {
+        final String? backendName = record.key.backendName;
+        final String backendLabel =
+            backendName == null
+                ? ''
+                : InferenceBackend.values
+                    .where((InferenceBackend backend) => backend.name == backendName)
+                    .map((InferenceBackend backend) => backend.label)
+                    .firstOrNull ??
+                  backendName;
+        switch (record.status) {
+          case InferenceCanaryStatus.succeeded:
+            status.write('inferenceCanarySucceeded'.tr);
+            if (backendLabel.isNotEmpty) {
+              status.write(' $backendLabel');
+            }
+          case InferenceCanaryStatus.failed:
+            status.write('inferenceCanaryFailed'.tr);
+            canReset = true;
+            if (record.failureReason != null) {
+              status.write('\n${record.failureReason}');
+            }
+          case InferenceCanaryStatus.running:
+            status.write('inferenceCanaryInterrupted'.tr);
+            canReset = true;
+        }
+      }
+      return ListTile(
+        title: Text('inferenceCanaryTitle'.tr),
+        subtitle: Text(
+          status.toString(),
+          style: const TextStyle(fontSize: 12),
+          maxLines: 4,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing:
+            !canReset
+                ? null
+                : TextButton(
+                  onPressed: inferenceService.resetCanary,
+                  child: Text('inferenceCanaryReset'.tr),
+                ),
+      );
+    });
   }
 
   Widget _buildEnableNnapi() {
@@ -255,6 +332,43 @@ class SettingInferencePage extends StatelessWidget {
         size: 18,
       ),
       onTap: onTap,
+    );
+  }
+
+  Widget _buildFishAudioEntry() {
+    final bool isMobile = GetPlatform.isAndroid || GetPlatform.isIOS;
+    final String? selectedId = fishAudioSetting.selectedModelId.value;
+    final String subtitle =
+        isMobile
+            ? (lanDeviceTrustService.hasConnectedDevice
+                ? 'fishAudioMobileConnectedHint'.tr
+                : 'fishAudioMobileHostRequired'.tr)
+            : (selectedId != null
+                ? (FishAudioModelCatalog.find(selectedId)?.displayName ??
+                    selectedId)
+                : 'fishAudioNoActiveModel'.tr);
+    final bool ready =
+        isMobile
+            ? lanDeviceTrustService.hasConnectedDevice &&
+                fishAudioSetting.enabled.value
+            : selectedId != null && fishAudioSetting.enabled.value;
+    return ListTile(
+      key: const ValueKey('inference-fish-audio-entry'),
+      title: Text('fishAudioSetting'.tr),
+      subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            ready ? Icons.check_circle_outline : Icons.record_voice_over,
+            color: ready ? Colors.green : Colors.grey,
+            size: 18,
+          ),
+          const SizedBox(width: 4),
+          const Icon(Icons.chevron_right, size: 18),
+        ],
+      ),
+      onTap: () => toRoute(Routes.fishAudio),
     );
   }
 

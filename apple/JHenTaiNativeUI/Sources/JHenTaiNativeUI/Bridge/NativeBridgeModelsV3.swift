@@ -167,6 +167,16 @@ public struct LanConnectedDeviceTrafficDTO: Sendable, Equatable, Hashable, Codab
     public var id: String { deviceId }
 }
 
+public struct LanHostTaskItemDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let kind: String
+    public let title: String
+    public let subtitle: String?
+    public let status: String
+    public let progress: Double?
+    public let deviceName: String?
+}
+
 public struct LanHostDashboardStatsDTO: Sendable, Equatable, Codable {
     public let downloadedGalleryCount: Int
     public let localGalleryCount: Int
@@ -177,6 +187,9 @@ public struct LanHostDashboardStatsDTO: Sendable, Equatable, Codable {
     public let receivedBytes: Int
     public let totalTransferredBytes: Int
     public let connectedDevices: [LanConnectedDeviceTrafficDTO]
+    public let activeTaskCount: Int?
+    public let queuedTaskCount: Int?
+    public let tasks: [LanHostTaskItemDTO]?
 }
 
 public struct LanSilentModeResponse: Sendable, Equatable, Codable {
@@ -223,6 +236,22 @@ public struct LanRemoteDownloadResponse: Sendable, Equatable, Codable {
 public struct LanMoveCacheResponse: Sendable, Equatable, Codable {
     public let ok: Bool
     public let movedCount: Int?
+    public let message: String?
+}
+
+public struct LanMigrateModelsResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let migratedCount: Int?
+    public let skippedCount: Int?
+    public let deviceName: String?
+    public let message: String?
+}
+
+public struct LanMigrateDownloadsResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let migratedCount: Int?
+    public let failedCount: Int?
+    public let deviceName: String?
     public let message: String?
 }
 
@@ -286,15 +315,88 @@ public struct LanHandoffSyncResponse: Sendable, Equatable, Codable {
     public let syncedCount: Int
 }
 
+public struct AISpeakTextResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let audioPath: String?
+    public let audioBase64: String?
+    public let speed: Double?
+    public let volume: Double?
+}
+
 public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
     public let id: String
-    public let area: String // "ocr" | "inpaint" | "translation" | "superResolution"
+    public let area: String // "ocr" | "detection" | "inpaint" | "translation" | "superResolution" | "voice"
+    public let architecture: String?
     public let name: String
     public let description: String?
     public let sizeLabel: String?
     public let isInstalled: Bool
     public let isDownloading: Bool
+    public let isSelected: Bool
+    public let recommended: Bool
+    public let recommendationReason: String?
     public let progress: Double
+
+    public init(
+        id: String,
+        area: String,
+        architecture: String? = nil,
+        name: String,
+        description: String? = nil,
+        sizeLabel: String? = nil,
+        isInstalled: Bool,
+        isDownloading: Bool,
+        isSelected: Bool = false,
+        recommended: Bool = false,
+        recommendationReason: String? = nil,
+        progress: Double
+    ) {
+        self.id = id
+        self.area = area
+        self.architecture = architecture
+        self.name = name
+        self.description = description
+        self.sizeLabel = sizeLabel
+        self.isInstalled = isInstalled
+        self.isDownloading = isDownloading
+        self.isSelected = isSelected
+        self.recommended = recommended
+        self.recommendationReason = recommendationReason
+        self.progress = progress
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        area = try container.decode(String.self, forKey: .area)
+        architecture = try container.decodeIfPresent(String.self, forKey: .architecture)
+        name = try container.decode(String.self, forKey: .name)
+        description = try container.decodeIfPresent(String.self, forKey: .description)
+        sizeLabel = try container.decodeIfPresent(String.self, forKey: .sizeLabel)
+        isInstalled = try container.decode(Bool.self, forKey: .isInstalled)
+        isDownloading = try container.decode(Bool.self, forKey: .isDownloading)
+        isSelected = try container.decodeIfPresent(Bool.self, forKey: .isSelected) ?? false
+        recommended = try container.decodeIfPresent(Bool.self, forKey: .recommended) ?? false
+        recommendationReason = try container.decodeIfPresent(String.self, forKey: .recommendationReason)
+        progress = try container.decode(Double.self, forKey: .progress)
+    }
+
+    public func withSelected(_ selected: Bool) -> AIModelItemDTO {
+        AIModelItemDTO(
+            id: id,
+            area: area,
+            architecture: architecture,
+            name: name,
+            description: description,
+            sizeLabel: sizeLabel,
+            isInstalled: isInstalled,
+            isDownloading: isDownloading,
+            isSelected: selected,
+            recommended: recommended,
+            recommendationReason: recommendationReason,
+            progress: progress
+        )
+    }
 }
 
 public struct AIModelListResponse: Sendable, Equatable, Codable {
@@ -320,6 +422,21 @@ public struct AIModelProgressEvent: Sendable, Equatable, Codable {
     public let progress: Double
     public let status: String // "downloading" | "installed" | "failed"
     public let error: String?
+    public let receivedBytes: Int?
+    public let totalBytes: Int?
+    public let speedBytesPerSecond: Double?
+
+    public var formattedSpeed: String? {
+        guard let bps = speedBytesPerSecond, bps > 0 else { return nil }
+        let mb = 1024.0 * 1024.0
+        if bps >= mb {
+            return String(format: "%.1f MB/s", bps / mb)
+        }
+        if bps >= 1024.0 {
+            return String(format: "%.0f KB/s", bps / 1024.0)
+        }
+        return String(format: "%.0f B/s", bps)
+    }
 }
 
 public struct LanSetEnabledResponse: Sendable, Equatable, Codable {
@@ -366,8 +483,29 @@ public struct AIStatusDTO: Sendable, Equatable, Codable {
     public var inference: [String: JSONValue]
     public var imageTranslation: [String: JSONValue]
     public var superResolution: [String: JSONValue]
+    public var fishAudio: [String: JSONValue]
 
-    public static let empty = AIStatusDTO(inference: [:], imageTranslation: [:], superResolution: [:])
+    public init(
+        inference: [String: JSONValue],
+        imageTranslation: [String: JSONValue],
+        superResolution: [String: JSONValue],
+        fishAudio: [String: JSONValue] = [:]
+    ) {
+        self.inference = inference
+        self.imageTranslation = imageTranslation
+        self.superResolution = superResolution
+        self.fishAudio = fishAudio
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        inference = try container.decodeIfPresent([String: JSONValue].self, forKey: .inference) ?? [:]
+        imageTranslation = try container.decodeIfPresent([String: JSONValue].self, forKey: .imageTranslation) ?? [:]
+        superResolution = try container.decodeIfPresent([String: JSONValue].self, forKey: .superResolution) ?? [:]
+        fishAudio = try container.decodeIfPresent([String: JSONValue].self, forKey: .fishAudio) ?? [:]
+    }
+
+    public static let empty = AIStatusDTO(inference: [:], imageTranslation: [:], superResolution: [:], fishAudio: [:])
 }
 
 public struct AIUpdateResponse: Sendable, Equatable, Codable {

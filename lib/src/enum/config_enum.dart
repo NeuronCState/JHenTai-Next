@@ -24,6 +24,7 @@ enum ConfigEnum {
   superResolutionSetting('SuperResolutionSetting'),
   imageTranslationSetting('ImageTranslationSetting'),
   inferenceSetting('inferenceSetting'),
+  fishAudioSetting('fishAudioSetting'),
   userSetting('userSetting'),
   archiveBotSetting('archiveBotSetting'),
   keyboardShortcutSetting('keyboardShortcutSetting'),

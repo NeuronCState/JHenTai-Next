@@ -87,6 +87,8 @@ class NativeBridgeMethod {
   static const String readerToggleBookmark = 'reader.toggleBookmark';
   static const String readerRemoveBookmark = 'reader.removeBookmark';
   static const String readerCloseSession = 'reader.closeSession';
+  static const String readerExtractPageSpeechText =
+      'reader.extractPageSpeechText';
 
   // Downloads
   static const String downloadGetSummary = 'download.getSummary';
@@ -140,6 +142,8 @@ class NativeBridgeMethod {
   // LAN Sharing (v3 + Handoff)
   static const String lanRemoteDownloadGallery = 'lan.remoteDownloadGallery';
   static const String lanMoveCacheToHost = 'lan.moveCacheToHost';
+  static const String lanMigrateModelsToHost = 'lan.migrateModelsToHost';
+  static const String lanMigrateDownloadsToHost = 'lan.migrateDownloadsToHost';
   static const String lanGetStatus = 'lan.getStatus';
   static const String lanSetEnabled = 'lan.setEnabled';
   static const String lanUpdateConfig = 'lan.updateConfig';
@@ -167,6 +171,9 @@ class NativeBridgeMethod {
   static const String aiListModels = 'ai.listModels';
   static const String aiDownloadModel = 'ai.downloadModel';
   static const String aiDeleteModel = 'ai.deleteModel';
+  static const String aiSelectModel = 'ai.selectModel';
+  static const String aiSpeakText = 'ai.speakText';
+  static const String aiStopSpeech = 'ai.stopSpeech';
 
   // Cloud Sync, Logs & Deep Links (v3)
   static const String cloudGetStatus = 'cloud.getStatus';

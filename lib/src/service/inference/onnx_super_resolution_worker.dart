@@ -13,6 +13,7 @@ import 'package:jhentai/src/service/inference/onnx_ocr_engine.dart'
 import 'package:jhentai/src/service/inference/onnx_runtime.dart';
 import 'package:jhentai/src/service/inference/onnx_super_resolution_engine.dart';
 import 'package:jhentai/src/service/inference/super_resolution_inference_engine.dart';
+import 'package:jhentai/src/service/log.dart';
 
 /// Runs the entire ONNX super-resolution pipeline (decode, tiled Real-ESRGAN
 /// inference, PNG encoding) on a dedicated background isolate.
@@ -22,9 +23,13 @@ import 'package:jhentai/src/service/inference/super_resolution_inference_engine.
 /// flutter_onnxruntime's MethodChannel calls back through the root isolate via
 /// [BackgroundIsolateBinaryMessenger].
 class OnnxSuperResolutionWorker {
-  OnnxSuperResolutionWorker._(this._workerPort);
+  OnnxSuperResolutionWorker._(this._workerPort, this._logPort);
 
   final SendPort _workerPort;
+
+  /// Receives the worker isolate's ONNX Runtime diagnostics; owned by the UI
+  /// isolate and closed on [dispose].
+  final ReceivePort _logPort;
   int _nextCallId = 1;
   bool _closed = false;
   final Set<Completer<void>> _inflight = <Completer<void>>{};
@@ -38,6 +43,24 @@ class OnnxSuperResolutionWorker {
       );
     }
     final ReceivePort handshakePort = ReceivePort();
+    // The worker isolate cannot use the UI-isolate [log] service, so session
+    // ready / creation failed diagnostics travel back through this port
+    // instead of disappearing into a no-op sink.
+    final ReceivePort logPort = ReceivePort();
+    logPort.listen((dynamic message) {
+      if (message is! Map) {
+        return;
+      }
+      final String text = message['message']?.toString() ?? '';
+      switch (message['level']) {
+        case 'warning':
+          log.warning('[SR worker] $text');
+        case 'trace':
+          log.trace(text);
+        default:
+          log.info('[SR worker] $text');
+      }
+    });
     final Completer<OnnxSuperResolutionWorker> completer =
         Completer<OnnxSuperResolutionWorker>();
     handshakePort.listen((dynamic message) {
@@ -46,15 +69,18 @@ class OnnxSuperResolutionWorker {
           message['port'] is SendPort &&
           !completer.isCompleted) {
         completer.complete(
-          OnnxSuperResolutionWorker._(message['port'] as SendPort),
+          OnnxSuperResolutionWorker._(
+            message['port'] as SendPort,
+            logPort,
+          ),
         );
       }
     });
     unawaited(
-      Isolate.spawn(onnxSuperResolutionWorkerMain, (
-        token,
-        handshakePort.sendPort,
-      )),
+      Isolate.spawn(
+        onnxSuperResolutionWorkerMain,
+        (token, handshakePort.sendPort, logPort.sendPort),
+      ),
     );
     try {
       return await completer.future.timeout(
@@ -67,6 +93,10 @@ class OnnxSuperResolutionWorker {
       );
     } finally {
       handshakePort.close();
+      // Nobody took ownership: the handshake never completed.
+      if (!completer.isCompleted) {
+        logPort.close();
+      }
     }
   }
 
@@ -119,9 +149,10 @@ class OnnxSuperResolutionWorker {
     _workerPort.send(<String, dynamic>{
       'op': 'upscale',
       'id': callId,
-      'model': <String, String>{
+      'model': <String, dynamic>{
         'modelPath': model.modelPath,
         'fingerprint': model.fingerprint,
+        'scale': model.scale,
       },
       'providers':
           providers.map((ort.OrtProvider provider) => provider.name).toList(),
@@ -179,6 +210,7 @@ class OnnxSuperResolutionWorker {
     }
     _inflight.clear();
     await _sendControl('dispose');
+    _logPort.close();
   }
 
   Future<Map<dynamic, dynamic>?> _sendControl(String op) async {
@@ -216,7 +248,10 @@ class OnnxSuperResolutionWorker {
       case 'cancelled':
         return const InferenceCancelledException('cancelled');
       case 'not_ready':
-        return const InferenceNotReadyException('onnx-super-resolution');
+        return InferenceNotReadyException(
+          'onnx-super-resolution',
+          reason: detail,
+        );
       default:
         return StateError(detail ?? 'ONNX super-resolution failed');
     }
@@ -314,39 +349,54 @@ class OnnxSuperResolutionIsolateEngine
     if (modelPath == null || fingerprint == null) {
       throw const InferenceNotReadyException('onnx-super-resolution');
     }
-    final List<ort.OrtProvider> providers = providerResolver();
-    if (providers.isEmpty) {
+    final List<ort.OrtProvider> primaryProviders = providerResolver();
+    if (primaryProviders.isEmpty) {
       throw const InferenceNotReadyException('onnx-super-resolution');
     }
-    final InferenceSessionSafetyConfig safetyConfig =
+    final InferenceSessionSafetyConfig primarySafetyConfig =
         safetyConfigResolver?.call(fingerprint) ??
         InferenceProviderPolicy.sessionConfig(
           backend: 'cpu',
           maxInputPixels: 12 * 1024 * 1024,
           memoryBudgetBytes: 256 * 1024 * 1024,
         );
-    final bool accelerated = providers.first != ort.OrtProvider.CPU;
-    if (accelerated) {
-      await onCanaryStarted?.call(fingerprint, providers);
-    }
+    final int modelScale = OnnxModelStore.instance.superResolutionScaleFor(
+      _activeManifestId,
+    );
     try {
       final OnnxSuperResolutionWorker worker = await _ensureWorker();
-      await worker.upscale(
-        model: OnnxSuperResolutionModelInfo(
-          modelPath: modelPath,
-          fingerprint: fingerprint,
-        ),
-        providers: providers,
-        inputPath: inputPath,
-        outputPath: outputPath,
-        scale: scale,
-        cancellationToken: token,
-        onProgress: onProgress,
-        safetyConfig: safetyConfig,
+      // One accelerated attempt, then exactly one CPU retry for any catchable
+      // failure - including a session that never got created. The canary still
+      // records that failure; the page is simply not lost with it.
+      await runOnnxWithCpuFallback<void>(
+        primaryProviders: primaryProviders,
+        primarySafetyConfig: primarySafetyConfig,
+        modelHash: fingerprint,
+        attempt:
+            ({
+              required List<ort.OrtProvider> providers,
+              required InferenceSessionSafetyConfig safetyConfig,
+            }) => worker.upscale(
+              model: OnnxSuperResolutionModelInfo(
+                modelPath: modelPath,
+                fingerprint: fingerprint,
+                scale: modelScale,
+              ),
+              providers: providers,
+              inputPath: inputPath,
+              outputPath: outputPath,
+              scale: scale,
+              cancellationToken: token,
+              onProgress: onProgress,
+              safetyConfig: safetyConfig,
+            ),
+        resetAcceleratedSessions: worker.closeSessions,
+        isCancelledError: (Object error) => error is InferenceCancelledException,
+        throwIfCancelled: token.throwIfCancelled,
+        onAcceleratorStarted: onCanaryStarted,
+        onAcceleratorSucceeded: onCanarySucceeded,
+        onAcceleratorFailed: onCanaryFailed,
       );
-      if (accelerated) {
-        await onCanarySucceeded?.call(fingerprint, providers);
-      }
       onSessionStateChanged?.call(verified: true);
     } on InferenceCancelledException {
       // The UI token was NOT cancelled: the abort came from inside the worker
@@ -358,14 +408,11 @@ class OnnxSuperResolutionIsolateEngine
       }
       rethrow;
     } on InferenceNotReadyException catch (e) {
-      // The worker failed to build a native session. Surface it so the
-      // settings page flips to "failed".
+      // Only the CPU retry can end here; the accelerated failure was already
+      // recorded by runOnnxWithCpuFallback.
       onSessionStateChanged?.call(verified: false, error: e.toString());
       rethrow;
     } catch (e) {
-      if (accelerated && e is! InferenceCancelledException) {
-        await onCanaryFailed?.call(fingerprint, providers, e);
-      }
       onSessionStateChanged?.call(verified: false, error: e.toString());
       rethrow;
     }
@@ -427,12 +474,35 @@ class OnnxSuperResolutionIsolateEngine
   }
 }
 
+/// Forwards the worker isolate's ONNX Runtime diagnostics to the UI isolate,
+/// which owns the log service.
+class _PortOnnxRuntimeLog implements OnnxRuntimeLog {
+  const _PortOnnxRuntimeLog(this._port);
+
+  final SendPort _port;
+
+  void _send(String level, Object message) => _port.send(<String, dynamic>{
+    'level': level,
+    'message': '$message',
+  });
+
+  @override
+  void info(String message) => _send('info', message);
+
+  @override
+  void warning(String message) => _send('warning', message);
+
+  @override
+  void trace(Object message) => _send('trace', message);
+}
+
 /// Isolate entry point. Awaits control messages; each upscale request is
 /// handled asynchronously so cancel / close can interleave with a long run.
 Future<void> onnxSuperResolutionWorkerMain(
-  (ui.RootIsolateToken, SendPort) args,
+  (ui.RootIsolateToken, SendPort, SendPort) args,
 ) async {
-  final (ui.RootIsolateToken token, SendPort helloPort) = args;
+  final (ui.RootIsolateToken token, SendPort helloPort, SendPort logPort) =
+      args;
   // flutter_onnxruntime's MethodChannel calls are forwarded to the root
   // isolate through the background binary messenger. The full Flutter binding
   // must NOT be initialized here (the engine rejects UI operations off the
@@ -443,7 +513,7 @@ Future<void> onnxSuperResolutionWorkerMain(
     'op': 'ready',
     'port': commandPort.sendPort,
   });
-  final OnnxRuntime runtime = OnnxRuntime(log: noopOnnxRuntimeLog);
+  final OnnxRuntime runtime = OnnxRuntime(log: _PortOnnxRuntimeLog(logPort));
   await runtime.initialize();
   final Map<int, InferenceCancellationToken> tokens =
       <int, InferenceCancellationToken>{};
@@ -546,6 +616,7 @@ Future<void> _handleUpscale(
           model: OnnxSuperResolutionModelInfo(
             modelPath: model['modelPath'] as String,
             fingerprint: model['fingerprint'] as String,
+            scale: (model['scale'] as int?) ?? 4,
           ),
         );
     await engine.upscale(
@@ -570,7 +641,9 @@ Future<void> _handleUpscale(
       'done': true,
       'ok': false,
       'code': 'not_ready',
-      'detail': e.toString(),
+      // The reason (native session creation error) is the useful part; the
+      // UI isolate wraps it into its own exception.
+      'detail': e.reason ?? e.toString(),
     });
   } catch (e) {
     reply.send(<String, dynamic>{

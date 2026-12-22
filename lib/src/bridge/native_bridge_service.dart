@@ -27,7 +27,9 @@ import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
@@ -89,6 +91,7 @@ class NativeBridgeService {
   Timer? _downloadProgressTimer;
   VoidCallback? _lanPairingListenerDisposer;
   VoidCallback? _lanAuthorizationListenerDisposer;
+  VoidCallback? _historyListenerDisposer;
   final Set<String> _emittedPairingRequestIds = <String>{};
 
   int _snackActionSeq = 0;
@@ -159,6 +162,7 @@ class NativeBridgeService {
       return;
     }
     _engineReady = true;
+    v3Handlers.ensureLanModelHandlersRegistered();
     _attachReactiveObservers();
     emitEvent(NativeBridgeEvent.engineReady, buildBootstrapState());
   }
@@ -273,6 +277,18 @@ class NativeBridgeService {
       LanDeviceTrustService.incomingPairingsChangedId,
       _emitPendingLanPairingRequests,
     );
+    _historyListenerDisposer?.call();
+    _historyListenerDisposer = historyService.addListenerId(
+      HistoryService.historyUpdateId,
+      _emitHistoryChanged,
+    );
+  }
+
+  void _emitHistoryChanged() {
+    emitEvent(NativeBridgeEvent.settingsChanged, const <String, dynamic>{
+      'section': 'history',
+      'key': 'updated',
+    });
   }
 
   void _emitSecuritySettingChanged(String key, Object? value) {
@@ -571,6 +587,8 @@ class NativeBridgeService {
         return readerSessionManager.toggleBookmark(args);
       case NativeBridgeMethod.readerCloseSession:
         return readerSessionManager.closeSession(args);
+      case NativeBridgeMethod.readerExtractPageSpeechText:
+        return readerSessionManager.extractPageSpeechText(args);
 
       // Downloads
       case NativeBridgeMethod.downloadGetSummary:
@@ -661,6 +679,10 @@ class NativeBridgeService {
         return v3Handlers.handleLanRemoteDownloadGallery(args);
       case NativeBridgeMethod.lanMoveCacheToHost:
         return v3Handlers.handleLanMoveCacheToHost();
+      case NativeBridgeMethod.lanMigrateModelsToHost:
+        return v3Handlers.handleLanMigrateModelsToHost();
+      case NativeBridgeMethod.lanMigrateDownloadsToHost:
+        return v3Handlers.handleLanMigrateDownloadsToHost();
       case NativeBridgeMethod.lanGetStatus:
         return v3Handlers.handleLanGetStatus();
       case NativeBridgeMethod.lanSetEnabled:
@@ -712,11 +734,17 @@ class NativeBridgeService {
       case NativeBridgeMethod.aiTranslateGalleryText:
         return v3Handlers.handleAITranslateGalleryText(args);
       case NativeBridgeMethod.aiListModels:
-        return v3Handlers.handleAIListModels();
+        return v3Handlers.handleAIListModels(args);
       case NativeBridgeMethod.aiDownloadModel:
         return v3Handlers.handleAIDownloadModel(args);
       case NativeBridgeMethod.aiDeleteModel:
         return v3Handlers.handleAIDeleteModel(args);
+      case NativeBridgeMethod.aiSelectModel:
+        return v3Handlers.handleAISelectModel(args);
+      case NativeBridgeMethod.aiSpeakText:
+        return v3Handlers.handleAISpeakText(args);
+      case NativeBridgeMethod.aiStopSpeech:
+        return v3Handlers.handleAIStopSpeech();
 
       // Cloud Sync, Logs & Deep Links (v3)
       case NativeBridgeMethod.cloudGetStatus:
@@ -1227,6 +1255,15 @@ class NativeBridgeService {
       _galleryApikeyCache[parsed.galleryDetails.galleryUrl.gid] = parsed.apikey;
     }
     await tagTranslationService.translateTagsIfNeeded(parsed.galleryDetails.tags);
+    try {
+      unawaited(
+        historyService.record(
+          galleryDetail2GalleryHistoryModel(parsed.galleryDetails),
+        ),
+      );
+    } catch (_) {
+      // HistoryService / DB may not be initialized in isolated unit tests.
+    }
     final Map<String, dynamic> map =
         galleryDetailToBridgeMap(parsed.galleryDetails);
     map['favoriteTagNames'] = List<String>.from(favoriteSetting.favoriteTagNames);
@@ -1547,6 +1584,50 @@ class NativeBridgeService {
       tags: tags,
       tagRefreshTime: DateTime.now().toString(),
     );
+
+    if (lanSharingRuntime.isMobileZeroStorageActive) {
+      final TrustedLanDevice? host = lanSharingRuntime.trustService
+          .connectedOffloadPeer(
+            permissions: const {LanSharePermission.downloads},
+          );
+      if (host == null) {
+        throw PlatformException(
+          code: 'LAN_HOST_REQUIRED',
+          message: '移动端不本地存储下载内容，请先连接具备下载权限的局域网主机',
+        );
+      }
+      final bool ok = await lanSharingRuntime.trustService
+          .requestDownloadGallery(
+            host.deviceId,
+            LanRemoteDownloadRequest(
+              gid: gid,
+              token: token,
+              galleryUrl: galleryUrl,
+              title: title,
+              category: category,
+              pageCount: pageCount,
+              uploader: uploader,
+              publishTime: publishTime,
+              tags:
+                  tags.isEmpty
+                      ? const <String>[]
+                      : tags
+                          .split(',')
+                          .map((String s) => s.trim())
+                          .where((String s) => s.isNotEmpty)
+                          .toList(growable: false),
+              downloadOriginalImage: downloadOriginal,
+            ),
+          );
+      return <String, dynamic>{
+        'started': ok,
+        'remote': true,
+        'hostName': host.displayName,
+        'alreadyExists': false,
+        'gid': gid,
+        'group': group,
+      };
+    }
 
     unawaited(downloadSetting.saveRecentGalleryGroup(group));
     unawaited(galleryDownloadService.downloadGallery(request));
@@ -2295,6 +2376,8 @@ class NativeBridgeService {
     _lanPairingListenerDisposer = null;
     _lanAuthorizationListenerDisposer?.call();
     _lanAuthorizationListenerDisposer = null;
+    _historyListenerDisposer?.call();
+    _historyListenerDisposer = null;
     _emittedPairingRequestIds.clear();
     if (_initialized) {
       _methodChannel.setMethodCallHandler(null);

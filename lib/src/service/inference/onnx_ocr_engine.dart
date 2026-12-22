@@ -72,6 +72,12 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
   /// ONNX call overhead; the rec model's dynamic-batch profile allows up to 6.
   static const int _recBatchSize = 6;
 
+  /// Orientation classifier batch size.
+  static const int _clsBatchSize = 8;
+
+  String? _cachedDictPath;
+  List<String>? _cachedCharacters;
+
   @override
   String get displayName => 'ONNX · PP-OCRv6 small';
 
@@ -81,7 +87,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
   @override
   Future<OcrInferenceResult> recognize(
     String imagePath, {
-    int maxDimension = 2200,
+    int maxDimension = 1280,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) async {
@@ -236,7 +242,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
     required InferenceCancellationToken token,
   }) async {
     final List<_DetectedBox> validBoxes = <_DetectedBox>[];
-    final List<image.Image> crops = <image.Image>[];
+    final List<image.Image> rawCrops = <image.Image>[];
     for (final _DetectedBox box in boxes) {
       token.throwIfCancelled();
       final image.Image? crop = straightenOcrCrop(source, box.rect);
@@ -252,10 +258,16 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
           boxHeight > boxWidth * OcrScoringProtocol.verticalAspectRatio;
       final image.Image recognitionCrop =
           vertical ? image.copyRotate(crop, angle: -90) : crop;
-      crops.add(await _classifyAndRotate(clsSession, recognitionCrop, token));
+      rawCrops.add(recognitionCrop);
       validBoxes.add(box);
     }
-    if (crops.isEmpty) return const <_RecognizedCandidate>[];
+    if (rawCrops.isEmpty) return const <_RecognizedCandidate>[];
+
+    final List<image.Image> crops = await _classifyAndRotateBatch(
+      clsSession,
+      rawCrops,
+      token,
+    );
 
     final List<_RecognizedLine> lines = await _recognizeLines(
       recSession,
@@ -287,6 +299,17 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
     if (!_shouldProbeVerticalMargins(boxes, original.width, candidates)) {
       return const <_RecognizedCandidate>[];
     }
+    if (candidates.length >= 2) {
+      final double avgConfidence =
+          candidates.fold<double>(
+            0,
+            (double sum, _RecognizedCandidate c) => sum + c.line.confidence,
+          ) /
+          candidates.length;
+      if (avgConfidence >= 0.72) {
+        return const <_RecognizedCandidate>[];
+      }
+    }
     final int marginWidth = math.min(
       original.width,
       math.min(720, math.max(192, (original.width * 0.22).round())),
@@ -309,7 +332,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
       );
       final image.Image rotatedWorking = _resizeForDetection(
         rotatedSource,
-        maxDimension,
+        math.min(maxDimension, 960),
       );
       final List<_DetectedBox> rotatedBoxes = await _detect(
         detSession,
@@ -738,9 +761,101 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
     );
   }
 
+  Future<List<image.Image>> _classifyAndRotateBatch(
+    ort.OrtSession session,
+    List<image.Image> crops,
+    InferenceCancellationToken token,
+  ) async {
+    const int targetHeight = 48;
+    const int targetWidth = 192;
+    final List<image.Image> result = List<image.Image>.from(crops);
+    for (int start = 0; start < crops.length; start += _clsBatchSize) {
+      token.throwIfCancelled();
+      final int end = math.min(start + _clsBatchSize, crops.length);
+      final List<image.Image> batch = crops.sublist(start, end);
+      if (batch.length == 1) {
+        result[start] = await _classifyAndRotate(session, batch.first, token);
+        continue;
+      }
+      final Float32List input = _normalizedBatchPaddedNchw(
+        batch,
+        targetWidth,
+        targetHeight,
+      );
+      try {
+        final List<dynamic> output = await _runSingleOutput(
+          session,
+          input,
+          <int>[batch.length, 3, targetHeight, targetWidth],
+          token,
+          expectedRank: 2,
+        );
+        if (output.length != batch.length * 2) {
+          throw StateError('unexpected batched PP-OCR classifier output');
+        }
+        for (int i = 0; i < batch.length; i++) {
+          final double upright = (output[i * 2] as num).toDouble();
+          final double rotated = (output[i * 2 + 1] as num).toDouble();
+          if (rotated > upright && rotated > 0.9) {
+            result[start + i] = image.copyRotate(batch[i], angle: 180);
+          }
+        }
+      } catch (_) {
+        for (int i = 0; i < batch.length; i++) {
+          result[start + i] = await _classifyAndRotate(
+            session,
+            batch[i],
+            token,
+          );
+        }
+      }
+    }
+    return result;
+  }
+
+  Float32List _normalizedBatchPaddedNchw(
+    List<image.Image> crops,
+    int targetWidth,
+    int targetHeight,
+  ) {
+    final int pixels = targetHeight * targetWidth;
+    final Float32List output = Float32List(crops.length * 3 * pixels);
+    for (int b = 0; b < crops.length; b++) {
+      final image.Image crop = crops[b];
+      final double ratio = crop.width / math.max(1, crop.height);
+      final int resizedWidth = math.min(
+        targetWidth,
+        math.max(1, (targetHeight * ratio).ceil()),
+      );
+      final image.Image resized = image.copyResize(
+        crop,
+        width: resizedWidth,
+        height: targetHeight,
+        interpolation: image.Interpolation.linear,
+      );
+      final int offset = b * 3 * pixels;
+      for (int y = 0; y < targetHeight; y++) {
+        for (int x = 0; x < resizedWidth; x++) {
+          final image.Pixel pixel = resized.getPixel(x, y);
+          final int index = offset + y * targetWidth + x;
+          output[index] = pixel.rNormalized * 2 - 1;
+          output[pixels + index] = pixel.gNormalized * 2 - 1;
+          output[2 * pixels + index] = pixel.bNormalized * 2 - 1;
+        }
+      }
+    }
+    return output;
+  }
+
   Future<List<String>> _loadCharacters(String path) async {
+    if (_cachedDictPath == path && _cachedCharacters != null) {
+      return _cachedCharacters!;
+    }
     final List<String> dictionary = await File(path).readAsLines();
-    return <String>['blank', ...dictionary, ' '];
+    final List<String> chars = <String>['blank', ...dictionary, ' '];
+    _cachedDictPath = path;
+    _cachedCharacters = chars;
+    return chars;
   }
 
   Float32List _normalizedNchw(image.Image source, int width, int height) {

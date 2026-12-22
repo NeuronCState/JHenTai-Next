@@ -6,9 +6,12 @@ import 'package:jhentai/src/model/gallery_image.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/service/gallery_download/download_path_resolver.dart';
 import 'package:jhentai/src/service/engine/engine.dart';
+import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
+import 'package:jhentai/src/setting/super_resolution_setting.dart'
+    hide SuperResolutionEngine;
 import 'package:jhentai/src/utils/eh_executor.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:path/path.dart' as path;
@@ -81,7 +84,8 @@ class ReaderPageSuperResolutionService {
         -100,
         () => _runner(inputPath, outputPath),
       );
-    } on Object {
+    } on Object catch (error) {
+      log.warning('Reader page super-resolution failed: $error');
       return null;
     } finally {
       if (pauseAcquired) {
@@ -136,7 +140,7 @@ class ReaderPageSuperResolutionService {
     required GalleryImage image,
   }) {
     final String sourceIdentity =
-        '${image.imageHash ?? image.url}|${image.path ?? ''}';
+        '${image.imageHash ?? image.url}|${image.path ?? ''}|${superResolutionSetting.onnxModelId.value}';
     final String key =
         sha256
             .convert('$galleryKey|$pageIndex|$sourceIdentity'.codeUnits)
@@ -201,9 +205,12 @@ class ReaderPageSuperResolutionService {
     if (engine == null || !engine.isReady) {
       throw StateError('Reader page super-resolution engine is unavailable');
     }
+    final int scale = OnnxModelStore.instance.superResolutionScaleFor(
+      superResolutionSetting.onnxModelId.value,
+    );
     final EngineTask<String> task = engine.upscale(
       ImageProcessingRequest(imagePath: inputPath, outputPath: outputPath),
-      scale: 4,
+      scale: scale,
     );
     return task.future;
   }

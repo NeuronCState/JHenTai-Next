@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
@@ -26,15 +27,30 @@ import 'package:jhentai/src/network/jh_request.dart';
 import 'package:jhentai/src/model/reader_bookmark.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/service/reader_bookmark_service.dart';
+import 'package:jhentai/src/service/remote_super_resolve_tasks.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/cloud_service.dart';
+import 'package:jhentai/src/model/image_translation.dart';
+import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
+import 'package:jhentai/src/service/engine/engine_contract.dart'
+    hide SuperResolutionEngine;
+import 'package:jhentai/src/service/engine/engine_contract.dart'
+    as engine_contract show SuperResolutionEngine, EngineTask, ImageProcessingRequest;
+import 'package:jhentai/src/service/engine/engine_registry.dart';
 import 'package:jhentai/src/service/engine/gguf_model_store.dart';
+import 'package:jhentai/src/service/engine/fish_audio_host_probe.dart';
+import 'package:jhentai/src/service/engine/fish_audio_model_catalog.dart';
+import 'package:jhentai/src/service/engine/fish_audio_model_store.dart';
 import 'package:jhentai/src/service/engine/model_catalog.dart';
+import 'package:jhentai/src/service/fish_audio_speech_service.dart';
+import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/service/history_service.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/lan_compute_protocol.dart';
+import 'package:jhentai/src/service/lan_compute_runtime.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/lan_unified_state_service.dart';
@@ -95,8 +111,101 @@ class NativeBridgeV3Handlers {
   /// Active model downloads & progress (`modelId -> 0.0..1.0`).
   final Map<String, double> _activeModelDownloads = <String, double>{};
 
+  /// Active model download live telemetry (`modelId -> stats map`).
+  final Map<String, Map<String, dynamic>> _activeModelDownloadStats =
+      <String, Map<String, dynamic>>{};
+
+  String _formatBytesCompact(int bytes) {
+    if (bytes <= 0) return '0 B';
+    const double kb = 1024.0;
+    const double mb = kb * 1024.0;
+    const double gb = mb * 1024.0;
+    if (bytes >= gb) return '${(bytes / gb).toStringAsFixed(2)} GB';
+    if (bytes >= mb) return '${(bytes / mb).toStringAsFixed(1)} MB';
+    if (bytes >= kb) return '${(bytes / kb).toStringAsFixed(0)} KB';
+    return '$bytes B';
+  }
+
+  String _formatSpeedCompact(double bps) {
+    if (bps <= 0) return '';
+    const double kb = 1024.0;
+    const double mb = kb * 1024.0;
+    if (bps >= mb) return '${(bps / mb).toStringAsFixed(1)} MB/s';
+    if (bps >= kb) return '${(bps / kb).toStringAsFixed(0)} KB/s';
+    return '${bps.toStringAsFixed(0)} B/s';
+  }
+
+  void _emitThrottledModelProgress({
+    required String id,
+    required String area,
+    required double progress,
+    required int receivedBytes,
+    required int totalBytes,
+    double? speedOverride,
+  }) {
+    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    final Map<String, dynamic> prev =
+        _activeModelDownloadStats[id] ?? <String, dynamic>{};
+    final int lastMs = (prev['lastEmitMs'] as int?) ?? 0;
+    final int lastBytes = (prev['lastSpeedBytes'] as int?) ?? receivedBytes;
+    final int lastSpeedMs = (prev['lastSpeedMs'] as int?) ?? nowMs;
+    double speedBps = (prev['speedBytesPerSecond'] as double?) ?? 0.0;
+
+    if (speedOverride != null && speedOverride >= 0) {
+      speedBps =
+          speedBps == 0 ? speedOverride : speedBps * 0.6 + speedOverride * 0.4;
+      prev['lastSpeedBytes'] = receivedBytes;
+      prev['lastSpeedMs'] = nowMs;
+    } else if (nowMs - lastSpeedMs >= 200) {
+      final double elapsed = (nowMs - lastSpeedMs) / 1000.0;
+      final int delta = receivedBytes - lastBytes;
+      if (delta >= 0 && elapsed > 0) {
+        final double instant = delta / elapsed;
+        speedBps = speedBps == 0 ? instant : speedBps * 0.7 + instant * 0.3;
+      }
+      prev['lastSpeedBytes'] = receivedBytes;
+      prev['lastSpeedMs'] = nowMs;
+    }
+
+    prev['progress'] = progress;
+    prev['receivedBytes'] = receivedBytes;
+    prev['totalBytes'] = totalBytes;
+    prev['speedBytesPerSecond'] = speedBps;
+    _activeModelDownloads[id] = progress;
+    _activeModelDownloadStats[id] = prev;
+
+    if (nowMs - lastMs < 300) {
+      return;
+    }
+    prev['lastEmitMs'] = nowMs;
+    _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+      'id': id,
+      'area': area,
+      'progress': progress,
+      'status': 'downloading',
+      'error': null,
+      'receivedBytes': receivedBytes,
+      'totalBytes': totalBytes,
+      'speedBytesPerSecond': speedBps,
+    });
+  }
+
+  /// Active local AI inference tasks (`taskId -> dashboard task map`).
+  final Map<String, Map<String, dynamic>> _activeInferenceTasks =
+      <String, Map<String, dynamic>>{};
+  final RemoteSuperResolveTasks _remoteSrTasks = RemoteSuperResolveTasks();
+
+  DateTime? _dashboardSizesCachedAt;
+  int _cachedLocalDownloadBytes = 0;
+  int _cachedLocalCacheBytes = 0;
+
+  void _invalidateDashboardSizesCache() {
+    _dashboardSizesCachedAt = null;
+  }
+
   static const String _nativeLanPrefsSubKey = 'nativeLanPrefs';
   static const String _nativeReadPrefsSubKey = 'nativeReadPrefs';
+  static const String _aiDeviceProfilesSubKey = 'aiDeviceProfiles';
 
   /// User-facing LAN sharing capability preferences persisted in
   /// [localConfigService] under `(ConfigEnum.advancedSetting, 'nativeLanPrefs')`.
@@ -249,7 +358,13 @@ class NativeBridgeV3Handlers {
     NativeBridgeEventEmitter? eventEmitter,
   }) : _lanRuntime = lanRuntime,
        _logsDirectoryProvider = logsDirectoryProvider,
-       _eventEmitter = eventEmitter;
+       _eventEmitter = eventEmitter {
+    try {
+      ensureLanModelHandlersRegistered();
+    } catch (_) {
+      // Safe fallback in isolated unit tests.
+    }
+  }
 
   void attachEventEmitter(NativeBridgeEventEmitter emitter) {
     _eventEmitter = emitter;
@@ -949,9 +1064,191 @@ class NativeBridgeV3Handlers {
     }
   }
 
+  Future<Map<String, dynamic>> handleLanMigrateModelsToHost() async {
+    final TrustedLanDevice? host =
+        _runtime.trustService.connectedOffloadPeer(
+          permissions: const {
+            LanSharePermission.imageCache,
+            LanSharePermission.downloads,
+            LanSharePermission.ocrCompute,
+            LanSharePermission.translationCompute,
+          },
+        ) ??
+        _runtime.trustService.trustedDevices
+            .cast<TrustedLanDevice?>()
+            .firstWhere(
+              (TrustedLanDevice? d) =>
+                  d != null &&
+                  _runtime.trustService.connectionFor(d.deviceId).state ==
+                      LanPeerConnectionState.connected,
+              orElse: () => null,
+            );
+    if (host == null) {
+      return <String, dynamic>{'ok': false, 'message': 'lanNoComputeHost'};
+    }
+    final Set<String> remoteInstalled = <String>{};
+    try {
+      final List<Map<String, dynamic>>? remoteList =
+          await _runtime.trustService.listRemoteModels(host.deviceId);
+      if (remoteList != null) {
+        for (final Map<String, dynamic> m in remoteList) {
+          if (m['isInstalled'] == true && m['id'] != null) {
+            remoteInstalled.add(m['id'].toString());
+          }
+        }
+      }
+    } catch (_) {}
+
+    int migratedCount = 0;
+    int skippedCount = 0;
+
+    for (final OnnxModelManifest manifest in OnnxModelStore.manifests) {
+      OnnxModelInstallState state =
+          OnnxModelStore.instance.installStates[manifest.id] ??
+          OnnxModelInstallState.notInstalled;
+      if (state != OnnxModelInstallState.ready) {
+        try {
+          if (OnnxModelStore.instance.isManifestDownloaded(manifest.id)) {
+            state = OnnxModelInstallState.ready;
+            OnnxModelStore.instance.installStates[manifest.id] = state;
+          }
+        } catch (_) {}
+      }
+      if (state != OnnxModelInstallState.ready) {
+        continue;
+      }
+      final String area = _mapOnnxKindToArea(manifest.kind);
+      if (remoteInstalled.contains(manifest.id)) {
+        try {
+          await OnnxModelStore.instance.deleteManifest(manifest.id);
+        } catch (_) {}
+        skippedCount++;
+        continue;
+      }
+      final bool ok = await _runtime.trustService.requestRemoteModelDownload(
+        host.deviceId,
+        id: manifest.id,
+        area: area,
+      );
+      if (ok) {
+        try {
+          await OnnxModelStore.instance.deleteManifest(manifest.id);
+        } catch (_) {}
+        migratedCount++;
+      }
+    }
+
+    for (final ModelDescriptor model
+        in GgufModelStore.instance.catalog.models) {
+      ModelInstallState state = ModelInstallState.notInstalled;
+      try {
+        state = await GgufModelStore.instance.installState(model.id);
+      } catch (_) {}
+      if (state != ModelInstallState.ready) {
+        continue;
+      }
+      if (remoteInstalled.contains(model.id)) {
+        try {
+          await GgufModelStore.instance.delete(model.id);
+          OnnxModelStore.instance.installStates[model.id] =
+              OnnxModelInstallState.notInstalled;
+        } catch (_) {}
+        skippedCount++;
+        continue;
+      }
+      final bool ok = await _runtime.trustService.requestRemoteModelDownload(
+        host.deviceId,
+        id: model.id,
+        area: 'translation',
+      );
+      if (ok) {
+        try {
+          await GgufModelStore.instance.delete(model.id);
+          OnnxModelStore.instance.installStates[model.id] =
+              OnnxModelInstallState.notInstalled;
+        } catch (_) {}
+        migratedCount++;
+      }
+    }
+
+    return <String, dynamic>{
+      'ok': true,
+      'migratedCount': migratedCount,
+      'skippedCount': skippedCount,
+      'deviceName': host.displayName,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleLanMigrateDownloadsToHost() async {
+    final TrustedLanDevice? host = _runtime.trustService.connectedOffloadPeer(
+      permissions: const {LanSharePermission.downloads},
+    );
+    if (host == null) {
+      return <String, dynamic>{'ok': false, 'message': 'lanNoDownloadHost'};
+    }
+    final List<GalleryDownloadedData> snapshot =
+        List<GalleryDownloadedData>.from(galleryDownloadService.galleries);
+    int migratedCount = 0;
+    int failedCount = 0;
+
+    for (final GalleryDownloadedData gallery in snapshot) {
+      List<String> tags = const <String>[];
+      if (gallery.tags.trim().isNotEmpty) {
+        try {
+          final Object? decoded = jsonDecode(gallery.tags);
+          if (decoded is List) {
+            tags = decoded.whereType<String>().toList(growable: false);
+          }
+        } catch (_) {}
+      }
+      final bool ok = await _runtime.trustService.requestDownloadGallery(
+        host.deviceId,
+        LanRemoteDownloadRequest(
+          gid: gallery.gid,
+          token: gallery.token,
+          galleryUrl: gallery.galleryUrl,
+          title: gallery.title,
+          category: gallery.category,
+          pageCount: gallery.pageCount,
+          uploader: gallery.uploader,
+          publishTime: gallery.publishTime,
+          tags: tags,
+          downloadOriginalImage: gallery.downloadOriginalImage,
+        ),
+      );
+      if (ok) {
+        final GalleryDownloadInfo? info =
+            galleryDownloadService.galleryDownloadInfos[gallery.gid];
+        if (info != null) {
+          try {
+            await galleryDownloadService.deleteGallery(
+              info,
+              deleteImages: true,
+            );
+          } catch (error) {
+            log.warning(
+              'LAN download migration deleted local gallery ${gallery.gid} failed: $error',
+            );
+          }
+        }
+        migratedCount++;
+      } else {
+        failedCount++;
+      }
+    }
+
+    return <String, dynamic>{
+      'ok': true,
+      'migratedCount': migratedCount,
+      'failedCount': failedCount,
+      'deviceName': host.displayName,
+    };
+  }
+
   Future<Map<String, dynamic>> handleLanGetStatus() async {
     await _ensureLanPrefsLoaded();
     final trust = _runtime.trustService;
+    unawaited(trust.reconnectTrustedDiscoveredPeers());
     final List<Map<String, dynamic>> peers =
         trust.discoveredPeers
             .map(
@@ -1067,27 +1364,71 @@ class NativeBridgeV3Handlers {
     final int localGalleryCount = localGalleryService.allGalleries.length;
     final int totalGalleryCount = downloadedGalleryCount + localGalleryCount;
 
-    int localDownloadBytes = 0;
-    try {
-      final String downloadRoot = downloadSetting.downloadPath.value.trim();
-      if (downloadRoot.isNotEmpty) {
-        localDownloadBytes = await compute(_computeDirectorySizeBytes, downloadRoot);
+    int localDownloadBytes = _cachedLocalDownloadBytes;
+    int localCacheBytes = _cachedLocalCacheBytes;
+    final DateTime now = DateTime.now();
+    final bool cacheFresh =
+        _dashboardSizesCachedAt != null &&
+        now.difference(_dashboardSizesCachedAt!) < const Duration(seconds: 15);
+    if (!cacheFresh) {
+      int computedDownloadBytes = 0;
+      try {
+        final Set<String> dirsToSum = <String>{};
+        final List<String> candidates = <String>[
+          downloadSetting.downloadPath.value.trim(),
+          pathService.jhOcrModelDir.path,
+          pathService.jhTranslationModelDir.path,
+          pathService.jhFishAudioModelDir.path,
+          pathService.jhSrModelDir.path,
+        ];
+        for (final String raw in candidates) {
+          if (raw.isEmpty) {
+            continue;
+          }
+          final String normalized = path.normalize(raw);
+          if (dirsToSum.any(
+            (String existing) =>
+                existing == normalized || path.isWithin(existing, normalized),
+          )) {
+            continue;
+          }
+          dirsToSum.removeWhere(
+            (String existing) => path.isWithin(normalized, existing),
+          );
+          dirsToSum.add(normalized);
+        }
+        for (final String dirPath in dirsToSum) {
+          computedDownloadBytes += await compute(
+            _computeDirectorySizeBytes,
+            dirPath,
+          );
+        }
+      } catch (error) {
+        log.warning('Failed to compute host storage size: $error');
       }
-    } catch (_) {}
 
-    int localCacheBytes = 0;
-    try {
-      final int pageCacheBytes = await DioCacheDao.getTotalSize();
-      final String smartCacheDir = path.join(
-        pathService.tempDir.path,
-        PathService.smartCacheFolderName,
-      );
-      final int imageCacheBytes = await compute(
-        _computeDirectorySizeBytes,
-        smartCacheDir,
-      );
-      localCacheBytes = pageCacheBytes + imageCacheBytes;
-    } catch (_) {}
+      int computedCacheBytes = 0;
+      try {
+        final int pageCacheBytes = await DioCacheDao.getTotalSize();
+        final String smartCacheDir = path.join(
+          pathService.tempDir.path,
+          PathService.smartCacheFolderName,
+        );
+        final int imageCacheBytes = await compute(
+          _computeDirectorySizeBytes,
+          smartCacheDir,
+        );
+        computedCacheBytes = pageCacheBytes + imageCacheBytes;
+      } catch (error) {
+        log.warning('Failed to compute host cache size: $error');
+      }
+
+      localDownloadBytes = computedDownloadBytes;
+      localCacheBytes = computedCacheBytes;
+      _cachedLocalDownloadBytes = computedDownloadBytes;
+      _cachedLocalCacheBytes = computedCacheBytes;
+      _dashboardSizesCachedAt = now;
+    }
 
     final List<Map<String, dynamic>> connectedDevices =
         trust.trustedDevices
@@ -1107,6 +1448,106 @@ class NativeBridgeV3Handlers {
             )
             .toList();
 
+    final List<Map<String, dynamic>> tasks = <Map<String, dynamic>>[];
+
+    for (final LanComputeHostTaskSnapshot task in _runtime.activeComputeTasks) {
+      final String? peerName =
+          trust.deviceById(task.remoteDeviceId)?.displayName;
+      final String capLabel =
+          task.capability == LanComputeCapability.ocr ? 'OCR' : 'Translation';
+      tasks.add(<String, dynamic>{
+        'id': 'compute:${task.taskId}',
+        'kind': 'compute',
+        'title':
+            peerName != null && peerName.isNotEmpty
+                ? '$capLabel · $peerName'
+                : capLabel,
+        'subtitle': task.capability.wireName,
+        'status': task.status,
+        'progress': task.progress,
+        'deviceName': peerName,
+      });
+    }
+
+    for (final GalleryDownloadInfo gallery
+        in galleryDownloadService.galleryDownloadInfos.values) {
+      final GalleryDownloadProgress progress = gallery.downloadProgress;
+      if (progress.downloadStatus != DownloadStatus.downloading) {
+        continue;
+      }
+      final double fraction =
+          progress.totalCount > 0
+              ? (progress.curCount / progress.totalCount).clamp(0.0, 1.0)
+              : 0.0;
+      tasks.add(<String, dynamic>{
+        'id': 'download:${gallery.gid}',
+        'kind': 'download',
+        'title': gallery.title,
+        'subtitle': '${progress.curCount} / ${progress.totalCount}',
+        'status': 'running',
+        'progress': fraction,
+        'deviceName': null,
+      });
+    }
+
+    for (final MapEntry<String, double> entry
+        in _activeModelDownloads.entries) {
+      String modelName = entry.key;
+      for (final OnnxModelManifest m in OnnxModelStore.manifests) {
+        if (m.id == entry.key) {
+          modelName = m.displayName;
+          break;
+        }
+      }
+      if (modelName == entry.key) {
+        for (final ModelDescriptor m
+            in GgufModelStore.instance.catalog.models) {
+          if (m.id == entry.key) {
+            modelName = m.displayName;
+            break;
+          }
+        }
+      }
+      if (modelName == entry.key) {
+        for (final FishAudioModelDescriptor m in FishAudioModelCatalog.models) {
+          if (m.id == entry.key) {
+            modelName = m.displayName;
+            break;
+          }
+        }
+      }
+      final Map<String, dynamic>? stats = _activeModelDownloadStats[entry.key];
+      final double speedBps =
+          (stats?['speedBytesPerSecond'] as num?)?.toDouble() ?? 0.0;
+      final int recBytes = (stats?['receivedBytes'] as num?)?.toInt() ?? 0;
+      final int totBytes = (stats?['totalBytes'] as num?)?.toInt() ?? 0;
+      final String speedLabel = _formatSpeedCompact(speedBps);
+      final String subtitle =
+          speedLabel.isNotEmpty && totBytes > 0
+              ? '$speedLabel · ${_formatBytesCompact(recBytes)} / ${_formatBytesCompact(totBytes)}'
+              : speedLabel.isNotEmpty
+              ? '$speedLabel · ${entry.key}'
+              : entry.key;
+      tasks.add(<String, dynamic>{
+        'id': 'model:${entry.key}',
+        'kind': 'modelDownload',
+        'title': modelName,
+        'subtitle': subtitle,
+        'status': 'running',
+        'progress': entry.value.clamp(0.0, 1.0),
+        'deviceName': null,
+      });
+    }
+
+    for (final Map<String, dynamic> task in _activeInferenceTasks.values) {
+      tasks.add(Map<String, dynamic>.from(task));
+    }
+
+    final int activeTaskCount =
+        tasks.where((t) => t['status'] == 'running').length;
+    final int queuedTaskCount =
+        tasks.where((t) => t['status'] == 'queued').length;
+
     return <String, dynamic>{
       'downloadedGalleryCount': downloadedGalleryCount,
       'localGalleryCount': localGalleryCount,
@@ -1117,6 +1558,9 @@ class NativeBridgeV3Handlers {
       'receivedBytes': trust.receivedBytes,
       'totalTransferredBytes': trust.totalTransferredBytes,
       'connectedDevices': connectedDevices,
+      'activeTaskCount': activeTaskCount,
+      'queuedTaskCount': queuedTaskCount,
+      'tasks': tasks,
     };
   }
 
@@ -1640,7 +2084,316 @@ class NativeBridgeV3Handlers {
   // AI / Inference / Translation / Super-Res
   // ---------------------------------------------------------------------------
 
+  bool _lanModelHandlersRegistered = false;
+
+  void ensureLanModelHandlersRegistered() {
+    if (_lanModelHandlersRegistered) {
+      return;
+    }
+    _lanModelHandlersRegistered = true;
+    _runtime.trustService.onPeerConnected = (String deviceId) {
+      if (_runtime.isMobilePlatform && !advancedSetting.lanServerMode.value) {
+        unawaited(_runtime.purgeMobileLocalImageAndAiCaches());
+      }
+      _emit(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+        'section': 'lan',
+        'key': 'peerConnected',
+        'value': deviceId,
+      });
+    };
+    _runtime.remoteModelListHandler = () async {
+      final Map<String, dynamic> res = await handleAIListModels();
+      return (res['models'] as List? ?? const [])
+          .whereType<Map>()
+          .map((m) => Map<String, dynamic>.from(m))
+          .toList(growable: false);
+    };
+    _runtime.remoteModelDownloadHandler = (String id, String area) async {
+      final Map<String, dynamic> res = await handleAIDownloadModel(
+        <String, dynamic>{'id': id, 'area': area},
+      );
+      return res['ok'] == true;
+    };
+    _runtime.remoteModelDeleteHandler = (String id, String? area) async {
+      final Map<String, dynamic> res = await handleAIDeleteModel(
+        <String, dynamic>{'id': id, 'area': area ?? ''},
+      );
+      return res['ok'] == true;
+    };
+    _runtime.remoteModelSelectHandler = (String id, String area) async {
+      final Map<String, dynamic> res = await handleAISelectModel(
+        <String, dynamic>{'id': id, 'area': area},
+      );
+      return res['ok'] == true;
+    };
+    _runtime.remoteTtsSynthesizeHandler = (Map<String, dynamic> params) async {
+      final String text = params['text']?.toString().trim() ?? '';
+      if (text.isEmpty) {
+        return null;
+      }
+      final String taskId = 'lan-tts:${DateTime.now().microsecondsSinceEpoch}';
+      final String? modelId = params['modelId']?.toString();
+      _activeInferenceTasks[taskId] = <String, dynamic>{
+        'id': taskId,
+        'kind': 'inference',
+        'title': 'LAN Fish Audio TTS',
+        'subtitle':
+            modelId?.isNotEmpty == true
+                ? modelId!
+                : (fishAudioSetting.selectedModelId.value ?? 'Fish Audio'),
+        'status': 'running',
+        'progress': null,
+        'deviceName': null,
+      };
+      try {
+        final List<Map<String, dynamic>>? refs =
+            params['references'] is List
+                ? (params['references'] as List)
+                    .whereType<Map>()
+                    .map((m) => Map<String, dynamic>.from(m))
+                    .toList(growable: false)
+                : null;
+        return await fishAudioSpeechService.synthesizeAudioBytesCached(
+          text: text,
+          modelIdOverride: modelId,
+          referencesOverride: refs,
+          referenceAudioTextOverride: params['referenceText']?.toString(),
+          temperatureOverride: (params['temperature'] as num?)?.toDouble(),
+          topPOverride: (params['topP'] as num?)?.toDouble(),
+          repetitionPenaltyOverride:
+              (params['repetitionPenalty'] as num?)?.toDouble(),
+          seedOverride: (params['seed'] as num?)?.toInt(),
+          emotionStyleOverride: params['emotionStyle']?.toString(),
+          toneModeOverride: params['toneMode']?.toString(),
+          customToneInstructOverride: params['customToneInstruct']?.toString(),
+          forceRegenerate: params['forceRegenerate'] == true,
+        );
+      } catch (error) {
+        log.warning('LAN remote TTS synthesis failed: $error');
+        return null;
+      } finally {
+        _activeInferenceTasks.remove(taskId);
+      }
+    };
+    _runtime.remoteSuperResolveCancelHandler = _remoteSrTasks.cancel;
+    _runtime.onPeerSessionClosed = _remoteSrTasks.cancelAllForDevice;
+    _runtime.remoteSuperResolveHandler = (Map<String, dynamic> params) async {
+      final String peerDeviceId = params['_deviceId']?.toString() ?? '';
+      final String peerRequestId = params['_requestId']?.toString() ?? '';
+      final String requestedModelId = params['modelId']?.toString().trim() ?? '';
+      String activeModelId = superResolutionSetting.onnxModelId.value;
+      if (requestedModelId.isNotEmpty &&
+          OnnxModelStore.instance.manifestOf(requestedModelId)?.kind ==
+              'superResolution' &&
+          OnnxModelStore.instance.isManifestDownloaded(requestedModelId)) {
+        activeModelId = requestedModelId;
+      } else if (!OnnxModelStore.instance.isManifestDownloaded(activeModelId)) {
+        for (final OnnxModelManifest m in OnnxModelStore.manifests) {
+          if (m.kind == 'superResolution' &&
+              OnnxModelStore.instance.isManifestDownloaded(m.id)) {
+            activeModelId = m.id;
+            break;
+          }
+        }
+      }
+      if (activeModelId != superResolutionSetting.onnxModelId.value &&
+          OnnxModelStore.instance.isManifestDownloaded(activeModelId)) {
+        superResolutionSetting.onnxModelId.value = activeModelId;
+      }
+      final String taskId = 'lan-sr:${DateTime.now().microsecondsSinceEpoch}';
+      _activeInferenceTasks[taskId] = <String, dynamic>{
+        'id': taskId,
+        'kind': 'inference',
+        'title': 'LAN Super-Resolution',
+        'subtitle': activeModelId,
+        'status': 'running',
+        'progress': null,
+        'deviceName': null,
+      };
+      _emit(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+        'section': 'lan',
+        'key': 'tasks',
+        'value': 'started',
+      });
+      File? tempIn;
+      File? tempOut;
+      try {
+        List<int> inputBytes;
+        final Object? rawBytes = params['imageBytes'];
+        if (rawBytes is List<int> && rawBytes.isNotEmpty) {
+          inputBytes = rawBytes;
+        } else {
+          final String encoded = params['imageData']?.toString() ?? '';
+          if (encoded.isEmpty) {
+            return null;
+          }
+          try {
+            inputBytes = base64Url.decode(base64Url.normalize(encoded));
+          } catch (_) {
+            try {
+              inputBytes = base64Decode(encoded);
+            } catch (_) {
+              return null;
+            }
+          }
+        }
+        final engine_contract.SuperResolutionEngine? engine = engineRegistry
+            .findSuperResolution('onnx-super-resolution');
+        if (engine == null || !engine.isReady) {
+          return null;
+        }
+        if (inputBytes.isEmpty) {
+          return null;
+        }
+        final int scale = OnnxModelStore.instance.superResolutionScaleFor(
+          activeModelId,
+        );
+        final String srHash =
+            sha256
+                .convert(<int>[...inputBytes, ...utf8.encode('|$activeModelId')])
+                .toString();
+        final Directory srCacheDir = Directory(
+          path.join(pathService.tempDir.path, 'reader-super-resolution'),
+        );
+        final File cachedSrFile = File(
+          path.join(srCacheDir.path, 'lan-sr-$srHash.png'),
+        );
+        if (await cachedSrFile.exists() && await cachedSrFile.length() > 0) {
+          return await cachedSrFile.readAsBytes();
+        }
+        final Directory tempDir = pathService.tempDir;
+        await tempDir.create(recursive: true);
+        await srCacheDir.create(recursive: true);
+        final String stamp = '${DateTime.now().microsecondsSinceEpoch}';
+        tempIn = File(path.join(tempDir.path, 'lan_sr_in_$stamp.img'));
+        tempOut = File(path.join(tempDir.path, 'lan_sr_out_$stamp.png'));
+        await tempIn.writeAsBytes(inputBytes, flush: true);
+        final engine_contract.EngineTask<String> task = engine.upscale(
+          engine_contract.ImageProcessingRequest(
+            imagePath: tempIn.path,
+            outputPath: tempOut.path,
+          ),
+          scale: scale,
+        );
+        _remoteSrTasks.register(peerDeviceId, peerRequestId, task.cancel);
+        final String outputPath = await task.future;
+        final File outFile = File(outputPath);
+        if (!await outFile.exists() || await outFile.length() == 0) {
+          return null;
+        }
+        final List<int> bytes = await outFile.readAsBytes();
+        try {
+          await outFile.copy(cachedSrFile.path);
+        } on Object {
+          // Best-effort host SR caching.
+        }
+        return bytes;
+      } catch (error) {
+        log.warning('LAN remote super-resolution failed: $error');
+        return null;
+      } finally {
+        _remoteSrTasks.remove(peerDeviceId, peerRequestId);
+        _activeInferenceTasks.remove(taskId);
+        _emit(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+          'section': 'lan',
+          'key': 'tasks',
+          'value': 'finished',
+        });
+        if (tempIn != null && await tempIn.exists()) {
+          await tempIn.delete();
+        }
+        if (tempOut != null && await tempOut.exists()) {
+          await tempOut.delete();
+        }
+      }
+    };
+    _runtime.remoteInpaintEmbedHandler = (Map<String, dynamic> params) async {
+      final Object? rawTranslation = params['translation'];
+      if (rawTranslation is! Map) {
+        return null;
+      }
+      List<int> inputBytes;
+      final Object? rawBytes = params['imageBytes'];
+      if (rawBytes is List<int> && rawBytes.isNotEmpty) {
+        inputBytes = rawBytes;
+      } else {
+        final String encoded = params['imageData']?.toString() ?? '';
+        if (encoded.isEmpty) {
+          return null;
+        }
+        try {
+          inputBytes = base64Url.decode(base64Url.normalize(encoded));
+        } catch (_) {
+          try {
+            inputBytes = base64Decode(encoded);
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+      if (inputBytes.isEmpty) {
+        return null;
+      }
+      final String rawHash = params['sourceHash']?.toString() ?? '';
+      final String shortHash =
+          rawHash.length >= 8 ? rawHash.substring(0, 8) : rawHash;
+      final String taskId =
+          'lan-inpaint:${DateTime.now().microsecondsSinceEpoch}';
+      _activeInferenceTasks[taskId] = <String, dynamic>{
+        'id': taskId,
+        'kind': 'inference',
+        'title': 'LAN Inpainting & Embed',
+        'subtitle': shortHash,
+        'status': 'running',
+        'progress': null,
+        'deviceName': null,
+      };
+      final Directory tempDir = pathService.tempDir;
+      await tempDir.create(recursive: true);
+      final String stamp = '${DateTime.now().microsecondsSinceEpoch}';
+      final File tempIn = File(
+        path.join(tempDir.path, 'lan_inpaint_in_$stamp.img'),
+      );
+      try {
+        await tempIn.writeAsBytes(inputBytes, flush: true);
+        final ImageTranslationResult tr =
+            ImageTranslationResult.successFromJson(
+              Map<String, dynamic>.from(rawTranslation),
+            );
+        final InpaintingResult repair = await imageInpaintingService
+            .detectAndRepair(
+              requestKey: taskId,
+              sourcePath: tempIn.path,
+              translation: tr,
+              force: params['force'] == true,
+            )
+            .whenComplete(() => imageInpaintingService.forgetResult(taskId));
+        final String? outPath = repair.translatedImagePath ?? repair.outputPath;
+        if (repair.status != InpaintingStatus.success || outPath == null) {
+          return null;
+        }
+        final File outFile = File(outPath);
+        if (!await outFile.exists() || await outFile.length() == 0) {
+          return null;
+        }
+        return (
+          bytes: await outFile.readAsBytes(),
+          embedded: repair.translatedImagePath != null,
+        );
+      } catch (error) {
+        log.warning('LAN remote inpaint/embed failed: $error');
+        return null;
+      } finally {
+        _activeInferenceTasks.remove(taskId);
+        if (await tempIn.exists()) {
+          await tempIn.delete();
+        }
+      }
+    };
+  }
+
   Map<String, dynamic> handleAIGetStatus() {
+    ensureLanModelHandlersRegistered();
     final Map<String, dynamic> translationMap =
         _safeDecodeConfig(imageTranslationSetting.toConfigString)
           ..remove('translatorApiKey')
@@ -1649,16 +2402,104 @@ class NativeBridgeV3Handlers {
                   ?.trim()
                   .isNotEmpty ==
               true;
+    final Map<String, dynamic> inferenceMap = _safeDecodeConfig(
+      inferenceSetting.toConfigString,
+    )..['inferenceDeviceId'] = advancedSetting.lanPreferredServerDeviceId.value;
     return <String, dynamic>{
-      'inference': _safeDecodeConfig(inferenceSetting.toConfigString),
+      'inference': inferenceMap,
       'imageTranslation': translationMap,
       'superResolution': _safeDecodeConfig(
         superResolutionSetting.toConfigString,
       ),
+      'fishAudio': _safeDecodeConfig(fishAudioSetting.toConfigString),
     };
   }
 
   Future<void> _imageTranslationConfigTail = Future<void>.value();
+
+  String _aiDeviceProfileKey(String deviceId) {
+    final String trimmed = deviceId.trim();
+    return trimmed.isEmpty ? 'local' : trimmed;
+  }
+
+  Future<Map<String, dynamic>> _loadAiDeviceProfiles() async {
+    try {
+      final String? raw = await localConfigService.read(
+        configKey: ConfigEnum.inferenceSetting,
+        subConfigKey: _aiDeviceProfilesSubKey,
+      );
+      if (raw != null && raw.isNotEmpty) {
+        return coerceBridgeMap(jsonDecode(raw));
+      }
+    } catch (_) {
+      // Safe fallback when DB is unavailable in isolated tests.
+    }
+    return <String, dynamic>{};
+  }
+
+  Future<void> _saveAiDeviceProfiles(Map<String, dynamic> profiles) async {
+    try {
+      await localConfigService.write(
+        configKey: ConfigEnum.inferenceSetting,
+        subConfigKey: _aiDeviceProfilesSubKey,
+        value: jsonEncode(profiles),
+      );
+    } catch (_) {
+      // Safe fallback when DB is unavailable in isolated tests.
+    }
+  }
+
+  Map<String, dynamic> _snapshotCurrentAiProfile() {
+    final Map<String, dynamic> translation = _safeDecodeConfig(
+      imageTranslationSetting.toConfigString,
+    )..remove('translatorApiKey');
+    return <String, dynamic>{
+      'imageTranslation': translation,
+      'superResolution': _safeDecodeConfig(
+        superResolutionSetting.toConfigString,
+      ),
+      'fishAudio': _safeDecodeConfig(fishAudioSetting.toConfigString),
+    };
+  }
+
+  Future<void> _saveActiveDeviceAiProfile() async {
+    final String key = _aiDeviceProfileKey(
+      advancedSetting.lanPreferredServerDeviceId.value,
+    );
+    final Map<String, dynamic> profiles = await _loadAiDeviceProfiles();
+    profiles[key] = _snapshotCurrentAiProfile();
+    await _saveAiDeviceProfiles(profiles);
+  }
+
+  Future<void> _applyAiProfile(Map<String, dynamic> profile) async {
+    final Object? rawTranslation = profile['imageTranslation'];
+    if (rawTranslation is Map) {
+      final Map<String, dynamic> incoming = coerceBridgeMap(rawTranslation)
+        ..remove('translatorApiKey');
+      final Map<String, dynamic> current = _safeDecodeConfig(
+        imageTranslationSetting.toConfigString,
+      );
+      current.addAll(incoming);
+      imageTranslationSetting.applyBeanConfig(jsonEncode(current));
+      await imageTranslationSetting.saveBeanConfig();
+    }
+    final Object? rawSr = profile['superResolution'];
+    if (rawSr is Map) {
+      final Map<String, dynamic> current = _safeDecodeConfig(
+        superResolutionSetting.toConfigString,
+      )..addAll(coerceBridgeMap(rawSr));
+      superResolutionSetting.applyBeanConfig(jsonEncode(current));
+      await superResolutionSetting.saveBeanConfig();
+    }
+    final Object? rawFish = profile['fishAudio'];
+    if (rawFish is Map) {
+      final Map<String, dynamic> current = _safeDecodeConfig(
+        fishAudioSetting.toConfigString,
+      )..addAll(coerceBridgeMap(rawFish));
+      fishAudioSetting.applyBeanConfig(jsonEncode(current));
+      await fishAudioSetting.saveBeanConfig();
+    }
+  }
 
   Future<Map<String, dynamic>> handleAIUpdateConfig(
     Map<String, dynamic> args,
@@ -1674,11 +2515,40 @@ class NativeBridgeV3Handlers {
 
     switch (area) {
       case 'inference':
-        final Map<String, dynamic> merged = _safeDecodeConfig(
-          inferenceSetting.toConfigString,
-        )..addAll(values);
-        inferenceSetting.applyBeanConfig(jsonEncode(merged));
-        await inferenceSetting.saveBeanConfig();
+        if (values.containsKey('inferenceDeviceId')) {
+          final String oldDeviceId =
+              advancedSetting.lanPreferredServerDeviceId.value;
+          final String newDeviceId =
+              values['inferenceDeviceId']?.toString() ?? '';
+          final String oldKey = _aiDeviceProfileKey(oldDeviceId);
+          final String newKey = _aiDeviceProfileKey(newDeviceId);
+          if (newKey != oldKey) {
+            final Map<String, dynamic> profiles = await _loadAiDeviceProfiles();
+            profiles[oldKey] = _snapshotCurrentAiProfile();
+            await _saveAiDeviceProfiles(profiles);
+            await advancedSetting.saveLanPreferredServerDeviceId(newDeviceId);
+            final Object? savedTarget = profiles[newKey];
+            if (savedTarget is Map) {
+              await _applyAiProfile(coerceBridgeMap(savedTarget));
+            }
+            _emit(NativeBridgeEvent.settingsChanged, <String, dynamic>{
+              'section': 'ai',
+              'key': 'inferenceDeviceSwitched',
+              'value': newDeviceId,
+            });
+          } else {
+            await advancedSetting.saveLanPreferredServerDeviceId(newDeviceId);
+          }
+        }
+        final Map<String, dynamic> rest = Map<String, dynamic>.from(values)
+          ..remove('inferenceDeviceId');
+        if (rest.isNotEmpty) {
+          final Map<String, dynamic> merged = _safeDecodeConfig(
+            inferenceSetting.toConfigString,
+          )..addAll(rest);
+          inferenceSetting.applyBeanConfig(jsonEncode(merged));
+          await inferenceSetting.saveBeanConfig();
+        }
         return <String, dynamic>{'ok': true, 'area': area};
       case 'imageTranslation':
         final next = _imageTranslationConfigTail.then((_) async {
@@ -1702,6 +2572,7 @@ class NativeBridgeV3Handlers {
           onError: (Object _, StackTrace __) {},
         );
         await next;
+        await _saveActiveDeviceAiProfile();
         final bool autoTranslate =
             (Platform.isIOS || Platform.isMacOS) &&
             imageTranslationSetting.autoTranslateGalleryText.value &&
@@ -1717,6 +2588,15 @@ class NativeBridgeV3Handlers {
         )..addAll(values);
         superResolutionSetting.applyBeanConfig(jsonEncode(merged));
         await superResolutionSetting.saveBeanConfig();
+        await _saveActiveDeviceAiProfile();
+        return <String, dynamic>{'ok': true, 'area': area};
+      case 'fishAudio':
+        final Map<String, dynamic> merged = _safeDecodeConfig(
+          fishAudioSetting.toConfigString,
+        )..addAll(values);
+        fishAudioSetting.applyBeanConfig(jsonEncode(merged));
+        await fishAudioSetting.saveBeanConfig();
+        await _saveActiveDeviceAiProfile();
         return <String, dynamic>{'ok': true, 'area': area};
       default:
         throw PlatformException(
@@ -1741,13 +2621,27 @@ class NativeBridgeV3Handlers {
         'enabled': enabled,
       };
     }
-    final String translated =
-        await imageTranslationService.translateGalleryText(text);
-    return <String, dynamic>{
-      'text': text,
-      'translated': translated,
-      'enabled': true,
+    final String taskId = 'translate:${DateTime.now().microsecondsSinceEpoch}';
+    _activeInferenceTasks[taskId] = <String, dynamic>{
+      'id': taskId,
+      'kind': 'inference',
+      'title': 'Gallery Text Translation',
+      'subtitle': text.length > 36 ? '${text.substring(0, 36)}…' : text,
+      'status': 'running',
+      'progress': null,
+      'deviceName': null,
     };
+    try {
+      final String translated =
+          await imageTranslationService.translateGalleryText(text);
+      return <String, dynamic>{
+        'text': text,
+        'translated': translated,
+        'enabled': true,
+      };
+    } finally {
+      _activeInferenceTasks.remove(taskId);
+    }
   }
 
   String _formatSizeLabel(int bytes) {
@@ -1767,34 +2661,90 @@ class NativeBridgeV3Handlers {
         return 'ocr';
       case 'superResolution':
         return 'superResolution';
-      case 'inpaint':
       case 'detection':
       case 'segmentation':
+        return 'detection';
+      case 'inpaint':
       default:
         return 'inpaint';
     }
   }
 
-  Future<Map<String, dynamic>> handleAIListModels() async {
+  FishAudioEvaluationResult? _cachedFishAudioEval;
+
+  Future<FishAudioEvaluationResult> _resolveFishAudioEvaluation() async {
+    if (_cachedFishAudioEval != null) {
+      return _cachedFishAudioEval!;
+    }
+    String storagePath = '';
+    try {
+      storagePath = pathService.jhFishAudioModelDir.path;
+    } catch (_) {
+      storagePath = '';
+    }
+    final FishAudioHostEnvironment env = await FishAudioHostProbe().probe(
+      storagePath: storagePath,
+    );
+    _cachedFishAudioEval = FishAudioModelCatalog.evaluateForHost(env);
+    return _cachedFishAudioEval!;
+  }
+
+  Future<Map<String, dynamic>> handleAIListModels([
+    Map<String, dynamic>? args,
+  ]) async {
+    ensureLanModelHandlersRegistered();
+    final String remoteDeviceId = args?['deviceId']?.toString().trim() ?? '';
+    if (remoteDeviceId.isNotEmpty) {
+      final List<Map<String, dynamic>>? remote =
+          await _runtime.trustService.listRemoteModels(remoteDeviceId);
+      return <String, dynamic>{
+        'models': remote ?? const <Map<String, dynamic>>[],
+      };
+    }
     final List<Map<String, dynamic>> models = <Map<String, dynamic>>[];
 
     for (final OnnxModelManifest manifest in OnnxModelStore.manifests) {
+      final String area = _mapOnnxKindToArea(manifest.kind);
       final int totalBytes = manifest.files.fold<int>(
         0,
         (int sum, OnnxModelFile f) => sum + f.sizeBytes,
       );
-      final OnnxModelInstallState state =
+      OnnxModelInstallState state =
           OnnxModelStore.instance.installStates[manifest.id] ??
           OnnxModelInstallState.notInstalled;
+      if (state != OnnxModelInstallState.ready) {
+        try {
+          if (OnnxModelStore.instance.isManifestDownloaded(manifest.id)) {
+            state = OnnxModelInstallState.ready;
+            OnnxModelStore.instance.installStates[manifest.id] = state;
+          }
+        } catch (_) {
+          // PathService may not be initialized in isolated unit tests.
+        }
+      }
       final bool isDownloading = _activeModelDownloads.containsKey(manifest.id);
+      final bool isSelected = switch (area) {
+        'ocr' => imageTranslationSetting.onnxModelId.value == manifest.id,
+        'superResolution' =>
+          superResolutionSetting.onnxModelId.value == manifest.id,
+        'detection' => imageTranslationSetting.enableBubbleDetection.value,
+        'inpaint' =>
+          imageTranslationSetting.imageProcessingDisplayMode.value ==
+              ImageProcessingDisplayMode.repairedBackgroundEmbeddedText,
+        _ => false,
+      };
       models.add(<String, dynamic>{
         'id': manifest.id,
-        'area': _mapOnnxKindToArea(manifest.kind),
+        'area': area,
+        'architecture': manifest.architecture,
         'name': manifest.displayName,
         'description': manifest.description,
         'sizeLabel': _formatSizeLabel(totalBytes),
         'isInstalled': state == OnnxModelInstallState.ready,
         'isDownloading': isDownloading,
+        'isSelected': isSelected,
+        'recommended': false,
+        'recommendationReason': null,
         'progress':
             _activeModelDownloads[manifest.id] ??
             (state == OnnxModelInstallState.ready ? 1.0 : 0.0),
@@ -1824,6 +2774,36 @@ class NativeBridgeV3Handlers {
         'sizeLabel': sizeLabel.isEmpty ? null : sizeLabel,
         'isInstalled': installed,
         'isDownloading': isDownloading,
+        'isSelected': imageTranslationSetting.localModelId.value == model.id,
+        'recommended': false,
+        'recommendationReason': null,
+        'progress': _activeModelDownloads[model.id] ?? (installed ? 1.0 : 0.0),
+      });
+    }
+
+    final FishAudioEvaluationResult eval = await _resolveFishAudioEvaluation();
+    for (final FishAudioModelRecommendation rec in eval.all) {
+      final FishAudioModelDescriptor model = rec.model;
+      bool installed = false;
+      try {
+        installed =
+            await FishAudioModelStore.instance.installState(model.id) ==
+            ModelInstallState.ready;
+      } catch (_) {
+        // PathService may not be initialized in unit tests.
+      }
+      final bool isDownloading = _activeModelDownloads.containsKey(model.id);
+      models.add(<String, dynamic>{
+        'id': model.id,
+        'area': 'voice',
+        'name': model.displayName,
+        'description': model.description,
+        'sizeLabel': model.sizeLabel,
+        'isInstalled': installed,
+        'isDownloading': isDownloading,
+        'isSelected': fishAudioSetting.selectedModelId.value == model.id,
+        'recommended': rec.isRecommended,
+        'recommendationReason': rec.reasonText,
         'progress': _activeModelDownloads[model.id] ?? (installed ? 1.0 : 0.0),
       });
     }
@@ -1841,6 +2821,50 @@ class NativeBridgeV3Handlers {
         code: 'INVALID_ARGS',
         message: 'ai.downloadModel requires id and area',
       );
+    }
+    String remoteDeviceId = args['deviceId']?.toString().trim() ?? '';
+    final bool isVoiceModel =
+        area == 'voice' || FishAudioModelCatalog.find(id) != null;
+    if (remoteDeviceId.isEmpty &&
+        isVoiceModel &&
+        (Platform.isIOS || Platform.isAndroid)) {
+      final TrustedLanDevice? host =
+          _runtime.trustService.connectedOffloadPeer(
+            permissions: const {
+              LanSharePermission.imageCache,
+              LanSharePermission.downloads,
+              LanSharePermission.ocrCompute,
+              LanSharePermission.translationCompute,
+            },
+          ) ??
+          _runtime.trustService.trustedDevices.cast<TrustedLanDevice?>().firstWhere(
+            (TrustedLanDevice? d) =>
+                d != null &&
+                _runtime.trustService.connectionFor(d.deviceId).state ==
+                    LanPeerConnectionState.connected,
+            orElse: () => null,
+          );
+      if (host == null) {
+        throw PlatformException(
+          code: 'LAN_HOST_REQUIRED',
+          message: '移动端不本地运行语音模型，请先连接局域网主机',
+        );
+      }
+      remoteDeviceId = host.deviceId;
+    }
+    if (remoteDeviceId.isNotEmpty) {
+      final bool ok = await _runtime.trustService.requestRemoteModelDownload(
+        remoteDeviceId,
+        id: id,
+        area: area,
+      );
+      return <String, dynamic>{
+        'ok': ok,
+        'remote': true,
+        'deviceId': remoteDeviceId,
+        'id': id,
+        'area': area,
+      };
     }
 
     if (_activeModelDownloads.containsKey(id)) {
@@ -1885,18 +2909,21 @@ class NativeBridgeV3Handlers {
                         : (total > 0
                             ? (received / total).clamp(0.0, 0.99)
                             : 0.0);
-                _activeModelDownloads[id] = progress;
-                _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
-                  'id': id,
-                  'area': area,
-                  'progress': progress,
-                  'status': 'downloading',
-                  'error': null,
-                });
+                _emitThrottledModelProgress(
+                  id: id,
+                  area: area,
+                  progress: progress,
+                  receivedBytes: totalManifestBytes > 0 ? summed : received,
+                  totalBytes: totalManifestBytes > 0 ? totalManifestBytes : total,
+                );
               },
             )
             .then((_) {
+              OnnxModelStore.instance.installStates[id] =
+                  OnnxModelInstallState.ready;
               _activeModelDownloads.remove(id);
+              _activeModelDownloadStats.remove(id);
+              _invalidateDashboardSizesCache();
               _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
                 'id': id,
                 'area': area,
@@ -1907,6 +2934,7 @@ class NativeBridgeV3Handlers {
             })
             .catchError((Object error) {
               _activeModelDownloads.remove(id);
+              _activeModelDownloadStats.remove(id);
               _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
                 'id': id,
                 'area': area,
@@ -1947,18 +2975,23 @@ class NativeBridgeV3Handlers {
                     p.totalBytes > 0
                         ? (p.totalReceivedBytes / p.totalBytes).clamp(0.0, 0.99)
                         : 0.0;
-                _activeModelDownloads[id] = progress;
-                _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
-                  'id': id,
-                  'area': area,
-                  'progress': progress,
-                  'status': 'downloading',
-                  'error': null,
-                });
+                _emitThrottledModelProgress(
+                  id: id,
+                  area: area,
+                  progress: progress,
+                  receivedBytes: p.totalReceivedBytes,
+                  totalBytes: p.totalBytes,
+                  speedOverride:
+                      p.speedBytesPerSecond > 0 ? p.speedBytesPerSecond : null,
+                );
               },
             )
             .then((_) {
+              OnnxModelStore.instance.installStates[id] =
+                  OnnxModelInstallState.ready;
               _activeModelDownloads.remove(id);
+              _activeModelDownloadStats.remove(id);
+              _invalidateDashboardSizesCache();
               _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
                 'id': id,
                 'area': area,
@@ -1969,6 +3002,7 @@ class NativeBridgeV3Handlers {
             })
             .catchError((Object error) {
               _activeModelDownloads.remove(id);
+              _activeModelDownloadStats.remove(id);
               _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
                 'id': id,
                 'area': area,
@@ -1984,6 +3018,72 @@ class NativeBridgeV3Handlers {
         'started': true,
         'id': id,
         'area': area,
+      };
+    }
+
+    final FishAudioModelDescriptor? fishModel = FishAudioModelCatalog.find(id);
+    if (fishModel != null) {
+      _activeModelDownloads[id] = 0.0;
+      _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+        'id': id,
+        'area': 'voice',
+        'progress': 0.0,
+        'status': 'downloading',
+        'error': null,
+      });
+
+      unawaited(
+        FishAudioModelStore.instance
+            .download(
+              id,
+              preferDomesticMirror: fishAudioSetting.preferDomesticMirror.value,
+              bypassProxyForMirror: fishAudioSetting.bypassProxyForMirror.value,
+              threads: fishAudioSetting.downloadThreads.value,
+              autoConfigure: true,
+              endpointUrl: fishAudioSetting.endpointUrl.value,
+              onProgress: (FishAudioDownloadProgress p) {
+                final double progress = p.fraction.clamp(0.0, 0.99);
+                _emitThrottledModelProgress(
+                  id: id,
+                  area: 'voice',
+                  progress: progress,
+                  receivedBytes: p.receivedBytes,
+                  totalBytes: p.totalBytes,
+                  speedOverride: p.speedBytesPerSecond,
+                );
+              },
+            )
+            .then((_) async {
+              await fishAudioSetting.saveSelectedModelId(id);
+              await fishAudioSetting.saveEnabled(true);
+              _activeModelDownloads.remove(id);
+              _activeModelDownloadStats.remove(id);
+              _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                'id': id,
+                'area': 'voice',
+                'progress': 1.0,
+                'status': 'installed',
+                'error': null,
+              });
+            })
+            .catchError((Object error) {
+              _activeModelDownloads.remove(id);
+              _activeModelDownloadStats.remove(id);
+              _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+                'id': id,
+                'area': 'voice',
+                'progress': 0.0,
+                'status': 'failed',
+                'error': error.toString(),
+              });
+            }),
+      );
+
+      return <String, dynamic>{
+        'ok': true,
+        'started': true,
+        'id': id,
+        'area': 'voice',
       };
     }
 
@@ -2004,10 +3104,35 @@ class NativeBridgeV3Handlers {
         message: 'ai.deleteModel requires id',
       );
     }
+    final String remoteDeviceId = args['deviceId']?.toString().trim() ?? '';
+    if (remoteDeviceId.isNotEmpty) {
+      final bool ok = await _runtime.trustService.requestRemoteModelDelete(
+        remoteDeviceId,
+        id: id,
+        area: area.isEmpty ? null : area,
+      );
+      return <String, dynamic>{
+        'ok': ok,
+        'remote': true,
+        'deviceId': remoteDeviceId,
+        'id': id,
+        'area': area,
+      };
+    }
 
-    if (OnnxModelStore.instance.manifestOf(id) != null) {
+    final OnnxModelManifest? onnx = OnnxModelStore.instance.manifestOf(id);
+    if (onnx != null) {
       await OnnxModelStore.instance.deleteManifest(id);
-      return <String, dynamic>{'ok': true, 'id': id, 'area': area};
+      final String resolvedArea =
+          area.isNotEmpty ? area : _mapOnnxKindToArea(onnx.kind);
+      _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+        'id': id,
+        'area': resolvedArea,
+        'progress': 0.0,
+        'status': 'not_installed',
+        'error': null,
+      });
+      return <String, dynamic>{'ok': true, 'id': id, 'area': resolvedArea};
     }
 
     final bool isGguf = GgufModelStore.instance.catalog.models.any(
@@ -2015,13 +3140,171 @@ class NativeBridgeV3Handlers {
     );
     if (isGguf) {
       await GgufModelStore.instance.delete(id);
+      _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+        'id': id,
+        'area': 'translation',
+        'progress': 0.0,
+        'status': 'not_installed',
+        'error': null,
+      });
       return <String, dynamic>{'ok': true, 'id': id, 'area': area};
+    }
+
+    if (FishAudioModelCatalog.find(id) != null) {
+      await FishAudioModelStore.instance.delete(id);
+      if (fishAudioSetting.selectedModelId.value == id) {
+        await fishAudioSetting.saveSelectedModelId(null);
+      }
+      _emit(NativeBridgeEvent.aiModelProgress, <String, dynamic>{
+        'id': id,
+        'area': 'voice',
+        'progress': 0.0,
+        'status': 'not_installed',
+        'error': null,
+      });
+      return <String, dynamic>{'ok': true, 'id': id, 'area': 'voice'};
     }
 
     throw PlatformException(
       code: 'NOT_FOUND',
       message: 'Unknown AI model id: $id',
     );
+  }
+
+  Future<Map<String, dynamic>> handleAISelectModel(
+    Map<String, dynamic> args,
+  ) async {
+    final String id = args['id']?.toString().trim() ?? '';
+    final String area = args['area']?.toString().trim() ?? '';
+    if (id.isEmpty || area.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'ai.selectModel requires id and area',
+      );
+    }
+    final String remoteDeviceId = args['deviceId']?.toString().trim() ?? '';
+    bool remoteOk = true;
+    if (remoteDeviceId.isNotEmpty) {
+      remoteOk = await _runtime.trustService.requestRemoteModelSelect(
+        remoteDeviceId,
+        id: id,
+        area: area,
+      );
+    }
+
+    switch (area) {
+      case 'ocr':
+        await imageTranslationSetting.saveOnnxModelId(id);
+        break;
+      case 'superResolution':
+        await superResolutionSetting.saveOnnxModelId(id);
+        break;
+      case 'translation':
+        await imageTranslationSetting.saveLocalModelId(id);
+        break;
+      case 'detection':
+        await imageTranslationSetting.saveEnableBubbleDetection(true);
+        break;
+      case 'inpaint':
+        await imageTranslationSetting.saveImageProcessingDisplayMode(
+          ImageProcessingDisplayMode.repairedBackgroundEmbeddedText,
+        );
+        break;
+      case 'voice':
+        final FishAudioModelDescriptor? model = FishAudioModelCatalog.find(id);
+        if (model == null) {
+          throw PlatformException(
+            code: 'NOT_FOUND',
+            message: 'Unknown Fish Audio model id: $id',
+          );
+        }
+        try {
+          if (remoteDeviceId.isEmpty) {
+            await FishAudioModelStore.instance.writeRuntimeConfig(
+              model,
+              endpointUrl: fishAudioSetting.endpointUrl.value,
+            );
+          }
+        } catch (_) {
+          // Allow config selection even if storage directory is unavailable in tests.
+        }
+        await fishAudioSetting.saveSelectedModelId(id);
+        await fishAudioSetting.saveEnabled(true);
+        break;
+      default:
+        throw PlatformException(
+          code: 'INVALID_AREA',
+          message: 'Unsupported AI model area: $area',
+        );
+    }
+
+    return <String, dynamic>{
+      'ok': remoteOk,
+      'id': id,
+      'area': area,
+      if (remoteDeviceId.isNotEmpty) 'remote': true,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleAISpeakText(
+    Map<String, dynamic> args,
+  ) async {
+    final int pageIndex = (args['pageIndex'] as num?)?.toInt() ?? 0;
+    final String text = args['text']?.toString() ?? '';
+    final bool forceRegenerate = args['forceRegenerate'] == true;
+    final bool returnAudioPath = args['returnAudioPath'] == true;
+    final String taskId = 'tts:${DateTime.now().microsecondsSinceEpoch}';
+    _activeInferenceTasks[taskId] = <String, dynamic>{
+      'id': taskId,
+      'kind': 'inference',
+      'title': 'Fish Audio TTS · P${pageIndex + 1}',
+      'subtitle': fishAudioSetting.selectedModelId.value ?? 'Fish Audio',
+      'status': 'running',
+      'progress': null,
+      'deviceName': null,
+    };
+    try {
+      if (returnAudioPath) {
+        if (_runtime.isMobileZeroStorageActive) {
+          final List<int> bytes = await fishAudioSpeechService
+              .synthesizeToBytes(
+                pageIndex: pageIndex,
+                text: text,
+                forceRegenerate: forceRegenerate,
+              );
+          return <String, dynamic>{
+            'ok': true,
+            'audioBase64': base64Encode(bytes),
+            'speed': fishAudioSetting.speechSpeed.value,
+            'volume': fishAudioSetting.speechVolume.value,
+          };
+        }
+        final File file = await fishAudioSpeechService.synthesizeToFile(
+          pageIndex: pageIndex,
+          text: text,
+          forceRegenerate: forceRegenerate,
+        );
+        return <String, dynamic>{
+          'ok': true,
+          'audioPath': file.path,
+          'speed': fishAudioSetting.speechSpeed.value,
+          'volume': fishAudioSetting.speechVolume.value,
+        };
+      }
+      await fishAudioSpeechService.speakText(
+        pageIndex: pageIndex,
+        text: text,
+        forceRegenerate: forceRegenerate,
+      );
+      return <String, dynamic>{'ok': true};
+    } finally {
+      _activeInferenceTasks.remove(taskId);
+    }
+  }
+
+  Future<Map<String, dynamic>> handleAIStopSpeech() async {
+    await fishAudioSpeechService.stop();
+    return <String, dynamic>{'ok': true};
   }
 
   // ---------------------------------------------------------------------------
@@ -2964,13 +4247,21 @@ int _computeDirectorySizeBytes(String dirPath) {
     return 0;
   }
   int total = 0;
-  for (final FileSystemEntity entity in dir.listSync(
-    recursive: true,
-    followLinks: false,
-  )) {
-    if (entity is File) {
-      total += entity.lengthSync();
+  try {
+    for (final FileSystemEntity entity in dir.listSync(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (entity is File) {
+        try {
+          total += entity.lengthSync();
+        } catch (_) {
+          // Ignore transient/unreadable files.
+        }
+      }
     }
+  } catch (_) {
+    // Ignore unreadable directories.
   }
   return total;
 }

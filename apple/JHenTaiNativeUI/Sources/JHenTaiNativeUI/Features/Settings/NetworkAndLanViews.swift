@@ -326,21 +326,58 @@ public struct LanSharingSettingsView: View {
     @State private var isLoading = true
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var isMovingCache = false
+    @State private var isMigratingModels = false
+    @State private var isMigratingDownloads = false
     @State private var isSyncingHandoff = false
     @State private var peerToTrust: LanPeerDTO?
     #if os(iOS)
     @State private var connectedPeer: LanPeerDTO?
     #endif
 
-    public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
+    let onEnterSilentMode: (() -> Void)?
+
+    public init(
+        client: JHenTaiBridgeClient,
+        navModel: JHenTaiNavigationModel,
+        onEnterSilentMode: (() -> Void)? = nil
+    ) {
         self.client = client
         self.navModel = navModel
+        self.onEnterSilentMode = onEnterSilentMode
     }
 
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
             if let status {
+                #if os(macOS)
+                Section {
+                    Button {
+                        Task {
+                            do {
+                                if !status.enabled {
+                                    _ = try await client.setLanEnabled(true)
+                                }
+                                _ = try await client.setLanSilentMode(true)
+                                if let onEnterSilentMode {
+                                    onEnterSilentMode()
+                                } else {
+                                    navModel.isLanSilentModePresented = true
+                                }
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
+                        }
+                    } label: {
+                        Label(l10n.t("lanEnterSilentMode"), systemImage: "moon.stars.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+                #endif
+
                 Section(l10n.t("lanHostSettings")) {
                     Toggle(
                         l10n.t("enableLanSharing"),
@@ -448,12 +485,20 @@ public struct LanSharingSettingsView: View {
                         )
                     )
 
-                    if status.enabled, status.hostRoleEnabled == false {
+                    LabeledContent(l10n.t("deviceName"), value: status.deviceName)
+                    LabeledContent(
+                        l10n.t("server"),
+                        value: status.serverRunning ? "\(l10n.t("running")) (:\(status.serverPort ?? 0))" : l10n.t("stopped")
+                    )
+                }
+
+                if status.enabled, status.hostRoleEnabled == false {
+                    Section(l10n.t("lanMigrationSection")) {
                         Button {
                             Task { await moveCache() }
                         } label: {
                             HStack {
-                                Text(l10n.t("lanMoveCacheToHost"))
+                                Label(l10n.t("lanMoveCacheToHost"), systemImage: "internaldrive.fill")
                                 if isMovingCache {
                                     Spacer()
                                     ProgressView().controlSize(.small)
@@ -461,13 +506,33 @@ public struct LanSharingSettingsView: View {
                             }
                         }
                         .disabled(isMovingCache)
-                    }
 
-                    LabeledContent(l10n.t("deviceName"), value: status.deviceName)
-                    LabeledContent(
-                        l10n.t("server"),
-                        value: status.serverRunning ? "\(l10n.t("running")) (:\(status.serverPort ?? 0))" : l10n.t("stopped")
-                    )
+                        Button {
+                            Task { await migrateModels() }
+                        } label: {
+                            HStack {
+                                Label(l10n.t("lanMigrateModelsToHost"), systemImage: "cpu.fill")
+                                if isMigratingModels {
+                                    Spacer()
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(isMigratingModels)
+
+                        Button {
+                            Task { await migrateDownloads() }
+                        } label: {
+                            HStack {
+                                Label(l10n.t("lanMigrateDownloadsToHost"), systemImage: "arrow.down.doc.fill")
+                                if isMigratingDownloads {
+                                    Spacer()
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(isMigratingDownloads)
+                    }
                 }
 
                 // LAN Handoff section
@@ -596,19 +661,49 @@ public struct LanSharingSettingsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(status.peers) { peer in
+                            let matchedTrusted = status.trustedDevices.first(where: { $0.deviceId == peer.peerId })
+                            let isConnected = matchedTrusted?.connected == true
                             #if os(iOS)
-                            Button {
-                                peerToTrust = peer
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(peer.name).font(.subheadline.weight(.semibold))
-                                        Text("\(peer.host):\(peer.port)")
-                                            .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                Button {
+                                    if peer.trusted {
+                                        connectedPeer = peer
+                                    } else {
+                                        peerToTrust = peer
                                     }
-                                    Spacer()
-                                    Image(systemName: peer.trusted ? "checkmark.seal.fill" : "link")
-                                        .foregroundStyle(peer.trusted ? .green : .secondary)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(peer.name).font(.subheadline.weight(.semibold))
+                                                if isConnected {
+                                                    Text("已连接")
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(.green)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                                }
+                                            }
+                                            Text("\(peer.host):\(peer.port)")
+                                                .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: peer.trusted ? "checkmark.seal.fill" : "link")
+                                            .foregroundStyle(isConnected ? .green : (peer.trusted ? .blue : .secondary))
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if peer.trusted {
+                                    Button {
+                                        peerToTrust = peer
+                                    } label: {
+                                        Image(systemName: "gearshape")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
                             }
                             #else
@@ -617,8 +712,18 @@ public struct LanSharingSettingsView: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(peer.name)
-                                            .font(.subheadline.weight(.semibold))
+                                        HStack(spacing: 6) {
+                                            Text(peer.name)
+                                                .font(.subheadline.weight(.semibold))
+                                            if isConnected {
+                                                Text("已连接")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.green)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.green.opacity(0.14), in: Capsule())
+                                            }
+                                        }
                                         Text("\(peer.host):\(peer.port)")
                                             .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
@@ -626,7 +731,7 @@ public struct LanSharingSettingsView: View {
                                     Spacer()
                                     if peer.trusted {
                                         Image(systemName: "checkmark.seal.fill")
-                                            .foregroundStyle(.green)
+                                            .foregroundStyle(isConnected ? .green : .secondary)
                                     } else {
                                         Button(l10n.t("trust")) {
                                             peerToTrust = peer
@@ -644,10 +749,20 @@ public struct LanSharingSettingsView: View {
                 if !status.trustedDevices.isEmpty {
                     Section(l10n.t("trustedDevices")) {
                         ForEach(status.trustedDevices) { device in
+                            let isConnected = device.connected == true
+                            let matchingPeer = status.peers.first(where: { $0.peerId == device.deviceId })
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(device.name)
-                                        .font(.subheadline)
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(isConnected ? Color.green : Color.secondary.opacity(0.45))
+                                            .frame(width: 8, height: 8)
+                                        Text(device.name)
+                                            .font(.subheadline.weight(.medium))
+                                        Text(isConnected ? "已连接" : "未连接")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(isConnected ? .green : .secondary)
+                                    }
                                     if let perms = device.permissions, !perms.isEmpty {
                                         Text(perms.joined(separator: " · "))
                                             .font(.caption2)
@@ -659,6 +774,20 @@ public struct LanSharingSettingsView: View {
                                     }
                                 }
                                 Spacer()
+                                if !isConnected, let peer = matchingPeer {
+                                    Button("重连") {
+                                        Task {
+                                            _ = try? await client.trustLanPeer(
+                                                peerId: peer.peerId,
+                                                permissions: device.permissions,
+                                                reviewSyncOptions: true
+                                            )
+                                            await load()
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
                                 Button(l10n.t("revoke"), role: .destructive) {
                                     Task {
                                         do {
@@ -706,7 +835,20 @@ public struct LanSharingSettingsView: View {
         }
         #endif
         .refreshable { await load() }
-        .task { await load() }
+        .onReceive(client.$lastSettingsChange) { change in
+            guard change?.section == "lan" else { return }
+            Task { await load() }
+        }
+        .task {
+            await load()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if Task.isCancelled { break }
+                if let updated = try? await client.getLanStatus() {
+                    status = updated
+                }
+            }
+        }
     }
 
     private func load() async {
@@ -729,6 +871,48 @@ public struct LanSharingSettingsView: View {
             }
         } catch {
             client.showLocalToast(client.t("lanCacheMoveFailed"))
+        }
+    }
+
+    private func migrateModels() async {
+        guard !isMigratingModels else { return }
+        isMigratingModels = true
+        defer { isMigratingModels = false }
+        do {
+            let result = try await client.migrateModelsToHost()
+            if result.ok {
+                client.showLocalToast(
+                    client.l10n.lanModelsMigrated(
+                        result.migratedCount ?? 0,
+                        skipped: result.skippedCount ?? 0
+                    )
+                )
+            } else {
+                client.showLocalToast(client.t(result.message ?? "lanMigrateModelsFailed"))
+            }
+        } catch {
+            client.showLocalToast(client.t("lanMigrateModelsFailed"))
+        }
+    }
+
+    private func migrateDownloads() async {
+        guard !isMigratingDownloads else { return }
+        isMigratingDownloads = true
+        defer { isMigratingDownloads = false }
+        do {
+            let result = try await client.migrateDownloadsToHost()
+            if result.ok {
+                client.showLocalToast(
+                    client.l10n.lanDownloadsMigrated(
+                        result.migratedCount ?? 0,
+                        failed: result.failedCount ?? 0
+                    )
+                )
+            } else {
+                client.showLocalToast(client.t(result.message ?? "lanMigrateDownloadsFailed"))
+            }
+        } catch {
+            client.showLocalToast(client.t("lanMigrateDownloadsFailed"))
         }
     }
 

@@ -43,9 +43,7 @@ class ImageTranslationSetting
           isApplePlatform ?? (Platform.isIOS || Platform.isMacOS);
 
   final bool _isApplePlatform;
-  late final Rx<ImageOcrEngine> ocrEngine =
-      (_isApplePlatform ? ImageOcrEngine.appleLiveText : ImageOcrEngine.onnx)
-          .obs;
+  late final Rx<ImageOcrEngine> ocrEngine = ImageOcrEngine.onnx.obs;
 
   /// The active ONNX OCR model manifest id (e.g. PP-OCRv6 small vs tiny). The
   /// engine resolves model files lazily against this id.
@@ -68,6 +66,9 @@ class ImageTranslationSetting
   // The earlier OCR migration could finish while translation was still on the
   // unconfigured API default.
   bool _appleOnDeviceDefaultsApplied = false;
+
+  // One-time migration unifying OCR onto PP-OCRv6 small on all platforms.
+  bool _unifiedPpocrV6SmallApplied = false;
 
   /// Legacy compatibility mirror for settings written before OCR and
   /// translation became independent. New UI must use [translatorEngine].
@@ -149,6 +150,8 @@ class ImageTranslationSetting
         config['appleLiveTextAutoSelected'] ?? appleLiveTextAutoSelected.value;
     _appleOnDeviceDefaultsApplied =
         config['appleOnDeviceDefaultsApplied'] ?? _appleOnDeviceDefaultsApplied;
+    _unifiedPpocrV6SmallApplied =
+        config['unifiedPpocrV6SmallApplied'] ?? _unifiedPpocrV6SmallApplied;
     lastCustomOcrEngine.value = ImageOcrEngine.values.firstWhere(
       (engine) => engine.name == config['lastCustomOcrEngine'],
       orElse: () => lastCustomOcrEngine.value,
@@ -248,6 +251,7 @@ class ImageTranslationSetting
     'appleLiveTextLanguage': appleLiveTextLanguage.value,
     'appleLiveTextAutoSelected': appleLiveTextAutoSelected.value,
     'appleOnDeviceDefaultsApplied': _appleOnDeviceDefaultsApplied,
+    'unifiedPpocrV6SmallApplied': _unifiedPpocrV6SmallApplied,
     'appleLiveTextUseThirdPartyApi': appleLiveTextUseThirdPartyApi.value,
     'lastCustomOcrEngine': lastCustomOcrEngine.value.name,
     'translatorProvider': translatorProvider.value.name,
@@ -276,28 +280,33 @@ class ImageTranslationSetting
 
   @override
   Future<void> doAfterBeanReady() async {
-    if (!_isApplePlatform || _appleOnDeviceDefaultsApplied) {
-      return;
+    bool changed = false;
+    if (!_unifiedPpocrV6SmallApplied) {
+      ocrEngine.value = ImageOcrEngine.onnx;
+      onnxModelId.value = OnnxModelStore.ocrManifestId;
+      _unifiedPpocrV6SmallApplied = true;
+      changed = true;
     }
 
-    final bool hasApiKey = translatorApiKey.value?.trim().isNotEmpty == true;
-    final bool usesUnconfiguredApi =
-        translatorEngine.value == ImageTranslationEngine.api &&
-        !isTranslatorConfigured;
-    if (!hasApiKey &&
-        !isLocalTranslationSelected &&
-        (!appleLiveTextAutoSelected.value || usesUnconfiguredApi)) {
-      if (ocrEngine.value != ImageOcrEngine.appleLiveText) {
-        lastCustomOcrEngine.value = ocrEngine.value;
-        ocrEngine.value = ImageOcrEngine.appleLiveText;
+    if (_isApplePlatform && !_appleOnDeviceDefaultsApplied) {
+      final bool hasApiKey = translatorApiKey.value?.trim().isNotEmpty == true;
+      final bool usesUnconfiguredApi =
+          translatorEngine.value == ImageTranslationEngine.api &&
+          !isTranslatorConfigured;
+      if (!hasApiKey &&
+          !isLocalTranslationSelected &&
+          (!appleLiveTextAutoSelected.value || usesUnconfiguredApi)) {
+        translatorEngine.value = ImageTranslationEngine.appleOnDevice;
+        appleLiveTextUseThirdPartyApi.value = false;
+        contextBatchSize.value = ContextBatchSize.one;
+        appleLiveTextAutoSelected.value = true;
       }
-      translatorEngine.value = ImageTranslationEngine.appleOnDevice;
-      appleLiveTextUseThirdPartyApi.value = false;
-      contextBatchSize.value = ContextBatchSize.one;
-      appleLiveTextAutoSelected.value = true;
+      _appleOnDeviceDefaultsApplied = true;
+      changed = true;
     }
-    _appleOnDeviceDefaultsApplied = true;
-    await saveBeanConfig();
+    if (changed) {
+      await saveBeanConfig();
+    }
   }
 
   bool get isAppleLiveTextMode =>

@@ -22,6 +22,7 @@ final class NativeHostManager {
   private(set) var isNativeUIMode = false
 
   private weak var window: UIWindow?
+  private var toastWindow: PassthroughToastWindow?
   private var flutterViewController: FlutterViewController?
   private var proxyChannel: FlutterMethodChannel?
   private var liveTextChannel: FlutterMethodChannel?
@@ -124,6 +125,7 @@ final class NativeHostManager {
     configureVolumeKeyPaging(enabled: false, handler: nil)
     UIApplication.shared.isIdleTimerDisabled = false
     hidePrivacyBlur()
+    detachToastWindow()
 
     DispatchQueue.main.async { [weak self] in
       guard let self, !self.isNativeUIMode else { return }
@@ -184,10 +186,40 @@ final class NativeHostManager {
       readerHooks: makeReaderHooks(),
       onRequestSwitchToFlutter: { [weak self] in
         self?.switchToFlutterUI()
+      },
+      onClientReady: { [weak self, weak window] client in
+        guard let self, let window else { return }
+        self.attachToastWindow(client: client, to: window)
       }
     )
     let hostingVC = UIHostingController(rootView: rootView)
     setRootViewController(hostingVC, in: window, animated: animated)
+  }
+
+  @available(iOS 26.0, *)
+  private func attachToastWindow(client: JHenTaiBridgeClient, to hostWindow: UIWindow) {
+    detachToastWindow()
+    guard let scene = hostWindow.windowScene else { return }
+    let overlay = PassthroughToastWindow(windowScene: scene)
+    overlay.windowLevel = .statusBar + 1
+    overlay.backgroundColor = .clear
+    overlay.isOpaque = false
+    overlay.hasActiveOverlay = { [weak client] in
+      guard let client else { return false }
+      return client.activeToast != nil || client.activeSnack != nil
+    }
+    let hosting = UIHostingController(rootView: ToastSnackOverlayView(client: client))
+    hosting.view.backgroundColor = .clear
+    hosting.view.isOpaque = false
+    overlay.rootViewController = hosting
+    overlay.isHidden = false
+    toastWindow = overlay
+  }
+
+  private func detachToastWindow() {
+    toastWindow?.isHidden = true
+    toastWindow?.rootViewController = nil
+    toastWindow = nil
   }
 
   // MARK: - Reader Platform Hooks
@@ -612,5 +644,23 @@ final class NativeHostManager {
       }
     }
     liveTextChannel = channel
+  }
+}
+
+/// Transparent overlay window hosted above all presented sheets for top-sliding
+/// toasts and snack banners. Touches outside the active top banner pass straight through.
+private final class PassthroughToastWindow: UIWindow {
+  var hasActiveOverlay: (() -> Bool)?
+
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    guard hasActiveOverlay?() == true else { return nil }
+    // Restrict interception to the top notification region so sheets and controls
+    // below stay interactive even while a toast/snack is displayed.
+    guard point.y <= safeAreaInsets.top + 240 else { return nil }
+    guard let hit = super.hitTest(point, with: event) else { return nil }
+    if hit === self || hit === rootViewController?.view {
+      return nil
+    }
+    return hit
   }
 }

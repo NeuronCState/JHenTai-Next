@@ -53,3 +53,9 @@ app.*.map.json
 *.dmg
 apple/JHenTaiNativeUI/.build/
 apple/JHenTaiNativeUI/.swiftpm/
+
+# Local runtime output
+onnxruntime_profile__*.json
+/output/
+/.zcode/
+/artifacts/JHenTai*

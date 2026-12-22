@@ -13,6 +13,7 @@ public struct UserProfileSheetView: View {
     @State private var isLoading = true
     @State private var isWorking = false
     @State private var isSyncingHandoff = false
+    @State private var trustingPeerIds: Set<String> = []
     @State private var isWebLoginPresented = false
     @State private var isCookieImportPresented = false
     @State private var rawCookieInput = ""
@@ -80,6 +81,12 @@ public struct UserProfileSheetView: View {
         }
         .task {
             await reload()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if Task.isCancelled { break }
+                await client.refreshLanStatus()
+                lanStatus = client.cachedLanStatus
+            }
         }
     }
 
@@ -154,6 +161,11 @@ public struct UserProfileSheetView: View {
 
                 lanStatusCard
                     .padding(.horizontal, 20)
+
+                if !untrustedPeers.isEmpty {
+                    untrustedPeersCard
+                        .padding(.horizontal, 20)
+                }
             }
             .padding(.bottom, 24)
             .frame(maxWidth: 560)
@@ -217,6 +229,29 @@ public struct UserProfileSheetView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+
+                #if os(macOS)
+                Button {
+                    Task {
+                        do {
+                            if !(lan?.enabled ?? false) {
+                                _ = try await client.setLanEnabled(true)
+                            }
+                            _ = try await client.setLanSilentMode(true)
+                            navModel.isUserProfileSheetPresented = false
+                            dismiss()
+                            navModel.isLanSilentModePresented = true
+                        } catch {
+                            client.showLocalToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    Label(l10n.t("lanEnterSilentMode"), systemImage: "moon.stars.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                #endif
             }
         }
         .padding(14)
@@ -345,6 +380,28 @@ public struct UserProfileSheetView: View {
                     value: connectedNames.isEmpty ? l10n.t("lanNoConnectedDevices") : connectedNames.joined(separator: "、")
                 )
 
+                #if os(macOS)
+                Button {
+                    Task {
+                        do {
+                            if !(lan?.enabled ?? false) {
+                                _ = try await client.setLanEnabled(true)
+                            }
+                            _ = try await client.setLanSilentMode(true)
+                            navModel.isUserProfileSheetPresented = false
+                            dismiss()
+                            navModel.isLanSilentModePresented = true
+                        } catch {
+                            client.showLocalToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    Label(l10n.t("lanEnterSilentMode"), systemImage: "moon.stars.fill")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.borderedProminent)
+                #endif
+
                 if !activeScopes.isEmpty {
                     profileDetail(
                         l10n.t("lanActiveSyncScope"),
@@ -389,6 +446,103 @@ public struct UserProfileSheetView: View {
                 }
                 .disabled(isWorking)
             }
+
+            if !untrustedPeers.isEmpty {
+                untrustedPeersFormSection
+            }
+        }
+    }
+
+    private var untrustedPeers: [LanPeerDTO] {
+        let lan = lanStatus ?? client.cachedLanStatus
+        let trustedIds = Set((lan?.trustedDevices ?? []).map(\.deviceId))
+        return (lan?.peers ?? []).filter { !$0.trusted && !trustedIds.contains($0.peerId) }
+    }
+
+    private var untrustedPeersCard: some View {
+        let l10n = client.l10n
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(l10n.t("lanUntrustedDevices"), systemImage: "desktopcomputer.and.arrow.down")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(untrustedPeers.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(untrustedPeers) { peer in
+                untrustedPeerRow(peer, l10n: l10n)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .jhGlassCard(cornerRadius: 16)
+    }
+
+    private var untrustedPeersFormSection: some View {
+        let l10n = client.l10n
+        return Section(l10n.t("lanUntrustedDevices")) {
+            ForEach(untrustedPeers) { peer in
+                untrustedPeerRow(peer, l10n: l10n)
+            }
+        }
+    }
+
+    private func untrustedPeerRow(_ peer: LanPeerDTO, l10n: JHL10n) -> some View {
+        let isTrusting = trustingPeerIds.contains(peer.peerId)
+        return HStack(spacing: 12) {
+            Image(systemName: "laptopcomputer.and.iphone")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(peer.name)
+                    .font(.subheadline.weight(.medium))
+                Text("\(peer.host):\(peer.port)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                Task { await trustPeer(peer) }
+            } label: {
+                if isTrusting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(l10n.t("lanTrustAction"))
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(isTrusting)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func trustPeer(_ peer: LanPeerDTO) async {
+        trustingPeerIds.insert(peer.peerId)
+        defer { trustingPeerIds.remove(peer.peerId) }
+        do {
+            _ = try await client.trustLanPeer(
+                peerId: peer.peerId,
+                deviceName: peer.name,
+                permissions: [
+                    "downloads",
+                    "imageCache",
+                    "translationResults",
+                    "translationCompute",
+                    "ocrCompute",
+                    "loginState",
+                    "applicationHistory",
+                    "applicationSettings",
+                ]
+            )
+            await client.refreshLanStatus()
+            lanStatus = client.cachedLanStatus
+            client.showLocalToast("\(client.t("lanTrustAction")): \(peer.name)")
+        } catch {
+            sheetError = error.localizedDescription
+            client.showLocalToast(error.localizedDescription)
         }
     }
 

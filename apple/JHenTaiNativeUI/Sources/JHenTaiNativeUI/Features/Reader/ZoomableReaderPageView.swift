@@ -42,6 +42,10 @@ public struct ZoomableReaderPageView: View {
     public let onRetry: () -> Void
     public let onTapZone: ((ReaderTapZone) -> Void)?
     public let onSaveImage: ((String) -> Void)?
+    public let knownAspectRatio: CGFloat?
+    public let onAspectRatioResolved: ((CGFloat) -> Void)?
+    public let enableInternalZoom: Bool
+    public let onExternalDoubleTapZoom: (() -> Void)?
 
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var cgImage: CGImage?
@@ -86,7 +90,11 @@ public struct ZoomableReaderPageView: View {
         imageLoadFailedLabel: String? = nil,
         onRetry: @escaping () -> Void,
         onTapZone: ((ReaderTapZone) -> Void)? = nil,
-        onSaveImage: ((String) -> Void)? = nil
+        onSaveImage: ((String) -> Void)? = nil,
+        knownAspectRatio: CGFloat? = nil,
+        onAspectRatioResolved: ((CGFloat) -> Void)? = nil,
+        enableInternalZoom: Bool = true,
+        onExternalDoubleTapZoom: (() -> Void)? = nil
     ) {
         let fallback = JHL10n()
         self.pageIndex = pageIndex
@@ -110,6 +118,10 @@ public struct ZoomableReaderPageView: View {
         self.onRetry = onRetry
         self.onTapZone = onTapZone
         self.onSaveImage = onSaveImage
+        self.knownAspectRatio = knownAspectRatio
+        self.onAspectRatioResolved = onAspectRatioResolved
+        self.enableInternalZoom = enableInternalZoom
+        self.onExternalDoubleTapZoom = onExternalDoubleTapZoom
     }
 
     public var body: some View {
@@ -149,6 +161,9 @@ public struct ZoomableReaderPageView: View {
                 cgImage = decoded
                 decodedPath = decoded == nil ? nil : path
                 decodeFailed = decoded == nil
+                if let decoded, decoded.width > 0, decoded.height > 0 {
+                    onAspectRatioResolved?(CGFloat(decoded.width) / CGFloat(decoded.height))
+                }
             }
         }
     }
@@ -187,11 +202,16 @@ public struct ZoomableReaderPageView: View {
                             }
                         }
                         .frame(width: proxy.size.width, height: proxy.size.height)
-                        .scaleEffect(scale)
-                        .offset(offset(in: proxy.size, translation: dragTranslation))
-                        .gesture(magnifyGesture)
-                        .highPriorityGesture(scale > 1.01 ? dragGesture(in: proxy.size) : nil)
-                        .overlay(alignment: .bottomTrailing) {
+                        .modifier(InternalZoomModifier(
+                            enabled: enableInternalZoom,
+                            scale: scale,
+                            offset: enableInternalZoom ? offset(in: proxy.size, translation: dragTranslation) : .zero,
+                            simultaneousMagnify: false,
+                            clipWhenEnabled: false,
+                            magnify: magnifyGesture,
+                            drag: enableInternalZoom && scale > 1.01 ? dragGesture(in: proxy.size) : nil
+                        ))
+                        .overlay(alignment: .topTrailing) {
                             aiStatusBadges(for: dto)
                         }
                         .contextMenu {
@@ -217,38 +237,56 @@ public struct ZoomableReaderPageView: View {
         }
     }
 
+    private func resolvedCachedImage(for dto: ReaderPageImageDTO) -> CGImage? {
+        if let cgImage, showsDecodedImage(for: dto) {
+            return cgImage
+        }
+        guard let imageLoader else { return nil }
+        let displayPath = dto.displayPath(showTranslation: showTranslationOverlay)
+        if !displayPath.isEmpty,
+           let cached = imageLoader.cachedImage(url: nil, localPath: displayPath, maxPixelSize: Self.decodePixelLimit) {
+            return cached
+        }
+        if !dto.filePath.isEmpty,
+           let cached = imageLoader.cachedImage(url: nil, localPath: dto.filePath, maxPixelSize: Self.decodePixelLimit) {
+            return cached
+        }
+        return nil
+    }
+
     // MARK: - Vertical Webtoon Surface (Natural Aspect Ratio)
 
     private var verticalFitBody: some View {
-        ZStack {
+        let placeholderRatio = knownAspectRatio ?? 0.71
+        return ZStack {
             readerBackground
 
             switch pageState {
             case .idle, .loading:
                 loadingPlaceholder
                     .frame(maxWidth: .infinity)
-                    .aspectRatio(0.71, contentMode: .fit)
+                    .aspectRatio(placeholderRatio, contentMode: .fit)
 
             case .failed(let message):
                 errorPlaceholder(message: message)
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: 280)
+                    .aspectRatio(placeholderRatio, contentMode: .fit)
 
             case .loaded(let dto):
                 if decodeFailed {
                     errorPlaceholder(message: imageLoadFailedLabel)
                         .frame(maxWidth: .infinity)
-                        .frame(minHeight: 280)
-                } else if let cgImage, showsDecodedImage(for: dto) {
-                    let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
+                        .aspectRatio(placeholderRatio, contentMode: .fit)
+                } else if let displayImage = resolvedCachedImage(for: dto) {
+                    let ratio = CGFloat(displayImage.width) / max(1, CGFloat(displayImage.height))
                     GeometryReader { proxy in
-                        continuousImage(cgImage, dto: dto, size: proxy.size)
+                        continuousImage(displayImage, dto: dto, size: proxy.size)
                     }
                     .aspectRatio(ratio, contentMode: .fit)
                 } else {
                     loadingPlaceholder
                         .frame(maxWidth: .infinity)
-                        .aspectRatio(dto.resolvedAspectRatio ?? 0.71, contentMode: .fit)
+                        .aspectRatio(knownAspectRatio ?? dto.resolvedAspectRatio ?? placeholderRatio, contentMode: .fit)
                 }
             }
         }
@@ -260,29 +298,30 @@ public struct ZoomableReaderPageView: View {
 
     private func horizontalContinuousFitBody(viewportHeight: CGFloat) -> some View {
         let safeHeight = max(1, viewportHeight)
+        let placeholderRatio = knownAspectRatio ?? 0.71
         return ZStack {
             readerBackground
 
             switch pageState {
             case .idle, .loading:
                 loadingPlaceholder
-                    .frame(width: max(120, safeHeight * 0.71), height: safeHeight)
+                    .frame(width: max(120, safeHeight * placeholderRatio), height: safeHeight)
 
             case .failed(let message):
                 errorPlaceholder(message: message)
-                    .frame(width: max(220, safeHeight * 0.71), height: safeHeight)
+                    .frame(width: max(220, safeHeight * placeholderRatio), height: safeHeight)
 
             case .loaded(let dto):
                 if decodeFailed {
                     errorPlaceholder(message: imageLoadFailedLabel)
-                        .frame(width: max(220, safeHeight * 0.71), height: safeHeight)
-                } else if let cgImage, showsDecodedImage(for: dto) {
-                    let ratio = CGFloat(cgImage.width) / max(1, CGFloat(cgImage.height))
+                        .frame(width: max(220, safeHeight * placeholderRatio), height: safeHeight)
+                } else if let displayImage = resolvedCachedImage(for: dto) {
+                    let ratio = CGFloat(displayImage.width) / max(1, CGFloat(displayImage.height))
                     let targetWidth = max(1, safeHeight * ratio)
-                    continuousImage(cgImage, dto: dto, size: CGSize(width: targetWidth, height: safeHeight))
+                    continuousImage(displayImage, dto: dto, size: CGSize(width: targetWidth, height: safeHeight))
                 } else {
                     loadingPlaceholder
-                        .frame(width: max(120, safeHeight * (dto.resolvedAspectRatio ?? 0.71)), height: safeHeight)
+                        .frame(width: max(120, safeHeight * (knownAspectRatio ?? dto.resolvedAspectRatio ?? placeholderRatio)), height: safeHeight)
                 }
             }
         }
@@ -303,13 +342,17 @@ public struct ZoomableReaderPageView: View {
                     translatedBlocksOverlay(blocks: blocks, imageRect: rect)
                 }
             }
-            .overlay(alignment: .bottomTrailing) { aiStatusBadges(for: dto) }
-            .scaleEffect(scale)
-            .offset(offset(in: size, translation: dragTranslation))
-            .clipped()
+            .overlay(alignment: .topTrailing) { aiStatusBadges(for: dto) }
             .contentShape(Rectangle())
-            .simultaneousGesture(magnifyGesture)
-            .highPriorityGesture(scale > 1.01 ? dragGesture(in: size) : nil)
+            .modifier(InternalZoomModifier(
+                enabled: enableInternalZoom,
+                scale: scale,
+                offset: enableInternalZoom ? offset(in: size, translation: dragTranslation) : .zero,
+                simultaneousMagnify: true,
+                clipWhenEnabled: true,
+                magnify: magnifyGesture,
+                drag: enableInternalZoom && scale > 1.01 ? dragGesture(in: size) : nil
+            ))
             .contextMenu {
                 imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
             }
@@ -374,12 +417,16 @@ public struct ZoomableReaderPageView: View {
         if dto.isSuperResolved || showAIBadge {
             HStack(spacing: 6) {
                 if dto.isSuperResolved {
-                    Text("SR")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .jhGlassCapsule()
+                    HStack(spacing: 3) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(dto.superResolutionLabel ?? "SR")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .jhGlassCapsule()
                 }
                 if showAIBadge {
                     Text("AI")
@@ -391,6 +438,7 @@ public struct ZoomableReaderPageView: View {
                 }
             }
             .padding(10)
+            .allowsHitTesting(false)
         }
     }
 
@@ -418,9 +466,11 @@ public struct ZoomableReaderPageView: View {
 
     @ViewBuilder
     private func imageContextMenu(filePath: String) -> some View {
-        let fileURL = URL(fileURLWithPath: filePath)
-        ShareLink(item: fileURL) {
-            Label(shareLabel, systemImage: "square.and.arrow.up")
+        if !filePath.hasPrefix("mem://") {
+            let fileURL = URL(fileURLWithPath: filePath)
+            ShareLink(item: fileURL) {
+                Label(shareLabel, systemImage: "square.and.arrow.up")
+            }
         }
         if let onSaveImage {
             Button {
@@ -496,6 +546,10 @@ public struct ZoomableReaderPageView: View {
 
     private func toggleDoubleTapZoom() {
         guard doubleTapZoomEnabled else { return }
+        if !enableInternalZoom {
+            onExternalDoubleTapZoom?()
+            return
+        }
         withAnimation(.spring(duration: 0.25)) {
             transform = scale > 1.05 ? ReaderPageTransform() : ReaderPageTransform(scale: min(5, max(1.5, doubleTapZoomScale)))
         }
@@ -518,6 +572,47 @@ public struct ZoomableReaderPageView: View {
         DragGesture()
             .updating($dragTranslation) { value, state, _ in state = value.translation }
             .onEnded { value in transform.offset = offset(in: size, translation: value.translation) }
+    }
+}
+
+/// Attaches internal per-page zoom transforms and gestures only when enabled.
+@available(iOS 26.0, macOS 26.0, *)
+private struct InternalZoomModifier<Magnify: Gesture, Drag: Gesture>: ViewModifier {
+    let enabled: Bool
+    let scale: CGFloat
+    let offset: CGSize
+    let simultaneousMagnify: Bool
+    let clipWhenEnabled: Bool
+    let magnify: Magnify
+    let drag: Drag?
+
+    func body(content: Content) -> some View {
+        if enabled {
+            if simultaneousMagnify {
+                if clipWhenEnabled {
+                    content
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .clipped()
+                        .simultaneousGesture(magnify)
+                        .highPriorityGesture(drag)
+                } else {
+                    content
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .simultaneousGesture(magnify)
+                        .highPriorityGesture(drag)
+                }
+            } else {
+                content
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .gesture(magnify)
+                    .highPriorityGesture(drag)
+            }
+        } else {
+            content
+        }
     }
 }
 

@@ -1014,7 +1014,12 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }) async {
     Response response = await _postWithErrorHandler(
       galleryUrl,
-      options: Options(contentType: Headers.formUrlEncodedContentType),
+      options: Options(
+        contentType: Headers.formUrlEncodedContentType,
+        followRedirects: false,
+        validateStatus:
+            (int? status) => status != null && status >= 200 && status < 400,
+      ),
       data: {
         'commenttext_new': content,
       },
@@ -1030,7 +1035,12 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
   }) async {
     Response response = await _postWithErrorHandler(
       galleryUrl,
-      options: Options(contentType: Headers.formUrlEncodedContentType),
+      options: Options(
+        contentType: Headers.formUrlEncodedContentType,
+        followRedirects: false,
+        validateStatus:
+            (int? status) => status != null && status >= 200 && status < 400,
+      ),
       data: {
         'edit_comment': commentId,
         'commenttext_edit': content,

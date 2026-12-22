@@ -188,6 +188,16 @@ public extension JHenTaiBridgeClient {
         return try box.decode(LanMoveCacheResponse.self)
     }
 
+    func migrateModelsToHost() async throws -> LanMigrateModelsResponse {
+        let box = try await transport.invoke(method: "lan.migrateModelsToHost", arguments: [:])
+        return try box.decode(LanMigrateModelsResponse.self)
+    }
+
+    func migrateDownloadsToHost() async throws -> LanMigrateDownloadsResponse {
+        let box = try await transport.invoke(method: "lan.migrateDownloadsToHost", arguments: [:])
+        return try box.decode(LanMigrateDownloadsResponse.self)
+    }
+
     @discardableResult
     func getLanStatus() async throws -> LanStatusDTO {
         let box = try await transport.invoke(method: "lan.getStatus", arguments: [:])
@@ -311,27 +321,69 @@ public extension JHenTaiBridgeClient {
 
     // MARK: - AI Model Management RPCs
 
-    func listAIModels() async throws -> [AIModelItemDTO] {
-        let box = try await transport.invoke(method: "ai.listModels", arguments: [:])
+    func listAIModels(deviceId: String? = nil) async throws -> [AIModelItemDTO] {
+        var args: [String: any Sendable] = [:]
+        if let deviceId, !deviceId.isEmpty { args["deviceId"] = deviceId }
+        let box = try await transport.invoke(method: "ai.listModels", arguments: args)
         return try box.decode(AIModelListResponse.self).models
     }
 
     @discardableResult
-    func downloadAIModel(id: String, area: String) async throws -> AIModelDownloadResponse {
+    func downloadAIModel(id: String, area: String, deviceId: String? = nil) async throws -> AIModelDownloadResponse {
+        var args: [String: any Sendable] = ["id": id, "area": area]
+        if let deviceId, !deviceId.isEmpty { args["deviceId"] = deviceId }
         let box = try await transport.invoke(
             method: "ai.downloadModel",
-            arguments: ["id": id, "area": area]
+            arguments: args
         )
         return try box.decode(AIModelDownloadResponse.self)
     }
 
     @discardableResult
-    func deleteAIModel(id: String, area: String) async throws -> AIModelDeleteResponse {
+    func deleteAIModel(id: String, area: String, deviceId: String? = nil) async throws -> AIModelDeleteResponse {
+        var args: [String: any Sendable] = ["id": id, "area": area]
+        if let deviceId, !deviceId.isEmpty { args["deviceId"] = deviceId }
         let box = try await transport.invoke(
             method: "ai.deleteModel",
-            arguments: ["id": id, "area": area]
+            arguments: args
         )
         return try box.decode(AIModelDeleteResponse.self)
+    }
+
+    @discardableResult
+    func selectAIModel(id: String, area: String, deviceId: String? = nil) async throws -> AIModelDeleteResponse {
+        var args: [String: any Sendable] = ["id": id, "area": area]
+        if let deviceId, !deviceId.isEmpty { args["deviceId"] = deviceId }
+        let box = try await transport.invoke(
+            method: "ai.selectModel",
+            arguments: args
+        )
+        return try box.decode(AIModelDeleteResponse.self)
+    }
+
+    @discardableResult
+    func speakPageText(
+        pageIndex: Int,
+        text: String,
+        forceRegenerate: Bool = false,
+        returnAudioPath: Bool = true
+    ) async throws -> AISpeakTextResponse {
+        let box = try await transport.invoke(
+            method: "ai.speakText",
+            arguments: [
+                "pageIndex": pageIndex,
+                "text": text,
+                "forceRegenerate": forceRegenerate,
+                "returnAudioPath": returnAudioPath
+            ]
+        )
+        return try box.decode(AISpeakTextResponse.self)
+    }
+
+    @discardableResult
+    func stopSpeech() async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(method: "ai.stopSpeech", arguments: [:])
+        return try box.decode(SimpleOKResponse.self)
     }
 
     @discardableResult

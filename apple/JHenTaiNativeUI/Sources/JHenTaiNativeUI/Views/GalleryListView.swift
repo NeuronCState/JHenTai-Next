@@ -31,6 +31,14 @@ public struct GalleryListView: View {
         client.bootstrapState.galleryListMode(for: source)
     }
 
+    private var sourceRefreshRevision: Int {
+        switch source {
+        case .favorite: return client.favoriteRevision
+        case .history: return client.historyRevision
+        default: return 0
+        }
+    }
+
     public init(
         client: JHenTaiBridgeClient,
         source: GallerySource,
@@ -125,7 +133,9 @@ public struct GalleryListView: View {
                         }
                     }
                     .refreshable {
-                        await loadInitial(useCacheIfAvailable: false)
+                        await Task { @MainActor in
+                            await loadInitial(useCacheIfAvailable: false)
+                        }.value
                     }
                 }
             }
@@ -191,7 +201,7 @@ public struct GalleryListView: View {
             }
         }
         .onAppear { GalleryStatusBroadcast.register(navModel) }
-        .task(id: "\(filterKey)-\(source == .favorite ? client.favoriteRevision : 0)") {
+        .task(id: "\(filterKey)-\(sourceRefreshRevision)") {
             if lastLoadedFilterKey != filterKey {
                 galleries = []
                 nextGid = nil
@@ -199,7 +209,7 @@ public struct GalleryListView: View {
                 errorMessage = nil
                 lastLoadedFilterKey = filterKey
             }
-            await loadInitial(useCacheIfAvailable: source != .favorite)
+            await loadInitial(useCacheIfAvailable: source != .favorite && source != .history)
         }
     }
 

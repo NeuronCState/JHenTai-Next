@@ -337,8 +337,8 @@ struct ReaderDownloadsRegressionTests {
         let reader = try String(contentsOf: sources.appendingPathComponent("Features/Reader/ReaderView.swift"), encoding: .utf8)
         let canvas = try #require(reader.components(separatedBy: "private var readerCanvas: some View {").last?.components(separatedBy: "private var horizontalCanvas").first)
         #expect(canvas.contains("case .doublePageLTR, .doublePageRTL, .horizontalLTR, .horizontalRTL:"))
-        #expect(reader.contains("@State private var pageTransforms: [Int: ReaderPageTransform]"))
-        #expect(reader.contains("set: { pageTransforms[index] = $0 }"))
+        #expect(reader.contains("@State private var zoomController = ReaderViewportZoomController()"))
+        #expect(reader.contains("ReaderViewportZoomContainer("))
         let pageView = try String(contentsOf: sources.appendingPathComponent("Features/Reader/ZoomableReaderPageView.swift"), encoding: .utf8)
         #expect(pageView.contains("@Binding private var transform: ReaderPageTransform"))
     }

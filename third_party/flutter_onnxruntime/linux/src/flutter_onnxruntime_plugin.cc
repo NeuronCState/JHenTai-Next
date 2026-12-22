@@ -264,6 +264,26 @@ static FlMethodResponse *create_session(FlutterOnnxruntimePlugin *self, FlValue 
       }
     }
 
+    auto free_dims_val = options_map.find("freeDimensionOverrides");
+    if (free_dims_val != options_map.end() &&
+        fl_value_get_type(free_dims_val->second) == FL_VALUE_TYPE_MAP) {
+      auto free_dims = fl_value_to_map(free_dims_val->second);
+      for (const auto &entry : free_dims) {
+        if (fl_value_get_type(entry.second) != FL_VALUE_TYPE_INT) {
+          return FL_METHOD_RESPONSE(
+              fl_method_error_response_new("INVALID_ARGUMENT",
+                                           "freeDimensionOverrides must contain positive integers", nullptr));
+        }
+        int64_t dim_value = fl_value_get_int(entry.second);
+        if (entry.first.empty() || dim_value <= 0) {
+          return FL_METHOD_RESPONSE(
+              fl_method_error_response_new("INVALID_ARGUMENT",
+                                           "freeDimensionOverrides must contain positive integers", nullptr));
+        }
+        session_options.AddFreeDimensionOverrideByName(entry.first.c_str(), dim_value);
+      }
+    }
+
     // get the device id, if not provided, set to 0
     int device_id = 0;
     auto device_id_val = options_map.find("deviceId");

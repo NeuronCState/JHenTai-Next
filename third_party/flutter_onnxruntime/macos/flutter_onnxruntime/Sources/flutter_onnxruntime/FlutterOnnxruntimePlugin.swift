@@ -160,6 +160,35 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
             try sessionOptions.addConfigEntry(withKey: key, value: value)
           }
         }
+        if let rawOverrides = options["freeDimensionOverrides"] as? [String: Any],
+           !rawOverrides.isEmpty {
+          var nsOverrides: [String: NSNumber] = [:]
+          for (key, rawValue) in rawOverrides {
+            let dimValue: Int64?
+            if let v = rawValue as? Int {
+              dimValue = Int64(v)
+            } else if let v = rawValue as? Int64 {
+              dimValue = v
+            } else if let v = rawValue as? NSNumber {
+              dimValue = v.int64Value
+            } else {
+              dimValue = nil
+            }
+            guard let resolved = dimValue, resolved > 0 else {
+              result(FlutterError(code: "INVALID_ARGUMENT",
+                message: "freeDimensionOverrides must contain positive integers", details: nil))
+              return
+            }
+            nsOverrides[key] = NSNumber(value: resolved)
+          }
+          do {
+            try SessionOptionsHelper.addFreeDimensionOverrides(byName: nsOverrides, to: sessionOptions)
+          } catch {
+            result(FlutterError(code: "SESSION_OPTIONS_ERROR",
+              message: "Failed to apply freeDimensionOverrides: \(error.localizedDescription)", details: nil))
+            return
+          }
+        }
         if let intraOpNumThreads = options["intraOpNumThreads"] as? Int {
           do {
             try sessionOptions.setIntraOpNumThreads(Int32(intraOpNumThreads))

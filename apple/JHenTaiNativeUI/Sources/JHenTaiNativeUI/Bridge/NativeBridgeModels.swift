@@ -253,11 +253,13 @@ public struct ResolvedImageResult: Sendable, Equatable, Codable {
     public let filePath: String
     public let cached: Bool
     public let mimeType: String?
+    public let imageBase64: String?
 
-    public init(filePath: String, cached: Bool, mimeType: String? = nil) {
+    public init(filePath: String, cached: Bool, mimeType: String? = nil, imageBase64: String? = nil) {
         self.filePath = filePath
         self.cached = cached
         self.mimeType = mimeType
+        self.imageBase64 = imageBase64
     }
 }
 
