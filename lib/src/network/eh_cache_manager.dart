@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show compute;
 import 'package:jhentai/src/database/dao/dio_cache_dao.dart';
 import 'package:jhentai/src/database/dao/smart_cache_stat_dao.dart';
+import 'package:jhentai/src/service/isolate_service.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/service/log.dart';
 
@@ -84,12 +85,15 @@ class EHCacheManager extends Interceptor {
       if (cacheResponse.willExpireSoon(cacheOptions.expire)) {
         cacheResponse = await _updateCacheResponse(cacheResponse, cacheOptions);
       }
-      // Decompress off the UI isolate; [CacheResponse.toResponse] itself stays
-      // synchronous to keep the dio interceptor contract unchanged.
-      final Uint8List decompressed = await compute(
-        CacheResponse._decompress,
-        cacheResponse.content,
-      );
+      // Decompress off the UI isolate via the warm isolate pool with
+      // zero-copy TransferableTypedData.
+      final TransferableTypedData decompressedTransfer = await isolateService
+          .runOrCompute(
+            CacheResponse._decompressTransferable,
+            TransferableTypedData.fromList(<TypedData>[cacheResponse.content]),
+          );
+      final Uint8List decompressed =
+          decompressedTransfer.materialize().asUint8List();
       return handler.resolve(
         cacheResponse.toResponse(options, decompressedContent: decompressed),
         true,
@@ -372,7 +376,13 @@ class CacheResponse {
       response.requestOptions.responseType,
       response.data,
     );
-    final Uint8List compressed = await compute(_compress, serialized);
+    final TransferableTypedData compressedTransfer = await isolateService
+        .runOrCompute(
+          _compressTransferable,
+          TransferableTypedData.fromList(<TypedData>[serialized]),
+        );
+    final Uint8List compressed =
+        compressedTransfer.materialize().asUint8List();
     return CacheResponse(
       content: compressed,
       expireDate: expireDateFor(options.expire),
@@ -467,6 +477,20 @@ class CacheResponse {
   /// Compress content with gzip for storage.
   static Uint8List _compress(Uint8List data) {
     return Uint8List.fromList(gzip.encode(data));
+  }
+
+  static TransferableTypedData _compressTransferable(
+    TransferableTypedData transfer,
+  ) {
+    final Uint8List input = transfer.materialize().asUint8List();
+    return TransferableTypedData.fromList(<TypedData>[_compress(input)]);
+  }
+
+  static TransferableTypedData _decompressTransferable(
+    TransferableTypedData transfer,
+  ) {
+    final Uint8List input = transfer.materialize().asUint8List();
+    return TransferableTypedData.fromList(<TypedData>[_decompress(input)]);
   }
 
   /// Decompress gzip content; falls back to raw data for backward compatibility

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:integral_isolates/integral_isolates.dart';
 
 import 'jh_service.dart';
@@ -14,11 +15,15 @@ class IsolateService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean
   static const int _poolSize = 3;
   late final List<StatefulIsolate> _isolates;
   int _roundRobinIndex = 0;
+  bool _initialized = false;
+
+  bool get isInitialized => _initialized;
 
   @override
   Future<void> doInitBean() async {
     _isolates = List.generate(_poolSize, (_) => StatefulIsolate());
     await Future.wait(_isolates.map((isolate) => isolate.init()));
+    _initialized = true;
   }
 
   @override
@@ -41,8 +46,25 @@ class IsolateService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean
     return isolate.isolate(callback, message, debugLabel: debugLabel);
   }
 
+  /// Uses the warm isolate pool when initialized, falling back to [compute]
+  /// in isolated unit tests that never called [doInitBean].
+  Future<R> runOrCompute<Q, R>(
+    IsolateCallback<Q, R> callback,
+    Q message, {
+    String? debugLabel,
+  }) {
+    if (_initialized) {
+      return run(callback, message, debugLabel: debugLabel);
+    }
+    return compute(callback, message, debugLabel: debugLabel);
+  }
+
   /// Releases all pooled isolates. Called on teardown (tests / app exit).
   Future<void> dispose() async {
+    if (!_initialized) {
+      return;
+    }
+    _initialized = false;
     for (final StatefulIsolate isolate in _isolates) {
       await isolate.dispose();
     }

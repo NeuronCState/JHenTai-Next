@@ -32,6 +32,17 @@ for fw in "$app_path/Contents/Frameworks/"*.framework; do
   fi
 done
 
+# Thin universal Mach-O frameworks (e.g. lib_llama_cpp_macos.framework) to
+# arm64 on Apple Silicon builds so we do not ship unused x86_64 slices.
+if [ "$(uname -m)" = "arm64" ] && [ -d "$app_path/Contents/Frameworks" ]; then
+  find "$app_path/Contents/Frameworks" -type f -perm -111 | while read -r bin; do
+    if lipo -info "$bin" 2>/dev/null | grep -q "are:.*x86_64.*arm64\|are:.*arm64.*x86_64"; then
+      echo "Thinning universal binary to arm64: $bin"
+      lipo -thin arm64 "$bin" -output "${bin}.arm64" && mv "${bin}.arm64" "$bin"
+    fi
+  done
+fi
+
 find "$app_path/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} +
 if [ -d "$app_path/Contents/Frameworks" ]; then
   find "$app_path/Contents/Frameworks" -type f -perm -111 -exec sh -c 'for f in "$@"; do file "$f" | grep -q "Mach-O" && codesign --force --sign - "$f"; done' _ {} +
@@ -40,7 +51,7 @@ find "$app_path/Contents" -depth -type d \( -name "*.framework" -o -name "*.app"
 codesign --force --entitlements macos/Runner/Release.entitlements --sign - "$app_path"
 codesign --verify --deep --strict --verbose=2 "$app_path"
 
-brew install create-dmg
+command -v create-dmg >/dev/null 2>&1 || brew install create-dmg
 create-dmg \
   --volname "JHenTai-Next-${version}" \
   --window-pos 200 120 \

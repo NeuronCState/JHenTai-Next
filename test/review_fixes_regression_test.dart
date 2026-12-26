@@ -1,8 +1,11 @@
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:jhentai/src/service/image_translation_service.dart';
+import 'package:jhentai/src/service/isolate_service.dart';
 import 'package:jhentai/src/service/inference/audio_pcm_decoder.dart';
 import 'package:jhentai/src/service/inference/native_image_decoder.dart';
 import 'package:jhentai/src/service/path_service.dart';
@@ -121,5 +124,23 @@ void main() {
         } catch (_) {}
       }
     });
+
+    test('IsolateService.runOrCompute round-trips TransferableTypedData', () async {
+      final Uint8List input = Uint8List.fromList(List<int>.generate(64, (i) => i));
+      final TransferableTypedData out = await isolateService.runOrCompute(
+        _gzipRoundTripTransferable,
+        TransferableTypedData.fromList(<TypedData>[input]),
+      );
+      expect(out.materialize().asUint8List(), input);
+    });
   });
+}
+
+TransferableTypedData _gzipRoundTripTransferable(
+  TransferableTypedData transfer,
+) {
+  final Uint8List raw = transfer.materialize().asUint8List();
+  final Uint8List encoded = Uint8List.fromList(gzip.encode(raw));
+  final Uint8List decoded = Uint8List.fromList(gzip.decode(encoded));
+  return TransferableTypedData.fromList(<TypedData>[decoded]);
 }

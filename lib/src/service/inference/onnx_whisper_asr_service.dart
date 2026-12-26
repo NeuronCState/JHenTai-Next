@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -382,7 +384,11 @@ class OnnxWhisperAsrService {
       return (text: '', language: 'unknown', elapsedMs: sw.elapsedMilliseconds);
     }
 
-    final Float32List mel = await compute(computeWhisperLogMel, pcm);
+    final TransferableTypedData melTransfer = await compute(
+      computeWhisperLogMelTransferable,
+      TransferableTypedData.fromList(<TypedData>[pcm]),
+    );
+    final Float32List mel = melTransfer.materialize().asFloat32List();
     final Map<int, String> idToToken = await _loadVocab(vocabPath);
 
     final ort.OrtSession? encoderSession = await OnnxRuntime.instance.session(
@@ -585,5 +591,17 @@ class OnnxWhisperAsrService {
 /// captured in the isolate closure.
 Float32List computeWhisperLogMel(Float32List pcm16k) =>
     OnnxWhisperAsrService.computeLogMelSpectrogram(pcm16k);
+
+/// Zero-copy [TransferableTypedData] wrapper around [computeWhisperLogMel] to
+/// avoid duplicating PCM and log-Mel buffers across the isolate boundary.
+TransferableTypedData computeWhisperLogMelTransferable(
+  TransferableTypedData pcmTransfer,
+) {
+  final ByteBuffer buffer = pcmTransfer.materialize();
+  final Float32List mel = OnnxWhisperAsrService.computeLogMelSpectrogram(
+    buffer.asFloat32List(),
+  );
+  return TransferableTypedData.fromList(<TypedData>[mel]);
+}
 
 OnnxWhisperAsrService onnxWhisperAsrService = OnnxWhisperAsrService();
