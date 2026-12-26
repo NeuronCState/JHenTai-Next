@@ -386,6 +386,15 @@ public struct ReaderThumbnailsResponse: Sendable, Equatable, Codable {
     public let thumbnails: [ReaderThumbnailDTO]
 }
 
+/// Page previews made by the LAN device that owns the gallery.
+public struct ReaderLanThumbnailsResponse: Sendable, Equatable, Codable {
+    public struct Entry: Sendable, Equatable, Codable {
+        public let pageIndex: Int
+        public let imageBase64: String
+    }
+    public let thumbnails: [Entry]
+}
+
 public struct ReaderBookmarkDTO: Sendable, Equatable, Codable, Identifiable {
     public let pageIndex: Int
     public let note: String?

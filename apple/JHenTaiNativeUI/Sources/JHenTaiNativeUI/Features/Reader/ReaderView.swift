@@ -42,6 +42,12 @@ public struct ReaderView: View {
     @State private var loadingThumbnailRanges: Set<Int> = []
     @State private var pageWarmingTask: Task<Void, Never>?
     @State private var thumbnailWarmingTask: Task<Void, Never>?
+    /// Previews from the LAN device, as in-memory image keys.
+    @State private var lanThumbnails: [Int: String] = [:]
+    @State private var lanThumbnailTask: Task<Void, Never>?
+    @State private var lanThumbnailFocus = 0
+    /// The device made no previews at all: an older version, or unreachable.
+    @State private var lanThumbnailsUnavailable = false
     @State private var jumpSerial = 0
     @State private var pendingVerticalJump: Int?
     @State private var verticalJumpTask: Task<Void, Never>?
@@ -725,6 +731,10 @@ public struct ReaderView: View {
             pageWarmingTask = nil
             thumbnailWarmingTask?.cancel()
             thumbnailWarmingTask = nil
+            lanThumbnailTask?.cancel()
+            lanThumbnailTask = nil
+            lanThumbnails.removeAll()
+            lanThumbnailsUnavailable = false
             loadedThumbnailRanges.removeAll()
             loadingThumbnailRanges.removeAll()
             thumbnails.removeAll()
@@ -1551,7 +1561,11 @@ public struct ReaderView: View {
                         }
                         .buttonStyle(.plain)
                         .id(index)
-                        .task(id: session?.sessionId) { await prefetchThumbnails(around: index) }
+                        .task(id: session?.sessionId) {
+                            // Scrolling the strip moves the queue to what is on screen.
+                            if lanThumbnails[index] == nil, !lanThumbnailsUnavailable { syncLanThumbnails(around: index) }
+                            await prefetchThumbnails(around: index)
+                        }
                     }
                 }
                 .padding(.horizontal, 4)
@@ -1704,8 +1718,14 @@ public struct ReaderView: View {
     }
 
     private func thumbnailSource(for index: Int, includePageImage: Bool = true) -> ReaderThumbnailSource {
-        ReaderThumbnailSource(loadedFilePath: includePageImage ? pageStates[index]?.loadedFilePath : nil,
-                              entry: thumbnails[index], fallback: request.thumbnails[index])
+        // While the LAN device is sending previews, asking the site for the same
+        // ones would only waste traffic.
+        let waitsForLan = lanThumbnailTask != nil && !lanThumbnailsUnavailable
+        return ReaderThumbnailSource(
+            loadedFilePath: lanThumbnails[index] ?? (includePageImage ? pageStates[index]?.loadedFilePath : nil),
+            entry: waitsForLan ? nil : thumbnails[index],
+            fallback: waitsForLan ? nil : request.thumbnails[index]
+        )
     }
 
     private func readerThumbnail(_ index: Int) -> some View {
@@ -1915,6 +1935,54 @@ public struct ReaderView: View {
         }
     }
 
+    private func syncLanThumbnails(around page: Int) {
+        guard let session, session.source == "lan" else { return }
+        lanThumbnailFocus = page
+        guard lanThumbnailTask == nil else { return }
+        let sessionID = session.sessionId
+        lanThumbnailTask = Task(priority: .utility) {
+            await fillLanThumbnails(sessionID: sessionID)
+            if self.session?.sessionId == sessionID { lanThumbnailTask = nil }
+        }
+    }
+
+    /// Every round picks the pages closest to the focus again, so a page turn or
+    /// jump redirects the queue without cancelling anything.
+    private func fillLanThumbnails(sessionID: String) async {
+        guard let imageLoader else { return }
+        var failed: Set<Int> = []
+        var emptyRounds = 0
+        // Older or unreachable devices answer nothing; the site is used instead.
+        while emptyRounds < 2 {
+            guard !Task.isCancelled, session?.sessionId == sessionID else { return }
+            let batch = ReaderBookmarkNavigation.nextLanThumbnails(around: lanThumbnailFocus, totalPages: totalPages) {
+                lanThumbnails[$0] != nil || failed.contains($0)
+            }
+            guard !batch.isEmpty else { break }
+            let response = try? await client.getReaderLanThumbnails(sessionId: sessionID, pageIndices: batch)
+            var loaded: [Int: String] = [:]
+            for entry in response?.thumbnails ?? [] {
+                guard !Task.isCancelled, session?.sessionId == sessionID else { return }
+                guard let data = Data(base64Encoded: entry.imageBase64) else { continue }
+                let key = "mem://reader/\(sessionID)/\(entry.pageIndex)/thumb"
+                await imageLoader.storeMemoryThumbnail(data, forKey: key)
+                // Decoded now, so the page can show it in its first frame.
+                let isNear = abs(entry.pageIndex - currentPage) <= 3
+                guard await imageLoader.loadImage(
+                    url: nil, localPath: key,
+                    maxPixelSize: isNear ? ReaderThumbnailSource.detailPixelSize : ReaderThumbnailSource.maxPixelSize
+                ) != nil else { continue }
+                loaded[entry.pageIndex] = key
+            }
+            guard !Task.isCancelled, session?.sessionId == sessionID else { return }
+            lanThumbnails.merge(loaded) { _, new in new }
+            failed.formUnion(batch.filter { loaded[$0] == nil })
+            emptyRounds = loaded.isEmpty ? emptyRounds + 1 : 0
+            if !loaded.isEmpty { lanThumbnailsUnavailable = false }
+        }
+        lanThumbnailsUnavailable = lanThumbnails.isEmpty
+    }
+
     private func warmThumbnails(around pages: [Int], sessionID: String) async {
         guard let imageLoader else { return }
         var warmed: Set<Int> = []
@@ -2006,6 +2074,7 @@ public struct ReaderView: View {
             applyKeepAwake(keepScreenAwake)
             configureVolumePaging(volumeKeyPaging)
 
+            syncLanThumbnails(around: currentPage)
             await loadVisibleAndPrefetch(for: currentPage)
             guard !Task.isCancelled, lifetime.viewAlive, session?.sessionId == opened.sessionId else {
                 if !lifetime.viewAlive || Task.isCancelled {
@@ -2077,6 +2146,7 @@ public struct ReaderView: View {
             }
         }
         guard let sessionId = session?.sessionId else { return }
+        syncLanThumbnails(around: page)
         Task {
             await loadVisibleAndPrefetch(for: page)
             guard session?.sessionId == sessionId, page == currentPage else { return }
@@ -2097,7 +2167,7 @@ public struct ReaderView: View {
 
     private func loadVisibleAndPrefetch(for page: Int) async {
         guard let sessionId = session?.sessionId else { return }
-        var visible: [Int] = [page]
+        var spread: [Int] = [page]
         if activeMode.isDoublePage {
             let spreads = ReaderSpreadLayout.computeSpreads(
                 totalPages: totalPages,
@@ -2106,18 +2176,27 @@ public struct ReaderView: View {
             )
             let spreadIdx = ReaderSpreadLayout.spreadIndex(forPage: page, in: spreads)
             if spreads.indices.contains(spreadIdx) {
-                visible = spreads[spreadIdx]
+                spread = spreads[spreadIdx]
             }
         }
+        // Immutable, because the concurrent loads below read it.
+        let visible = spread
 
         let upcoming = ReaderBookmarkNavigation.forwardPrefetchPages(
             after: visible.max() ?? page, totalPages: totalPages
         )
-        async let prefetch: Void = prefetchOnlinePages(upcoming, for: page, sessionID: sessionId)
+        // A LAN device sends pages for free, so both reading directions are kept
+        // ready. Super-resolution is not free: it stays with the pages ahead.
+        let prefetchTargets = session?.source == "lan" && !preferSuperResolution
+            ? ReaderBookmarkNavigation.outwardPages(around: page, totalPages: totalPages, radius: 3)
+                .filter { !visible.contains($0) }
+            : upcoming
+        async let prefetch: Void = prefetchOnlinePages(prefetchTargets, for: page, sessionID: sessionId)
 
         if visible.count == 2 {
-            async let first = loadPage(visible[0])
-            async let second = loadPage(visible[1])
+            let (left, right) = (visible[0], visible[1])
+            async let first = loadPage(left)
+            async let second = loadPage(right)
             _ = await (first, second)
         } else {
             await loadPage(page)
@@ -2222,7 +2301,8 @@ public struct ReaderView: View {
         _ = try? await client.prefetchReaderPages(
             sessionId: sessionID,
             pageIndices: indices,
-            preferSuperResolution: preferSuperResolution
+            preferSuperResolution: preferSuperResolution,
+            currentPage: page
         )
     }
 

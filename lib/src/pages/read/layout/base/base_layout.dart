@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/material.dart';
@@ -241,11 +242,7 @@ abstract class BaseLayout extends StatelessWidget {
         width: containerWidth,
         height: containerHeight,
         showThumbnail: !readPageState.loadedOnlineImageIndices.contains(index),
-        thumbnail: EHThumbnail(
-          thumbnail: readPageState.thumbnails[index]!,
-          containerWidth: containerWidth,
-          containerHeight: containerHeight,
-        ),
+        thumbnail: _buildPagePreview(index, containerWidth, containerHeight),
         image: image,
         onDispose: () {
           readPageState.loadedOnlineImageIndices.remove(index);
@@ -284,6 +281,25 @@ abstract class BaseLayout extends StatelessWidget {
     );
   }
 
+  /// Prefers the LAN device's preview, which needs no internet request.
+  Widget _buildPagePreview(int index, double? width, double? height) {
+    final Uint8List? lanThumbnail = readPageState.lanThumbnails[index];
+    if (lanThumbnail != null) {
+      return Image.memory(
+        lanThumbnail,
+        width: width,
+        height: height,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+      );
+    }
+    return EHThumbnail(
+      thumbnail: readPageState.thumbnails[index]!,
+      containerWidth: width,
+      containerHeight: height,
+    );
+  }
+
   Widget _wrapWithProgressiveThumbnail(int index, Widget status) {
     if (performanceSetting.enableProgressiveImagePipeline.isFalse ||
         readPageState.thumbnails[index] == null) {
@@ -294,13 +310,11 @@ abstract class BaseLayout extends StatelessWidget {
       fit: StackFit.expand,
       children: [
         IgnorePointer(
-          child: EHThumbnail(
-            thumbnail: readPageState.thumbnails[index]!,
-            containerWidth:
-                logic.readPageState.imageContainerSizes[index]?.width ??
+          child: _buildPagePreview(
+            index,
+            logic.readPageState.imageContainerSizes[index]?.width ??
                 logic.getPlaceHolderSize(index).width,
-            containerHeight:
-                logic.readPageState.imageContainerSizes[index]?.height ??
+            logic.readPageState.imageContainerSizes[index]?.height ??
                 logic.getPlaceHolderSize(index).height,
           ),
         ),

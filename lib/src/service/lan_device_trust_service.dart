@@ -122,6 +122,11 @@ abstract interface class LanGalleryStatusSession {
   );
 }
 
+/// A session that can ask the peer for a small preview of a downloaded page.
+abstract interface class LanPageThumbnailSession {
+  Future<List<int>?> requestPageThumbnail(String galleryUrl, int pageIndex);
+}
+
 abstract interface class LanGalleryManifestSession {
   Future<LanGalleryManifest?> fetchGalleryManifest(String galleryUrl);
 }
@@ -1401,6 +1406,23 @@ class LanDeviceTrustService extends GetxController
       }
     }
     return null;
+  }
+
+  /// A preview of one page from [sourceDeviceId]'s downloaded copy, or null.
+  Future<List<int>?> requestPageThumbnail({
+    required String galleryUrl,
+    required int pageIndex,
+    required String sourceDeviceId,
+  }) async {
+    final LanPeerSession? session = _sessions[sourceDeviceId];
+    if (session is! LanPageThumbnailSession ||
+        !allowsSync(sourceDeviceId, LanSharePermission.downloads)) {
+      return null;
+    }
+    return (session as LanPageThumbnailSession).requestPageThumbnail(
+      galleryUrl,
+      pageIndex,
+    );
   }
 
   /// Asks a specific trusted peer to download a gallery on this device (LAN
@@ -2765,9 +2787,38 @@ class LanDeviceTrustService extends GetxController
     if (candidates.isEmpty) {
       return;
     }
+    if ((_retryAttempts[deviceId] ?? 0) > 0 &&
+        _addressBelongsToConnectedDevice(deviceId, candidates)) {
+      // Most likely the same phone paired again after a reinstall. Nobody
+      // answers for the old identity; look again once the address is free.
+      _scheduleRetry(deviceId);
+      return;
+    }
     await _connecting.putIfAbsent(
       deviceId,
       () => _connectTrustedPeer(candidates, device),
+    );
+  }
+
+  /// Whether another device is connected from every address [deviceId] was
+  /// last known at.
+  bool _addressBelongsToConnectedDevice(
+    String deviceId,
+    List<LanDiscoveredPeer> candidates,
+  ) {
+    final Set<String> taken = <String>{
+      for (final TrustedLanDevice other in trustedDevices)
+        if (other.deviceId != deviceId &&
+            (_sessions.containsKey(other.deviceId) ||
+                (_inboundSessionCounts[other.deviceId] ?? 0) > 0))
+          if (_endpoints[other.deviceId]?.firstOrNull case final LanEndpoint e)
+            e.host,
+    };
+    return candidates.every(
+      (LanDiscoveredPeer peer) => <String>[
+        peer.host,
+        ...peer.candidateHosts,
+      ].every(taken.contains),
     );
   }
 
@@ -3184,10 +3235,17 @@ class LanDeviceTrustService extends GetxController
         _retryTimers.remove(peer.deviceId)?.cancel();
         _retryAttempts.remove(peer.deviceId);
       }
-      log.warning(
-        'LAN auto-connect to trusted peer failed: ${peer.deviceId}: $error',
-      );
-      log.trace(stack);
+      // A device that stays away fails the same way every time.
+      final int attempt = _retryAttempts[peer.deviceId] ?? 0;
+      final String message =
+          'LAN auto-connect to trusted peer failed: ${peer.deviceId} '
+          '(attempt $attempt): $error';
+      if (attempt <= 1) {
+        log.warning(message);
+        log.trace(stack);
+      } else {
+        log.trace(message);
+      }
     } finally {
       _connecting.remove(peer.deviceId);
     }

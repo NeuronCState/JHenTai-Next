@@ -7,6 +7,7 @@ import 'dart:ui' show AppLifecycleState;
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/service/lan_device_identity_resolver.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
@@ -92,6 +93,80 @@ void main() {
     expect((await image)!.bytes, host.image);
     expect(controlsDoneAt, lessThan(imageDoneAt!));
     printOnFailure('control latencies: $latencies');
+  });
+
+  test('a page is transferred once however often it is asked for', () async {
+    final _Node client = await _Node.start();
+    final _Node host = await _Node.start(
+      delay: (_) => const Duration(milliseconds: 200),
+    );
+    await _pair(client, host);
+    Future<List<int>?> fetch() async =>
+        (await client.runtime.fetchCachedImageBytes(
+          'https://e-hentai.org/s/hash/page',
+          sourceDeviceId: host.id,
+        ))?.bytes;
+
+    expect(await Future.wait([fetch(), fetch()]), [host.image, host.image]);
+    expect(await fetch(), host.image);
+    expect(host.resolved, ['page']);
+
+    await const LanRequestOptions(refresh: true).run(fetch);
+    expect(host.resolved, ['page', 'page']);
+  });
+
+  group('page thumbnails', () {
+    for (final (String name, LanTransportOptions options) in const [
+      ('current host', LanTransportOptions()),
+      ('host without binary images', _oldPeer),
+    ]) {
+      test('are small and do not wait for a full page ($name)', () async {
+        final _Node client = await _Node.start();
+        final _Node host = await _Node.start(
+          options: options,
+          delay: (_) => const Duration(milliseconds: 2500),
+        );
+        host.downloads = {3: _testPage()};
+        await _pair(client, host);
+
+        bool pageDone = false;
+        final Future<LanSharedImage?> page = client.fetch(host).then((value) {
+          pageDone = true;
+          return value;
+        });
+        final List<int>? thumbnail = await client.thumbnail(host, 3);
+
+        expect(pageDone, isFalse);
+        final img.Image decoded = img.decodeJpg(
+          Uint8List.fromList(thumbnail!),
+        )!;
+        expect((decoded.width, decoded.height), (240, 360));
+        await page;
+      });
+    }
+
+    test('a page the host does not have is a quick miss', () async {
+      final _Node client = await _Node.start();
+      final _Node host = await _Node.start();
+      await _pair(client, host);
+
+      expect(await client.thumbnail(host, 3), isNull);
+      host.downloads = {3: Uint8List.fromList([1, 2, 3])};
+      expect(await client.thumbnail(host, 3), isNull);
+      expect((await client.fetch(host))?.bytes, host.image);
+    });
+
+    test('need the downloads permission', () async {
+      final _Node client = await _Node.start();
+      final _Node host = await _Node.start();
+      host.downloads = {0: _testPage()};
+      await _pair(client, host);
+      await host.trust.setPermissions(client.id, const {
+        LanSharePermission.imageCache,
+      });
+
+      expect(await client.thumbnail(host, 0), isNull);
+    });
   });
 
   test('a host slower than 3 s is not a false miss', () async {
@@ -387,6 +462,67 @@ void main() {
       await second.revokeDevice(device.deviceId);
       await second.saveEndpoints(device.deviceId, [endpoint]);
       expect(await second.loadEndpoints(), isEmpty);
+    });
+
+    test('an old pairing of a connected phone is not dialled', () async {
+      final _FakeScheduler scheduler = _FakeScheduler();
+      final _FailingConnector connector = _FailingConnector();
+      final _MemoryRepository repository = _MemoryRepository();
+      TrustedLanDevice phone(String id, {required bool autoConnect}) =>
+          TrustedLanDevice(
+            deviceId: id,
+            displayName: 'iPhone',
+            identityPublicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            identityFingerprint: 'a' * 64,
+            permissions: const {},
+            autoConnect: autoConnect,
+            pairedAt: DateTime.utc(2026),
+            lastSeenAt: DateTime.utc(2026),
+          );
+      const String oldId = 'old_phone_123456789';
+      const String newId = 'new_phone_123456789';
+      for (final TrustedLanDevice device in [
+        phone(oldId, autoConnect: true),
+        phone(newId, autoConnect: false),
+      ]) {
+        await repository.saveDevice(
+          device,
+          remoteAccessToken: 'remote',
+          inboundAccessToken: 'inbound',
+        );
+      }
+      repository.endpoints[oldId] = const [
+        LanEndpoint(host: '192.168.31.118', port: 4000),
+      ];
+      final LanDeviceTrustService trust = LanDeviceTrustService(
+        repository: repository,
+        connector: connector,
+        timerScheduler: scheduler,
+        deviceIdentityResolver: () async => const LanDeviceIdentityInfo(),
+        registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
+      );
+      await trust.doInitBean();
+      await trust.reconnectTrustedDiscoveredPeers();
+      expect(connector.attempts, 1);
+
+      trust.registerInboundSession(newId);
+      trust.rememberEndpoint(
+        newId,
+        const LanEndpoint(host: '192.168.31.118', port: 5000),
+      );
+      for (int i = 0; i < 3; i++) {
+        final int before = scheduler.delays.length;
+        scheduler.fireLast();
+        await _waitUntil(() => scheduler.delays.length > before);
+      }
+      expect(connector.attempts, 1);
+      expect(trust.deviceById(oldId), isNotNull);
+
+      trust.unregisterInboundSession(newId);
+      scheduler.fireLast();
+      await _waitUntil(() => connector.attempts == 2);
+      await trust.close();
     });
 
     test('a lost trusted device is retried forever, slowly', () async {
@@ -916,6 +1052,7 @@ class _Node {
   Duration Function(String name)? delay;
   Uint8List image;
   final List<String> resolved = <String>[];
+  Map<int, Uint8List> downloads = const <int, Uint8List>{};
   late _Trust trust;
   late LanSharingRuntime runtime;
   int connectCount = 0;
@@ -989,6 +1126,12 @@ class _Node {
               publishTime: '',
             ),
           ],
+      downloadResolver: (_, int pageIndex) async {
+        final Uint8List? bytes = downloads[pageIndex];
+        return bytes == null
+            ? null
+            : LanSharedImage(image: const {}, bytes: bytes);
+      },
       imageCacheResolver: (href) async {
         final String name = Uri.parse(href).pathSegments.last;
         resolved.add(name);
@@ -1069,12 +1212,23 @@ class _Node {
         expectedIdentityFingerprint: host.trust.localIdentityFingerprint,
       );
 
+  Future<List<int>?> thumbnail(_Node host, int pageIndex) =>
+      runtime.fetchPageThumbnail(
+        galleryUrl: 'https://e-hentai.org/g/1/t/',
+        pageIndex: pageIndex,
+        sourceDeviceId: host.id,
+      );
+
   Future<LanSharedImage?> fetch(_Node host, {String name = 'page'}) =>
       trust.requestImageCache(
         'https://e-hentai.org/s/hash/$name',
         sourceDeviceId: host.id,
       );
 }
+
+/// A 1200x1800 page.
+Uint8List _testPage() =>
+    img.encodePng(img.Image(width: 1200, height: 1800, numChannels: 3));
 
 class _CountingConnector implements LanPeerConnector {
   final _Node node;

@@ -244,6 +244,14 @@ public final class JHenTaiNavigationModel: ObservableObject {
     @Published public var settingsPath: [GalleryDTO] = []
     @Published public var searchPath: [GalleryDTO] = []
     @Published public var columnVisibility: NavigationSplitViewVisibility = .automatic
+    @Published public private(set) var sidebarSelectionEpoch: Int = 0
+
+    /// Identity for `NavigationSplitView`'s detail `NavigationStack`.
+    /// Bumping on every sidebar selection (including re-selecting the active
+    /// destination) resets pushed `NavigationLink` subpages cleanly.
+    public var splitDetailStackID: String {
+        "\(selectedDestination.rawValue)#\(sidebarSelectionEpoch)"
+    }
     @Published public var pendingSearchKeyword: String = ""
     @Published public var pendingQuickSearchConfig: [String: JSONValue]?
     @Published public var isQuickSearchPresented: Bool = false
@@ -409,6 +417,7 @@ public final class JHenTaiNavigationModel: ObservableObject {
             activeBrowseChannel = destination
         }
         selectedDestination = destination
+        sidebarSelectionEpoch &+= 1
         if compactRootTabFor(previousDestination) != compactRootTabFor(destination) ||
             previousDestination == destination {
             clearPath(for: destination)
@@ -477,6 +486,7 @@ public final class JHenTaiNavigationModel: ObservableObject {
             activeBrowseChannel = source
         }
         selectedDestination = source
+        sidebarSelectionEpoch &+= 1
         clearPath(for: source)
         readerSourceDestination = nil
         isCompactDrawerOpen = false
@@ -500,6 +510,7 @@ public final class JHenTaiNavigationModel: ObservableObject {
         pendingSearchKeyword = keyword
         pendingQuickSearchConfig = searchConfig
         selectedDestination = .search
+        sidebarSelectionEpoch &+= 1
         if !searchPath.isEmpty {
             searchPath.removeAll()
         }

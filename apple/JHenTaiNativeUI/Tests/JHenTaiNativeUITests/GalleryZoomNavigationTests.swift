@@ -104,6 +104,31 @@ struct GalleryZoomNavigationTests {
         #expect([duplicate, second, second].uniqueGalleries(excluding: [first.id]) == [second])
     }
 
+    @MainActor
+    @Test("Sidebar selection resets split detail stack ID on switch and re-select")
+    func splitDetailStackIDResetsOnSelection() throws {
+        let nav = JHenTaiNavigationModel()
+        nav.selectSidebarDestination(.settings)
+        let settingsID = nav.splitDetailStackID
+
+        nav.selectSidebarDestination(.settings)
+        let reselectedSettingsID = nav.splitDetailStackID
+        #expect(reselectedSettingsID != settingsID)
+
+        nav.selectSidebarDestination(.downloads)
+        let downloadsID = nav.splitDetailStackID
+        #expect(downloadsID != reselectedSettingsID)
+
+        let entry = try source("Views/JHenTaiNativeEntryView.swift")
+        let macHost = try #require(
+            entry.components(separatedBy: "private func macDetailHost(").dropFirst().first?
+                .components(separatedBy: "private func destinationStack(").first
+        )
+        #expect(macHost.contains("NavigationStack {"))
+        #expect(macHost.contains(".id(navModel.splitDetailStackID)"))
+        #expect(!macHost.contains("NavigationStack(path:"))
+    }
+
     private func source(_ path: String) throws -> String {
         let package = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

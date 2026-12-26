@@ -593,6 +593,8 @@ class NativeBridgeService {
         return v3Handlers.handleBookmarksListGalleries();
       case NativeBridgeMethod.readerGetThumbnails:
         return readerSessionManager.getThumbnails(args);
+      case NativeBridgeMethod.readerGetLanThumbnails:
+        return readerSessionManager.getLanThumbnails(args);
       case NativeBridgeMethod.readerListBookmarks:
         return readerSessionManager.listBookmarks(args);
 

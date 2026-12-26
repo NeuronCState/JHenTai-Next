@@ -70,6 +70,9 @@ public actor NativeImageLoader {
     private var resolvedPaths: [String: String] = [:]
     private var memoryImageStore: [String: Data] = [:]
     private var memoryImageOrder: [String] = []
+    /// Small previews live apart from the few full pages above, and only until
+    /// their reader session closes. A cache purge cannot reload them.
+    private var memoryThumbnailStore: [String: Data] = [:]
     private var memoryImageTotalBytes: Int = 0
     private let maxMemoryImageEntries = 16
     private let maxMemoryImageBytes = 64 * 1024 * 1024
@@ -148,6 +151,10 @@ public actor NativeImageLoader {
         }
     }
 
+    public func storeMemoryThumbnail(_ data: Data, forKey key: String) {
+        memoryThumbnailStore[key] = data
+    }
+
     public func memoryImageBytes(forKey key: String) -> Data? {
         memoryImageStore[key]
     }
@@ -164,6 +171,7 @@ public actor NativeImageLoader {
             }
         }
         memoryImageOrder.removeAll { $0.hasPrefix(prefix) }
+        memoryThumbnailStore = memoryThumbnailStore.filter { !$0.key.hasPrefix(prefix) }
     }
 
     /// Loads and decodes a `CGImage` from either a known local file path or via
@@ -353,7 +361,8 @@ public actor NativeImageLoader {
     private func resolveSource(
         url: String?, localPath: String?, galleryId: Int?, pageIndex: Int?, forceRefresh: Bool = false
     ) async -> ResolvedImageSource? {
-        if let localPath, localPath.hasPrefix("mem://"), let data = memoryImageStore[localPath] {
+        if let localPath, localPath.hasPrefix("mem://"),
+           let data = memoryImageStore[localPath] ?? memoryThumbnailStore[localPath] {
             return .memoryData(data, identity: localPath)
         }
         if !forceRefresh || url?.isEmpty != false {

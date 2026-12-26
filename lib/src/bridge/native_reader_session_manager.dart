@@ -179,6 +179,12 @@ class NativeReaderSessionManager {
     bool returnLocalPath,
   })?
   lanPageLoader;
+  final Future<List<int>?> Function({
+    required String galleryUrl,
+    required int pageIndex,
+    required String sourceDeviceId,
+  })?
+  lanThumbnailLoader;
   final Future<DetailPageInfo> Function(String galleryUrl, int page)?
   thumbnailPageLoader;
   final Future<int> Function(int gid)? _readProgressLoader;
@@ -201,6 +207,7 @@ class NativeReaderSessionManager {
     this.thumbnailPageLoader,
     this.lanManifestLoader,
     this.lanPageLoader,
+    this.lanThumbnailLoader,
     LanSharingRuntime? lanRuntime,
     Duration lanImageTimeout = const Duration(seconds: 5),
     Duration lanSlowBackoff = const Duration(seconds: 30),
@@ -726,6 +733,7 @@ class NativeReaderSessionManager {
           future = LanRequestOptions(
             priority: LanRequestOptions.current.priority,
             cancellation: pageCancel,
+            refresh: forceRefresh,
           ).run(() async {
             try {
               if (zeroStorage) {
@@ -736,7 +744,11 @@ class NativeReaderSessionManager {
                   sourceDeviceId: session.sourceDeviceId,
                 );
                 if (mem != null && mem.bytes.isNotEmpty) {
-                  final bytes = Uint8List.fromList(mem.bytes);
+                  final List<int> received = mem.bytes;
+                  final Uint8List bytes =
+                      received is Uint8List
+                          ? received
+                          : Uint8List.fromList(received);
                   _storeMemoryPageBytes(session, pageIndex, bytes);
                   return (
                     path: 'mem://reader/${session.sessionId}/$pageIndex/orig',
@@ -1797,8 +1809,32 @@ class NativeReaderSessionManager {
                       !session.memoryPageBytes.containsKey(index))))
             MapEntry(index, preferSuperRes),
       ]);
+    final int? currentPage = (args['currentPage'] as num?)?.toInt();
+    if (session.source == 'lan' && currentPage != null) {
+      _cancelDistantLanPrefetches(session, currentPage, requested);
+    }
     _drainPrefetchPages(session);
     return <String, dynamic>{'scheduled': requested.length};
+  }
+
+  /// After a jump, large pages around the old position would keep both
+  /// prefetch slots busy. Pages next to [currentPage] may be about to be shown
+  /// and are left alone, as is any page something else waits for.
+  void _cancelDistantLanPrefetches(
+    NativeReaderSession session,
+    int currentPage,
+    Set<int> requested,
+  ) {
+    for (final int index in session.activePrefetchPages) {
+      final _LanInFlightPageRequest? active = session.lanPageRequests[index];
+      if (active != null &&
+          active.refCount <= 1 &&
+          !requested.contains(index) &&
+          (index - currentPage).abs() > 3) {
+        active.cancellation.cancel();
+        session.lanPageRequests.remove(index);
+      }
+    }
   }
 
   void _drainPrefetchPages(NativeReaderSession session) {
@@ -2033,6 +2069,55 @@ class NativeReaderSessionManager {
       );
     }
     return session;
+  }
+
+  static const int _maxLanThumbnailsPerCall = 12;
+
+  /// Small previews made by the peer that owns the gallery. The caller picks
+  /// the order; pages the peer cannot provide are left out.
+  Future<Map<String, dynamic>> getLanThumbnails(
+    Map<String, dynamic> args,
+  ) async {
+    final NativeReaderSession session = _requireSession(args);
+    final String? galleryUrl = session.galleryUrl;
+    final String? deviceId = session.sourceDeviceId;
+    final Object? rawIndices = args['pageIndices'];
+    if (session.source != 'lan' ||
+        galleryUrl == null ||
+        deviceId == null ||
+        rawIndices is! List) {
+      return <String, dynamic>{'thumbnails': const <Map<String, dynamic>>[]};
+    }
+    final Iterable<int> indices = rawIndices
+        .whereType<num>()
+        .map((num raw) => raw.toInt())
+        .where((int index) => index >= 0 && index < session.totalPages)
+        .take(_maxLanThumbnailsPerCall);
+    final List<Map<String, dynamic>?> loaded = await Future.wait([
+      for (final int index in indices)
+        () async {
+          try {
+            final List<int>? bytes = await (lanThumbnailLoader ??
+                _runtime.fetchPageThumbnail)(
+              galleryUrl: galleryUrl,
+              pageIndex: index,
+              sourceDeviceId: deviceId,
+            );
+            return bytes == null || bytes.isEmpty
+                ? null
+                : <String, dynamic>{
+                  'pageIndex': index,
+                  'imageBase64': base64Encode(bytes),
+                };
+          } on Object catch (error) {
+            log.warning('LAN page thumbnail $index failed: $error');
+            return null;
+          }
+        }(),
+    ]);
+    return <String, dynamic>{
+      'thumbnails': loaded.whereType<Map<String, dynamic>>().toList(),
+    };
   }
 
   /// Fetch only thumbnail metadata/local paths, never full remote reader images.

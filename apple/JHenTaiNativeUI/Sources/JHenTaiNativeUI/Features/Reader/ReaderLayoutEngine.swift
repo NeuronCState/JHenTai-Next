@@ -370,6 +370,25 @@ extension ReaderBookmarkNavigation {
         let count = min(3, totalPages - page - 1)
         return Array((page + 1)..<(page + 1 + count))
     }
+
+    /// `page` first, then its neighbours in both directions: +1, -1, +2, -2, ...
+    static func outwardPages(around page: Int, totalPages: Int, radius: Int) -> [Int] {
+        guard page >= 0, page < totalPages else { return [] }
+        var pages = [page]
+        for distance in 1...max(1, radius) {
+            if page + distance < totalPages { pages.append(page + distance) }
+            if page - distance >= 0 { pages.append(page - distance) }
+        }
+        return pages
+    }
+
+    /// The next previews to ask the LAN device for: a few at a time next to the
+    /// page being read, so a jump takes effect quickly, and more once it is far.
+    static func nextLanThumbnails(around page: Int, totalPages: Int, skipping: (Int) -> Bool) -> [Int] {
+        let missing = outwardPages(around: page, totalPages: totalPages, radius: 100).filter { !skipping($0) }
+        guard let nearest = missing.first else { return [] }
+        return Array(missing.prefix(abs(nearest - page) <= 8 ? 4 : 10))
+    }
 }
 
 /// Resolves which pages are visible in the active reader canvas and which pages

@@ -1436,6 +1436,13 @@ class _ReadPageBodyState extends State<_ReadPageBody>
     return GetBuilder<ReadPageLogic>(
       id: '${logic.onlineImageId}::$index',
       builder: (_) {
+        final Uint8List? lanThumbnail = state.lanThumbnails[index];
+        if (lanThumbnail != null) {
+          return ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.memory(lanThumbnail, gaplessPlayback: true),
+          );
+        }
         if (state.thumbnails[index] == null) {
           if (state.parseImageHrefsStates[index] == LoadingState.idle) {
             logic.beginToParseImageHref(index);

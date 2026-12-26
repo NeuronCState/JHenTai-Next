@@ -14,6 +14,42 @@ struct ReaderDownloadsRegressionTests {
         #expect(ReaderBookmarkNavigation.forwardPrefetchPages(after: 29, totalPages: 32) == [30, 31])
     }
 
+    @Test("LAN pages load outward from the page being read")
+    func outwardPageOrder() {
+        #expect(ReaderBookmarkNavigation.outwardPages(around: 5, totalPages: 20, radius: 3) == [5, 6, 4, 7, 3, 8, 2])
+        #expect(ReaderBookmarkNavigation.outwardPages(around: 0, totalPages: 3, radius: 3) == [0, 1, 2])
+        #expect(ReaderBookmarkNavigation.outwardPages(around: 19, totalPages: 20, radius: 2) == [19, 18, 17])
+        #expect(ReaderBookmarkNavigation.outwardPages(around: 3, totalPages: 3, radius: 2).isEmpty)
+    }
+
+    @Test("LAN previews follow a jump and widen once the near pages are there")
+    func nextLanThumbnailBatch() {
+        let first = ReaderBookmarkNavigation.nextLanThumbnails(around: 50, totalPages: 200) { _ in false }
+        #expect(first == [50, 51, 49, 52])
+        let far = ReaderBookmarkNavigation.nextLanThumbnails(around: 50, totalPages: 200) { abs($0 - 50) <= 10 }
+        #expect(far.count == 10 && far.prefix(2) == [61, 39])
+        #expect(ReaderBookmarkNavigation.nextLanThumbnails(around: 1, totalPages: 3) { _ in true }.isEmpty)
+    }
+
+    @Test("In-memory previews outlive a cache purge but not their reader session")
+    func lanThumbnailMemory() async throws {
+        let context = try #require(CGContext(data: nil, width: 8, height: 12, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let bitmap = try #require(context.makeImage())
+        let data = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, bitmap, nil)
+        #expect(CGImageDestinationFinalize(destination))
+        let loader = NativeImageLoader(transport: MockBridgeTransport(), thumbnailDirectory: nil)
+        let key = "mem://reader/s1/4/thumb"
+        await loader.storeMemoryThumbnail(data as Data, forKey: key)
+        await loader.clearCache()
+        #expect(await loader.loadImage(url: nil, localPath: key, maxPixelSize: 220) != nil)
+        await loader.clearCache()
+        await loader.removeMemoryImageBytes(prefix: "mem://reader/s1/")
+        #expect(await loader.loadImage(url: nil, localPath: key, maxPixelSize: 220) == nil)
+    }
+
     @Test("One-page galleries open a bookmark without a forward range")
     func singlePageBookmarkJump() throws {
         let target = try #require(ReaderBookmarkNavigation.targetPage(0, totalPages: 1))

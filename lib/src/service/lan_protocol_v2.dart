@@ -162,9 +162,13 @@ class LanRequestOptions {
   final LanImageRequestPriority priority;
   final LanRequestCancellation? cancellation;
 
+  /// The caller has a bad copy: transfer the image again.
+  final bool refresh;
+
   const LanRequestOptions({
     this.priority = LanImageRequestPriority.normal,
     this.cancellation,
+    this.refresh = false,
   });
 
   static LanRequestOptions get current =>

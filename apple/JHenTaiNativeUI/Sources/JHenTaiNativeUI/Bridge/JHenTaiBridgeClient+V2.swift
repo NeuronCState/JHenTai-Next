@@ -9,6 +9,11 @@ public extension JHenTaiBridgeClient {
         try await transport.invoke(method: "reader.getThumbnails", arguments: ["sessionId": sessionId, "startIndex": startIndex, "count": count]).decode(ReaderThumbnailsResponse.self)
     }
 
+    func getReaderLanThumbnails(sessionId: String, pageIndices: [Int]) async throws -> ReaderLanThumbnailsResponse {
+        try await transport.invoke(method: "reader.getLanThumbnails", arguments: ["sessionId": sessionId, "pageIndices": pageIndices])
+            .decode(ReaderLanThumbnailsResponse.self)
+    }
+
     func listReaderBookmarks(sessionId: String) async throws -> ReaderBookmarksResponse {
         try await transport.invoke(method: "reader.listBookmarks", arguments: ["sessionId": sessionId]).decode(ReaderBookmarksResponse.self)
     }
@@ -74,14 +79,16 @@ public extension JHenTaiBridgeClient {
         sessionId: String,
         pageIndices: [Int],
         preferSuperResolution: Bool = false,
-        preferTranslation: Bool = false
+        preferTranslation: Bool = false,
+        currentPage: Int? = nil
     ) async throws -> ReaderPrefetchResponse {
-        let args: [String: any Sendable] = [
+        var args: [String: any Sendable] = [
             "sessionId": sessionId,
             "pageIndices": pageIndices,
             "preferSuperResolution": preferSuperResolution,
             "preferTranslation": preferTranslation,
         ]
+        if let currentPage { args["currentPage"] = currentPage }
         let box = try await transport.invoke(method: "reader.prefetchPages", arguments: args)
         return try box.decode(ReaderPrefetchResponse.self)
     }

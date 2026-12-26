@@ -58,6 +58,7 @@ import '../../network/eh_request.dart';
 import '../../routes/routes.dart';
 import '../../service/local_config_service.dart';
 import '../../service/log.dart';
+import '../../service/lan_page_thumbnail.dart';
 import '../../service/lan_sharing_runtime.dart';
 import '../../service/lan_device_trust_service.dart';
 import '../../service/fish_audio_page_turn.dart';
@@ -281,6 +282,9 @@ class ReadPageLogic extends GetxController
       fishAudioSpeechService.stop(keepPrefetch: true),
     ),
   );
+
+  /// Loads page previews from the LAN device, outward from the current page.
+  LanThumbnailFiller? _lanThumbnailFiller;
 
   /// Cancelled when the reader closes, so the LAN host stops serving it.
   final LanRequestCancellation _lanCancellation = LanRequestCancellation();
@@ -676,6 +680,35 @@ class ReadPageLogic extends GetxController
     }
 
     unawaited(_restoreContinuousTranslation());
+    _startLanThumbnails();
+  }
+
+  void _startLanThumbnails() {
+    final String? deviceId = state.readPageInfo.sourceDeviceId;
+    final String? galleryUrl = state.readPageInfo.galleryUrl;
+    if (isClosed ||
+        deviceId == null ||
+        galleryUrl == null ||
+        galleryUrl.isEmpty) {
+      return;
+    }
+    _lanThumbnailFiller = LanThumbnailFiller(
+      pageCount: state.readPageInfo.pageCount,
+      fetch:
+          (int index) => lanSharingRuntime.fetchPageThumbnail(
+            galleryUrl: galleryUrl,
+            pageIndex: index,
+            sourceDeviceId: deviceId,
+          ),
+      onLoaded: (int index, Uint8List bytes) {
+        state.lanThumbnails[index] = bytes;
+        updateSafely([
+          thumbnailItemId(index),
+          '$onlineImageId::$index',
+          '$parseImageUrlStateId::$index',
+        ]);
+      },
+    )..focus(state.readPageInfo.currentImageIndex);
   }
 
   Future<void> _maybeShowTapZoneGuide() async {
@@ -698,6 +731,7 @@ class ReadPageLogic extends GetxController
   @override
   void onClose() {
     _lanCancellation.cancel();
+    _lanThumbnailFiller?.dispose();
     _imageRetries.dispose();
 
     readerPipelineScheduler.dispose();
@@ -2328,6 +2362,7 @@ class ReadPageLogic extends GetxController
     state.readPageInfo.currentImageIndex = index;
     _voicePageTurn.onPageChanged(index);
     continuousTranslation.onPageChanged();
+    _lanThumbnailFiller?.focus(index);
 
     /// The thumbnail strip is only on screen while the menu is open; skip its
     /// rebuild when the menu is closed.

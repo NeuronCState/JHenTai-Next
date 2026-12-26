@@ -52,9 +52,11 @@ import 'lan_compute_executors.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_device_trust_service.dart';
+import 'lan_page_thumbnail.dart';
 import 'lan_protocol_v2.dart';
 import 'lan_secure_pairing.dart';
 import 'lan_send_scheduler.dart';
+import 'lan_shared_fetch.dart';
 import 'lan_tls_cert.dart';
 import 'lan_trust_repository.dart' show LanEndpoint;
 import 'lan_unified_state_service.dart';
@@ -357,6 +359,24 @@ class LanSharingRuntime
   HttpClient? _lanPrefetchHttpClient;
   final LanTaskQueue _heavyRemoteTasks = LanTaskQueue(maxConcurrent: 2);
   final LanTaskQueue _ttsRemoteTasks = LanTaskQueue(maxConcurrent: 1);
+
+  /// Previews have their own lane: a queue of full pages must not delay them.
+  late final LanTaskQueue _pageThumbnailTasks = LanTaskQueue(
+    maxConcurrent: isMobilePlatform ? 2 : 4,
+  );
+  final LanPageThumbnailCache _pageThumbnails = LanPageThumbnailCache();
+
+  /// Every reader path that wants a page from a peer goes through these, so a
+  /// page is transferred once however many ask for it.
+  final LanSharedFetches<({GalleryImage image, List<int> bytes})> _byteFetches =
+      LanSharedFetches<({GalleryImage image, List<int> bytes})>();
+  final LanSharedFetches<GalleryImage> _fileFetches =
+      LanSharedFetches<GalleryImage>();
+  final LanRecentBytes<GalleryImage> _recentPageBytes =
+      LanRecentBytes<GalleryImage>();
+  static const int _maxRecentPageFiles = 1000;
+  final Map<String, ({GalleryImage image, String path})> _recentPageFiles =
+      <String, ({GalleryImage image, String path})>{};
   Timer? _manifestDebounceTimer;
   int _tempFileSeq = 0;
 
@@ -1131,6 +1151,22 @@ class LanSharingRuntime
     );
   }
 
+  /// A small JPEG of one page the peer has downloaded, never the full page.
+  Future<List<int>?> fetchPageThumbnail({
+    required String galleryUrl,
+    required int pageIndex,
+    required String sourceDeviceId,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    return trustService.requestPageThumbnail(
+      galleryUrl: galleryUrl,
+      pageIndex: pageIndex,
+      sourceDeviceId: sourceDeviceId,
+    );
+  }
+
   /// Written by earlier versions; only cleaned up now.
   Directory get _transientReaderDirectory =>
       Directory(path.join(pathService.tempDir.path, 'lan-reader'));
@@ -1146,8 +1182,56 @@ class LanSharingRuntime
     if (!_started || !trustService.isEnabled) {
       return null;
     }
+    final String key = _lanPageKey(
+      imagePageHref,
+      galleryUrl,
+      pageIndex,
+      sourceDeviceId,
+    );
+    if (!LanRequestOptions.current.refresh) {
+      final ({GalleryImage value, Uint8List bytes})? recent =
+          _recentPageBytes.get(key);
+      if (recent != null) {
+        return (image: recent.value.copyWith(), bytes: recent.bytes);
+      }
+    }
+    return _byteFetches.run(key, (LanFetchProgress onProgress) async {
+      final ({GalleryImage image, List<int> bytes})? fetched =
+          await _fetchCachedImageBytes(
+            imagePageHref,
+            galleryUrl: galleryUrl,
+            pageIndex: pageIndex,
+            sourceDeviceId: sourceDeviceId,
+            onProgress: onProgress,
+          );
+      if (fetched == null || !_started) {
+        return fetched;
+      }
+      final List<int> received = fetched.bytes;
+      final Uint8List bytes =
+          received is Uint8List ? received : Uint8List.fromList(received);
+      _recentPageBytes.put(key, fetched.image, bytes);
+      return (image: fetched.image, bytes: bytes);
+    });
+  }
+
+  static String _lanPageKey(
+    String imagePageHref,
+    String? galleryUrl,
+    int? pageIndex,
+    String? sourceDeviceId,
+  ) => '${sourceDeviceId ?? ''}|${galleryUrl ?? ''}|$pageIndex|$imagePageHref';
+
+  Future<({GalleryImage image, List<int> bytes})?> _fetchCachedImageBytes(
+    String imagePageHref, {
+    required String? galleryUrl,
+    required int? pageIndex,
+    required String? sourceDeviceId,
+    required LanFetchProgress onProgress,
+  }) async {
     final streamResult = await _fetchImageStreamBytes(
       imagePageHref,
+      onProgress: onProgress,
       galleryUrl: galleryUrl,
       pageIndex: pageIndex,
       sourceDeviceId: sourceDeviceId,
@@ -1261,6 +1345,7 @@ class LanSharingRuntime
 
   Future<({GalleryImage image, List<int> bytes})?> _fetchImageStreamBytes(
     String imagePageHref, {
+    required LanFetchProgress onProgress,
     String? galleryUrl,
     int? pageIndex,
     String? sourceDeviceId,
@@ -1341,6 +1426,7 @@ class LanSharingRuntime
             deviceId: descriptor.deviceId,
           );
           totalBytes += chunk.length;
+          onProgress(totalBytes, descriptor.size);
           if (totalBytes > LanProtocolV2.maxImageBytes) {
             throw const FormatException('LAN HTTPS stream exceeded maxImageBytes');
           }
@@ -1375,6 +1461,8 @@ class LanSharingRuntime
 
   Future<GalleryImage?> _fetchImageStreamToFile(
     String imagePageHref, {
+    required LanFetchProgress onProgress,
+    required void Function(GalleryImage image, String path) onStored,
     String? galleryUrl,
     int? pageIndex,
     String? sourceDeviceId,
@@ -1433,7 +1521,9 @@ class LanSharingRuntime
     if (cancellation?.isCancelled ?? false) {
       return null;
     }
-    if (await target.exists() && await target.length() > 0) {
+    if (!options.refresh &&
+        await target.exists() &&
+        await target.length() > 0) {
       if (!advancedSetting.lanServerMode.value &&
           imagePageHref.isNotEmpty &&
           image.url.isNotEmpty) {
@@ -1441,9 +1531,12 @@ class LanSharingRuntime
           recordImagePage(imagePageHref, image).catchError((Object _) {}),
         );
       }
-      return returnLocalPath || advancedSetting.lanServerMode.value
-          ? image.copyWith(path: target.path)
-          : image;
+      final GalleryImage stored =
+          returnLocalPath || advancedSetting.lanServerMode.value
+              ? image.copyWith(path: target.path)
+              : image;
+      onStored(stored, target.path);
+      return stored;
     }
     final Stopwatch sw = Stopwatch()..start();
     HttpClientRequest? req;
@@ -1493,6 +1586,7 @@ class LanSharingRuntime
                 deviceId: descriptor.deviceId,
               );
               totalBytes += chunk.length;
+              onProgress(totalBytes, descriptor.size);
               if (totalBytes > LanProtocolV2.maxImageBytes) {
                 throw const FormatException(
                   'LAN HTTPS stream exceeded maxImageBytes',
@@ -1530,9 +1624,12 @@ class LanSharingRuntime
           recordImagePage(imagePageHref, image).catchError((Object _) {}),
         );
       }
-      return returnLocalPath || advancedSetting.lanServerMode.value
-          ? image.copyWith(path: target.path)
-          : image;
+      final GalleryImage stored =
+          returnLocalPath || advancedSetting.lanServerMode.value
+              ? image.copyWith(path: target.path)
+              : image;
+      onStored(stored, target.path);
+      return stored;
     } on Object catch (error) {
       if (cancellation?.isCancelled ?? false) {
         return null;
@@ -1554,8 +1651,49 @@ class LanSharingRuntime
     if (!_started || !trustService.isEnabled) {
       return null;
     }
+    final String key =
+        '$returnLocalPath|${_lanPageKey(imagePageHref, galleryUrl, pageIndex, sourceDeviceId)}';
+    final ({GalleryImage image, String path})? recent = _recentPageFiles[key];
+    if (recent != null) {
+      // Asking the host first would cost a round trip for a file that is here.
+      if (!LanRequestOptions.current.refresh &&
+          await File(recent.path).exists()) {
+        return recent.image.copyWith();
+      }
+      _recentPageFiles.remove(key);
+    }
+    return _fileFetches.run(
+      key,
+      (LanFetchProgress onProgress) => _fetchCachedImage(
+        imagePageHref,
+        galleryUrl: galleryUrl,
+        pageIndex: pageIndex,
+        sourceDeviceId: sourceDeviceId,
+        returnLocalPath: returnLocalPath,
+        onProgress: onProgress,
+        onStored: (GalleryImage image, String storedPath) {
+          if (_recentPageFiles.length >= _maxRecentPageFiles) {
+            _recentPageFiles.remove(_recentPageFiles.keys.first);
+          }
+          _recentPageFiles[key] = (image: image, path: storedPath);
+        },
+      ),
+    );
+  }
+
+  Future<GalleryImage?> _fetchCachedImage(
+    String imagePageHref, {
+    required String? galleryUrl,
+    required int? pageIndex,
+    required String? sourceDeviceId,
+    required bool returnLocalPath,
+    required LanFetchProgress onProgress,
+    required void Function(GalleryImage image, String path) onStored,
+  }) async {
     final GalleryImage? streamed = await _fetchImageStreamToFile(
       imagePageHref,
+      onProgress: onProgress,
+      onStored: onStored,
       galleryUrl: galleryUrl,
       pageIndex: pageIndex,
       sourceDeviceId: sourceDeviceId,
@@ -2205,6 +2343,11 @@ class LanSharingRuntime
     _computeArtifacts.clear();
     _streamTokens.clear();
     _tlsBlobs.clear();
+    _pageThumbnails.clear();
+    _byteFetches.cancelAll();
+    _fileFetches.cancelAll();
+    _recentPageBytes.clear();
+    _recentPageFiles.clear();
     if (_manifestDebounceTimer != null) {
       _manifestDebounceTimer?.cancel();
       _manifestDebounceTimer = null;
@@ -3906,6 +4049,19 @@ class LanSharingRuntime
           (_LanHostRequest job) =>
               _handleV2Image(channel, deviceId, message, job),
           () => <String, dynamic>{'type': 'image_miss', 'id': requestId},
+        );
+      } else if (operation == 'page_thumbnail') {
+        unawaited(
+          _pageThumbnailTasks
+              .run<void>(
+                () => _handleV2PageThumbnail(
+                  channel,
+                  deviceId,
+                  requestId,
+                  message,
+                ),
+              )
+              .catchError(_logV2HandlerFailure),
         );
       } else if (operation == 'image_stream_url') {
         await _handleV2ImageStreamUrl(channel, deviceId, requestId, message);
@@ -6136,6 +6292,95 @@ class LanSharingRuntime
     return (file: file, image: image.toJson()..['path'] = null);
   }
 
+  Future<void> _handleV2PageThumbnail(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    if (channel.isClosed) {
+      return;
+    }
+    if (!_hasAnyPermission(deviceId, const {LanSharePermission.downloads})) {
+      await _sendPermissionDenied(channel, requestId, 'page_thumbnail');
+      return;
+    }
+    final Object? params = request['params'];
+    final Object? galleryUrl = params is Map ? params['galleryUrl'] : null;
+    final Object? pageIndex = params is Map ? params['pageIndex'] : null;
+    Uint8List? bytes;
+    if (galleryUrl is String && galleryUrl.isNotEmpty && pageIndex is int) {
+      try {
+        bytes = await _pageThumbnail(galleryUrl, pageIndex);
+      } on Object catch (error) {
+        _logV2HandlerFailure(error);
+      }
+    }
+    final Map<String, dynamic> response = <String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'page_thumbnail',
+      'ok': bytes != null,
+      if (bytes == null) 'error': 'not_found',
+    };
+    if (bytes != null && channel.supportsBinaryFrames) {
+      await channel.sendBinary(response, bytes);
+      return;
+    }
+    await channel.send(<String, dynamic>{
+      ...response,
+      if (bytes != null)
+        'data': <String, dynamic>{'imageData': _encodeBytes(bytes)},
+    });
+  }
+
+  Future<Uint8List?> _pageThumbnail(String galleryUrl, int pageIndex) async {
+    final String key;
+    final Future<List<int>> Function() read;
+    final Future<LanSharedImage?> Function(String, int)? override =
+        _downloadResolverOverride;
+    if (override != null) {
+      key = '$galleryUrl#$pageIndex';
+      read = () async =>
+          (await override(galleryUrl, pageIndex))?.bytes ?? const <int>[];
+    } else {
+      final File? file = (await _resolveLocalDownloadFile(
+        galleryUrl,
+        pageIndex,
+      ))?.file;
+      if (file == null) {
+        return null;
+      }
+      final FileStat stat = await file.stat();
+      if (stat.size <= 0 || stat.size > LanProtocolV2.maxImageBytes) {
+        return null;
+      }
+      key =
+          '${file.path}|${stat.size}|${stat.modified.millisecondsSinceEpoch}';
+      read = file.readAsBytes;
+    }
+    final Uint8List? cached = _pageThumbnails[key];
+    if (cached != null) {
+      return cached;
+    }
+    final Stopwatch watch = Stopwatch()..start();
+    final List<int> page = await read();
+    if (page.isEmpty) {
+      return null;
+    }
+    final Uint8List? made = await encodeLanPageThumbnail(
+      page is Uint8List ? page : Uint8List.fromList(page),
+    );
+    if (made != null) {
+      _pageThumbnails[key] = made;
+      log.debug(
+        'LAN page thumbnail #$pageIndex: ${page.length} -> ${made.length} '
+        'bytes in ${watch.elapsedMilliseconds}ms',
+      );
+    }
+    return made;
+  }
+
   Future<void> _handleV2ImageStreamUrl(
     _LanV2SocketChannel channel,
     String deviceId,
@@ -7101,6 +7346,7 @@ class _WebSocketLanPeerSession
     implements
         LanPeerSession,
         LanGalleryManifestSession,
+        LanPageThumbnailSession,
         LanGalleryStatusSession,
         LanIndexedCacheSession,
         LanUnifiedStateSession,
@@ -7158,6 +7404,11 @@ class _WebSocketLanPeerSession
     timerScheduler: _timerScheduler,
     timeout: LanSharingRuntime.uploadRequestTimeout,
   );
+  late final LanPendingRequestRegistry<List<int>?> _pendingPageThumbnails =
+      LanPendingRequestRegistry<List<int>?>(
+        timerScheduler: _timerScheduler,
+        timeout: LanDeviceTrustService.metadataRequestTimeout,
+      );
   late final LanPendingRequestRegistry<List<int>?> _pendingBlobs =
       LanPendingRequestRegistry<List<int>?>(
         timerScheduler: _timerScheduler,
@@ -7427,6 +7678,7 @@ class _WebSocketLanPeerSession
       _pendingDownloads.completeAll(false);
       _pendingRotations.completeAll(null);
       _pendingBlobs.completeAll(null);
+      _pendingPageThumbnails.completeAll(null);
       _pendingGalleryStatus.completeAll(null);
       _pendingUploads.completeAll(false);
       await _computeRuntime.close();
@@ -7592,6 +7844,7 @@ class _WebSocketLanPeerSession
     'fetch_url_image',
     'list_galleries',
     'gallery_manifest',
+    'page_thumbnail',
     'translation_result',
     'tts_synthesize',
     'super_resolve_image',
@@ -7765,6 +8018,32 @@ class _WebSocketLanPeerSession
       },
       onError: () => _pendingManifests.complete(id, null),
     );
+    return future;
+  }
+
+  @override
+  Future<List<int>?> requestPageThumbnail(
+    String galleryUrl,
+    int pageIndex,
+  ) async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String id = 'pt${++_nextRequestId}';
+    final Future<List<int>?> future = _pendingPageThumbnails.register(
+      id,
+      timeoutValue: null,
+    );
+    // Older hosts answer `unsupported_op`, which reads as a miss.
+    _sendSecureRequest(<String, dynamic>{
+      'type': 'request',
+      'id': id,
+      'op': 'page_thumbnail',
+      'params': <String, dynamic>{
+        'galleryUrl': galleryUrl,
+        'pageIndex': pageIndex,
+      },
+    }, onError: () => _pendingPageThumbnails.complete(id, null));
     return future;
   }
 
@@ -8624,6 +8903,8 @@ class _WebSocketLanPeerSession
         _pendingRemoteSuperResolve.complete(id, null);
       } else if (op == 'fetch_blob') {
         _pendingBlobs.complete(id, null);
+      } else if (op == 'page_thumbnail') {
+        _pendingPageThumbnails.complete(id, null);
       } else if (op == 'gallery_download_status') {
         _pendingGalleryStatus.complete(id, null);
       } else if (op == 'fetch_url_image') {
@@ -8781,6 +9062,13 @@ class _WebSocketLanPeerSession
       _pendingRemoteSuperResolve.complete(id, bytes);
     } else if (op == 'fetch_blob') {
       _pendingBlobs.complete(id, binaryPayload);
+    } else if (op == 'page_thumbnail') {
+      final Object? data = message['data'];
+      final Object? encoded = data is Map ? data['imageData'] : null;
+      _pendingPageThumbnails.complete(
+        id,
+        binaryPayload ?? (encoded is String ? _decodeBytes(encoded) : null),
+      );
     } else if (op == 'gallery_download_status') {
       _pendingGalleryStatus.complete(
         id,

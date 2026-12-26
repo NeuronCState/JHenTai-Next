@@ -61,6 +61,8 @@ run_fast() {
       test/lan_secure_pairing_test.dart \
       test/lan_protocol_v2_test.dart \
       test/lan_transport_test.dart \
+      test/lan_page_thumbnail_test.dart \
+      test/lan_shared_fetch_test.dart \
       test/lan_sharing_runtime_test.dart \
       test/lan_tls_stream_test.dart \
       test/model_store_download_test.dart \

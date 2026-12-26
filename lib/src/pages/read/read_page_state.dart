@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:battery_plus/battery_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:jhentai/src/mixin/scroll_status_listener_state.dart';
@@ -20,6 +22,9 @@ class ReadPageState with ScrollStatusListerState {
   /// property used for parsing and loading
   int thumbnailsCountPerPage = SiteSetting.thumbnailsCountPerPage.value;
   late List<GalleryThumbnail?> thumbnails;
+
+  /// Page previews made by the LAN device this gallery is read from.
+  final Map<int, Uint8List> lanThumbnails = <int, Uint8List>{};
 
   /// Backing field for [images] in modes that own their list (online /
   /// archive / local). Downloaded mode reads directly from the service's

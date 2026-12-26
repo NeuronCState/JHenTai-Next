@@ -79,6 +79,7 @@ class NativeBridgeMethod {
   // Reader (v2)
   static const String bookmarksListGalleries = 'bookmarks.listGalleries';
   static const String readerGetThumbnails = 'reader.getThumbnails';
+  static const String readerGetLanThumbnails = 'reader.getLanThumbnails';
   static const String readerListBookmarks = 'reader.listBookmarks';
   static const String readerOpenSession = 'reader.openSession';
   static const String readerGetPageImage = 'reader.getPageImage';

@@ -838,21 +838,22 @@ public struct JHenTaiRootView: View {
                 max: 360
             )
         } detail: {
-            ZStack {
             #if os(macOS)
             macDetailHost(for: navModel.selectedDestination)
-                .opacity(navModel.activeReaderRequest == nil ? 1 : 0)
-                .allowsHitTesting(navModel.activeReaderRequest == nil)
-                .navigationBarBackButtonHidden(hidesHostToolbar)
                 .toolbar(hidesHostWindowToolbar ? .hidden : .automatic)
+                .overlay {
+                    readerOverlay
+                }
             #else
-            destinationStack(for: navModel.selectedDestination)
-                .navigationBarBackButtonHidden(hidesHostToolbar)
-                .toolbar(hidesHostToolbar ? .hidden : .automatic)
-            #endif
+            ZStack {
+                destinationStack(for: navModel.selectedDestination)
+                    .id(navModel.splitDetailStackID)
+                    .navigationBarBackButtonHidden(hidesHostToolbar)
+                    .toolbar(hidesHostToolbar ? .hidden : .automatic)
 
                 readerOverlay
             }
+            #endif
         }
         .navigationSplitViewStyle(.balanced)
         // Only collapse the sidebar when first entering the reader (nil -> non-nil).
@@ -995,6 +996,14 @@ public struct JHenTaiRootView: View {
                 Section(l10n.t("browse")) {
                     ForEach(JHenTaiDestination.browseDestinations) { destination in
                         Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(TapGesture().onEnded {
+                                if navModel.selectedDestination == destination {
+                                    Task { @MainActor in
+                                        navModel.selectSidebarDestination(destination)
+                                    }
+                                }
+                            })
                             .tag(destination)
                     }
                 }
@@ -1002,6 +1011,14 @@ public struct JHenTaiRootView: View {
                 Section(l10n.t("library")) {
                     ForEach(JHenTaiDestination.libraryDestinations) { destination in
                         Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(TapGesture().onEnded {
+                                if navModel.selectedDestination == destination {
+                                    Task { @MainActor in
+                                        navModel.selectSidebarDestination(destination)
+                                    }
+                                }
+                            })
                             .tag(destination)
                     }
                 }
@@ -1152,13 +1169,15 @@ public struct JHenTaiRootView: View {
     @ViewBuilder
     private func macDetailHost(for destination: JHenTaiDestination) -> some View {
         let activeGallery = navModel.detailPath.last
-        ZStack {
+        let hidesBaseStack = activeGallery != nil || navModel.activeReaderRequest != nil
+        NavigationStack {
             destinationRootContent(for: destination)
-                .id(destination)
-                .opacity(activeGallery == nil ? 1 : 0)
-                .allowsHitTesting(activeGallery == nil)
-
-            if let gallery = activeGallery {
+        }
+        .id(navModel.splitDetailStackID)
+        .opacity(hidesBaseStack ? 0 : 1)
+        .allowsHitTesting(!hidesBaseStack)
+        .overlay {
+            if let gallery = activeGallery, navModel.activeReaderRequest == nil {
                 GalleryDetailView(
                     client: client,
                     gallery: gallery,
@@ -1185,7 +1204,6 @@ public struct JHenTaiRootView: View {
                         .help(client.l10n.t("back"))
                     }
                 }
-                .zIndex(10)
             }
         }
     }

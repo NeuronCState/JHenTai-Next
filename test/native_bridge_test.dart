@@ -37,6 +37,7 @@ import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/service/lan_protocol_v2.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -801,6 +802,115 @@ void main() {
       requests[page]!.complete(GalleryImage(url: 'https://ehgt.org/$page.jpg'));
     }
     await Future.wait(remaining);
+  });
+
+  group('LAN reader queue', () {
+    const url = 'https://e-hentai.org/g/12/abcdef1234/';
+    Future<(NativeReaderSessionManager, Map<String, dynamic>)> open({
+      Future<GalleryImage?> Function(int page)? page,
+      Future<List<int>?> Function(int page)? thumbnail,
+    }) async {
+      final manager = NativeReaderSessionManager(
+        imageResolver: NativeImageResolver(
+          cacheDirectoryProvider: () async => Directory.systemTemp,
+        ),
+        readProgressLoader: (_) async => 0,
+        bookmarkLoader: (_) async => [],
+        lanManifestLoader:
+            ({required galleryUrl, sourceDeviceId}) async =>
+                const LanGalleryManifest(
+                  galleryUrl: url,
+                  pageCount: 100,
+                  thumbnailsCountPerPage: 40,
+                  pages: [],
+                ),
+        lanPageLoader:
+            (
+              href, {
+              galleryUrl,
+              pageIndex,
+              sourceDeviceId,
+              returnLocalPath = false,
+            }) => page!(pageIndex!),
+        lanThumbnailLoader:
+            ({
+              required galleryUrl,
+              required pageIndex,
+              required sourceDeviceId,
+            }) => thumbnail!(pageIndex),
+      );
+      final opened = await manager.openSession({
+        'source': 'lan',
+        'gid': 12,
+        'title': 'Peer gallery',
+        'galleryUrl': url,
+        'sourceDeviceId': 'peer',
+      });
+      final args = <String, dynamic>{'sessionId': opened['sessionId']};
+      addTearDown(() => manager.closeSession(args));
+      return (manager, args);
+    }
+
+    test('a jump cancels distant prefetches but not adjacent ones', () async {
+      final started = <int>[];
+      final cancelled = <int>[];
+      final (manager, args) = await open(
+        page: (page) {
+          started.add(page);
+          final done = Completer<GalleryImage?>();
+          LanRequestOptions.current.cancellation!.addListener(() {
+            cancelled.add(page);
+            done.complete(null);
+          });
+          return done.future;
+        },
+      );
+      await manager.prefetchPages({
+        ...args,
+        'pageIndices': [6, 4, 7, 3],
+        'currentPage': 5,
+      });
+      await pumpEventQueue();
+      expect(started, [6, 4]);
+
+      // One page on: 4 left the plan, yet it is still next to the reader.
+      await manager.prefetchPages({
+        ...args,
+        'pageIndices': [7, 5, 8],
+        'currentPage': 6,
+      });
+      await pumpEventQueue();
+      expect(cancelled, isEmpty);
+
+      await manager.prefetchPages({
+        ...args,
+        'pageIndices': [51, 49, 52],
+        'currentPage': 50,
+      });
+      await pumpEventQueue();
+      expect(cancelled, unorderedEquals([6, 4]));
+      expect(started, [6, 4, 51, 49]);
+    });
+
+    test('previews come from the peer and skip missing pages', () async {
+      final asked = <int>[];
+      final (manager, args) = await open(
+        thumbnail: (page) async {
+          asked.add(page);
+          if (page == 8) throw StateError('unreadable');
+          return page == 9 ? null : [page];
+        },
+      );
+      final result = await manager.getLanThumbnails({
+        ...args,
+        'pageIndices': [10, 9, 8, 7, 500, -1],
+      });
+      expect(asked, [10, 9, 8, 7]);
+      expect(result['thumbnails'], [
+        {'pageIndex': 10, 'imageBase64': 'Cg=='},
+        {'pageIndex': 7, 'imageBase64': 'Bw=='},
+      ]);
+    });
   });
 
   group('NativeBridgeModels', () {
