@@ -320,6 +320,30 @@ class LanSharingRuntime
       >{};
   static const Duration _streamTokenTtl = Duration(minutes: 5);
   static const int _maxStreamTokens = 512;
+  static const Duration _tlsBlobTtl = Duration(minutes: 2);
+  static const int _maxTlsBlobs = 64;
+  static const int _tlsBlobThresholdBytes = 32 * 1024;
+  final Map<
+    String,
+    ({
+      Uint8List bytes,
+      String deviceId,
+      String? peerIp,
+      String contentType,
+      DateTime expiresAt,
+    })
+  >
+  _tlsBlobs =
+      <
+        String,
+        ({
+          Uint8List bytes,
+          String deviceId,
+          String? peerIp,
+          String contentType,
+          DateTime expiresAt,
+        })
+      >{};
   static const Duration _httpStreamIdleTimeout = Duration(seconds: 15);
   static const int _maxPinnedHttpClients = 8;
   HttpServer? _tlsStreamServer;
@@ -1860,6 +1884,8 @@ class LanSharingRuntime
         (HttpRequest request) {
           if (request.uri.path == '/v2/image') {
             unawaited(_handleV2ImageStreamRequest(request));
+          } else if (request.uri.path == '/v2/blob') {
+            unawaited(_handleV2TlsBlobRequest(request));
           } else {
             request.response.statusCode = HttpStatus.notFound;
             unawaited(request.response.close());
@@ -2094,6 +2120,7 @@ class LanSharingRuntime
     _activeComputeRuntimes.clear();
     _computeArtifacts.clear();
     _streamTokens.clear();
+    _tlsBlobs.clear();
     if (_manifestDebounceTimer != null) {
       _manifestDebounceTimer?.cancel();
       _manifestDebounceTimer = null;
@@ -4052,6 +4079,17 @@ class LanSharingRuntime
                         : null;
                 _cancelledRemoteTtsKeys.remove(ttsCancelKey);
                 final bool ok = audioBytes != null && audioBytes.isNotEmpty;
+                if (ok &&
+                    await _trySendTlsBlobResponse(
+                      channel: channel,
+                      requestId: requestId,
+                      operation: operation,
+                      deviceId: deviceId,
+                      bytes: audioBytes,
+                      contentType: 'application/octet-stream',
+                    )) {
+                  return;
+                }
                 if (ok && channel.supportsBinaryFrames) {
                   await channel.sendBinary(
                     <String, dynamic>{
@@ -4141,6 +4179,17 @@ class LanSharingRuntime
                         : null;
                 _cancelledRemoteSrKeys.remove(srCancelKey);
                 final bool ok = imageBytes != null && imageBytes.isNotEmpty;
+                if (ok &&
+                    await _trySendTlsBlobResponse(
+                      channel: channel,
+                      requestId: requestId,
+                      operation: operation,
+                      deviceId: deviceId,
+                      bytes: imageBytes,
+                      contentType: 'image/webp',
+                    )) {
+                  return;
+                }
                 if (ok && channel.supportsBinaryFrames) {
                   await channel.sendBinary(
                     <String, dynamic>{
@@ -5615,6 +5664,106 @@ class LanSharingRuntime
       );
     } on Object {
       return false;
+    }
+  }
+
+  void _pruneTlsBlobs() {
+    final DateTime now = DateTime.now();
+    _tlsBlobs.removeWhere((_, entry) => now.isAfter(entry.expiresAt));
+    while (_tlsBlobs.length >= _maxTlsBlobs) {
+      _tlsBlobs.remove(_tlsBlobs.keys.first);
+    }
+  }
+
+  Future<bool> _trySendTlsBlobResponse({
+    required _LanV2SocketChannel channel,
+    required String requestId,
+    required String operation,
+    required String deviceId,
+    required List<int> bytes,
+    required String contentType,
+  }) async {
+    final HttpServer? tlsServer = _tlsStreamServer;
+    final LanEphemeralTlsIdentity? tlsIdentity = _tlsIdentity;
+    if (tlsServer == null ||
+        tlsIdentity == null ||
+        bytes.length < _tlsBlobThresholdBytes) {
+      return false;
+    }
+    _pruneTlsBlobs();
+    final Uint8List raw = Uint8List(24);
+    for (int i = 0; i < raw.length; i++) {
+      raw[i] = _secureRandom.nextInt(256);
+    }
+    final String token = base64Url.encode(raw).replaceAll('=', '');
+    final Uint8List payload =
+        bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+    _tlsBlobs[token] = (
+      bytes: payload,
+      deviceId: deviceId,
+      peerIp: _normalizeIp(channel.remoteHost),
+      contentType: contentType,
+      expiresAt: DateTime.now().add(_tlsBlobTtl),
+    );
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': operation,
+      'ok': true,
+      'data': <String, dynamic>{
+        'blobToken': token,
+        'blobPort': tlsServer.port,
+        'blobPath': '/v2/blob',
+        'blobSize': payload.length,
+        'certSha256': tlsIdentity.certSha256,
+      },
+    });
+    return true;
+  }
+
+  Future<void> _handleV2TlsBlobRequest(HttpRequest request) async {
+    _pruneTlsBlobs();
+    final String? authHeader = request.headers.value(
+      HttpHeaders.authorizationHeader,
+    );
+    final String token =
+        (authHeader != null && authHeader.startsWith('Bearer '))
+            ? authHeader.substring(7).trim()
+            : '';
+    if (token.isEmpty) {
+      request.response.statusCode = HttpStatus.unauthorized;
+      await request.response.close();
+      return;
+    }
+    final entry = _tlsBlobs.remove(token);
+    if (entry == null) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+    final String? remoteIp = _normalizeIp(
+      request.connectionInfo?.remoteAddress.address,
+    );
+    if (entry.peerIp != null && remoteIp != null && entry.peerIp != remoteIp) {
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+    final HttpResponse response = request.response;
+    response.statusCode = HttpStatus.ok;
+    response.headers.set(HttpHeaders.contentTypeHeader, entry.contentType);
+    response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    response.contentLength = entry.bytes.length;
+    try {
+      response.add(entry.bytes);
+      await response.close();
+      log.debug(
+        'LAN TLS 1.3 blob served to ${entry.deviceId}: ${entry.bytes.length} bytes',
+      );
+    } on SocketException {
+      // Client aborted/disconnected mid-transfer.
+    } on HttpException {
+      // Client aborted/disconnected mid-transfer.
     }
   }
 
@@ -8333,6 +8482,15 @@ class _WebSocketLanPeerSession
           message['data'] is Map
               ? Map<String, dynamic>.from(message['data'] as Map)
               : null;
+      if (_hasTlsBlobRef(data)) {
+        unawaited(
+          _fetchTlsBlob(data!).then(
+            (List<int>? bytes) => _pendingRemoteTts.complete(id, bytes),
+            onError: (Object _) => _pendingRemoteTts.complete(id, null),
+          ),
+        );
+        return;
+      }
       final List<int>? bytes =
           binaryPayload != null && binaryPayload.isNotEmpty
               ? binaryPayload
@@ -8348,6 +8506,15 @@ class _WebSocketLanPeerSession
           message['data'] is Map
               ? Map<String, dynamic>.from(message['data'] as Map)
               : null;
+      if (_hasTlsBlobRef(data)) {
+        unawaited(
+          _fetchTlsBlob(data!).then(
+            (List<int>? bytes) => _pendingRemoteSuperResolve.complete(id, bytes),
+            onError: (Object _) => _pendingRemoteSuperResolve.complete(id, null),
+          ),
+        );
+        return;
+      }
       final List<int>? bytes =
           binaryPayload != null && binaryPayload.isNotEmpty
               ? binaryPayload
@@ -8564,6 +8731,80 @@ class _WebSocketLanPeerSession
     commitGate: commitGate,
     configuration: configuration,
   );
+
+  bool _hasTlsBlobRef(Map<String, dynamic>? data) {
+    if (data == null) {
+      return false;
+    }
+    final String? token = data['blobToken'] as String?;
+    final String? certSha256 = data['certSha256'] as String?;
+    final num? port = data['blobPort'] as num?;
+    return token != null &&
+        token.isNotEmpty &&
+        certSha256 != null &&
+        certSha256.length == 64 &&
+        port != null &&
+        port.toInt() > 0;
+  }
+
+  Future<List<int>?> _fetchTlsBlob(Map<String, dynamic> data) async {
+    final LanEndpoint? endpoint = remoteEndpoint;
+    if (endpoint == null) {
+      return null;
+    }
+    final String token = data['blobToken'] as String;
+    final String certSha256 = data['certSha256'] as String;
+    final int port = (data['blobPort'] as num).toInt();
+    final String blobPath = (data['blobPath'] as String?) ?? '/v2/blob';
+    final int expectedSize = (data['blobSize'] as num?)?.toInt() ?? 0;
+    final HttpClient client =
+        createLanHttpClient(connectionTimeout: const Duration(seconds: 4))
+          ..autoUncompress = false
+          ..badCertificateCallback =
+              (X509Certificate cert, String host, int p) =>
+                  LanEphemeralTlsIdentity.verifyPinnedCertificate(
+                    cert,
+                    certSha256,
+                  );
+    try {
+      final Uri uri = Uri(
+        scheme: 'https',
+        host: endpoint.host,
+        port: port,
+        path: blobPath,
+      );
+      final HttpClientRequest req = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 15));
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      final HttpClientResponse res = await req.close().timeout(
+        const Duration(seconds: 15),
+      );
+      if (res.statusCode != HttpStatus.ok) {
+        await res.drain<void>();
+        return null;
+      }
+      final BytesBuilder builder = BytesBuilder(copy: false);
+      await for (final List<int> chunk in res.timeout(
+        const Duration(seconds: 15),
+      )) {
+        builder.add(chunk);
+        if (builder.length > LanProtocolV2.maxImageBytes) {
+          throw const FormatException('LAN TLS blob exceeded maxImageBytes');
+        }
+      }
+      final Uint8List bytes = builder.takeBytes();
+      if (bytes.isEmpty || (expectedSize > 0 && bytes.length != expectedSize)) {
+        return null;
+      }
+      return bytes;
+    } on Object catch (error) {
+      log.warning('LAN TLS 1.3 blob fetch failed: $error');
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
 
   List<int> _decodeBytes(String value) =>
       base64Url.decode(base64Url.normalize(value));

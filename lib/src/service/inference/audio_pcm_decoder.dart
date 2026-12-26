@@ -3,6 +3,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+
+import '../path_service.dart';
 
 /// Cross-platform audio decoder producing mono 16 kHz Float32 PCM (`[-1, 1]`)
 /// for on-device Whisper-Tiny ONNX ASR.
@@ -72,11 +75,15 @@ class AudioPcmDecoder {
       }
     }
 
-    // Linux / Windows / fallback: ffmpeg if installed.
+    // Linux / Windows / fallback: bundled ffmpeg first, then PATH.
     try {
+      final String? ffmpegBin = await resolveFfmpegExecutable();
+      if (ffmpegBin == null) {
+        throw StateError('ffmpeg not found');
+      }
       final int maxSeconds = (maxSamples / targetSampleRate).ceil();
       final ProcessResult res = await Process.run(
-        'ffmpeg',
+        ffmpegBin,
         <String>[
           '-v',
           'error',
@@ -108,9 +115,52 @@ class AudioPcmDecoder {
       }
     } on ProcessException {
       // ffmpeg unavailable.
+    } on StateError {
+      // ffmpeg unavailable.
     }
 
-    throw StateError('无法解码参考音频（请使用 WAV/MP3/M4A 格式，或在桌面端安装 ffmpeg）');
+    throw StateError('无法解码参考音频（请使用 WAV/MP3/M4A 格式，或在桌面端内置/安装 ffmpeg）');
+  }
+
+  /// Resolves a bundled `ffmpeg` executable before falling back to `PATH`.
+  static Future<String?> resolveFfmpegExecutable({
+    String? exeDirOverride,
+    String? dataDirOverride,
+  }) async {
+    final String binName = Platform.isWindows ? 'ffmpeg.exe' : 'ffmpeg';
+    final String? envPath = Platform.environment['JHENTAI_FFMPEG_PATH']?.trim();
+    if (envPath != null && envPath.isNotEmpty && await File(envPath).exists()) {
+      return envPath;
+    }
+    final String exeDir = exeDirOverride ?? p.dirname(Platform.resolvedExecutable);
+    final List<String> candidates = <String>[
+      p.join(exeDir, 'bin', binName),
+      p.join(exeDir, binName),
+      p.join(
+        exeDir,
+        'data',
+        'flutter_assets',
+        'assets',
+        'bin',
+        Platform.operatingSystem,
+        binName,
+      ),
+    ];
+    if (dataDirOverride != null && dataDirOverride.isNotEmpty) {
+      candidates.add(p.join(dataDirOverride, 'bin', binName));
+    } else {
+      try {
+        candidates.add(p.join(pathService.jhDataDir.path, 'bin', binName));
+      } on Object {
+        // PathService may not be initialized in isolated tests.
+      }
+    }
+    for (final String candidate in candidates) {
+      if (await File(candidate).exists()) {
+        return candidate;
+      }
+    }
+    return binName;
   }
 
   static bool _looksLikeWav(Uint8List bytes) =>

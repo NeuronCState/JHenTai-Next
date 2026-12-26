@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:jhentai/src/service/inference/inference_safety.dart';
 import 'package:jhentai/src/service/inference/inference_task.dart';
+import 'package:jhentai/src/service/inference/native_image_decoder.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/service/inference/onnx_runtime.dart';
 import 'package:jhentai/src/service/inference/onnx_super_resolution_engine.dart';
@@ -71,6 +72,22 @@ void registerSrAndMediaSmokeTests(Directory Function() getTempDir) {
         'from ${resp['originalWidth']}x${resp['originalHeight']}',
       );
     }
+
+    final Stopwatch skiaSw = Stopwatch()..start();
+    final skiaDecoded = await decodeRgbFast(webp, maxLongEdge: 128);
+    skiaSw.stop();
+    expect(skiaDecoded, isNotNull);
+    expect(skiaDecoded!.width, 128);
+    expect(skiaDecoded.height, 96);
+    expect(skiaDecoded.originalWidth, width);
+    expect(skiaDecoded.originalHeight, height);
+    expect(skiaDecoded.rgb.length, 128 * 96 * 3);
+    // ignore: avoid_print
+    print(
+      '[SMOKE] Skia decodeRgbFast: elapsed=${skiaSw.elapsedMilliseconds}ms '
+      'decoded=${skiaDecoded.width}x${skiaDecoded.height} '
+      'from ${skiaDecoded.originalWidth}x${skiaDecoded.originalHeight}',
+    );
   });
 
   test(

@@ -29,6 +29,9 @@ import java.nio.LongBuffer
 import java.nio.ShortBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import android.os.Handler
+import android.os.Looper
 
 /**
  * Utility class for float16 conversions
@@ -144,6 +147,19 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
 
     // Lock to serialize method handler and cleanup to prevent use-after-close races
     private val lock = Any()
+
+    // Background thread pool so concurrent ONNX sessions (e.g. SR + Whisper + OCR)
+    // do not block each other or the platform thread.
+    private val inferenceExecutor = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun postSuccess(result: Result, value: Any?) {
+        mainHandler.post { result.success(value) }
+    }
+
+    private fun postError(result: Result, code: String, message: String?, details: Any?) {
+        mainHandler.post { result.error(code, message, details) }
+    }
 
     private fun ortTypeToString(type: OnnxJavaType): String {
         return when (type.toString()) {
@@ -1230,8 +1246,9 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
     override fun onDetachedFromEngine(
         @NonNull binding: FlutterPlugin.FlutterPluginBinding,
     ) {
-        // Stop accepting new calls before acquiring the lock
+        // Stop accepting new calls and stop scheduling new inference work
         channel.setMethodCallHandler(null)
+        inferenceExecutor.shutdown()
 
         // Wait for any in-flight handler call to finish, then clean up
         synchronized(lock) {

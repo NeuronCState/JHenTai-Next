@@ -19,6 +19,7 @@
 #include <mutex>
 #include <onnxruntime_cxx_api.h>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #define FLUTTER_ONNXRUNTIME_PLUGIN(obj)                                                                                \
@@ -139,11 +140,56 @@ static void method_call_handler(FlMethodChannel *channel, FlMethodCall *method_c
   flutter_onnxruntime_plugin_handle_method_call(self, method_call);
 }
 
+struct AsyncOnnxCall {
+  FlutterOnnxruntimePlugin *self;
+  FlMethodCall *method_call;
+  FlValue *args;
+  gboolean is_create_session;
+  FlMethodResponse *response;
+};
+
+static gboolean finish_async_onnx_call(gpointer user_data) {
+  auto *data = static_cast<AsyncOnnxCall *>(user_data);
+  if (data->response != nullptr) {
+    fl_method_call_respond(data->method_call, data->response, nullptr);
+    g_object_unref(data->response);
+  } else {
+    g_autoptr(FlMethodResponse) fallback =
+        FL_METHOD_RESPONSE(fl_method_error_response_new("INTERNAL_ERROR", "Failed to process method call", nullptr));
+    fl_method_call_respond(data->method_call, fallback, nullptr);
+  }
+  fl_value_unref(data->args);
+  g_object_unref(data->method_call);
+  g_object_unref(data->self);
+  delete data;
+  return G_SOURCE_REMOVE;
+}
+
 // Handler for method calls from Dart
 static void flutter_onnxruntime_plugin_handle_method_call(FlutterOnnxruntimePlugin *self, FlMethodCall *method_call) {
   g_autoptr(FlMethodResponse) response = nullptr;
   const gchar *method = fl_method_call_get_name(method_call);
   FlValue *args = fl_method_call_get_args(method_call);
+
+  // Run expensive session creation and inference off the GTK main thread.
+  if (strcmp(method, "createSession") == 0 || strcmp(method, "runInference") == 0) {
+    auto *data = new AsyncOnnxCall{
+        FLUTTER_ONNXRUNTIME_PLUGIN(g_object_ref(self)),
+        FL_METHOD_CALL(g_object_ref(method_call)),
+        fl_value_ref(args),
+        strcmp(method, "createSession") == 0,
+        nullptr,
+    };
+    std::thread([data]() {
+      if (data->is_create_session) {
+        data->response = create_session(data->self, data->args);
+      } else {
+        data->response = run_inference(data->self, data->args);
+      }
+      g_idle_add(finish_async_onnx_call, data);
+    }).detach();
+    return;
+  }
 
   // Dispatch the call to the appropriate handler function.
   // Each handler function now directly returns an FlMethodResponse.

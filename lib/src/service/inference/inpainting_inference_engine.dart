@@ -9,6 +9,7 @@ import '../engine/engine_contract.dart';
 import 'inference_exception.dart';
 import 'inference_safety.dart';
 import 'inference_task.dart';
+import 'native_image_decoder.dart';
 import 'onnx_ocr_engine.dart' show OnnxProviderResolver;
 import 'onnx_runtime.dart';
 
@@ -105,7 +106,7 @@ class MiganOnnxInpaintingInferenceEngine implements InpaintingInferenceEngine {
 
     final Uint8List encoded = await inputFile.readAsBytes();
     token.throwIfCancelled();
-    final image.Image? decoded = image.decodeImage(encoded);
+    final image.Image? decoded = await decodeImageFast(encoded);
     if (decoded == null) {
       throw StateError('unsupported inpainting image');
     }

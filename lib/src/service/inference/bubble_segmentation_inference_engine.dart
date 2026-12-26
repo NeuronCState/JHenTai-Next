@@ -10,6 +10,7 @@ import '../engine/engine_contract.dart';
 import 'inference_exception.dart';
 import 'inference_safety.dart';
 import 'inference_task.dart';
+import 'native_image_decoder.dart';
 import 'onnx_ocr_engine.dart' show OnnxProviderResolver;
 import 'onnx_runtime.dart';
 
@@ -78,7 +79,7 @@ class BubbleSegmentationInferenceEngine {
     if (!await file.exists() || await file.length() > 80 * 1024 * 1024) {
       throw StateError('bubble segmentation input is missing or exceeds 80 MiB');
     }
-    final img.Image? decoded = img.decodeImage(await file.readAsBytes());
+    final img.Image? decoded = await decodeImageFast(await file.readAsBytes());
     if (decoded == null) {
       throw StateError('unsupported bubble segmentation input image');
     }

@@ -11,6 +11,7 @@ import 'package:swipelab_webp/swipelab_webp.dart';
 import 'inference_exception.dart';
 import 'inference_task.dart';
 import 'inference_safety.dart';
+import 'native_image_decoder.dart';
 import 'onnx_ocr_engine.dart' show OnnxProviderResolver;
 import 'onnx_runtime.dart';
 import 'onnx_super_resolution_raster.dart';
@@ -338,7 +339,29 @@ class OnnxSuperResolutionInferenceEngine
         // Fall back to pure-Dart decoder for exotic/unsupported formats.
       }
     }
-    final image.Image? decoded = image.decodeImage(await file.readAsBytes());
+    final Uint8List encoded = await file.readAsBytes();
+    final ({
+      Uint8List rgb,
+      Uint8List? alpha,
+      int width,
+      int height,
+      int originalWidth,
+      int originalHeight,
+    })?
+    skiaResult = await decodeRgbFast(encoded, maxLongEdge: maxInputLongEdge);
+    if (skiaResult != null) {
+      return (
+        pixels: SuperResolutionPixels.fromBuffers(
+          width: skiaResult.width,
+          height: skiaResult.height,
+          rgb: skiaResult.rgb,
+          alpha: skiaResult.alpha,
+        ),
+        originalWidth: skiaResult.originalWidth,
+        originalHeight: skiaResult.originalHeight,
+      );
+    }
+    final image.Image? decoded = image.decodeImage(encoded);
     if (decoded == null) {
       throw StateError('unsupported super-resolution image');
     }

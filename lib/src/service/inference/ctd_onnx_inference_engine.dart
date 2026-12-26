@@ -12,6 +12,7 @@ import 'ctd_model_evidence.dart';
 import 'inference_exception.dart';
 import 'inference_safety.dart';
 import 'inference_task.dart';
+import 'native_image_decoder.dart';
 import 'onnx_ocr_engine.dart' show OnnxProviderResolver;
 import 'onnx_runtime.dart';
 
@@ -64,7 +65,7 @@ class CtdOnnxInferenceEngine {
     if (!await sourceFile.exists() || await sourceFile.length() > 80 << 20) {
       throw StateError('CTD input is missing or exceeds 80 MiB');
     }
-    final image.Image? decoded = image.decodeImage(
+    final image.Image? decoded = await decodeImageFast(
       await sourceFile.readAsBytes(),
     );
     if (decoded == null) {

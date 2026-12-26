@@ -9,6 +9,7 @@ import 'package:jhentai/src/utils/oriented_rect.dart';
 
 import 'inference_exception.dart';
 import 'inference_task.dart';
+import 'native_image_decoder.dart';
 import 'inference_safety.dart';
 import 'manga_ocr_language_advisor.dart';
 import 'ocr_inference_engine.dart';
@@ -140,7 +141,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
       );
     }
 
-    final image.Image? decoded = image.decodeImage(
+    final image.Image? decoded = await decodeImageFast(
       await inputFile.readAsBytes(),
     );
     if (decoded == null) {

@@ -1,7 +1,10 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:jhentai/src/service/image_translation_service.dart';
+import 'package:jhentai/src/service/inference/audio_pcm_decoder.dart';
+import 'package:jhentai/src/service/inference/native_image_decoder.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:path/path.dart' as p;
@@ -80,6 +83,43 @@ void main() {
         fishAudioSetting.resolveReferenceAudioPath(oldAbsolute),
         audio.path,
       );
+    });
+  });
+
+  group('Cross-platform native image decoder & ffmpeg discovery', () {
+    test('decodeImageFast decodes and downscales a PNG cleanly', () async {
+      final img.Image src = img.Image(width: 120, height: 80, numChannels: 3);
+      for (int y = 0; y < src.height; y++) {
+        for (int x = 0; x < src.width; x++) {
+          src.setPixelRgb(x, y, x * 2, y * 3, (x + y) & 0xff);
+        }
+      }
+      final encoded = img.encodePng(src);
+      final img.Image? decoded = await decodeImageFast(
+        encoded,
+        maxLongEdge: 60,
+      );
+      expect(decoded, isNotNull);
+      expect(decoded!.width, 60);
+      expect(decoded.height, 40);
+    });
+
+    test('AudioPcmDecoder.resolveFfmpegExecutable finds bundled bin/ffmpeg', () async {
+      final Directory tmp = Directory.systemTemp.createTempSync('jht_ffmpeg_');
+      try {
+        final String binName = Platform.isWindows ? 'ffmpeg.exe' : 'ffmpeg';
+        final File fake = File(p.join(tmp.path, 'bin', binName));
+        await fake.parent.create(recursive: true);
+        await fake.writeAsBytes(const <int>[0, 1, 2, 3]);
+        final String? resolved = await AudioPcmDecoder.resolveFfmpegExecutable(
+          exeDirOverride: tmp.path,
+        );
+        expect(resolved, fake.path);
+      } finally {
+        try {
+          tmp.deleteSync(recursive: true);
+        } catch (_) {}
+      }
     });
   });
 }

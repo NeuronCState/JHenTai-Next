@@ -18,7 +18,9 @@
 #include <flutter/standard_method_codec.h>
 
 #include <memory>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 // Include our implementation headers
 #include "src/session_manager.h"
@@ -98,7 +100,29 @@ void FlutterOnnxruntimePlugin::HandleMethodCall(
 
   // Session-related methods
   if (method_name == "createSession") {
-    HandleCreateSession(method_call, std::move(result));
+    auto copied_args = std::make_unique<flutter::EncodableValue>(
+        method_call.arguments() ? *method_call.arguments() : flutter::EncodableValue());
+    auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(result.release());
+    std::thread([this, method_name, args = std::move(copied_args), shared_result]() mutable {
+      auto wrapper = std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
+          [shared_result](const flutter::EncodableValue *value) {
+            if (value) {
+              shared_result->Success(*value);
+            } else {
+              shared_result->Success();
+            }
+          },
+          [shared_result](const std::string &code, const std::string &message, const flutter::EncodableValue *details) {
+            if (details) {
+              shared_result->Error(code, message, *details);
+            } else {
+              shared_result->Error(code, message);
+            }
+          },
+          [shared_result]() { shared_result->NotImplemented(); });
+      flutter::MethodCall<flutter::EncodableValue> call_copy(method_name, std::move(args));
+      HandleCreateSession(call_copy, std::move(wrapper));
+    }).detach();
     return;
   } else if (method_name == "getAvailableProviders") {
     HandleGetAvailableProviders(method_call, std::move(result));
@@ -107,7 +131,29 @@ void FlutterOnnxruntimePlugin::HandleMethodCall(
     HandleGetRuntimeInfo(method_call, std::move(result));
     return;
   } else if (method_name == "runInference") {
-    HandleRunInference(method_call, std::move(result));
+    auto copied_args = std::make_unique<flutter::EncodableValue>(
+        method_call.arguments() ? *method_call.arguments() : flutter::EncodableValue());
+    auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(result.release());
+    std::thread([this, method_name, args = std::move(copied_args), shared_result]() mutable {
+      auto wrapper = std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
+          [shared_result](const flutter::EncodableValue *value) {
+            if (value) {
+              shared_result->Success(*value);
+            } else {
+              shared_result->Success();
+            }
+          },
+          [shared_result](const std::string &code, const std::string &message, const flutter::EncodableValue *details) {
+            if (details) {
+              shared_result->Error(code, message, *details);
+            } else {
+              shared_result->Error(code, message);
+            }
+          },
+          [shared_result]() { shared_result->NotImplemented(); });
+      flutter::MethodCall<flutter::EncodableValue> call_copy(method_name, std::move(args));
+      HandleRunInference(call_copy, std::move(wrapper));
+    }).detach();
     return;
   } else if (method_name == "closeSession") {
     HandleCloseSession(method_call, std::move(result));

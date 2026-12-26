@@ -11,6 +11,7 @@ import '../engine/engine_contract.dart';
 import 'inference_exception.dart';
 import 'inference_safety.dart';
 import 'inference_task.dart';
+import 'native_image_decoder.dart';
 import 'onnx_model_store.dart';
 import 'onnx_ocr_engine.dart' show OnnxProviderResolver;
 import 'onnx_runtime.dart';
@@ -74,7 +75,7 @@ class PpocrDetOnnxInferenceEngine {
     if (!await sourceFile.exists() || await sourceFile.length() > 80 << 20) {
       throw StateError('PP-OCR det input is missing or exceeds 80 MiB');
     }
-    final image.Image? decoded = image.decodeImage(
+    final image.Image? decoded = await decodeImageFast(
       await sourceFile.readAsBytes(),
     );
     if (decoded == null) {
