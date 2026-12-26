@@ -30,6 +30,7 @@ import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/service/engine/engine_registry.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/lan_protocol_v2.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/setting/super_resolution_setting.dart';
@@ -52,6 +53,20 @@ import 'package:jhentai/src/utils/file_util.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:path/path.dart' as p;
 
+class _LanInFlightPageRequest {
+  final Future<({String path, double? width, double? height, Uint8List? bytes})>
+  future;
+  final LanRequestCancellation cancellation;
+  int generation;
+  int refCount = 1;
+
+  _LanInFlightPageRequest({
+    required this.future,
+    required this.cancellation,
+    required this.generation,
+  });
+}
+
 class NativeReaderSession {
   final String sessionId;
   final String source;
@@ -72,14 +87,24 @@ class NativeReaderSession {
 
   /// Online thumbnail href cache (pageIndex -> href).
   final Map<int, String> onlinePageHrefs = <int, String>{};
+
+  /// Cancelled on close so the LAN host stops serving this session's pages.
+  final LanRequestCancellation lanCancellation = LanRequestCancellation();
+  final Map<int, LanRequestCancellation> lanPageCancellations =
+      <int, LanRequestCancellation>{};
+  final Map<int, LanRequestCancellation> lanSrCancellations =
+      <int, LanRequestCancellation>{};
   final onlineImages = <int, GalleryImage>{};
   final onlineImageRequests =
       <int, ({Future<GalleryImage> future, bool refresh})>{};
+  final lanPageRequests =
+      <
+        int,
+        _LanInFlightPageRequest
+      >{};
   final Map<int, String> lastReloadKeys = <int, String>{};
   final Map<int, GalleryThumbnail> thumbnails = {};
   final Map<int, String> loadedPagePaths = {};
-  final Map<int, GalleryImage> transientLanImages = {};
-  final Map<int, Future<GalleryImage?>> transientLanRequests = {};
   final LinkedHashMap<int, Uint8List> memoryPageBytes =
       LinkedHashMap<int, Uint8List>();
   final LinkedHashMap<int, Uint8List> memorySrBytes =
@@ -120,12 +145,15 @@ void _logTranslationFailure(String message, Object error, StackTrace stack) {
 
 /// Manages headless Dart reader sessions backing the native SwiftUI Reader.
 class NativeReaderSessionManager {
-  static const int _maxTransientLanPages = 32;
   static const int _maxConcurrentPrefetches = 2;
   final NativeImageResolver _imageResolver;
   final LanSharingRuntime? _lanRuntime;
   LanSharingRuntime get _runtime => _lanRuntime ?? lanSharingRuntime;
   final Duration _lanImageTimeout;
+
+  /// How long the host is skipped after it missed [_lanImageTimeout].
+  final Duration _lanSlowBackoff;
+  DateTime? _lanSlowUntil;
   final Duration _retryDelay;
   final Future<GalleryImage> Function(String href, bool forceRefresh)?
   _onlineImagePageLoader;
@@ -173,7 +201,8 @@ class NativeReaderSessionManager {
     this.lanManifestLoader,
     this.lanPageLoader,
     LanSharingRuntime? lanRuntime,
-    Duration lanImageTimeout = const Duration(seconds: 12),
+    Duration lanImageTimeout = const Duration(seconds: 5),
+    Duration lanSlowBackoff = const Duration(seconds: 30),
     Duration retryDelay = const Duration(milliseconds: 350),
     Future<GalleryImage> Function(String href, bool forceRefresh)?
     onlineImagePageLoader,
@@ -194,6 +223,7 @@ class NativeReaderSessionManager {
   }) : _imageResolver = imageResolver,
        _lanRuntime = lanRuntime,
        _lanImageTimeout = lanImageTimeout,
+       _lanSlowBackoff = lanSlowBackoff,
        _retryDelay = retryDelay,
        _onlineImagePageLoader = onlineImagePageLoader,
        _onlineImagePageWithReloadLoader = onlineImagePageWithReloadLoader,
@@ -307,6 +337,7 @@ class NativeReaderSessionManager {
           initialHrefs[page.pageIndex] = page.thumbnail.replacedMPVHref(
             page.pageIndex + 1,
           );
+          initialThumbnails[page.pageIndex] = page.thumbnail;
         }
         break;
 
@@ -562,8 +593,75 @@ class NativeReaderSessionManager {
     );
   }
 
-  Future<Map<String, dynamic>> getPageImage(Map<String, dynamic> args) async {
+  Future<Map<String, dynamic>> getPageImage(Map<String, dynamic> args) =>
+      _loadPageImage(args, prefetch: false);
+
+  static bool _isWebpBytes(List<int> bytes) =>
+      bytes.length >= 12 &&
+      bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50;
+
+  Future<Map<String, dynamic>> cancelPageLoad(Map<String, dynamic> args) async {
+    final String? sessionId = args['sessionId']?.toString();
+    final NativeReaderSession? session =
+        sessionId == null ? null : _sessions[sessionId];
+    if (session == null) {
+      return const <String, dynamic>{'cancelled': false};
+    }
+    final int? pageIndex = (args['pageIndex'] as num?)?.toInt();
+    if (pageIndex == null) {
+      return const <String, dynamic>{'cancelled': false};
+    }
+    final int? generation = (args['requestGeneration'] as num?)?.toInt();
+    final _LanInFlightPageRequest? active = session.lanPageRequests[pageIndex];
+    if (active != null &&
+        generation != null &&
+        active.generation != 0 &&
+        active.generation != generation) {
+      // Stale cancel from an earlier scroll-away; do not kill the newer load.
+      return const <String, dynamic>{'cancelled': false};
+    }
+    session.pendingPrefetchPages.remove(pageIndex);
+    final LanRequestCancellation? srCancel =
+        session.lanSrCancellations.remove(pageIndex);
+    srCancel?.cancel();
+    if (active != null) {
+      active.cancellation.cancel();
+      if (identical(session.lanPageRequests[pageIndex], active)) {
+        session.lanPageRequests.remove(pageIndex);
+      }
+      return const <String, dynamic>{'cancelled': true};
+    }
+    final LanRequestCancellation? pageCancel =
+        session.lanPageCancellations.remove(pageIndex);
+    pageCancel?.cancel();
+    return <String, dynamic>{'cancelled': pageCancel != null || srCancel != null};
+  }
+
+  Future<Map<String, dynamic>> _loadPageImage(
+    Map<String, dynamic> args, {
+    required bool prefetch,
+  }) async {
     final NativeReaderSession session = _requireSession(args);
+    return LanRequestOptions(
+      priority:
+          prefetch
+              ? LanImageRequestPriority.prefetch
+              : LanImageRequestPriority.current,
+      cancellation: session.lanCancellation,
+    ).run(() => _resolvePageImage(session, args));
+  }
+
+  Future<Map<String, dynamic>> _resolvePageImage(
+    NativeReaderSession session,
+    Map<String, dynamic> args,
+  ) async {
     final int? pageIndex = (args['pageIndex'] as num?)?.toInt();
     if (pageIndex == null ||
         pageIndex < 0 ||
@@ -601,40 +699,107 @@ class NativeReaderSessionManager {
           cachedPath != null &&
           await File(cachedPath).exists()) {
         resolvedPath = cachedPath;
-      } else if (zeroStorage) {
-        final mem = await lanSharingRuntime.fetchCachedImageBytes(
-          session.onlinePageHrefs[pageIndex] ?? '',
-          galleryUrl: session.galleryUrl,
-          pageIndex: pageIndex,
-          sourceDeviceId: session.sourceDeviceId,
-        );
-        if (mem != null && mem.bytes.isNotEmpty) {
-          _storeMemoryPageBytes(
-            session,
-            pageIndex,
-            Uint8List.fromList(mem.bytes),
-          );
-          inMemorySourceBytes = session.memoryPageBytes[pageIndex];
-          resolvedPath = 'mem://reader/${session.sessionId}/$pageIndex/orig';
-          width = mem.image.width;
-          height = mem.image.height;
-        } else {
-          throw PlatformException(code: 'LAN_PAGE_UNAVAILABLE');
-        }
       } else {
-        final image = await (lanPageLoader ??
-            lanSharingRuntime.fetchCachedImage)(
-          session.onlinePageHrefs[pageIndex] ?? '',
-          galleryUrl: session.galleryUrl,
-          pageIndex: pageIndex,
-          sourceDeviceId: session.sourceDeviceId,
-          returnLocalPath: true,
-        );
-        resolvedPath = image?.path;
-        width = image?.width;
-        height = image?.height;
-        if (resolvedPath == null) {
-          throw PlatformException(code: 'LAN_PAGE_UNAVAILABLE');
+        final int requestGeneration =
+            (args['requestGeneration'] as num?)?.toInt() ?? 0;
+        final _LanInFlightPageRequest? existing =
+            !forceRefresh ? session.lanPageRequests[pageIndex] : null;
+        final bool canReuse =
+            existing != null && !existing.cancellation.isCancelled;
+        final _LanInFlightPageRequest entry;
+        if (canReuse) {
+          entry = existing;
+          entry.refCount++;
+          if (requestGeneration > entry.generation) {
+            entry.generation = requestGeneration;
+          }
+        } else {
+          final LanRequestCancellation pageCancel = LanRequestCancellation();
+          final void Function() detachParent = session.lanCancellation
+              .addListener(pageCancel.cancel);
+          late final _LanInFlightPageRequest created;
+          final Future<
+            ({String path, double? width, double? height, Uint8List? bytes})
+          >
+          future = LanRequestOptions(
+            priority: LanRequestOptions.current.priority,
+            cancellation: pageCancel,
+          ).run(() async {
+            try {
+              if (zeroStorage) {
+                final mem = await lanSharingRuntime.fetchCachedImageBytes(
+                  session.onlinePageHrefs[pageIndex] ?? '',
+                  galleryUrl: session.galleryUrl,
+                  pageIndex: pageIndex,
+                  sourceDeviceId: session.sourceDeviceId,
+                );
+                if (mem != null && mem.bytes.isNotEmpty) {
+                  final bytes = Uint8List.fromList(mem.bytes);
+                  _storeMemoryPageBytes(session, pageIndex, bytes);
+                  return (
+                    path: 'mem://reader/${session.sessionId}/$pageIndex/orig',
+                    width: mem.image.width,
+                    height: mem.image.height,
+                    bytes: bytes,
+                  );
+                }
+                throw PlatformException(code: 'LAN_PAGE_UNAVAILABLE');
+              }
+              final image = await (lanPageLoader ??
+                  lanSharingRuntime.fetchCachedImage)(
+                session.onlinePageHrefs[pageIndex] ?? '',
+                galleryUrl: session.galleryUrl,
+                pageIndex: pageIndex,
+                sourceDeviceId: session.sourceDeviceId,
+                returnLocalPath: true,
+              );
+              final path = image?.path;
+              if (path == null) {
+                throw PlatformException(code: 'LAN_PAGE_UNAVAILABLE');
+              }
+              return (
+                path: path,
+                width: image?.width,
+                height: image?.height,
+                bytes: null,
+              );
+            } finally {
+              detachParent();
+              if (!forceRefresh &&
+                  identical(session.lanPageRequests[pageIndex], created)) {
+                session.lanPageRequests.remove(pageIndex);
+              }
+            }
+          });
+          created = _LanInFlightPageRequest(
+            future: future,
+            cancellation: pageCancel,
+            generation: requestGeneration,
+          );
+          if (!forceRefresh) {
+            session.lanPageRequests[pageIndex] = created;
+          }
+          entry = created;
+        }
+        final ({String path, double? width, double? height, Uint8List? bytes})
+        fetched;
+        try {
+          fetched = await entry.future;
+        } finally {
+          entry.refCount--;
+          if (entry.refCount <= 0 &&
+              !entry.cancellation.isCancelled &&
+              !identical(session.lanPageRequests[pageIndex], entry)) {
+            entry.cancellation.cancel();
+          }
+        }
+        resolvedPath = fetched.path;
+        width = fetched.width;
+        height = fetched.height;
+        if (fetched.bytes != null) {
+          inMemorySourceBytes = fetched.bytes;
+        } else {
+          session.loadedPagePaths[pageIndex] = resolvedPath;
         }
       }
     } else if (session.source == 'local' || session.source == 'archive') {
@@ -664,12 +829,13 @@ class NativeReaderSessionManager {
         }
       }
       if (resolvedPath == null && img != null && img.url.isNotEmpty) {
-        final NativeImageResolveResult remote =
-            await _imageResolver.resolveImagePath(
-          url: img.url,
-          galleryId: session.gid,
-          pageIndex: pageIndex,
-          forceRefresh: forceRefresh,
+        final NativeImageResolveResult remote = await _withSharedLanPriority(
+          () => _imageResolver.resolveImagePath(
+            url: img.url,
+            galleryId: session.gid,
+            pageIndex: pageIndex,
+            forceRefresh: forceRefresh,
+          ),
         );
         resolvedPath = remote.filePath;
         imageUrl = img.url;
@@ -726,6 +892,69 @@ class NativeReaderSessionManager {
             LanPeerConnectionState.connected,
       );
       try {
+        final int maxOutputLongEdge =
+            (Platform.isIOS || Platform.isAndroid) ? 4200 : 5600;
+        final String? targetDeviceId =
+            hasPreferredLan ? preferredLanId : null;
+        final bool canZeroUpload =
+            session.source == 'lan' &&
+            (session.galleryUrl?.isNotEmpty ?? false) &&
+            (!hasPreferredLan || preferredLanId == session.sourceDeviceId);
+        LanRequestCancellation? srCancel;
+        Future<List<int>?> requestRemoteSr(
+          Future<List<int>> Function() readFallbackBytes,
+        ) async {
+          final LanRequestCancellation cancel = LanRequestCancellation();
+          srCancel = cancel;
+          session.lanSrCancellations.remove(pageIndex)?.cancel();
+          session.lanSrCancellations[pageIndex] = cancel;
+          try {
+            return await LanRequestOptions(
+              priority: LanRequestOptions.current.priority,
+              cancellation: cancel,
+            ).run(
+              () async {
+                if (canZeroUpload) {
+                  final List<int>? zeroUploadResult = await lanSharingRuntime
+                      .trustService
+                      .requestRemoteSuperResolve(
+                        deviceId: targetDeviceId,
+                        params: <String, dynamic>{
+                          'galleryUrl': session.galleryUrl,
+                          'pageIndex': pageIndex,
+                          if (session.onlinePageHrefs[pageIndex] != null)
+                            'imagePageHref': session.onlinePageHrefs[pageIndex],
+                          'modelId': superResolutionSetting.onnxModelId.value,
+                          'maxOutputLongEdge': maxOutputLongEdge,
+                        },
+                      );
+                  if (zeroUploadResult != null && zeroUploadResult.isNotEmpty) {
+                    return zeroUploadResult;
+                  }
+                  if (cancel.isCancelled) {
+                    return null;
+                  }
+                }
+                final List<int> inputBytes = await readFallbackBytes();
+                if (cancel.isCancelled) {
+                  return null;
+                }
+                return lanSharingRuntime.trustService.requestRemoteSuperResolve(
+                  deviceId: targetDeviceId,
+                  params: <String, dynamic>{
+                    'imageBytes': inputBytes,
+                    'modelId': superResolutionSetting.onnxModelId.value,
+                    'maxOutputLongEdge': maxOutputLongEdge,
+                  },
+                );
+              },
+            );
+          } finally {
+            if (identical(session.lanSrCancellations[pageIndex], cancel)) {
+              session.lanSrCancellations.remove(pageIndex);
+            }
+          }
+        }
         if (relativePathForOverlays != null) {
           final String srPath = superResolutionService
               .computeImageOutputAbsolutePath(relativePathForOverlays);
@@ -745,15 +974,9 @@ class NativeReaderSessionManager {
               finalPath = 'mem://reader/${session.sessionId}/$pageIndex/sr';
               isSuperResolved = true;
             } else {
-              final List<int> inputBytes =
-                  inMemorySourceBytes ?? await File(finalPath).readAsBytes();
-              final List<int>? upscaledBytes =
-                  await lanSharingRuntime.trustService.requestRemoteSuperResolve(
-                deviceId: hasPreferredLan ? preferredLanId : null,
-                params: <String, dynamic>{
-                  'imageBytes': inputBytes,
-                  'modelId': superResolutionSetting.onnxModelId.value,
-                },
+              final List<int>? upscaledBytes = await requestRemoteSr(
+                () async =>
+                    inMemorySourceBytes ?? await File(finalPath).readAsBytes(),
               );
               if (upscaledBytes != null && upscaledBytes.isNotEmpty) {
                 final Uint8List srData = Uint8List.fromList(upscaledBytes);
@@ -761,39 +984,73 @@ class NativeReaderSessionManager {
                 inMemoryDisplayBytes = srData;
                 finalPath = 'mem://reader/${session.sessionId}/$pageIndex/sr';
                 isSuperResolved = true;
+                log.info(
+                  'LAN super-resolution received (mem): page=$pageIndex bytes=${srData.length}',
+                );
               }
             }
           } else {
-            final String remoteOutPath = pageSr.outputPathFor(
-              galleryKey: '${session.bookmarkGalleryKey}|lan:${hasPreferredLan ? preferredLanId : 'auto'}',
-              pageIndex: pageIndex,
-              image: GalleryImage(url: imageUrl ?? '', path: finalPath),
+            final String remoteGalleryKey =
+                '${session.bookmarkGalleryKey}|lan:${hasPreferredLan ? preferredLanId : 'auto'}';
+            final GalleryImage sourceImage =
+                GalleryImage(url: imageUrl ?? '', path: finalPath);
+            final File remoteWebpFile = File(
+              pageSr.outputPathFor(
+                galleryKey: remoteGalleryKey,
+                pageIndex: pageIndex,
+                image: sourceImage,
+                extension: 'webp',
+              ),
             );
-            final File remoteOutFile = File(remoteOutPath);
-            if (await remoteOutFile.exists() &&
-                await remoteOutFile.length() > 0) {
-              finalPath = remoteOutFile.path;
+            final File remotePngFile = File(
+              pageSr.outputPathFor(
+                galleryKey: remoteGalleryKey,
+                pageIndex: pageIndex,
+                image: sourceImage,
+                extension: 'png',
+              ),
+            );
+            if (!forceRefresh &&
+                await remoteWebpFile.exists() &&
+                await remoteWebpFile.length() > 0) {
+              finalPath = remoteWebpFile.path;
+              isSuperResolved = true;
+            } else if (!forceRefresh &&
+                await remotePngFile.exists() &&
+                await remotePngFile.length() > 0) {
+              finalPath = remotePngFile.path;
               isSuperResolved = true;
             } else {
-              final List<int> inputBytes = await File(finalPath).readAsBytes();
-              final List<int>? upscaledBytes =
-                  await lanSharingRuntime.trustService.requestRemoteSuperResolve(
-                deviceId: hasPreferredLan ? preferredLanId : null,
-                params: <String, dynamic>{
-                  'imageBytes': inputBytes,
-                  'modelId': superResolutionSetting.onnxModelId.value,
-                },
+              final List<int>? upscaledBytes = await requestRemoteSr(
+                () => File(finalPath).readAsBytes(),
               );
               if (upscaledBytes != null && upscaledBytes.isNotEmpty) {
-                await remoteOutFile.parent.create(recursive: true);
-                await remoteOutFile.writeAsBytes(upscaledBytes, flush: true);
-                finalPath = remoteOutFile.path;
+                final File targetFile =
+                    _isWebpBytes(upscaledBytes) ? remoteWebpFile : remotePngFile;
+                await targetFile.parent.create(recursive: true);
+                final File tmpFile = File(
+                  '${targetFile.path}.tmp-${DateTime.now().microsecondsSinceEpoch}',
+                );
+                try {
+                  await tmpFile.writeAsBytes(upscaledBytes, flush: true);
+                  await tmpFile.rename(targetFile.path);
+                } finally {
+                  if (await tmpFile.exists()) {
+                    await tmpFile.delete();
+                  }
+                }
+                finalPath = targetFile.path;
                 isSuperResolved = true;
+                log.info(
+                  'LAN super-resolution received (file): page=$pageIndex bytes=${upscaledBytes.length} ext=${_isWebpBytes(upscaledBytes) ? 'webp' : 'png'}',
+                );
               }
             }
           }
         }
-        if (!isSuperResolved && !zeroStorage) {
+        if (!isSuperResolved &&
+            !zeroStorage &&
+            !(srCancel?.isCancelled ?? false)) {
           final String? upscaledPath = await pageSr.upscale(
             galleryKey: session.bookmarkGalleryKey,
             pageIndex: pageIndex,
@@ -874,7 +1131,12 @@ class NativeReaderSessionManager {
           if (mode ==
               ImageProcessingDisplayMode.repairedBackgroundEmbeddedText) {
             if (zeroStorage) {
-              final Uint8List? inputBytes = inMemoryDisplayBytes;
+              final Uint8List? inputBytes =
+                  inMemoryDisplayBytes ??
+                  // A page still cached on this device has no memory copy.
+                  (await File(finalPath).exists()
+                      ? await File(finalPath).readAsBytes()
+                      : null);
               if (inputBytes != null && inputBytes.isNotEmpty) {
                 final String sourceHash =
                     sha256.convert(inputBytes).toString();
@@ -1210,12 +1472,29 @@ class NativeReaderSessionManager {
       }
 
       final href = await _resolveOnlinePageHref(session, pageIndex);
+      if (!forceRefresh) {
+        final GalleryImage? localLanCached = await _runtime
+            .lookupLocalCachedImage(href);
+        if (localLanCached?.path != null &&
+            await File(localLanCached!.path!).exists()) {
+          session.onlineImages[pageIndex] = localLanCached;
+          return localLanCached.copyWith(url: '');
+        }
+      }
       if (zeroStorage && session.source == 'online') {
-        final memHost = await _runtime.fetchCachedImageBytes(
-          href,
-          galleryUrl: session.galleryUrl,
-          pageIndex: pageIndex,
-        );
+        final memHost =
+            forceRefresh
+                ? null
+                : await _withLanBudget(
+                  session,
+                  () => _runtime.fetchCachedImageBytes(
+                    href,
+                    galleryUrl: session.galleryUrl,
+                    pageIndex: pageIndex,
+                  ),
+                  // Storing nothing here makes the host the better source.
+                  budget: const Duration(seconds: 15),
+                );
         if (!_isOpen(session)) {
           throw PlatformException(code: 'SESSION_NOT_FOUND');
         }
@@ -1240,13 +1519,14 @@ class NativeReaderSessionManager {
         if (latestReloadKey != null && latestReloadKey.isNotEmpty) {
           session.lastReloadKeys[pageIndex] = latestReloadKey;
         }
-        final NativeImageResolveResult resolved = await _imageResolver
-            .resolveImagePath(
-              url: parsedImage.url,
-              galleryId: session.gid,
-              pageIndex: pageIndex,
-              forceRefresh: forceRefresh,
-            );
+        final NativeImageResolveResult resolved = await _withSharedLanPriority(
+          () => _imageResolver.resolveImagePath(
+            url: parsedImage.url,
+            galleryId: session.gid,
+            pageIndex: pageIndex,
+            forceRefresh: forceRefresh,
+          ),
+        );
         final String? b64 = resolved.imageBase64;
         if (b64 != null && b64.isNotEmpty) {
           final Uint8List bytes = base64Decode(b64);
@@ -1258,25 +1538,21 @@ class NativeReaderSessionManager {
           unawaited(_runtime.recordImagePage(href, parsedImage));
           return memImage;
         }
-      }
-      if (!forceRefresh) {
-        final GalleryImage? localLanCached = await _runtime
-            .lookupLocalCachedImage(href);
-        if (localLanCached?.path != null &&
-            await File(localLanCached!.path!).exists()) {
-          session.onlineImages[pageIndex] = localLanCached;
-          return localLanCached.copyWith(url: '');
+        if (resolved.filePath.isNotEmpty) {
+          final image = parsedImage.copyWith(path: resolved.filePath);
+          session.onlineImages[pageIndex] = image;
+          return image;
         }
       }
       final hostImage =
-          session.source == 'online'
+          session.source == 'online' && !forceRefresh && !_lanIsSlow
               ? await _fetchOnlineLanImage(session, pageIndex, href)
               : null;
       if (!_isOpen(session)) {
         throw PlatformException(code: 'SESSION_NOT_FOUND');
       }
       if (hostImage?.path != null) {
-        return hostImage!.copyWith(url: '');
+        return session.onlineImages[pageIndex] = hostImage!.copyWith(url: '');
       }
 
       const int maxAttempts = 3;
@@ -1303,15 +1579,35 @@ class NativeReaderSessionManager {
             session.lastReloadKeys[pageIndex] = latestReloadKey;
           }
 
-          result = await _imageResolver.resolveImagePath(
-            url: parsedImage.url,
-            galleryId: session.gid,
-            pageIndex: pageIndex,
-            forceRefresh: attemptForceRefresh,
+          result = await _withSharedLanPriority(
+            () => _imageResolver.resolveImagePath(
+              url: parsedImage.url,
+              galleryId: session.gid,
+              pageIndex: pageIndex,
+              forceRefresh: attemptForceRefresh,
+            ),
           );
         } catch (error) {
           if (!_isOpen(session)) {
             throw PlatformException(code: 'SESSION_NOT_FOUND');
+          }
+          if (isLastAttempt &&
+              session.source == 'online' &&
+              !forceRefresh &&
+              error is! PlatformException) {
+            // This device may only reach the site through the host.
+            final fromHost = await _fetchOnlineLanImage(
+              session,
+              pageIndex,
+              href,
+              budget: const Duration(seconds: 60),
+            );
+            if (!_isOpen(session)) {
+              throw PlatformException(code: 'SESSION_NOT_FOUND');
+            }
+            if (fromHost?.path != null) {
+              return session.onlineImages[pageIndex] = fromHost!.copyWith(url: '');
+            }
           }
           if (isLastAttempt ||
               (error is PlatformException &&
@@ -1374,20 +1670,48 @@ class NativeReaderSessionManager {
     }
   }
 
+  bool get _lanIsSlow => _lanSlowUntil?.isAfter(DateTime.now()) ?? false;
+
+  /// Gives the host [budget] to answer. After that the request is withdrawn
+  /// and the host is skipped for a while, so it cannot delay every page.
+  Future<T?> _withLanBudget<T extends Object>(
+    NativeReaderSession session,
+    Future<T?> Function() body, {
+    Duration? budget,
+  }) async {
+    final cancellation = LanRequestCancellation();
+    final detach = session.lanCancellation.addListener(cancellation.cancel);
+    try {
+      return await LanRequestOptions(
+        priority: LanRequestOptions.current.priority,
+        cancellation: cancellation,
+      ).run(body).timeout(
+        budget ?? _lanImageTimeout,
+        onTimeout: () {
+          cancellation.cancel();
+          _lanSlowUntil = DateTime.now().add(_lanSlowBackoff);
+          return null;
+        },
+      );
+    } on Object catch (error) {
+      log.warning('LAN reader image fetch failed: $error');
+      return null;
+    } finally {
+      detach();
+    }
+  }
+
+  /// Copies the page from the host into this device's image cache.
   Future<GalleryImage?> _fetchOnlineLanImage(
     NativeReaderSession session,
     int pageIndex,
-    String href,
-  ) async {
+    String href, {
+    Duration? budget,
+  }) async {
     if (!_isOpen(session) ||
         !advancedSetting.enableLanSharing.value ||
         advancedSetting.lanServerMode.value) {
       return null;
-    }
-    final cached = session.transientLanImages.remove(pageIndex);
-    if (cached?.path != null && File(cached!.path!).existsSync()) {
-      session.transientLanImages[pageIndex] = cached;
-      return cached;
     }
     final host = _runtime.trustService.connectedOffloadPeer(
       permissions: {LanSharePermission.imageCache},
@@ -1395,51 +1719,23 @@ class NativeReaderSessionManager {
     if (host == null) {
       return null;
     }
-    return session.transientLanRequests.putIfAbsent(pageIndex, () async {
-      bool timedOut = false;
-      try {
-        final request = _runtime
-            .fetchCachedImage(
-              href,
-              galleryUrl: session.galleryUrl,
-              pageIndex: pageIndex,
-              sourceDeviceId: host.deviceId,
-              returnLocalPath: true,
-              transient: true,
-            )
-            .then((image) {
-              final filePath = image?.path;
-              if (filePath == null) {
-                return null;
-              }
-              if (timedOut || !_isOpen(session)) {
-                _deleteTransientImage(filePath);
-                return null;
-              }
-              if (session.transientLanImages.length >= _maxTransientLanPages) {
-                final oldest = session.transientLanImages.keys.first;
-                final evicted = session.transientLanImages.remove(oldest)!;
-                session.loadedPagePaths.remove(oldest);
-                _deleteTransientImage(evicted.path!);
-              }
-              session.transientLanImages[pageIndex] = image!;
-              return image;
-            });
-        return await request.timeout(
-          _lanImageTimeout,
-          onTimeout: () {
-            timedOut = true;
-            return null;
-          },
-        );
-      } on Object catch (error) {
-        log.warning('LAN reader image fetch failed: $error');
-        return null;
-      } finally {
-        session.transientLanRequests.remove(pageIndex);
-      }
-    });
+    return _withLanBudget(
+      session,
+      () => _runtime.fetchCachedImage(
+        href,
+        galleryUrl: session.galleryUrl,
+        pageIndex: pageIndex,
+        sourceDeviceId: host.deviceId,
+        returnLocalPath: true,
+      ),
+      budget: budget,
+    );
   }
+
+  /// Keeps the priority but not the session cancellation, for downloads that
+  /// other sessions may be waiting on.
+  Future<T> _withSharedLanPriority<T>(Future<T> Function() body) =>
+      LanRequestOptions(priority: LanRequestOptions.current.priority).run(body);
 
   static const int _maxMemoryReaderPages = 12;
 
@@ -1465,17 +1761,6 @@ class NativeReaderSessionManager {
       session.memorySrBytes.remove(session.memorySrBytes.keys.first);
     }
     session.memorySrBytes[pageIndex] = bytes;
-  }
-
-  void _deleteTransientImage(String filePath) {
-    final file = File(filePath);
-    try {
-      if (file.existsSync()) {
-        file.deleteSync();
-      }
-    } on FileSystemException catch (error) {
-      log.warning('LAN reader temporary file cleanup failed: $error');
-    }
   }
 
   Future<Map<String, dynamic>> prefetchPages(Map<String, dynamic> args) async {
@@ -1504,7 +1789,10 @@ class NativeReaderSessionManager {
       ..addEntries([
         for (final index in requested)
           if (!session.activePrefetchPages.contains(index) &&
-              (preferSuperRes || !session.onlineImages.containsKey(index)))
+              (preferSuperRes ||
+                  (!session.onlineImages.containsKey(index) &&
+                      !session.loadedPagePaths.containsKey(index) &&
+                      !session.memoryPageBytes.containsKey(index))))
             MapEntry(index, preferSuperRes),
       ]);
     _drainPrefetchPages(session);
@@ -1518,11 +1806,11 @@ class NativeReaderSessionManager {
       final index = session.pendingPrefetchPages.keys.first;
       final preferSuperRes = session.pendingPrefetchPages.remove(index)!;
       session.activePrefetchPages.add(index);
-      unawaited(getPageImage({
+      unawaited(_loadPageImage({
         'sessionId': session.sessionId,
         'pageIndex': index,
         'preferSuperResolution': preferSuperRes,
-      }).then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
+      }, prefetch: true).then<void>((_) {}, onError: (Object _) {}).whenComplete(() {
         session.activePrefetchPages.remove(index);
         _drainPrefetchPages(session);
       }));
@@ -1635,10 +1923,21 @@ class NativeReaderSessionManager {
     if (removed == null) {
       return <String, dynamic>{'closed': false};
     }
-    for (final image in removed.transientLanImages.values) {
-      _deleteTransientImage(image.path!);
+    removed.lanCancellation.cancel();
+    for (final LanRequestCancellation cancel
+        in removed.lanSrCancellations.values) {
+      cancel.cancel();
     }
-    removed.transientLanImages.clear();
+    removed.lanSrCancellations.clear();
+    for (final _LanInFlightPageRequest req in removed.lanPageRequests.values) {
+      req.cancellation.cancel();
+    }
+    removed.lanPageRequests.clear();
+    for (final LanRequestCancellation cancel
+        in removed.lanPageCancellations.values) {
+      cancel.cancel();
+    }
+    removed.lanPageCancellations.clear();
     removed.memoryPageBytes.clear();
     removed.memorySrBytes.clear();
     _translationQueue.drop(sessionId);

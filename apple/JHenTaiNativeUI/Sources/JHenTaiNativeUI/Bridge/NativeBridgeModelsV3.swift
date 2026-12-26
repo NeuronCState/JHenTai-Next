@@ -153,8 +153,18 @@ public struct LanTrustedDeviceDTO: Sendable, Equatable, Hashable, Codable, Ident
     public let sentBytes: Int?
     public let receivedBytes: Int?
     public let transferredBytes: Int?
+    /// `LanPeerConnectionState` name; absent in older payloads.
+    public var state: String? = nil
+    /// `LanConnectionIssue` name, only while something is wrong.
+    public var issue: String? = nil
+    public var lastConnectedAt: String? = nil
 
     public var id: String { deviceId }
+}
+
+public struct LanReconnectResponse: Sendable, Equatable, Codable {
+    public let connected: Bool
+    public let issue: String?
 }
 
 public struct LanConnectedDeviceTrafficDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
@@ -163,6 +173,10 @@ public struct LanConnectedDeviceTrafficDTO: Sendable, Equatable, Hashable, Codab
     public let sentBytes: Int
     public let receivedBytes: Int
     public let transferredBytes: Int
+
+    /// Seen from this device: sending to the peer, receiving from it.
+    public var sendBytesPerSecond: Int? = nil
+    public var receiveBytesPerSecond: Int? = nil
 
     public var id: String { deviceId }
 }
@@ -209,8 +223,19 @@ public struct LanPairingRequestDTO: Sendable, Equatable, Hashable, Codable, Iden
     public let deviceName: String
     public let host: String
     public let permissions: [String]
+    /// "incoming" (default) or "outgoing": this device started the pairing.
+    public var direction: String? = nil
+    /// Short authentication code; absent for legacy plaintext pairing.
+    public var verificationCode: String? = nil
+    public var legacy: Bool? = nil
 
     public var id: String { requestId }
+    public var isOutgoing: Bool { direction == "outgoing" }
+    public var isLegacy: Bool { legacy == true }
+    public var formattedCode: String? {
+        guard let code = verificationCode, code.count == 6 else { return verificationCode }
+        return "\(code.prefix(3)) \(code.suffix(3))"
+    }
 }
 
 public struct LanHandoffItemDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
@@ -262,6 +287,7 @@ public struct LanStatusDTO: Sendable, Equatable, Codable {
     public let deviceName: String
     public let deviceId: String
     public let hostRoleEnabled: Bool?
+    public let zeroStorage: Bool?
     public let hasActiveHost: Bool?
     public let activeHostName: String?
     public let activeHostDeviceId: String?
@@ -336,6 +362,15 @@ public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiab
     public let recommended: Bool
     public let recommendationReason: String?
     public let progress: Double
+    /// All bytes arrived and the files are being checked.
+    public let isVerifying: Bool
+    /// Voice only: false when nothing on the host can run the installed model.
+    public let runtimeReady: Bool?
+    public let runtimeCommand: String?
+    /// The host can install the missing runtime by itself.
+    public let runtimeInstallable: Bool
+    public let isInstallingRuntime: Bool
+    public let runtimeError: String?
 
     public init(
         id: String,
@@ -349,7 +384,13 @@ public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiab
         isSelected: Bool = false,
         recommended: Bool = false,
         recommendationReason: String? = nil,
-        progress: Double
+        progress: Double,
+        isVerifying: Bool = false,
+        runtimeReady: Bool? = nil,
+        runtimeCommand: String? = nil,
+        runtimeInstallable: Bool = false,
+        isInstallingRuntime: Bool = false,
+        runtimeError: String? = nil
     ) {
         self.id = id
         self.area = area
@@ -363,6 +404,12 @@ public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiab
         self.recommended = recommended
         self.recommendationReason = recommendationReason
         self.progress = progress
+        self.isVerifying = isVerifying
+        self.runtimeReady = runtimeReady
+        self.runtimeCommand = runtimeCommand
+        self.runtimeInstallable = runtimeInstallable
+        self.isInstallingRuntime = isInstallingRuntime
+        self.runtimeError = runtimeError
     }
 
     public init(from decoder: Decoder) throws {
@@ -379,6 +426,12 @@ public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiab
         recommended = try container.decodeIfPresent(Bool.self, forKey: .recommended) ?? false
         recommendationReason = try container.decodeIfPresent(String.self, forKey: .recommendationReason)
         progress = try container.decode(Double.self, forKey: .progress)
+        isVerifying = try container.decodeIfPresent(Bool.self, forKey: .isVerifying) ?? false
+        runtimeReady = try container.decodeIfPresent(Bool.self, forKey: .runtimeReady)
+        runtimeCommand = try container.decodeIfPresent(String.self, forKey: .runtimeCommand)
+        runtimeInstallable = try container.decodeIfPresent(Bool.self, forKey: .runtimeInstallable) ?? false
+        isInstallingRuntime = try container.decodeIfPresent(Bool.self, forKey: .isInstallingRuntime) ?? false
+        runtimeError = try container.decodeIfPresent(String.self, forKey: .runtimeError)
     }
 
     public func withSelected(_ selected: Bool) -> AIModelItemDTO {
@@ -394,7 +447,13 @@ public struct AIModelItemDTO: Sendable, Equatable, Hashable, Codable, Identifiab
             isSelected: selected,
             recommended: recommended,
             recommendationReason: recommendationReason,
-            progress: progress
+            progress: progress,
+            isVerifying: isVerifying,
+            runtimeReady: runtimeReady,
+            runtimeCommand: runtimeCommand,
+            runtimeInstallable: runtimeInstallable,
+            isInstallingRuntime: isInstallingRuntime,
+            runtimeError: runtimeError
         )
     }
 }
@@ -410,6 +469,11 @@ public struct AIModelDownloadResponse: Sendable, Equatable, Codable {
     public let area: String
 }
 
+public struct AIModelCancelResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let id: String
+}
+
 public struct AIModelDeleteResponse: Sendable, Equatable, Codable {
     public let ok: Bool
     public let id: String
@@ -420,11 +484,13 @@ public struct AIModelProgressEvent: Sendable, Equatable, Codable {
     public let id: String
     public let area: String
     public let progress: Double
-    public let status: String // "downloading" | "installed" | "failed"
+    public let status: String // "downloading" | "verifying" | "installing_runtime" | "installed" | "not_installed" | "failed"
     public let error: String?
     public let receivedBytes: Int?
     public let totalBytes: Int?
     public let speedBytesPerSecond: Double?
+
+    public var isActive: Bool { ["downloading", "verifying", "installing_runtime"].contains(status) }
 
     public var formattedSpeed: String? {
         guard let bps = speedBytesPerSecond, bps > 0 else { return nil }

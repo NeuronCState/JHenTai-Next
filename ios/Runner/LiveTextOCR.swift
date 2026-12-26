@@ -50,9 +50,7 @@ enum LiveTextOCR {
     let (workingImage, orientation, upright, _, _) = try prepareImage(arguments)
     var request = RecognizeDocumentsRequest()
     if let languages = arguments["languages"] as? [String], !languages.isEmpty {
-      let supported = request.supportedRecognitionLanguages
-      let filtered = languages.map { Locale.Language(identifier: $0) }
-        .filter { supported.contains($0) }
+      let filtered = resolveDocumentLanguages(languages, supported: request.supportedRecognitionLanguages)
       if !filtered.isEmpty { request.textRecognitionOptions.recognitionLanguages = filtered }
     }
     request.textRecognitionOptions.automaticallyDetectLanguage =
@@ -62,7 +60,7 @@ enum LiveTextOCR {
     let recognizedLines: [RecognizedTextObservation] = observations.flatMap { observation in
       return observation.document.text.lines
     }
-    let lines: [[String: Any]] = recognizedLines.compactMap { line -> [String: Any]? in
+    let lines = deduplicateLines(recognizedLines.compactMap { line -> [String: Any]? in
       let text = line.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !text.isEmpty else { return nil }
       let box = line.boundingBox.cgRect
@@ -74,7 +72,7 @@ enum LiveTextOCR {
         "width": Double(box.width * upright.width),
         "height": Double(box.height * upright.height),
       ]
-    }
+    })
     return ["width": Double(upright.width), "height": Double(upright.height),
             "orientation": orientation.rawValue, "lines": lines]
   }
@@ -133,7 +131,7 @@ enum LiveTextOCR {
     var filteredLanguages: [String] = []
     if let languages = arguments["languages"] as? [String], !languages.isEmpty {
       let supported = (try? request.supportedRecognitionLanguages()) ?? []
-      filteredLanguages = languages.filter { supported.contains($0) }
+      filteredLanguages = resolveTextRequestLanguages(languages, supported: supported)
       if !filteredLanguages.isEmpty {
         request.recognitionLanguages = filteredLanguages
       }
@@ -197,6 +195,7 @@ enum LiveTextOCR {
         lines.append(contentsOf: fallback)
       }
     }
+    lines = deduplicateLines(lines)
     // Comic reading order. Vertical-text (tategaki) pages read right-to-left,
     // so when the majority of lines are tall columns we sort by left descending
     // (rightmost column first) then top; otherwise top-to-bottom, left-to-right.
@@ -413,20 +412,23 @@ enum LiveTextOCR {
         source = Locale.Language(identifier: detectSourceLanguage(joined))
       }
       // Prefer the high-fidelity model for quality (casual/manga dialogue is
-      // where the default/low-latency strategy degrades most).
+      // where the default/low-latency strategy degrades most). Keep the
+      // availability probe on the same strategy so asset status matches.
       let session: TranslationSession
+      let availability: LanguageAvailability
       if #available(iOS 26.4, macOS 26.4, *) {
         session = TranslationSession(
           installedSource: source, target: target, preferredStrategy: .highFidelity)
+        availability = LanguageAvailability(preferredStrategy: .highFidelity)
       } else {
         session = TranslationSession(installedSource: source, target: target)
+        availability = LanguageAvailability()
       }
       // The pair must be installed for on-device translation. `supported` but
       // not `installed` means the user has to install the language pack first
       // (iPhone: Settings > Translate > Downloaded Languages; macOS: System
       // Settings > General > Language & Region > Translation Languages);
       // apps cannot always trigger that download themselves.
-      let availability = LanguageAvailability()
       let status = await availability.status(from: source, to: target)
       switch status {
       case .unsupported:
@@ -478,12 +480,23 @@ enum LiveTextOCR {
 
     var translated = lines
     do {
-      let responses = try await session.translations(
-        from: nonEmpty.map { TranslationSession.Request(sourceText: $0) })
-      guard responses.count == nonEmpty.count else { throw NSError(domain: "LiveTextOCR", code: 12, userInfo: [:]) }
-      for (offset, index) in indices.enumerated() {
-        let value = responses[offset].targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        translated[index] = value.isEmpty ? lines[index] : value
+      let requests = indices.map { index in
+        TranslationSession.Request(
+          sourceText: lines[index],
+          clientIdentifier: String(index))
+      }
+      let responses = try await session.translations(from: requests)
+      guard responses.count == indices.count else { throw NSError(domain: "LiveTextOCR", code: 12, userInfo: [:]) }
+      for (offset, response) in responses.enumerated() {
+        let index: Int
+        if let id = response.clientIdentifier, let parsed = Int(id), translated.indices.contains(parsed) {
+          index = parsed
+        } else {
+          index = indices[offset]
+        }
+        let source = lines[index]
+        let value = sanitizeTranslatedText(response.targetText, source: source)
+        translated[index] = value.isEmpty ? source : value
       }
       return translated
     } catch {
@@ -493,7 +506,7 @@ enum LiveTextOCR {
         let source = lines[index]
         do {
           let response = try await session.translate(source)
-          let value = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+          let value = sanitizeTranslatedText(response.targetText, source: source)
           translated[index] = value.isEmpty ? source : value
         } catch {
           translated[index] = source
@@ -501,6 +514,175 @@ enum LiveTextOCR {
       }
       return translated
     }
+  }
+
+  /// Resolves requested BCP-47 language codes against Vision's supported
+  /// `VNRecognizeTextRequest` identifiers, allowing short codes like `"ja"` or
+  /// `"ko"` to match region-qualified identifiers like `"ja-JP"` or `"ko-KR"`.
+  private static func resolveTextRequestLanguages(_ requested: [String],
+                                                  supported: [String]) -> [String] {
+    var resolved: [String] = []
+    var seen = Set<String>()
+    for raw in requested {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      let reqLang = Locale.Language(identifier: trimmed)
+      let match: String? =
+        supported.first { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        ?? supported.first { candidate in
+          let candLang = Locale.Language(identifier: candidate)
+          guard candLang.languageCode == reqLang.languageCode else { return false }
+          if let reqScript = reqLang.script {
+            return candLang.script == reqScript
+          }
+          return true
+        }
+      if let match, seen.insert(match).inserted {
+        resolved.append(match)
+      }
+    }
+    return resolved
+  }
+
+  @available(iOS 26.0, macOS 26.0, *)
+  private static func resolveDocumentLanguages(_ requested: [String],
+                                               supported: [Locale.Language]) -> [Locale.Language] {
+    var resolved: [Locale.Language] = []
+    for raw in requested {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      let reqLang = Locale.Language(identifier: trimmed)
+      let match: Locale.Language? =
+        supported.first { $0 == reqLang }
+        ?? supported.first { candidate in
+          guard candidate.languageCode == reqLang.languageCode else { return false }
+          if let reqScript = reqLang.script {
+            return candidate.script == reqScript
+          }
+          return true
+        }
+      if let match, !resolved.contains(match) {
+        resolved.append(match)
+      }
+    }
+    return resolved
+  }
+
+  /// Drops duplicate OCR lines produced when overlapping document regions or
+  /// rotated-margin passes emit the same bubble twice.
+  private static func deduplicateLines(_ lines: [[String: Any]]) -> [[String: Any]] {
+    guard lines.count > 1 else { return lines }
+    var kept: [[String: Any]] = []
+    for line in lines {
+      let rect = lineRect(line)
+      let area = rect.width * rect.height
+      let text = (line["text"] as? String ?? "")
+      let norm = normalizeForDedup(text)
+      let conf = line["confidence"] as? Double ?? 0
+
+      if let existingIdx = kept.firstIndex(where: { existing in
+        let existingRect = lineRect(existing)
+        let overlap = rect.intersection(existingRect)
+        guard !overlap.isNull else { return false }
+        let minArea = min(area, existingRect.width * existingRect.height)
+        guard minArea > 0, (overlap.width * overlap.height) >= 0.65 * minArea else {
+          return false
+        }
+        let existingNorm = normalizeForDedup(existing["text"] as? String ?? "")
+        guard !norm.isEmpty && !existingNorm.isEmpty else { return false }
+        return norm == existingNorm || norm.contains(existingNorm) || existingNorm.contains(norm)
+      }) {
+        let existing = kept[existingIdx]
+        let existingText = existing["text"] as? String ?? ""
+        let existingConf = existing["confidence"] as? Double ?? 0
+        if text.count > existingText.count || (text.count == existingText.count && conf > existingConf) {
+          kept[existingIdx] = line
+        }
+      } else {
+        kept.append(line)
+      }
+    }
+    return kept
+  }
+
+  private static func normalizeForDedup(_ text: String) -> String {
+    text.components(separatedBy: .whitespacesAndNewlines).joined().lowercased()
+  }
+
+  /// Cleans Apple on-device translation output when the generative strategy
+  /// repeats the entire translated utterance back-to-back (e.g. "你好！你好！"
+  /// or "你好\n你好") even though the source text was not doubled.
+  private static func sanitizeTranslatedText(_ raw: String, source: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.count >= 4 else { return trimmed }
+    // Preserve intentional repetition if the source itself is already doubled.
+    if hasDoubledRepeat(source.trimmingCharacters(in: .whitespacesAndNewlines)) {
+      return trimmed
+    }
+    // 1. Identical non-empty lines repeated (e.g. "A\nA" or "A\nA\nA").
+    let splitLines = trimmed
+      .components(separatedBy: .newlines)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    if splitLines.count >= 2 {
+      let first = splitLines[0]
+      if first.count >= 2 && splitLines.allSatisfy({ $0 == first }) {
+        return first
+      }
+    }
+    // 2. Inline exact repeat (e.g. "你好！你好！" or "Hello world. Hello world.").
+    if let collapsed = collapseExactRepeat(trimmed) {
+      return collapsed
+    }
+    return trimmed
+  }
+
+  private static func hasDoubledRepeat(_ text: String) -> Bool {
+    guard text.count >= 4 else { return false }
+    let lines = text
+      .components(separatedBy: .newlines)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    if lines.count >= 2 && lines[0].count >= 2 && lines.allSatisfy({ $0 == lines[0] }) {
+      return true
+    }
+    return collapseExactRepeat(text) != nil
+  }
+
+  private static func collapseExactRepeat(_ text: String) -> String? {
+    let chars = Array(text)
+    let n = chars.count
+    // Check k = 2 or 3 identical contiguous copies (optionally separated by spaces).
+    for k in [2, 3] {
+      if n >= k * 2 && n % k == 0 {
+        let partLen = n / k
+        let first = String(chars[0..<partLen]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if first.count >= 2 {
+          var allMatch = true
+          for copy in 1..<k {
+            let slice = String(chars[(copy * partLen)..<((copy + 1) * partLen)])
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            if slice != first {
+              allMatch = false
+              break
+            }
+          }
+          if allMatch { return first }
+        }
+      }
+    }
+    // Check two identical halves separated by whitespace (e.g. "Hello! Hello!").
+    let mid = n / 2
+    for delta in -2...2 {
+      let splitIdx = mid + delta
+      guard splitIdx > 1 && splitIdx < n - 1 else { continue }
+      let left = String(chars[0..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+      let right = String(chars[splitIdx..<n]).trimmingCharacters(in: .whitespacesAndNewlines)
+      if left.count >= 2 && left == right {
+        return left
+      }
+    }
+    return nil
   }
 
   private static func detectSourceLanguage(_ text: String) -> String {

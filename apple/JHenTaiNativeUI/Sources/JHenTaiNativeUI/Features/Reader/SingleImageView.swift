@@ -167,6 +167,10 @@ public struct SingleImageView: View {
                 Spacer()
             }
         }
+        #if os(macOS)
+        // A sheet has no size of its own and would collapse around GeometryReader.
+        .frame(minWidth: 560, idealWidth: 900, minHeight: 480, idealHeight: 720)
+        #endif
         .task(id: loadAttempt) {
             loadFailed = false
             cgImage = nil

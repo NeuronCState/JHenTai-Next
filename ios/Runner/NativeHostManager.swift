@@ -1,6 +1,8 @@
 import AVFoundation
 import CFNetwork
+import CoreGraphics
 import Flutter
+import ImageIO
 import JHenTaiNativeUI
 import MediaPlayer
 import SwiftUI
@@ -26,6 +28,8 @@ final class NativeHostManager {
   private var flutterViewController: FlutterViewController?
   private var proxyChannel: FlutterMethodChannel?
   private var liveTextChannel: FlutterMethodChannel?
+  private var imageDecoderChannel: FlutterMethodChannel?
+  private var audioDecoderChannel: FlutterMethodChannel?
   private var volumeObservation: NSKeyValueObservation?
   private var hiddenVolumeView: MPVolumeView?
   private var volumePagingHandler: (@MainActor @Sendable (Int) -> Void)?
@@ -546,6 +550,8 @@ final class NativeHostManager {
 
     registerSystemProxyChannel()
     registerLiveTextChannel()
+    registerImageDecoderChannel()
+    registerAudioDecoderChannel()
   }
 
   private func registerSystemProxyChannel() {
@@ -644,6 +650,247 @@ final class NativeHostManager {
       }
     }
     liveTextChannel = channel
+  }
+
+  private func registerImageDecoderChannel() {
+    guard let registrar = engine.registrar(forPlugin: "NativeImageDecoder") else {
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: "jhentai/native_image_decoder",
+      binaryMessenger: registrar.messenger()
+    )
+    channel.setMethodCallHandler { call, result in
+      guard call.method == "decodeRgb",
+            let args = call.arguments as? [String: Any],
+            let path = args["path"] as? String,
+            !path.isEmpty else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let maxLongEdge = (args["maxLongEdge"] as? NSNumber)?.intValue
+      DispatchQueue.global(qos: .userInitiated).async {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DECODE_FAILED", message: "Cannot open image source", details: nil))
+          }
+          return
+        }
+        var origW = 0
+        var origH = 0
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+          let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+          let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+          let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+          if (5...8).contains(orientation) {
+            origW = h
+            origH = w
+          } else {
+            origW = w
+            origH = h
+          }
+        }
+        let maxOrigEdge = max(origW, origH)
+        let cgImage: CGImage?
+        if let cap = maxLongEdge, cap > 0, maxOrigEdge > cap {
+          let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: cap,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+          ]
+          cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+        } else if maxOrigEdge > 0 {
+          let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxOrigEdge,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+          ]
+          cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+        } else {
+          cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image = cgImage else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DECODE_FAILED", message: "Cannot decode image", details: nil))
+          }
+          return
+        }
+        let width = image.width
+        let height = image.height
+        if origW == 0 || origH == 0 {
+          origW = width
+          origH = height
+        }
+        let bytesPerRow = width * 4
+        var rgba = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drew = rgba.withUnsafeMutableBytes { raw -> Bool in
+          guard let ctx = CGContext(
+            data: raw.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+          ) else {
+            return false
+          }
+          ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+          return true
+        }
+        guard drew else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DECODE_FAILED", message: "Cannot render CGContext", details: nil))
+          }
+          return
+        }
+        let pixelCount = width * height
+        var rgbData = Data(count: pixelCount * 3)
+        var alphaData = Data(count: pixelCount)
+        var hasAlpha = false
+        rgbData.withUnsafeMutableBytes { rgbRaw in
+          alphaData.withUnsafeMutableBytes { alphaRaw in
+            let rgbPtr = rgbRaw.bindMemory(to: UInt8.self)
+            let alphaPtr = alphaRaw.bindMemory(to: UInt8.self)
+            for i in 0..<pixelCount {
+              let src = i * 4
+              let a = rgba[src + 3]
+              alphaPtr[i] = a
+              let dst = i * 3
+              if a == 255 {
+                rgbPtr[dst] = rgba[src]
+                rgbPtr[dst + 1] = rgba[src + 1]
+                rgbPtr[dst + 2] = rgba[src + 2]
+              } else if a == 0 {
+                hasAlpha = true
+                rgbPtr[dst] = 0
+                rgbPtr[dst + 1] = 0
+                rgbPtr[dst + 2] = 0
+              } else {
+                hasAlpha = true
+                let af = Int(a)
+                rgbPtr[dst] = UInt8(min(255, (Int(rgba[src]) * 255 + af / 2) / af))
+                rgbPtr[dst + 1] = UInt8(min(255, (Int(rgba[src + 1]) * 255 + af / 2) / af))
+                rgbPtr[dst + 2] = UInt8(min(255, (Int(rgba[src + 2]) * 255 + af / 2) / af))
+              }
+            }
+          }
+        }
+        let payload: [String: Any] = [
+          "width": width,
+          "height": height,
+          "originalWidth": origW,
+          "originalHeight": origH,
+          "rgb": FlutterStandardTypedData(bytes: rgbData),
+          "alpha": hasAlpha ? FlutterStandardTypedData(bytes: alphaData) : NSNull(),
+        ]
+        DispatchQueue.main.async {
+          result(payload)
+        }
+      }
+    }
+    imageDecoderChannel = channel
+  }
+
+  private func registerAudioDecoderChannel() {
+    guard let registrar = engine.registrar(forPlugin: "NativeAudioDecoder") else {
+      return
+    }
+    let channel = FlutterMethodChannel(
+      name: "jhentai/native_audio_decoder",
+      binaryMessenger: registrar.messenger()
+    )
+    channel.setMethodCallHandler { call, result in
+      guard call.method == "decodePcm16k",
+            let args = call.arguments as? [String: Any],
+            let path = args["path"] as? String,
+            !path.isEmpty else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let maxSeconds = (args["maxSeconds"] as? NSNumber)?.doubleValue ?? 30.0
+      let maxFrames = AVAudioFrameCount(max(1, Int(maxSeconds * 16000.0)))
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+          guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: false
+          ), let converter = AVAudioConverter(from: file.processingFormat, to: targetFormat) else {
+            DispatchQueue.main.async {
+              result(FlutterError(code: "DECODE_FAILED", message: "Cannot initialize AVAudioConverter", details: nil))
+            }
+            return
+          }
+          var samples = [Float]()
+          samples.reserveCapacity(min(Int(maxFrames), 480000))
+          let inChunk: AVAudioFrameCount = 8192
+          let outChunk: AVAudioFrameCount = 8192
+          guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: inChunk),
+                let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outChunk) else {
+            DispatchQueue.main.async {
+              result(FlutterError(code: "DECODE_FAILED", message: "Cannot allocate PCM buffer", details: nil))
+            }
+            return
+          }
+          var eof = false
+          while samples.count < Int(maxFrames) {
+            var convertError: NSError?
+            let status = converter.convert(to: outputBuffer, error: &convertError) { _, outStatus in
+              if eof {
+                outStatus.pointee = .endOfStream
+                return nil
+              }
+              do {
+                try file.read(into: inputBuffer, frameCount: inChunk)
+                if inputBuffer.frameLength == 0 {
+                  eof = true
+                  outStatus.pointee = .endOfStream
+                  return nil
+                }
+                outStatus.pointee = .haveData
+                return inputBuffer
+              } catch {
+                eof = true
+                outStatus.pointee = .endOfStream
+                return nil
+              }
+            }
+            if let convertError {
+              throw convertError
+            }
+            let produced = Int(outputBuffer.frameLength)
+            if produced > 0, let channelData = outputBuffer.floatChannelData?[0] {
+              let remaining = Int(maxFrames) - samples.count
+              let take = min(produced, remaining)
+              samples.append(contentsOf: UnsafeBufferPointer(start: channelData, count: take))
+            }
+            if status == .endOfStream || status == .error || (eof && produced == 0) {
+              break
+            }
+          }
+          let data = samples.withUnsafeBytes { Data($0) }
+          let typed = FlutterStandardTypedData(float32: data)
+          DispatchQueue.main.async {
+            result(typed)
+          }
+        } catch {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "DECODE_FAILED", message: error.localizedDescription, details: nil))
+          }
+        }
+      }
+    }
+    audioDecoderChannel = channel
   }
 }
 

@@ -186,6 +186,7 @@ public struct GalleryDetailView: View {
             .padding(.vertical, 16)
         }
         .refreshable {
+            guard gallery.sourceDeviceId == nil else { return }
             await Task { @MainActor in
                 await loadDetail(useCacheIfAvailable: false)
             }.value
@@ -328,9 +329,9 @@ public struct GalleryDetailView: View {
                 .frame(width: 118, height: 168)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .galleryCoverMatch(id: gallery.id)
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .galleryCoverEntrance()
             }
             .buttonStyle(.plain)
 
@@ -349,19 +350,30 @@ public struct GalleryDetailView: View {
                 }
 
                 if let uploader = detail?.uploader ?? gallery.uploader, !uploader.isEmpty {
-                    Button {
-                        onTagSelected("uploader:\"\(uploader)\"")
-                    } label: {
+                    if gallery.sourceDeviceId != nil {
                         HStack(spacing: 4) {
-                            Image(systemName: "person.circle")
+                            Image(systemName: "desktopcomputer")
                                 .font(.caption)
                             Text(uploader)
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
                         }
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            onTagSelected("uploader:\"\(uploader)\"")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "person.circle")
+                                    .font(.caption)
+                                Text(uploader)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
 
                 if !conciseMetadataLine.isEmpty {
@@ -869,9 +881,11 @@ public struct GalleryDetailView: View {
                 thumbMap[idx] = thumb
             }
         }
+        let sourceKind: ReaderSourceKind = (gallery.sourceDeviceId != nil) ? .lan : .online
         onOpenReader(
             ReaderLaunchRequest(
-                source: .online,
+                source: sourceKind,
+                sourceDeviceId: gallery.sourceDeviceId,
                 gid: gallery.gid,
                 token: gallery.token,
                 galleryUrl: detail?.galleryUrl ?? gallery.galleryUrl,
@@ -885,6 +899,14 @@ public struct GalleryDetailView: View {
     }
 
     private func loadDetail(useCacheIfAvailable: Bool = true) async {
+        // LAN-downloaded galleries come from a paired peer and may be viewed without
+        // direct access to e-hentai.org; skip automatic online detail fetches so they
+        // open immediately without a timeout error banner.
+        if gallery.sourceDeviceId != nil && useCacheIfAvailable {
+            isLoading = false
+            errorMessage = nil
+            return
+        }
         let generation = detailGeneration.begin()
         _ = thumbPageGeneration.begin()
         isLoading = true

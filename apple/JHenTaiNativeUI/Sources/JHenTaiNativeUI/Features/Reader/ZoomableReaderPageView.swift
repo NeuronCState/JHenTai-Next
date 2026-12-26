@@ -22,6 +22,16 @@ public enum ReaderPageFitMode: Equatable {
 @available(iOS 26.0, macOS 26.0, *)
 public struct ZoomableReaderPageView: View {
     static let decodePixelLimit = 2800
+    #if os(macOS)
+    static let superResolvedDecodePixelLimit = 5600
+    #else
+    static let superResolvedDecodePixelLimit: Int =
+        ProcessInfo.processInfo.physicalMemory >= 7_500_000_000 ? 4200 : 3400
+    #endif
+
+    static func decodePixelLimit(for dto: ReaderPageImageDTO) -> Int {
+        dto.isSuperResolved ? superResolvedDecodePixelLimit : decodePixelLimit
+    }
     public let pageIndex: Int
     public let pageState: ReaderPageLoadState
     public let mode: ReaderMode
@@ -150,12 +160,13 @@ public struct ZoomableReaderPageView: View {
                 decodeFailed = true
                 return
             }
+            let pixelLimit = Self.decodePixelLimit(for: dto)
             var decoded = path.isEmpty
                 ? nil
-                : await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: Self.decodePixelLimit)
+                : await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: pixelLimit)
             if decoded == nil, !Task.isCancelled {
                 path = dto.filePath
-                decoded = await imageLoader.loadImage(url: fallbackURL, localPath: path, maxPixelSize: Self.decodePixelLimit)
+                decoded = await imageLoader.loadImage(url: fallbackURL, localPath: path, maxPixelSize: pixelLimit)
             }
             if !Task.isCancelled {
                 cgImage = decoded
@@ -237,19 +248,20 @@ public struct ZoomableReaderPageView: View {
         }
     }
 
-    private func resolvedCachedImage(for dto: ReaderPageImageDTO) -> CGImage? {
-        if let cgImage, showsDecodedImage(for: dto) {
-            return cgImage
+    private func resolvedCachedImage(for dto: ReaderPageImageDTO) -> (image: CGImage, path: String)? {
+        if let cgImage, let decodedPath, showsDecodedImage(for: dto) {
+            return (cgImage, decodedPath)
         }
         guard let imageLoader else { return nil }
         let displayPath = dto.displayPath(showTranslation: showTranslationOverlay)
+        let pixelLimit = Self.decodePixelLimit(for: dto)
         if !displayPath.isEmpty,
-           let cached = imageLoader.cachedImage(url: nil, localPath: displayPath, maxPixelSize: Self.decodePixelLimit) {
-            return cached
+           let cached = imageLoader.cachedImage(url: nil, localPath: displayPath, maxPixelSize: pixelLimit) {
+            return (cached, displayPath)
         }
         if !dto.filePath.isEmpty,
-           let cached = imageLoader.cachedImage(url: nil, localPath: dto.filePath, maxPixelSize: Self.decodePixelLimit) {
-            return cached
+           let cached = imageLoader.cachedImage(url: nil, localPath: dto.filePath, maxPixelSize: pixelLimit) {
+            return (cached, dto.filePath)
         }
         return nil
     }
@@ -277,10 +289,10 @@ public struct ZoomableReaderPageView: View {
                     errorPlaceholder(message: imageLoadFailedLabel)
                         .frame(maxWidth: .infinity)
                         .aspectRatio(placeholderRatio, contentMode: .fit)
-                } else if let displayImage = resolvedCachedImage(for: dto) {
-                    let ratio = CGFloat(displayImage.width) / max(1, CGFloat(displayImage.height))
+                } else if let resolved = resolvedCachedImage(for: dto) {
+                    let ratio = CGFloat(resolved.image.width) / max(1, CGFloat(resolved.image.height))
                     GeometryReader { proxy in
-                        continuousImage(displayImage, dto: dto, size: proxy.size)
+                        continuousImage(resolved.image, decodedPath: resolved.path, dto: dto, size: proxy.size)
                     }
                     .aspectRatio(ratio, contentMode: .fit)
                 } else {
@@ -315,10 +327,10 @@ public struct ZoomableReaderPageView: View {
                 if decodeFailed {
                     errorPlaceholder(message: imageLoadFailedLabel)
                         .frame(width: max(220, safeHeight * placeholderRatio), height: safeHeight)
-                } else if let displayImage = resolvedCachedImage(for: dto) {
-                    let ratio = CGFloat(displayImage.width) / max(1, CGFloat(displayImage.height))
+                } else if let resolved = resolvedCachedImage(for: dto) {
+                    let ratio = CGFloat(resolved.image.width) / max(1, CGFloat(resolved.image.height))
                     let targetWidth = max(1, safeHeight * ratio)
-                    continuousImage(displayImage, dto: dto, size: CGSize(width: targetWidth, height: safeHeight))
+                    continuousImage(resolved.image, decodedPath: resolved.path, dto: dto, size: CGSize(width: targetWidth, height: safeHeight))
                 } else {
                     loadingPlaceholder
                         .frame(width: max(120, safeHeight * (knownAspectRatio ?? dto.resolvedAspectRatio ?? placeholderRatio)), height: safeHeight)
@@ -330,13 +342,13 @@ public struct ZoomableReaderPageView: View {
         .modifier(pageTapModifier { _ in onTapZone?(.toggleHUD) })
     }
 
-    private func continuousImage(_ image: CGImage, dto: ReaderPageImageDTO, size: CGSize) -> some View {
+    private func continuousImage(_ image: CGImage, decodedPath activeDecodedPath: String, dto: ReaderPageImageDTO, size: CGSize) -> some View {
         Image(decorative: image, scale: 1.0)
             .resizable()
             .scaledToFit()
             .frame(width: size.width, height: size.height)
             .overlay {
-                if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath),
+                if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: activeDecodedPath),
                    let blocks = dto.translatedBlocks, !blocks.isEmpty {
                     let rect = Self.aspectFitRect(imageSize: CGSize(width: image.width, height: image.height), in: size)
                     translatedBlocksOverlay(blocks: blocks, imageRect: rect)
@@ -448,15 +460,23 @@ public struct ZoomableReaderPageView: View {
             ForEach(blocks) { block in
                 let rect = Self.blockRect(block, in: imageRect)
                 if !rect.isEmpty {
-                    Text(block.text)
-                        .font(.system(size: min(18, rect.height * 0.55), weight: .medium))
-                        .foregroundStyle(.black)
-                        .multilineTextAlignment(.center)
-                        .minimumScaleFactor(0.18)
-                        .padding(.horizontal, min(3, rect.width * 0.08))
-                        .frame(width: rect.width, height: rect.height)
-                        .background(.white, in: RoundedRectangle(cornerRadius: min(4, rect.height * 0.12)))
-                        .position(x: rect.midX, y: rect.midY)
+                    let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty {
+                        let fontSize = min(18, max(10, rect.height * 0.55))
+                        Text(text)
+                            .font(.system(size: fontSize, weight: .medium))
+                            .foregroundStyle(.black)
+                            .multilineTextAlignment(.center)
+                            .minimumScaleFactor(0.18)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(
+                                Color.white.opacity(0.92),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .frame(maxWidth: rect.width, maxHeight: rect.height)
+                            .position(x: rect.midX, y: rect.midY)
+                    }
                 }
             }
         }
@@ -517,12 +537,15 @@ public struct ZoomableReaderPageView: View {
 
     private var decodeKey: String {
         let base: String
+        let isSR: Bool
         if case .loaded(let dto) = pageState {
             base = dto.displayPath(showTranslation: showTranslationOverlay)
+            isSR = dto.isSuperResolved
         } else {
             base = "none-\(pageIndex)"
+            isSR = false
         }
-        return "\(base)#\(decodeAttempt)"
+        return "\(base)#\(isSR ? 1 : 0)#\(decodeAttempt)"
     }
 
     private func showsDecodedImage(for dto: ReaderPageImageDTO) -> Bool {

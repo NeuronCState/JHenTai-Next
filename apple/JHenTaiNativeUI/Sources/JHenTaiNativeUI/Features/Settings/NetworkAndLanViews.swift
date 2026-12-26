@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Flutter smart-cache size dropdown: 0 (unlimited), 512MB, 1GB, 2GB, 5GB, 10GB.
 enum SmartCacheSizeOptions {
@@ -314,6 +317,120 @@ public struct ProxySettingsView: View {
     }
 }
 
+/// What the iPhone LAN status card shows, derived only from the LAN switch and
+/// the paired devices.
+struct LanStatusCard: Equatable {
+    enum State: Equatable {
+        case lanOff, noDevice, connected, connecting, disconnected
+    }
+
+    enum Action: Equatable {
+        case enableLan, browse, reconnect, rePair
+    }
+
+    let state: State
+    /// The paired host the card is about; nil when LAN is off or nothing is paired.
+    let device: LanTrustedDeviceDTO?
+    /// Localization key used when there is no host name to show.
+    let titleKey: String?
+    let messageKey: String
+    let action: Action?
+
+    var title: String? { device?.name }
+
+    static func make(enabled: Bool, devices: [LanTrustedDeviceDTO]) -> LanStatusCard {
+        guard enabled else {
+            return LanStatusCard(state: .lanOff, device: nil, titleKey: "lanUiOffTitle",
+                                 messageKey: "lanUiOffMessage", action: .enableLan)
+        }
+        guard let device = host(in: devices) else {
+            return LanStatusCard(state: .noDevice, device: nil, titleKey: "lanUiChooseTitle",
+                                 messageKey: "lanUiChooseMessage", action: nil)
+        }
+        let state = self.state(of: device)
+        let messageKey: String
+        let action: Action
+        switch state {
+        case .connected:
+            messageKey = "lanUiConnectedMessage"
+            action = .browse
+        case .connecting:
+            messageKey = "lanUiConnectingMessage"
+            action = .reconnect
+        default:
+            let issue = self.issue(of: device)
+            messageKey = issueMessageKey(issue)
+            action = needsRePair(issue) ? .rePair : .reconnect
+        }
+        return LanStatusCard(state: state, device: device, titleKey: nil,
+                             messageKey: messageKey, action: action)
+    }
+
+    /// A connected device wins, then the most recently connected one.
+    static func host(in devices: [LanTrustedDeviceDTO]) -> LanTrustedDeviceDTO? {
+        if let connected = devices.first(where: { state(of: $0) == .connected }) { return connected }
+        if let connecting = devices.first(where: { state(of: $0) == .connecting }) { return connecting }
+        // ISO-8601 UTC strings sort chronologically.
+        var best = devices.first
+        for device in devices where (device.lastConnectedAt ?? "") > (best?.lastConnectedAt ?? "") {
+            best = device
+        }
+        return best
+    }
+
+    /// Older payloads carry only `connected`.
+    static func state(of device: LanTrustedDeviceDTO) -> State {
+        switch device.state {
+        case "connected": return .connected
+        case "connecting": return .connecting
+        case nil: return device.connected == true ? .connected : .disconnected
+        default: return .disconnected
+        }
+    }
+
+    static func issue(of device: LanTrustedDeviceDTO) -> String? {
+        device.issue ?? (device.state == "identityMismatch" ? "identityChanged" : nil)
+    }
+
+    static func needsRePair(_ issue: String?) -> Bool {
+        issue == "identityChanged" || issue == "pairingRejected"
+    }
+
+    static func statusKey(_ state: State) -> String {
+        switch state {
+        case .connected: return "lanUiConnected"
+        case .connecting: return "lanUiConnecting"
+        default: return "lanUiDisconnected"
+        }
+    }
+
+    /// A missing issue means the device is simply offline.
+    static func issueMessageKey(_ issue: String?) -> String {
+        switch issue {
+        case nil, "hostUnreachable": return "lanUiIssueHostUnreachable"
+        case "connectionLost": return "lanUiIssueConnectionLost"
+        case "identityChanged": return "lanUiIssueIdentityChanged"
+        case "pairingRejected": return "lanUiIssuePairingRejected"
+        case "upgradeRequired": return "lanUiIssueUpgradeRequired"
+        default: return "lanUiIssueUnknown"
+        }
+    }
+}
+
+/// Localised permission names; unknown keys from newer hosts are kept as-is.
+private func lanPermissionNames(_ keys: [String], l10n: JHL10n) -> String {
+    keys.map { key in
+        LanSyncPermission(rawValue: key).map { l10n.t($0.titleKey) } ?? key
+    }
+    .joined(separator: " · ")
+}
+
+private enum LanPhoneConfirmation {
+    case rePair(LanTrustedDeviceDTO)
+    case forget(LanTrustedDeviceDTO)
+    case moveCache, migrateModels, migrateDownloads
+}
+
 /// LAN Handoff & Sharing status, host/compute/cache/downloads/read-progress toggles,
 /// handoff reading continuation, discovered peers with permission trust sheet,
 /// pending pairing requests, and trusted devices management.
@@ -330,27 +447,38 @@ public struct LanSharingSettingsView: View {
     @State private var isMigratingDownloads = false
     @State private var isSyncingHandoff = false
     @State private var peerToTrust: LanPeerDTO?
+    @State private var loadError: String?
     #if os(iOS)
     @State private var connectedPeer: LanPeerDTO?
+    @State private var reconnectingIds: Set<String> = []
+    @State private var confirmation: LanPhoneConfirmation?
+    @State private var showsMoreOptions = false
+    @State private var searchTimedOut = false
+    @Environment(\.openURL) private var openURL
     #endif
 
     let onEnterSilentMode: (() -> Void)?
+    let onOpenGallery: ((GalleryDTO) -> Void)?
 
     public init(
         client: JHenTaiBridgeClient,
         navModel: JHenTaiNavigationModel,
-        onEnterSilentMode: (() -> Void)? = nil
+        onEnterSilentMode: (() -> Void)? = nil,
+        onOpenGallery: ((GalleryDTO) -> Void)? = nil
     ) {
         self.client = client
         self.navModel = navModel
         self.onEnterSilentMode = onEnterSilentMode
+        self.onOpenGallery = onOpenGallery
     }
 
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
             if let status {
-                #if os(macOS)
+                #if os(iOS)
+                phoneSections(status)
+                #else
                 Section {
                     Button {
                         Task {
@@ -376,7 +504,6 @@ public struct LanSharingSettingsView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                 }
-                #endif
 
                 Section(l10n.t("lanHostSettings")) {
                     Toggle(
@@ -535,125 +662,9 @@ public struct LanSharingSettingsView: View {
                     }
                 }
 
-                // LAN Handoff section
-                Section(l10n.t("lanHandoffSection")) {
-                    let items = status.handoffItems ?? []
-                    if items.isEmpty {
-                        Text(l10n.t("lanNoHandoffItems"))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(items) { item in
-                            HStack(spacing: 12) {
-                                EHNativeImage(
-                                    url: item.coverUrl,
-                                    galleryId: item.gid,
-                                    maxPixelSize: 240
-                                )
-                                .frame(width: 48, height: 68)
-                                .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                handoffSection(status, showsSync: true)
 
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .lineLimit(2)
-                                    Text("\(item.deviceName) · \(l10n.t("pagePrefix")) \(item.pageIndex + 1)\(item.totalPages.map { "/\($0)" } ?? "")")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer(minLength: 4)
-
-                                Button(l10n.t("lanContinueReading")) {
-                                    let host = client.bootstrapState.site == "EX" ? "https://exhentai.org" : "https://e-hentai.org"
-                                    navModel.openReader(
-                                        ReaderLaunchRequest(
-                                            source: .online,
-                                            gid: item.gid,
-                                            token: item.token,
-                                            galleryUrl: "\(host)/g/\(item.gid)/\(item.token)/",
-                                            title: item.title,
-                                            initialIndex: item.pageIndex,
-                                            pageCount: item.totalPages
-                                        )
-                                    )
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-
-                    Button {
-                        Task { await syncHandoff() }
-                    } label: {
-                        HStack {
-                            Label(l10n.t("lanSyncNow"), systemImage: "arrow.triangle.2.circlepath")
-                            Spacer()
-                            if isSyncingHandoff {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                        }
-                    }
-                    .disabled(isSyncingHandoff)
-                }
-
-                // Pending pairing requests
-                let pending = status.pendingPairingRequests ?? []
-                if !pending.isEmpty {
-                    Section(l10n.t("lanPendingRequests")) {
-                        ForEach(pending) { req in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(req.deviceName)
-                                        .font(.subheadline.weight(.semibold))
-                                    Text(req.host)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button(l10n.t("lanAllow")) {
-                                    #if os(iOS)
-                                    client.incomingPairingRequest = req
-                                    #else
-                                    Task {
-                                        do {
-                                            _ = try await client.respondLanPairingRequest(
-                                                requestId: req.requestId,
-                                                approve: true,
-                                                permissions: req.permissions
-                                            )
-                                        } catch {
-                                            client.showLocalToast(error.localizedDescription)
-                                        }
-                                        await load()
-                                    }
-                                    #endif
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-
-                                Button(l10n.t("lanDecline"), role: .destructive) {
-                                    Task {
-                                        do {
-                                            _ = try await client.respondLanPairingRequest(
-                                                requestId: req.requestId,
-                                                approve: false
-                                            )
-                                        } catch {
-                                            client.showLocalToast(error.localizedDescription)
-                                        }
-                                        await load()
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
+                pendingSection(status)
 
                 Section("\(l10n.t("discoveredPeers")) (\(status.peers.count))") {
                     if status.peers.isEmpty {
@@ -663,50 +674,6 @@ public struct LanSharingSettingsView: View {
                         ForEach(status.peers) { peer in
                             let matchedTrusted = status.trustedDevices.first(where: { $0.deviceId == peer.peerId })
                             let isConnected = matchedTrusted?.connected == true
-                            #if os(iOS)
-                            HStack(spacing: 10) {
-                                Button {
-                                    if peer.trusted {
-                                        connectedPeer = peer
-                                    } else {
-                                        peerToTrust = peer
-                                    }
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 6) {
-                                                Text(peer.name).font(.subheadline.weight(.semibold))
-                                                if isConnected {
-                                                    Text("已连接")
-                                                        .font(.caption2.weight(.semibold))
-                                                        .foregroundStyle(.green)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(Color.green.opacity(0.14), in: Capsule())
-                                                }
-                                            }
-                                            Text("\(peer.host):\(peer.port)")
-                                                .font(.caption2.monospaced()).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Image(systemName: peer.trusted ? "checkmark.seal.fill" : "link")
-                                            .foregroundStyle(isConnected ? .green : (peer.trusted ? .blue : .secondary))
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                if peer.trusted {
-                                    Button {
-                                        peerToTrust = peer
-                                    } label: {
-                                        Image(systemName: "gearshape")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                            }
-                            #else
                             NavigationLink {
                                 LanGalleryListView(client: client, peer: peer, navModel: navModel)
                             } label: {
@@ -716,7 +683,7 @@ public struct LanSharingSettingsView: View {
                                             Text(peer.name)
                                                 .font(.subheadline.weight(.semibold))
                                             if isConnected {
-                                                Text("已连接")
+                                                Text(l10n.t("lanUiConnected"))
                                                     .font(.caption2.weight(.semibold))
                                                     .foregroundStyle(.green)
                                                     .padding(.horizontal, 6)
@@ -741,7 +708,6 @@ public struct LanSharingSettingsView: View {
                                     }
                                 }
                             }
-                            #endif
                         }
                     }
                 }
@@ -759,12 +725,12 @@ public struct LanSharingSettingsView: View {
                                             .frame(width: 8, height: 8)
                                         Text(device.name)
                                             .font(.subheadline.weight(.medium))
-                                        Text(isConnected ? "已连接" : "未连接")
+                                        Text(l10n.t(isConnected ? "lanUiConnected" : "lanUiDisconnected"))
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(isConnected ? .green : .secondary)
                                     }
                                     if let perms = device.permissions, !perms.isEmpty {
-                                        Text(perms.joined(separator: " · "))
+                                        Text(lanPermissionNames(perms, l10n: l10n))
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     } else if let trustedAt = device.trustedAt {
@@ -774,14 +740,14 @@ public struct LanSharingSettingsView: View {
                                     }
                                 }
                                 Spacer()
-                                if !isConnected, let peer = matchingPeer {
-                                    Button("重连") {
+                                if !isConnected, matchingPeer != nil {
+                                    Button(l10n.t("lanUiReconnect")) {
                                         Task {
-                                            _ = try? await client.trustLanPeer(
-                                                peerId: peer.peerId,
-                                                permissions: device.permissions,
-                                                reviewSyncOptions: true
-                                            )
+                                            do {
+                                                _ = try await client.reconnectLanPeer(deviceId: device.deviceId)
+                                            } catch {
+                                                client.showLocalToast(error.localizedDescription)
+                                            }
                                             await load()
                                         }
                                     }
@@ -804,7 +770,17 @@ public struct LanSharingSettingsView: View {
                         }
                     }
                 }
-            } else if isLoading {
+                #endif
+            } else if let loadError, !isLoading {
+                Section {
+                    Text(l10n.t("lanUiLoadFailed"))
+                    Text(loadError)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button(l10n.t("retry")) { Task { await load() } }
+                        .frame(minHeight: 44)
+                }
+            } else {
                 ProgressView(l10n.t("loading"))
             }
         }
@@ -828,10 +804,27 @@ public struct LanSharingSettingsView: View {
         }
         #if os(iOS)
         .navigationDestination(item: $connectedPeer) { peer in
-            LanGalleryListView(client: client, peer: peer, navModel: navModel)
+            LanGalleryListView(
+                client: client,
+                peer: peer,
+                navModel: navModel,
+                onOpenGallery: onOpenGallery
+            )
         }
         .onChange(of: client.incomingPairingRequest?.id) { _, requestId in
             if requestId == nil { Task { await load() } }
+        }
+        .alert(
+            confirmationTitle,
+            isPresented: Binding(
+                get: { confirmation != nil && !client.isLocked },
+                set: { if !$0 { confirmation = nil } }
+            ),
+            presenting: confirmation
+        ) { pendingConfirmation in
+            confirmationButtons(pendingConfirmation)
+        } message: { pendingConfirmation in
+            Text(confirmationMessage(pendingConfirmation))
         }
         #endif
         .refreshable { await load() }
@@ -844,8 +837,12 @@ public struct LanSharingSettingsView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if Task.isCancelled { break }
-                if let updated = try? await client.getLanStatus() {
-                    status = updated
+                // A failed poll keeps the last good status on screen.
+                do {
+                    status = try await client.getLanStatus()
+                    loadError = nil
+                } catch {
+                    if status == nil { loadError = error.localizedDescription }
                 }
             }
         }
@@ -854,8 +851,534 @@ public struct LanSharingSettingsView: View {
     private func load() async {
         isLoading = true
         defer { isLoading = false }
-        status = try? await client.getLanStatus()
+        do {
+            status = try await client.getLanStatus()
+            loadError = nil
+        } catch {
+            loadError = error.localizedDescription
+            if status != nil { client.showLocalToast(error.localizedDescription) }
+        }
     }
+
+    @ViewBuilder
+    private func handoffSection(_ status: LanStatusDTO, showsSync: Bool) -> some View {
+        let l10n = client.l10n
+        let items = status.handoffItems ?? []
+        Section(l10n.t("lanHandoffSection")) {
+            if items.isEmpty {
+                Text(l10n.t("lanNoHandoffItems"))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(items) { item in
+                    HStack(spacing: 12) {
+                        EHNativeImage(
+                            url: item.coverUrl,
+                            galleryId: item.gid,
+                            maxPixelSize: 240
+                        )
+                        .frame(width: 48, height: 68)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(2)
+                            Text("\(item.deviceName) · \(l10n.t("pagePrefix")) \(item.pageIndex + 1)\(item.totalPages.map { "/\($0)" } ?? "")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button(l10n.t("lanContinueReading")) {
+                            let host = client.bootstrapState.site == "EX" ? "https://exhentai.org" : "https://e-hentai.org"
+                            navModel.openReader(
+                                ReaderLaunchRequest(
+                                    source: .online,
+                                    gid: item.gid,
+                                    token: item.token,
+                                    galleryUrl: "\(host)/g/\(item.gid)/\(item.token)/",
+                                    title: item.title,
+                                    initialIndex: item.pageIndex,
+                                    pageCount: item.totalPages
+                                )
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        #if os(macOS)
+                        .controlSize(.small)
+                        #else
+                        .controlSize(.large)
+                        #endif
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            if showsSync {
+                syncHandoffButton
+            }
+        }
+    }
+
+    private var syncHandoffButton: some View {
+        let l10n = client.l10n
+        return Button {
+            Task { await syncHandoff() }
+        } label: {
+            HStack {
+                Label(l10n.t("lanSyncNow"), systemImage: "arrow.triangle.2.circlepath")
+                Spacer()
+                if isSyncingHandoff {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+        }
+        .disabled(isSyncingHandoff)
+    }
+
+    @ViewBuilder
+    private func pendingSection(_ status: LanStatusDTO) -> some View {
+        let l10n = client.l10n
+        let pending = status.pendingPairingRequests ?? []
+        if !pending.isEmpty {
+            Section(l10n.t("lanPendingRequests")) {
+                ForEach(pending) { req in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(req.deviceName)
+                                .font(.subheadline.weight(.semibold))
+                            Text(req.host)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                            if let code = req.formattedCode {
+                                Text(code)
+                                    .font(.title3.monospacedDigit().weight(.semibold))
+                                Text(l10n.t("lanPairingCodeHint"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            } else if req.isLegacy {
+                                Text(l10n.t("lanLegacyPairingWarning"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        Spacer()
+                        Button(l10n.t(req.isLegacy ? "lanLegacyPairingContinue"
+                                       : (req.isOutgoing ? "lanPairingCodeMatches" : "lanAllow"))) {
+                            #if os(iOS)
+                            if !req.isOutgoing {
+                                client.incomingPairingRequest = req
+                                return
+                            }
+                            #endif
+                            Task {
+                                do {
+                                    _ = try await client.respondLanPairingRequest(
+                                        requestId: req.requestId,
+                                        approve: true,
+                                        permissions: req.isOutgoing ? nil : req.permissions,
+                                        acceptInsecureLegacy: req.isLegacy
+                                    )
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
+                                await load()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        #if os(macOS)
+                        .controlSize(.small)
+                        #else
+                        .controlSize(.large)
+                        #endif
+
+                        Button(l10n.t("lanDecline"), role: .destructive) {
+                            Task {
+                                do {
+                                    _ = try await client.respondLanPairingRequest(
+                                        requestId: req.requestId,
+                                        approve: false
+                                    )
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
+                                await load()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        #if os(macOS)
+                        .controlSize(.small)
+                        #else
+                        .controlSize(.large)
+                        #endif
+                    }
+                }
+            }
+        }
+    }
+
+    #if os(iOS)
+    // MARK: - iPhone layout
+
+    @ViewBuilder
+    private func phoneSections(_ status: LanStatusDTO) -> some View {
+        let l10n = client.l10n
+        let card = LanStatusCard.make(enabled: status.enabled, devices: status.trustedDevices)
+
+        statusCardSection(card)
+
+        if status.enabled {
+            pendingSection(status)
+            nearbySection(status)
+            if !(status.handoffItems ?? []).isEmpty {
+                handoffSection(status, showsSync: false)
+            }
+            if status.trustedDevices.count > 1 {
+                Section(l10n.t("trustedDevices")) {
+                    ForEach(status.trustedDevices) { device in
+                        pairedRow(device)
+                    }
+                }
+            }
+            Section {
+                DisclosureGroup(l10n.t("lanUiMoreOptions"), isExpanded: $showsMoreOptions) {
+                    moreOptions(status)
+                }
+                .frame(minHeight: 44)
+            }
+        }
+    }
+
+    private func statusCardSection(_ card: LanStatusCard) -> some View {
+        let l10n = client.l10n
+        return Section {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(card.title ?? l10n.t(card.titleKey ?? "lanSharing"))
+                    .font(.title3.weight(.semibold))
+                if card.device != nil {
+                    statusLine(card.state)
+                }
+                Text(l10n.t(card.messageKey))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 4)
+
+            if let action = card.action {
+                let busy = card.state == .connecting
+                    || (card.device.map { reconnectingIds.contains($0.deviceId) } ?? false)
+                Button {
+                    perform(action, device: card.device)
+                } label: {
+                    HStack(spacing: 8) {
+                        if busy && action == .reconnect {
+                            ProgressView()
+                        }
+                        Text(l10n.t(actionKey(action)))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy && action == .reconnect)
+            }
+        }
+    }
+
+    private func statusLine(_ state: LanStatusCard.State) -> some View {
+        let text = client.l10n.t(LanStatusCard.statusKey(state))
+        let color: Color = state == .connected ? .green : (state == .connecting ? .orange : .secondary)
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+                .accessibilityLabel(text)
+            Text(text)
+                .font(.subheadline)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func actionKey(_ action: LanStatusCard.Action) -> String {
+        switch action {
+        case .enableLan: return "lanUiEnable"
+        case .browse: return "lanUiBrowse"
+        case .reconnect: return "lanUiReconnect"
+        case .rePair: return "lanUiRePair"
+        }
+    }
+
+    private func perform(_ action: LanStatusCard.Action, device: LanTrustedDeviceDTO?) {
+        switch action {
+        case .enableLan:
+            Task { await setEnabled(true) }
+        case .browse:
+            if let device { browse(device) }
+        case .reconnect:
+            if let device { Task { await reconnect(device) } }
+        case .rePair:
+            if let device { confirmation = .rePair(device) }
+        }
+    }
+
+    private func browse(_ device: LanTrustedDeviceDTO) {
+        // The gallery list only needs the id and name, so a connected host
+        // that dropped out of discovery can still be browsed.
+        connectedPeer = status?.peers.first(where: { $0.peerId == device.deviceId })
+            ?? LanPeerDTO(peerId: device.deviceId, name: device.name, host: "", port: 0,
+                          trusted: true, galleryCount: nil)
+    }
+
+    private func setEnabled(_ enabled: Bool) async {
+        do {
+            _ = try await client.setLanEnabled(enabled)
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+        await load()
+    }
+
+    private func reconnect(_ device: LanTrustedDeviceDTO) async {
+        guard !reconnectingIds.contains(device.deviceId) else { return }
+        reconnectingIds.insert(device.deviceId)
+        defer { reconnectingIds.remove(device.deviceId) }
+        do {
+            let result = try await client.reconnectLanPeer(deviceId: device.deviceId)
+            if !result.connected {
+                client.showLocalToast(client.t(LanStatusCard.issueMessageKey(result.issue)))
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+        await load()
+    }
+
+    private func forget(_ device: LanTrustedDeviceDTO, thenPairAgain: Bool) async {
+        do {
+            _ = try await client.revokeLanPeer(deviceId: device.deviceId)
+            if thenPairAgain {
+                client.showLocalToast(client.t("lanUiRePairNext"))
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+        await load()
+    }
+
+    @ViewBuilder
+    private func nearbySection(_ status: LanStatusDTO) -> some View {
+        let l10n = client.l10n
+        let pairedIds = Set(status.trustedDevices.map(\.deviceId))
+        let nearby = status.peers.filter { !$0.trusted && !pairedIds.contains($0.peerId) }
+        Section(l10n.t("lanUiNearby")) {
+            if nearby.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(l10n.t("lanUiSearching"))
+                        .foregroundStyle(.secondary)
+                }
+                .task {
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    if !Task.isCancelled { searchTimedOut = true }
+                }
+                .onDisappear { searchTimedOut = false }
+                if searchTimedOut {
+                    Text(l10n.t("lanUiSearchHint"))
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(l10n.t("lanUiOpenSettings")) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                }
+            } else {
+                ForEach(nearby) { peer in
+                    Button {
+                        peerToTrust = peer
+                    } label: {
+                        Label(peer.name, systemImage: "desktopcomputer")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                }
+            }
+        }
+    }
+
+    private func pairedRow(_ device: LanTrustedDeviceDTO) -> some View {
+        let state = LanStatusCard.state(of: device)
+        let rePair = state == .disconnected && LanStatusCard.needsRePair(LanStatusCard.issue(of: device))
+        let action: LanStatusCard.Action = state == .connected ? .browse : (rePair ? .rePair : .reconnect)
+        let busy = state == .connecting || reconnectingIds.contains(device.deviceId)
+        return HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(device.name)
+                statusLine(state)
+            }
+            Spacer()
+            if busy {
+                ProgressView()
+            } else {
+                Button(client.l10n.t(actionKey(action))) {
+                    perform(action, device: device)
+                }
+                .buttonStyle(.bordered)
+                .frame(minHeight: 44)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func moreOptions(_ status: LanStatusDTO) -> some View {
+        let l10n = client.l10n
+        Toggle(
+            l10n.t("enableLanSharing"),
+            isOn: Binding(
+                get: { status.enabled },
+                set: { next in Task { await setEnabled(next) } }
+            )
+        )
+        configToggle("lanHostRole", status.hostRoleEnabled ?? true) { await updateConfig(hostRoleEnabled: $0) }
+        if status.hostRoleEnabled == false {
+            configToggle("lanZeroStorage", status.zeroStorage ?? false) { await updateConfig(zeroStorage: $0) }
+            Text(l10n.t("lanZeroStorageHint"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        configToggle("lanShareDownloads", status.shareDownloads ?? true) { await updateConfig(shareDownloads: $0) }
+        configToggle("lanShareImageCache", status.shareImageCache ?? true) { await updateConfig(shareImageCache: $0) }
+        configToggle("lanShareTranslationResults", status.shareTranslationResults ?? false) {
+            await updateConfig(shareTranslationResults: $0)
+        }
+        configToggle("lanShareTranslationCompute", status.shareTranslationCompute ?? (status.computeWorkerEnabled ?? false)) {
+            await updateConfig(shareTranslationCompute: $0)
+        }
+        configToggle("lanShareOcrCompute", status.shareOcrCompute ?? (status.computeWorkerEnabled ?? false)) {
+            await updateConfig(shareOcrCompute: $0)
+        }
+        configToggle("lanShareLoginState", status.shareLoginState ?? false) { await updateConfig(shareLoginState: $0) }
+        configToggle("lanShareApplicationHistory", status.shareApplicationHistory ?? (status.shareReadProgress ?? true)) {
+            await updateConfig(shareApplicationHistory: $0)
+        }
+        configToggle("lanShareApplicationSettings", status.shareApplicationSettings ?? false) {
+            await updateConfig(shareApplicationSettings: $0)
+        }
+
+        LabeledContent(l10n.t("deviceName"), value: status.deviceName)
+        LabeledContent(
+            l10n.t("server"),
+            value: status.serverRunning ? "\(l10n.t("running")) (:\(status.serverPort ?? 0))" : l10n.t("stopped")
+        )
+        LabeledContent(l10n.t("lanUiSent"), value: byteText(status.sentBytes ?? 0))
+        LabeledContent(l10n.t("lanUiReceived"), value: byteText(status.receivedBytes ?? 0))
+
+        syncHandoffButton
+            .frame(minHeight: 44)
+
+        if status.hostRoleEnabled == false {
+            migrationButton("lanMoveCacheToHost", busy: isMovingCache, confirm: .moveCache)
+            migrationButton("lanMigrateModelsToHost", busy: isMigratingModels, confirm: .migrateModels)
+            migrationButton("lanMigrateDownloadsToHost", busy: isMigratingDownloads, confirm: .migrateDownloads)
+        }
+
+        ForEach(status.trustedDevices) { device in
+            let peer = status.peers.first(where: { $0.peerId == device.deviceId })
+            VStack(alignment: .leading, spacing: 4) {
+                Text(device.name)
+                    .font(.subheadline.weight(.semibold))
+                if let permissions = device.permissions, !permissions.isEmpty {
+                    Text(lanPermissionNames(permissions, l10n: l10n))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Button(l10n.t("lanSyncOptionsTitle")) {
+                peerToTrust = peer
+            }
+            .frame(minHeight: 44)
+            .disabled(peer == nil)
+            Button(l10n.t("lanUiForget"), role: .destructive) {
+                confirmation = .forget(device)
+            }
+            .frame(minHeight: 44)
+        }
+    }
+
+    private func configToggle(_ key: String, _ value: Bool, save: @escaping @MainActor (Bool) async -> Void) -> some View {
+        Toggle(
+            client.l10n.t(key),
+            isOn: Binding(
+                get: { value },
+                set: { next in Task { await save(next) } }
+            )
+        )
+    }
+
+    private func migrationButton(_ key: String, busy: Bool, confirm: LanPhoneConfirmation) -> some View {
+        Button {
+            confirmation = confirm
+        } label: {
+            HStack {
+                Text(client.l10n.t(key))
+                if busy {
+                    Spacer()
+                    ProgressView()
+                }
+            }
+            .frame(minHeight: 44)
+        }
+        .disabled(busy)
+    }
+
+    private func byteText(_ bytes: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+    }
+
+    private var confirmationTitle: String {
+        switch confirmation {
+        case .rePair(let device), .forget(let device): return device.name
+        case .moveCache: return client.t("lanMoveCacheToHost")
+        case .migrateModels: return client.t("lanMigrateModelsToHost")
+        case .migrateDownloads: return client.t("lanMigrateDownloadsToHost")
+        case nil: return ""
+        }
+    }
+
+    private func confirmationMessage(_ confirmation: LanPhoneConfirmation) -> String {
+        switch confirmation {
+        case .rePair: return client.t("lanUiRePairConfirm")
+        case .forget: return client.t("lanUiForgetConfirm")
+        case .moveCache, .migrateModels, .migrateDownloads: return client.t("lanUiMigrateConfirm")
+        }
+    }
+
+    @ViewBuilder
+    private func confirmationButtons(_ confirmation: LanPhoneConfirmation) -> some View {
+        switch confirmation {
+        case .rePair(let device):
+            Button(client.t("lanUiRePair"), role: .destructive) {
+                Task { await forget(device, thenPairAgain: true) }
+            }
+        case .forget(let device):
+            Button(client.t("lanUiForget"), role: .destructive) {
+                Task { await forget(device, thenPairAgain: false) }
+            }
+        case .moveCache:
+            Button(client.t("lanUiContinue")) { Task { await moveCache() } }
+        case .migrateModels:
+            Button(client.t("lanUiContinue")) { Task { await migrateModels() } }
+        case .migrateDownloads:
+            Button(client.t("lanUiContinue")) { Task { await migrateDownloads() } }
+        }
+        Button(client.t("cancel"), role: .cancel) {}
+    }
+    #endif
+
 
     private func moveCache() async {
         guard !isMovingCache else { return }
@@ -918,6 +1441,7 @@ public struct LanSharingSettingsView: View {
 
     private func updateConfig(
         hostRoleEnabled: Bool? = nil,
+        zeroStorage: Bool? = nil,
         shareDownloads: Bool? = nil,
         shareImageCache: Bool? = nil,
         shareTranslationResults: Bool? = nil,
@@ -930,6 +1454,7 @@ public struct LanSharingSettingsView: View {
         do {
             let res = try await client.updateLanConfig(
                 hostRoleEnabled: hostRoleEnabled,
+                zeroStorage: zeroStorage,
                 shareDownloads: shareDownloads,
                 shareImageCache: shareImageCache,
                 shareTranslationResults: shareTranslationResults,
@@ -1017,6 +1542,7 @@ public struct LanTrustPermissionSheet: View {
         }
         .jhSettingsSheet()
         .presentationDetents([.medium, .large])
+        .modifier(LanOutgoingPairingAlert(client: client))
     }
 
     private func confirm() async {
@@ -1051,16 +1577,23 @@ public struct LanGalleryListView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     public let peer: LanPeerDTO
     @ObservedObject var navModel: JHenTaiNavigationModel
+    let onOpenGallery: ((GalleryDTO) -> Void)?
 
     @Environment(\.duoLayoutMetrics) private var duo
     @State private var galleries: [GalleryDTO] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
 
-    public init(client: JHenTaiBridgeClient, peer: LanPeerDTO, navModel: JHenTaiNavigationModel) {
+    public init(
+        client: JHenTaiBridgeClient,
+        peer: LanPeerDTO,
+        navModel: JHenTaiNavigationModel,
+        onOpenGallery: ((GalleryDTO) -> Void)? = nil
+    ) {
         self.client = client
         self.peer = peer
         self.navModel = navModel
+        self.onOpenGallery = onOpenGallery
     }
 
     public var body: some View {
@@ -1094,7 +1627,11 @@ public struct LanGalleryListView: View {
                             GalleryGridCard(gallery: gallery)
                                 .galleryZoomSource(id: gallery.id, cornerRadius: 18)
                                 .onTapGesture {
-                                    navModel.openGallery(gallery)
+                                    if let onOpenGallery {
+                                        onOpenGallery(gallery)
+                                    } else {
+                                        navModel.openGallery(gallery)
+                                    }
                                 }
                         }
                     }

@@ -245,6 +245,7 @@ public extension JHenTaiBridgeClient {
     @discardableResult
     func updateLanConfig(
         hostRoleEnabled: Bool? = nil,
+        zeroStorage: Bool? = nil,
         computeWorkerEnabled: Bool? = nil,
         shareDownloads: Bool? = nil,
         shareImageCache: Bool? = nil,
@@ -259,6 +260,7 @@ public extension JHenTaiBridgeClient {
     ) async throws -> LanUpdateConfigResponse {
         var args: [String: any Sendable] = [:]
         if let hostRoleEnabled { args["hostRoleEnabled"] = hostRoleEnabled }
+        if let zeroStorage { args["zeroStorage"] = zeroStorage }
         if let computeWorkerEnabled { args["computeWorkerEnabled"] = computeWorkerEnabled }
         if let shareDownloads { args["shareDownloads"] = shareDownloads }
         if let shareImageCache { args["shareImageCache"] = shareImageCache }
@@ -302,7 +304,8 @@ public extension JHenTaiBridgeClient {
         requestId: String,
         approve: Bool,
         permissions: [String]? = nil,
-        reviewSyncOptions: Bool = false
+        reviewSyncOptions: Bool = false,
+        acceptInsecureLegacy: Bool = false
     ) async throws -> LanRespondPairingResponse {
         var args: [String: any Sendable] = [
             "requestId": requestId,
@@ -310,6 +313,7 @@ public extension JHenTaiBridgeClient {
         ]
         if let permissions { args["permissions"] = permissions }
         if reviewSyncOptions { args["reviewSyncOptions"] = true }
+        if acceptInsecureLegacy { args["acceptInsecureLegacy"] = true }
         let box = try await transport.invoke(method: "lan.respondPairingRequest", arguments: args)
         return try box.decode(LanRespondPairingResponse.self)
     }
@@ -337,6 +341,13 @@ public extension JHenTaiBridgeClient {
             arguments: args
         )
         return try box.decode(AIModelDownloadResponse.self)
+    }
+
+    /// Stops a download running on this device. Finished parts are kept where the store can resume them.
+    @discardableResult
+    func cancelAIModelDownload(id: String) async throws -> AIModelCancelResponse {
+        let box = try await transport.invoke(method: "ai.cancelModelDownload", arguments: ["id": id])
+        return try box.decode(AIModelCancelResponse.self)
     }
 
     @discardableResult
@@ -387,6 +398,11 @@ public extension JHenTaiBridgeClient {
     }
 
     @discardableResult
+    func reconnectLanPeer(deviceId: String) async throws -> LanReconnectResponse {
+        let box = try await transport.invoke(method: "lan.reconnectPeer", arguments: ["deviceId": deviceId])
+        return try box.decode(LanReconnectResponse.self)
+    }
+
     func revokeLanPeer(deviceId: String) async throws -> SimpleOKResponse {
         let box = try await transport.invoke(method: "lan.revokePeer", arguments: ["deviceId": deviceId])
         return try box.decode(SimpleOKResponse.self)
@@ -453,6 +469,45 @@ public extension JHenTaiBridgeClient {
             arguments: ["area": area, "values": sanitized]
         )
         return try box.decode(AIUpdateResponse.self)
+    }
+
+    func cancelLanTask(taskId: String) async {
+        _ = try? await transport.invoke(
+            method: "lan.cancelTask",
+            arguments: ["id": taskId]
+        )
+    }
+
+    func cancelAllLanTasks() async {
+        _ = try? await transport.invoke(
+            method: "lan.cancelAllTasks",
+            arguments: [:]
+        )
+    }
+
+    func transcribeReferenceAudio(
+        path: String? = nil,
+        autoDownload: Bool = true
+    ) async throws -> (text: String, language: String, elapsedMs: Int) {
+        var args: [String: any Sendable] = ["autoDownload": autoDownload]
+        if let path, !path.isEmpty {
+            args["path"] = path
+        }
+        let box = try await transport.invoke(
+            method: "ai.transcribeReferenceAudio",
+            arguments: args
+        )
+        let dict = box.value as? [String: Any] ?? [:]
+        let ok = (dict["ok"] as? Bool) ?? false
+        if !ok {
+            let msg = (dict["error"] as? String) ?? "转写失败"
+            throw NSError(domain: "JHenTaiASR", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return (
+            text: (dict["text"] as? String) ?? "",
+            language: (dict["language"] as? String) ?? "auto",
+            elapsedMs: (dict["elapsedMs"] as? NSNumber)?.intValue ?? 0
+        )
     }
 
     /// Translates a gallery title or comment text via Apple on-device translation
@@ -531,6 +586,23 @@ public extension JHenTaiBridgeClient {
     func clearAllLogs() async throws -> ClearLogsResponse {
         let box = try await transport.invoke(method: "logs.clearAll", arguments: [:])
         return try box.decode(ClearLogsResponse.self)
+    }
+
+    func uploadLogsToLan(deviceId: String? = nil) async throws -> Int {
+        var args: [String: any Sendable] = [:]
+        if let deviceId, !deviceId.isEmpty {
+            args["deviceId"] = deviceId
+        }
+        let box = try await transport.invoke(method: "logs.uploadToLan", arguments: args)
+        struct UploadLogsResponse: Decodable {
+            let ok: Bool?
+            let uploadedCount: Int
+        }
+        return try box.decode(UploadLogsResponse.self).uploadedCount
+    }
+
+    func cancelTranslation() async throws {
+        _ = try await transport.invoke(method: "reader.cancelTranslation", arguments: [:])
     }
 
     func getDetailedSettingsSection(_ section: String) async throws -> DetailedSettingsSectionResponse {

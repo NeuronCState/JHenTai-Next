@@ -32,6 +32,9 @@ struct LanSyncOptionsSheet: View {
     @State private var selection: Set<LanSyncPermission>
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var acceptLegacy = false
+
+    private var needsLegacyConsent: Bool { request?.isLegacy == true && !acceptLegacy }
 
     init(client: JHenTaiBridgeClient, peer: LanPeerDTO, savedPermissions: [String]?, onConnected: @escaping ([String]) -> Void) {
         self.client = client
@@ -57,6 +60,24 @@ struct LanSyncOptionsSheet: View {
                     Label(peer?.name ?? request?.deviceName ?? "", systemImage: "desktopcomputer")
                     Text(peer.map { "\($0.host):\($0.port)" } ?? request?.host ?? "")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+                if let code = request?.formattedCode {
+                    Section {
+                        Text(code)
+                            .font(.largeTitle.monospacedDigit().weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    } header: {
+                        Text(client.t("lanPairingCodeTitle"))
+                    } footer: {
+                        Text(client.t("lanPairingCodeHint"))
+                    }
+                }
+                if request?.isLegacy == true {
+                    Section {
+                        Toggle(client.t("lanLegacyPairingContinue"), isOn: $acceptLegacy)
+                    } footer: {
+                        Text(client.t("lanLegacyPairingWarning")).foregroundStyle(.red)
+                    }
                 }
                 Section {
                     ForEach(LanSyncPermission.allCases) { permission in
@@ -93,7 +114,7 @@ struct LanSyncOptionsSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(client.t("lanConnectSelected")) { Task { await connect() } }
-                        .disabled(selection.isEmpty || isSubmitting)
+                        .disabled(selection.isEmpty || isSubmitting || needsLegacyConsent)
                 }
             }
             .overlay { if isSubmitting { ProgressView() } }
@@ -101,6 +122,7 @@ struct LanSyncOptionsSheet: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(isSubmitting)
+        .modifier(LanOutgoingPairingAlert(client: client))
     }
 
     private func cancel() async {
@@ -117,13 +139,13 @@ struct LanSyncOptionsSheet: View {
     }
 
     private func connect() async {
-        guard !selection.isEmpty, !isSubmitting else { return }
+        guard !selection.isEmpty, !isSubmitting, !needsLegacyConsent else { return }
         isSubmitting = true
         defer { isSubmitting = false }
         let permissions = LanSyncPermission.keys(for: selection)
         do {
             if let request {
-                let result = try await client.respondLanPairingRequest(requestId: request.requestId, approve: true, permissions: permissions, reviewSyncOptions: true)
+                let result = try await client.respondLanPairingRequest(requestId: request.requestId, approve: true, permissions: permissions, reviewSyncOptions: true, acceptInsecureLegacy: request.isLegacy && acceptLegacy)
                 guard result.ok && result.approved else {
                     errorMessage = client.t("unableToLoad")
                     client.showLocalToast(errorMessage ?? "")
@@ -142,6 +164,48 @@ struct LanSyncOptionsSheet: View {
         } catch {
             errorMessage = error.localizedDescription
             client.showLocalToast(error.localizedDescription)
+        }
+    }
+}
+
+/// Asks the user of the initiating device to compare the pairing code (or to
+/// accept the legacy warning) before the access token is sent. Attach it to the
+/// topmost view so it also appears over the sheet that started the pairing.
+@available(iOS 26.0, macOS 26.0, *)
+struct LanOutgoingPairingAlert: ViewModifier {
+    @ObservedObject var client: JHenTaiBridgeClient
+    var isActive = true
+
+    func body(content: Content) -> some View {
+        content.alert(
+            client.outgoingPairing?.deviceName ?? client.t("lanPairingCodeTitle"),
+            isPresented: Binding(
+                get: { isActive && !client.isLocked && client.outgoingPairing != nil },
+                set: { _ in }
+            ),
+            presenting: client.outgoingPairing
+        ) { request in
+            Button(client.t(request.isLegacy ? "lanLegacyPairingContinue" : "lanPairingCodeMatches")) {
+                respond(request, approve: true)
+            }
+            Button(client.t("cancel"), role: .cancel) { respond(request, approve: false) }
+        } message: { request in
+            if let code = request.formattedCode {
+                Text("\(code)\n\(client.t("lanPairingCodeHint"))")
+            } else {
+                Text(client.t("lanLegacyPairingWarning"))
+            }
+        }
+    }
+
+    private func respond(_ request: LanPairingRequestDTO, approve: Bool) {
+        client.outgoingPairing = nil
+        Task {
+            do {
+                _ = try await client.respondLanPairingRequest(requestId: request.requestId, approve: approve)
+            } catch {
+                client.showLocalToast(error.localizedDescription)
+            }
         }
     }
 }

@@ -30,6 +30,7 @@ import 'package:jhentai/src/service/image_inpainting_service.dart';
 import 'package:jhentai/src/service/context_translation_service.dart';
 import 'package:jhentai/src/service/engine/context_translation_contract.dart';
 import 'package:jhentai/src/service/reader_image_prefetch_queue.dart';
+import 'package:jhentai/src/service/lan_protocol_v2.dart';
 import 'package:jhentai/src/service/reader_pipeline_scheduler.dart';
 import 'package:jhentai/src/service/reader_image_retry_controller.dart';
 import 'package:jhentai/src/service/reader_performance_governor.dart';
@@ -232,6 +233,15 @@ class ReadPageLogic extends GetxController
       fishAudioSpeechService.stop(keepPrefetch: true),
     ),
   );
+
+  /// Cancelled when the reader closes, so the LAN host stops serving it.
+  final LanRequestCancellation _lanCancellation = LanRequestCancellation();
+
+  /// The page host may take this long before the page is loaded directly; it
+  /// is then skipped for [_lanSlowBackoff].
+  static const Duration _lanImageTimeout = Duration(seconds: 5);
+  static const Duration _lanSlowBackoff = Duration(seconds: 30);
+  static DateTime? _lanSlowUntil;
 
   bool inited = false;
   Completer<void> delayInitCompleter = Completer<void>();
@@ -637,6 +647,7 @@ class ReadPageLogic extends GetxController
 
   @override
   void onClose() {
+    _lanCancellation.cancel();
     _imageRetries.dispose();
 
     readerPipelineScheduler.dispose();
@@ -1087,16 +1098,51 @@ class ReadPageLogic extends GetxController
 
       bool cached = false;
       bool probed = false;
+      Future<GalleryImage?> Function()? hostFallback;
       final String? href = state.thumbnails[index]?.replacedMPVHref(index + 1);
       if (href != null) {
-        final GalleryImage? lanImage = await lanSharingRuntime.fetchCachedImage(
+        // A page already on this device needs neither the host nor the site.
+        GalleryImage? lanImage = await lanSharingRuntime.lookupLocalCachedImage(
           href,
-          // The gallery context lets a trusted host serve the page from its
-          // DOWNLOADED copy, not just the online image cache.
-          galleryUrl: state.readPageInfo.galleryUrl,
-          pageIndex: index,
-          sourceDeviceId: state.readPageInfo.sourceDeviceId,
+          includePath: false,
         );
+        if (lanImage == null) {
+          Future<GalleryImage?> askHost() => LanRequestOptions(
+            priority:
+                index == state.readPageInfo.currentImageIndex
+                    ? LanImageRequestPriority.current
+                    : LanImageRequestPriority.prefetch,
+            cancellation: _lanCancellation,
+          ).run(
+            () => lanSharingRuntime.fetchCachedImage(
+              href,
+              // The gallery context lets a trusted host serve the page from its
+              // DOWNLOADED copy, not just the online image cache.
+              galleryUrl: state.readPageInfo.galleryUrl,
+              pageIndex: index,
+              sourceDeviceId: state.readPageInfo.sourceDeviceId,
+            ),
+          );
+          if (state.readPageInfo.sourceDeviceId != null) {
+            // A gallery opened from the host has no better source.
+            lanImage = await askHost();
+          } else if (_lanSlowUntil?.isAfter(DateTime.now()) ?? false) {
+            hostFallback = askHost;
+          } else {
+            final Future<GalleryImage?> request = askHost();
+            lanImage = await request.timeout(
+              _lanImageTimeout,
+              onTimeout: () {
+                _lanSlowUntil = DateTime.now().add(_lanSlowBackoff);
+                hostFallback = () => request;
+                return null;
+              },
+            );
+          }
+        }
+        if (_lanCancellation.isCancelled) {
+          return;
+        }
         if (lanImage != null) {
           state.images[index] = lanImage;
           state.parseImageUrlStates[index] = LoadingState.success;
@@ -1138,6 +1184,20 @@ class ReadPageLogic extends GetxController
         await cacheExecutor.scheduleTask(priority, task);
       } else {
         await executor.scheduleTask(priority, task);
+      }
+      if (hostFallback != null &&
+          !isClosed &&
+          state.parseImageUrlStates[index] == LoadingState.error) {
+        // This device may only reach the site through the host.
+        final GalleryImage? fromHost = await hostFallback!();
+        if (fromHost != null &&
+            !isClosed &&
+            state.parseImageUrlStates[index] == LoadingState.error) {
+          state.images[index] = fromHost;
+          state.parseImageUrlStates[index] = LoadingState.success;
+          updateSafely(['$onlineImageId::$index']);
+          _syncImagePrefetchPlan();
+        }
       }
     } catch (e, stackTrace) {
       log.error(

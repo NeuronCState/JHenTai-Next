@@ -18,6 +18,8 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public var pendingDeepLinkURL: String?
     @Published public private(set) var aiModelProgress: [String: AIModelProgressEvent] = [:]
     @Published public var incomingPairingRequest: LanPairingRequestDTO?
+    /// A pairing this device started that waits for the user to compare codes.
+    @Published public var outgoingPairing: LanPairingRequestDTO?
     @Published public internal(set) var cachedLanStatus: LanStatusDTO?
     @Published public var isLanSilentModeActive: Bool = false
     @Published public private(set) var isGalleryTextAutoTranslateEnabled: Bool
@@ -189,11 +191,6 @@ public final class JHenTaiBridgeClient: ObservableObject {
     public func refreshLanStatus() async {
         let status = try? await getLanStatus()
         cachedLanStatus = status
-        #if os(iOS)
-        if status?.trustedDevices.contains(where: { $0.connected == true }) == true {
-            NativeImageLoader.purgeDefaultDiskThumbnails()
-        }
-        #endif
     }
 
     /// Localized string helper driven by `bootstrapState.locale` + Dart `app.getLocalizedStrings`.
@@ -273,7 +270,11 @@ public final class JHenTaiBridgeClient: ObservableObject {
         case .aiModelProgress(let progress):
             aiModelProgress["\(progress.area):\(progress.id)"] = progress
         case .lanPairingRequest(let req):
-            incomingPairingRequest = req
+            if req.isOutgoing {
+                outgoingPairing = req
+            } else {
+                incomingPairingRequest = req
+            }
         case .lanSilentModeChanged(let enabled):
             bootstrapRevision &+= 1
             isLanSilentModeActive = enabled

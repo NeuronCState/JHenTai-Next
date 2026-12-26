@@ -335,17 +335,7 @@ public struct ImageTranslationSettingsView: View {
                 }
 
                 if currentOcrEngine == "appleLiveText" {
-                    Picker(
-                        l10n.t("appleLiveTextLanguage"),
-                        selection: stringBinding("appleLiveTextLanguage", defaultValue: "auto")
-                    ) {
-                        Text(l10n.t("auto")).tag("auto")
-                        Text("日本語").tag("ja")
-                        Text("简体中文").tag("zh-Hans")
-                        Text("繁體中文").tag("zh-Hant")
-                        Text("English").tag("en")
-                        Text("한국어").tag("ko")
-                    }
+                    appleLiveTextLanguagePicker
                 } else {
                     Picker(
                         l10n.t("model"),
@@ -442,6 +432,9 @@ public struct ImageTranslationSettingsView: View {
                     }
                     .disabled(isSavingAPI)
                 } else if translatorEngine == "appleOnDevice" {
+                    if (values["ocrEngine"]?.stringValue ?? "onnx") != "appleLiveText" {
+                        appleLiveTextLanguagePicker
+                    }
                     Text(l10n.t("appleOnDeviceHint"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -621,6 +614,72 @@ public struct ImageTranslationSettingsView: View {
     }
 
     static let contextBatchSizes: [(name: String, count: Int)] = [("one", 1), ("two", 2), ("four", 4), ("eight", 8)]
+
+    static let appleLiveTextLanguages: [(code: String, label: String)] = [
+        ("ja-JP", "日本語"),
+        ("en-US", "English"),
+        ("ja-JP,en-US", "日本語 + English"),
+        ("zh-Hans", "简体中文"),
+        ("zh-Hant", "繁體中文"),
+        ("yue-Hans", "粤语（简体）"),
+        ("yue-Hant", "粵語（繁體）"),
+        ("ko-KR", "한국어"),
+        ("fr-FR", "Français"),
+        ("de-DE", "Deutsch"),
+        ("es-ES", "Español"),
+        ("it-IT", "Italiano"),
+        ("pt-BR", "Português"),
+        ("ru-RU", "Русский"),
+        ("uk-UA", "Українська"),
+        ("th-TH", "ไทย"),
+        ("vi-VT", "Tiếng Việt"),
+        ("ar-SA", "العربية"),
+    ]
+
+    private static let appleLiveTextLegacyMap: [String: String] = [
+        "ja": "ja-JP",
+        "en": "en-US",
+        "ko": "ko-KR",
+        "fr": "fr-FR",
+        "de": "de-DE",
+        "es": "es-ES",
+        "it": "it-IT",
+        "pt": "pt-BR",
+        "ru": "ru-RU",
+        "uk": "uk-UA",
+        "th": "th-TH",
+        "vi": "vi-VT",
+        "ar": "ar-SA",
+    ]
+
+    static func normalizedAppleLiveTextLanguage(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "auto" }
+        return appleLiveTextLegacyMap[trimmed] ?? trimmed
+    }
+
+    @ViewBuilder
+    private var appleLiveTextLanguagePicker: some View {
+        let l10n = client.l10n
+        let current = Self.normalizedAppleLiveTextLanguage(
+            values["appleLiveTextLanguage"]?.stringValue ?? "auto"
+        )
+        let binding = Binding<String>(
+            get: { current },
+            set: { next in
+                saveSetting("appleLiveTextLanguage", value: .string(next))
+            }
+        )
+        Picker(l10n.t("appleLiveTextLanguage"), selection: binding) {
+            Text(l10n.t("auto")).tag("auto")
+            ForEach(Self.appleLiveTextLanguages, id: \.code) { option in
+                Text(option.label).tag(option.code)
+            }
+            if current != "auto" && !Self.appleLiveTextLanguages.contains(where: { $0.code == current }) {
+                Text(current).tag(current)
+            }
+        }
+    }
 
     private func saveSetting(_ key: String, value: JSONValue) {
         let previousValue = values[key]
@@ -1133,7 +1192,7 @@ public struct AIModelInlineRow: View {
             }
             return model.isInstalled
         }()
-        let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
+        let isDownloading = live?.isActive ?? model.isDownloading
         let progress = live?.progress ?? model.progress
 
         VStack(alignment: .leading, spacing: 6) {
@@ -1161,16 +1220,7 @@ public struct AIModelInlineRow: View {
                 Spacer()
 
                 if isDownloading {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if let speed = live?.formattedSpeed {
-                            Text(speed)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.blue)
-                        }
-                    }
+                    AIModelDownloadProgressLabel(client: client, model: model, live: live, isLocal: targetDeviceId == nil)
                 } else if isInstalled {
                     Button(l10n.t("modelDeleteAction"), role: .destructive) {
                         Task {
@@ -1232,6 +1282,108 @@ public struct AIModelInlineRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Percentage, speed and a cancel button for a running model download.
+@available(iOS 26.0, macOS 26.0, *)
+struct AIModelDownloadProgressLabel: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let model: AIModelItemDTO
+    let live: AIModelProgressEvent?
+    /// Only downloads running on this device can be cancelled from here.
+    let isLocal: Bool
+
+    var body: some View {
+        let l10n = client.l10n
+        let isInstallingRuntime = live.map { $0.status == "installing_runtime" } ?? model.isInstallingRuntime
+        let isVerifying = live.map { $0.status == "verifying" } ?? model.isVerifying
+        let progress = live?.progress ?? model.progress
+
+        HStack(spacing: 8) {
+            VStack(alignment: .trailing, spacing: 1) {
+                if isInstallingRuntime || isVerifying {
+                    Text(l10n.t(isInstallingRuntime ? "voiceRuntimeInstalling" : "modelVerifying"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if let speed = live?.formattedSpeed {
+                        Text(speed)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.blue)
+                    }
+                }
+            }
+            if isLocal {
+                Button {
+                    Task {
+                        do {
+                            _ = try await client.cancelAIModelDownload(id: model.id)
+                        } catch {
+                            client.showLocalToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(l10n.t("cancel"))
+                .help(l10n.t("cancel"))
+            }
+        }
+    }
+}
+
+/// Shown under an installed voice model that nothing can run yet.
+@available(iOS 26.0, macOS 26.0, *)
+struct AIModelRuntimeHint: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let model: AIModelItemDTO
+    let targetDeviceId: String?
+    let onChanged: () async -> Void
+
+    var body: some View {
+        let l10n = client.l10n
+        if model.runtimeReady == false {
+            VStack(alignment: .leading, spacing: 2) {
+                Label(
+                    l10n.t(model.runtimeInstallable ? "voiceRuntimeNotInstalled" : "voiceRuntimeMissing"),
+                    systemImage: "exclamationmark.triangle"
+                )
+                .foregroundStyle(.orange)
+                if let error = model.runtimeError {
+                    Text(error)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                }
+                if model.runtimeInstallable {
+                    // Downloading an installed voice model adds only what it lacks.
+                    Button(l10n.t("voiceRuntimeInstall")) {
+                        Task {
+                            do {
+                                _ = try await client.downloadAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
+                            await onChanged()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else if let command = model.runtimeCommand, !command.isEmpty {
+                    Text(command)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            .font(.caption2)
+        }
     }
 }
 
@@ -1406,7 +1558,7 @@ public struct FishAudioSettingsView: View {
             }
             return model.isInstalled
         }()
-        let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
+        let isDownloading = live?.isActive ?? model.isDownloading
         let isFailed = live?.status == "failed"
         let progress = live?.progress ?? model.progress
         let selectedId = values["selectedModelId"]?.stringValue ?? ""
@@ -1435,16 +1587,7 @@ public struct FishAudioSettingsView: View {
                 Spacer()
 
                 if isDownloading {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if let speed = live?.formattedSpeed {
-                            Text(speed)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.blue)
-                        }
-                    }
+                    AIModelDownloadProgressLabel(client: client, model: model, live: live, isLocal: targetDeviceId == nil)
                 } else if isInstalled {
                     if isSelected {
                         Text(l10n.t("lanModelActiveBadge"))
@@ -1487,6 +1630,11 @@ public struct FishAudioSettingsView: View {
 
             if isDownloading {
                 ProgressView(value: min(1.0, max(0.0, progress)))
+            }
+            if isInstalled && !isDownloading {
+                AIModelRuntimeHint(client: client, model: model, targetDeviceId: targetDeviceId) {
+                    await loadModels()
+                }
             }
         }
         .contentShape(Rectangle())

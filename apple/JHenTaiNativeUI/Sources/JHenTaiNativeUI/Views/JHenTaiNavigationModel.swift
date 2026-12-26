@@ -140,6 +140,22 @@ extension GalleryDTO {
     }
 }
 
+/// One list's loaded pages, kept while another sidebar item is shown.
+struct GalleryListSnapshot {
+    /// Site and account the pages were loaded with.
+    let context: String
+    let filterKey: String
+    let taskID: String
+    let galleries: [GalleryDTO]
+    let nextGid: String?
+    let pageIndex: Int
+    let hasMore: Bool
+    let ranklist: RanklistType
+    let favCat: Int?
+    let scrollOffset: CGFloat
+    var savedAt = Date()
+}
+
 /// Search tab session. SearchView is removed from the hierarchy when the tab swaps to
 /// `Color.clear`, so this reference type keeps the query, filters, tags, and cursors.
 @MainActor
@@ -243,7 +259,66 @@ public final class JHenTaiNavigationModel: ObservableObject {
     public private(set) var galleryStatusRevision: Int = 0
     public let searchSession = SearchSession()
 
+    /// Not published: only read when a list view is created.
+    private var listSnapshots: [GallerySource: GalleryListSnapshot] = [:]
+    static let listSnapshotLifetime: TimeInterval = 10 * 60
+
     public init() {}
+
+    func saveListSnapshot(_ snapshot: GalleryListSnapshot, for source: GallerySource) {
+        listSnapshots[source] = snapshot
+    }
+
+    func listSnapshot(for source: GallerySource, context: String, now: Date = Date()) -> GalleryListSnapshot? {
+        guard let snapshot = listSnapshots[source], snapshot.context == context,
+              now.timeIntervalSince(snapshot.savedAt) < Self.listSnapshotLifetime else { return nil }
+        return snapshot
+    }
+
+    public var readerParentSourceDestination: JHenTaiDestination {
+        readerSourceDestination ?? selectedDestination
+    }
+
+    public func readerParentGalleries() -> [GalleryDTO] {
+        switch readerParentSourceDestination {
+        case .search:
+            return searchSession.results
+        case .home:
+            return listSnapshots[.gallery]?.galleries ?? []
+        case .popular:
+            return listSnapshots[.popular]?.galleries ?? []
+        case .ranklist:
+            return listSnapshots[.ranklist]?.galleries ?? []
+        case .watched:
+            return listSnapshots[.watched]?.galleries ?? []
+        case .favorite:
+            return listSnapshots[.favorite]?.galleries ?? []
+        case .history:
+            return listSnapshots[.history]?.galleries ?? []
+        case .downloads, .settings:
+            return []
+        }
+    }
+
+    public func switchReader(to gallery: GalleryDTO) {
+        if readerSourceDestination == nil {
+            readerSourceDestination = selectedDestination
+        }
+        let sourceKind: ReaderSourceKind = (gallery.sourceDeviceId != nil) ? .lan : .online
+        activeReaderRequest = ReaderLaunchRequest(
+            source: sourceKind,
+            sourceDeviceId: gallery.sourceDeviceId,
+            gid: gallery.gid,
+            token: gallery.token,
+            galleryUrl: gallery.galleryUrl,
+            title: gallery.title,
+            pageCount: gallery.pageCount
+        )
+    }
+
+    func clearListSnapshots() {
+        listSnapshots.removeAll()
+    }
 
     public func updateGalleryStatus(gid: Int, _ mutate: (inout GalleryStatusOverlay) -> Void) {
         var current = galleryStatusOverlays[gid] ?? GalleryStatusOverlay()
@@ -324,36 +399,52 @@ public final class JHenTaiNavigationModel: ObservableObject {
     }
 
     public func selectSidebarDestination(_ destination: JHenTaiDestination) {
+        let previousDestination = selectedDestination
         closeReader()
         readerSourceDestination = nil
-        if destination != selectedDestination {
-            clearPath(for: selectedDestination)
+        if previousDestination != destination {
+            clearPath(for: previousDestination)
         }
         if JHenTaiDestination.drawerBrowseChannels.contains(destination) {
             activeBrowseChannel = destination
         }
         selectedDestination = destination
-        clearPath(for: destination)
+        if compactRootTabFor(previousDestination) != compactRootTabFor(destination) ||
+            previousDestination == destination {
+            clearPath(for: destination)
+        }
         isCompactDrawerOpen = false
+    }
+
+    private func compactRootTabFor(_ destination: JHenTaiDestination) -> CompactRootTab {
+        switch destination {
+        case .downloads: return .downloads
+        case .settings: return .settings
+        case .search: return .search
+        case .home, .popular, .ranklist, .watched, .favorite, .history:
+            return .mainSite
+        }
     }
 
     private func clearPath(for destination: JHenTaiDestination) {
         switch destination {
         case .downloads:
-            downloadsPath.removeAll()
+            if !downloadsPath.isEmpty { downloadsPath.removeAll() }
         case .settings:
-            settingsPath.removeAll()
+            if !settingsPath.isEmpty { settingsPath.removeAll() }
         case .search:
-            searchPath.removeAll()
+            if !searchPath.isEmpty { searchPath.removeAll() }
         case .home, .popular, .ranklist, .watched, .favorite, .history:
-            mainSitePath.removeAll()
+            if !mainSitePath.isEmpty { mainSitePath.removeAll() }
         }
     }
 
     public func selectBrowseChannel(_ channel: JHenTaiDestination) {
         activeBrowseChannel = channel
         selectedDestination = channel
-        mainSitePath.removeAll()
+        if !mainSitePath.isEmpty {
+            mainSitePath.removeAll()
+        }
         isCompactDrawerOpen = false
     }
 
@@ -371,6 +462,7 @@ public final class JHenTaiNavigationModel: ObservableObject {
         if readerSourceDestination == nil {
             readerSourceDestination = selectedDestination
         }
+        columnVisibility = .detailOnly
         activeReaderRequest = request
     }
 
@@ -408,6 +500,8 @@ public final class JHenTaiNavigationModel: ObservableObject {
         pendingSearchKeyword = keyword
         pendingQuickSearchConfig = searchConfig
         selectedDestination = .search
-        searchPath.removeAll()
+        if !searchPath.isEmpty {
+            searchPath.removeAll()
+        }
     }
 }

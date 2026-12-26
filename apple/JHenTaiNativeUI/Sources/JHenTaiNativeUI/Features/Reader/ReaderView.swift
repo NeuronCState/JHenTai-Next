@@ -29,6 +29,7 @@ public struct ReaderView: View {
     @Environment(\.nativeImageLoader) private var imageLoader
     @Environment(\.duoLayoutMetrics) private var duo
     @Environment(\.nativeReaderHostHooks) private var hostHooks
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var session: ReaderSessionDTO?
     @State private var totalPages: Int
@@ -62,7 +63,7 @@ public struct ReaderView: View {
     @State private var readerBackgroundName = "black"
     @State private var followSwipe = true
     @State private var pageTurnAnimation = true
-    @State private var pageTurnForward = true
+    @State private var pageTurnMotion = ReaderPageTurnMotion()
     @State private var reloadImageBindings: [String] = []
 
     private var readerBackground: Color {
@@ -91,6 +92,8 @@ public struct ReaderView: View {
     @State private var sessionReadDirection: String?
     @State private var sessionAutoModeInterval: Double?
     @State private var pageLoadGeneration: [Int: UUID] = [:]
+    @State private var pageLoadSeq: [Int: Int] = [:]
+    @State private var nextPageLoadSeq: Int = 1
     @State private var translationBatchID = UUID()
     @State private var continuousScrollArmed = false
     @State private var continuousVisibleRevision = 0
@@ -133,6 +136,7 @@ public struct ReaderView: View {
     @State private var isRunningOCR: Bool = false
     #if os(macOS)
     @FocusState private var keyboardFocused: Bool
+    @State private var pointerState = ReaderPointerState()
     #endif
 
     public init(
@@ -233,7 +237,7 @@ public struct ReaderView: View {
 
     private func toggleViewportDoubleTapZoom() {
         guard doubleTapZoomEnabled else { return }
-        zoomController.toggleDoubleTapZoom(configuredScale: doubleTapZoomScale)
+        zoomController.toggleDoubleTapZoom(configuredScale: doubleTapZoomScale, animated: !reduceMotion)
     }
 
     private var visiblePageZoomed: Bool {
@@ -264,6 +268,15 @@ public struct ReaderView: View {
                 // Full-bleed reading canvas extending under iPhone Duo's vertical bar.
                 readerBackground
                     .ignoresSafeArea()
+
+                #if os(macOS)
+                // The canvas also extends below the sidebar; this is the part beside it.
+                Color.clear
+                    .allowsHitTesting(false)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                        pointerState.safeFrame = $0
+                    }
+                #endif
 
                 if isLoadingSession && session == nil {
                     VStack(spacing: 14) {
@@ -311,6 +324,7 @@ public struct ReaderView: View {
                             .allowsHitTesting(false)
                             .background {
                                 ReaderInputMonitor(
+                                    isEnabled: !client.isLocked,
                                     reloadBindings: reloadImageBindings,
                                     keyboardFocused: keyboardFocused && enableKeyboardNavigation,
                                     reload: { location, viewSize, overReader in
@@ -330,9 +344,15 @@ public struct ReaderView: View {
                                             location: topLeftLocation,
                                             in: viewSize
                                         )
+                                    },
+                                    scroll: { event, location, viewSize in
+                                        handlePagedScroll(event, location: location, viewSize: viewSize)
                                     }
                                 )
                             }
+                    }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                        pointerState.canvasFrame = $0
                     }
                     #endif
                     .ignoresSafeArea()
@@ -420,6 +440,9 @@ public struct ReaderView: View {
                     Color.clear
                         .safeAreaBar(edge: .bottom) {
                             bottomHUDBar
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                                    pointerState.hudFrame = $0
+                                }
                                 .padding(.horizontal, 20)
                                 .padding(.bottom, 12)
                         }
@@ -493,7 +516,7 @@ public struct ReaderView: View {
             .toolbar(isHUDVisible ? .visible : .hidden, for: .navigationBar)
             .statusBarHidden(!isHUDVisible)
             #else
-            .toolbar(isHUDVisible ? .visible : .hidden)
+            .toolbar(isHUDVisible && !client.isLocked ? .visible : .hidden)
             #endif
             .toolbar {
                 #if os(iOS)
@@ -536,33 +559,42 @@ public struct ReaderView: View {
         .focusable()
         .focused($keyboardFocused)
         .onKeyPress(.leftArrow) {
-            guard enableKeyboardNavigation else { return .ignored }
+            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
             handleStep(activeMode.isRTL ? 1 : -1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
-            guard enableKeyboardNavigation else { return .ignored }
+            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
             handleStep(activeMode.isRTL ? -1 : 1)
             return .handled
         }
         .onKeyPress(.upArrow) {
-            guard enableKeyboardNavigation else { return .ignored }
+            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
             handleStep(-1)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard enableKeyboardNavigation else { return .ignored }
+            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
             handleStep(1)
             return .handled
         }
         .onKeyPress(.space) {
-            guard enableKeyboardNavigation else { return .ignored }
+            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
             handleStep(1)
             return .handled
         }
         .onKeyPress(.escape) {
+            guard !client.isLocked else { return .ignored }
             closeAndDismiss()
             return .handled
+        }
+        .onChange(of: client.isLocked) { _, locked in
+            guard !locked else { return }
+            // Locking disables the reader, which drops its keyboard focus.
+            Task { @MainActor in
+                await Task.yield()
+                keyboardFocused = true
+            }
         }
         #endif
         .sheet(
@@ -683,11 +715,8 @@ public struct ReaderView: View {
             loadedThumbnailRanges.removeAll()
             loadingThumbnailRanges.removeAll()
             thumbnails.removeAll()
-            batchTranslateTask?.cancel()
-            batchTranslateTask = nil
-            translatingPages = []
+            cancelBatchTranslation(silent: true)
             superResolvingPages = []
-            translateBatchProgress = nil
             preferTranslation = false
             applyKeepAwake(false)
             hostHooks?.setVolumeKeyPagingEnabled?(false, nil)
@@ -890,13 +919,14 @@ public struct ReaderView: View {
         }
     }
 
-    private var pageTurnTransition: AnyTransition {
-        let insertion: Edge = pageTurnForward ? .trailing : .leading
-        let removal: Edge = pageTurnForward ? .leading : .trailing
-        return .asymmetric(
-            insertion: .move(edge: insertion).combined(with: .opacity),
-            removal: .move(edge: removal).combined(with: .opacity)
-        )
+    private var pageTurnTransition: ReaderPageTurnTransition {
+        ReaderPageTurnTransition(motion: pageTurnMotion, reduceMotion: reduceMotion)
+    }
+
+    /// Call right before `currentPage` changes.
+    private func preparePageTurn(forward: Bool) {
+        pageTurnMotion.movesLeft = activeMode.isRTL ? !forward : forward
+        pageTurnMotion.width = zoomController.viewportSize.width
     }
 
     private var horizontalSwipeGesture: some Gesture {
@@ -954,9 +984,12 @@ public struct ReaderView: View {
                                 publishContinuousVisiblePages()
                             }
                             .onAppear {
-                                Task { await loadPage(index) }
+                                if shouldLoadOnAppear(index) {
+                                    Task { await loadPage(index) }
+                                }
                             }
                             .onDisappear {
+                                cancelOffscreenPageLoad(index)
                                 scrollTracker.frames.removeValue(forKey: index)
                                 scrollTracker.itemLengths.removeValue(forKey: index)
                                 publishContinuousVisiblePages()
@@ -1070,9 +1103,12 @@ public struct ReaderView: View {
                                 publishContinuousVisiblePages()
                             }
                             .onAppear {
-                                Task { await loadPage(index) }
+                                if shouldLoadOnAppear(index) {
+                                    Task { await loadPage(index) }
+                                }
                             }
                             .onDisappear {
+                                cancelOffscreenPageLoad(index)
                                 scrollTracker.frames.removeValue(forKey: index)
                                 scrollTracker.itemLengths.removeValue(forKey: index)
                                 publishContinuousVisiblePages()
@@ -1245,12 +1281,27 @@ public struct ReaderView: View {
 
         // 2. Translation dropdown (no color change)
         Menu {
+            let hasVisibleTranslation = currentVisiblePagesAllTranslated
             Button {
                 handleTranslateButtonTap()
             } label: {
-                Label(client.t("aiTranslationStart"), systemImage: "play.fill")
+                if hasVisibleTranslation {
+                    Label(
+                        showTranslationOverlay ? "隐藏翻译" : "显示译文",
+                        systemImage: showTranslationOverlay ? "eye.slash" : "eye"
+                    )
+                } else {
+                    Label(client.t("aiTranslationStart"), systemImage: "play.fill")
+                }
             }
-            .disabled(isTranslatingNow)
+
+            if isTranslatingNow {
+                Button(role: .destructive) {
+                    cancelBatchTranslation()
+                } label: {
+                    Label("暂停翻译", systemImage: "pause.fill")
+                }
+            }
 
             Button {
                 retranslateAfterImageSettingsChange()
@@ -1416,7 +1467,7 @@ public struct ReaderView: View {
 
             HStack(spacing: controlSpacing) {
                 Button {
-                    withAnimation(.snappy) {
+                    withAnimation(reduceMotion ? nil : .snappy) {
                         showThumbnailStrip.toggle()
                     }
                 } label: {
@@ -1425,6 +1476,7 @@ public struct ReaderView: View {
                         .frame(width: controlWidth, height: controlWidth)
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
 
                 if totalPages > 1 {
                     Slider(
@@ -1442,6 +1494,7 @@ public struct ReaderView: View {
                         }
                     )
                     .tint(.accentColor)
+                    .focusEffectDisabled()
                     .onChange(of: sliderValue) { _, newValue in
                         guard !isScrubbingSlider, newValue != lastSyncedSliderValue else { return }
                         let target = max(0, min(totalPages - 1, Int(newValue.rounded())))
@@ -1461,6 +1514,7 @@ public struct ReaderView: View {
                         .frame(width: controlWidth, height: controlWidth)
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .popover(isPresented: $isSettingsPopoverPresented.gated(by: client.isLocked)) {
                     readerSettingsPopover
                 }
@@ -1518,7 +1572,7 @@ public struct ReaderView: View {
                 stripProxy.scrollTo(currentPage, anchor: .center)
             }
             .onChange(of: currentPage) { _, page in
-                withAnimation(.snappy) { stripProxy.scrollTo(page, anchor: .center) }
+                withAnimation(reduceMotion ? nil : .snappy) { stripProxy.scrollTo(page, anchor: .center) }
             }
         }
     }
@@ -1734,6 +1788,7 @@ public struct ReaderView: View {
                 } catch { client.showLocalToast(client.t("bookmarkFailed")) }
             }
         }
+        .jhSettingsSheet()
         .presentationDetents([.medium, .large])
     }
 
@@ -1747,6 +1802,9 @@ public struct ReaderView: View {
         if activeMode == .vertical || activeMode.isHorizontalContinuous {
             armContinuousJump(to: target)
             lastGeometryResolvedPage = target
+        }
+        if target != currentPage {
+            preparePageTurn(forward: target > currentPage)
         }
         currentPage = target
         lastSyncedSliderValue = Double(target)
@@ -2067,31 +2125,103 @@ public struct ReaderView: View {
         guard !Task.isCancelled, session?.sessionId == sessionId, currentPage == page else { return }
         pageWarmingTask?.cancel()
         let useSuperResolution = preferSuperResolution
+        #if os(iOS)
+        let warmTargets = useSuperResolution ? Array(upcoming.prefix(1)) : upcoming
+        #else
+        let warmTargets = upcoming
+        #endif
         pageWarmingTask = Task(priority: .utility) {
             // Warm in reading order and keep only one speculative decode in flight.
-            for idx in upcoming {
+            for idx in warmTargets {
                 guard !Task.isCancelled, session?.sessionId == sessionId else { return }
                 let dto: ReaderPageImageDTO
                 if case .loaded(let loaded) = pageStates[idx] {
                     dto = loaded
                 } else {
+                    if inFlightPages[idx] != nil { continue }
                     guard let fetched = try? await client.getReaderPageImage(
                         sessionId: sessionId, pageIndex: idx, preferSuperResolution: useSuperResolution
                     ) else { continue }
+                    guard !Task.isCancelled, session?.sessionId == sessionId else { return }
                     dto = fetched
+                    if let b64 = fetched.imageBase64, !b64.isEmpty,
+                       let data = Data(base64Encoded: b64) {
+                        await imageLoader?.storeMemoryImageBytes(data, forKey: fetched.filePath)
+                    }
+                    if case .loaded = pageStates[idx] {
+                        // Keep the existing loaded state if the foreground loader finished first.
+                    } else {
+                        pageStates[idx] = .loaded(fetched)
+                    }
                 }
                 guard !Task.isCancelled, session?.sessionId == sessionId else { return }
                 _ = await imageLoader?.loadImage(
-                    url: nil, localPath: dto.filePath, maxPixelSize: ZoomableReaderPageView.decodePixelLimit
+                    url: nil, localPath: dto.filePath, maxPixelSize: ZoomableReaderPageView.decodePixelLimit(for: dto)
                 )
+            }
+        }
+        ensureVisibleAndAdjacentLoaded(for: page)
+    }
+
+    private func ensureVisibleAndAdjacentLoaded(for page: Int) {
+        guard session?.sessionId != nil, totalPages > 0 else { return }
+        var targets = Set<Int>()
+        targets.insert(max(0, min(totalPages - 1, page)))
+        if page > 0 { targets.insert(page - 1) }
+        if page + 1 < totalPages { targets.insert(page + 1) }
+        for visibleIdx in scrollTracker.frames.keys where visibleIdx >= 0 && visibleIdx < totalPages {
+            targets.insert(visibleIdx)
+        }
+        for idx in targets.sorted() {
+            if inFlightPages[idx] != nil { continue }
+            if case .idle = pageStates[idx] {
+                Task { await loadPage(idx) }
+            } else if pageStates[idx] == nil {
+                Task { await loadPage(idx) }
             }
         }
     }
 
+    private func shouldLoadOnAppear(_ index: Int) -> Bool {
+        if let jumpTarget = pendingVerticalJump {
+            return abs(index - jumpTarget) <= 3
+        }
+        return abs(index - currentPage) <= 4
+    }
+
+    private func cancelOffscreenPageLoad(_ index: Int) {
+        guard let sessionId = session?.sessionId,
+              abs(index - currentPage) > 2 else { return }
+        if case .loaded = pageStates[index] {
+            return
+        }
+        guard let task = inFlightPages[index] else { return }
+        let cancelledSeq = pageLoadSeq[index]
+        task.cancel()
+        inFlightPages[index] = nil
+        pageLoadGeneration[index] = nil
+        pageLoadSeq[index] = nil
+        if case .loading = pageStates[index] {
+            pageStates[index] = .idle
+        }
+        Task {
+            await client.cancelReaderPageLoad(
+                sessionId: sessionId,
+                pageIndex: index,
+                requestGeneration: cancelledSeq
+            )
+        }
+    }
+
     private func prefetchOnlinePages(_ indices: [Int], for page: Int, sessionID: String) async {
-        guard !Task.isCancelled, session?.sessionId == sessionID, session?.source == "online",
+        guard !Task.isCancelled, session?.sessionId == sessionID,
+              let source = session?.source, (source == "online" || source == "lan"),
               page == currentPage, !indices.isEmpty else { return }
-        _ = try? await client.prefetchReaderPages(sessionId: sessionID, pageIndices: indices)
+        _ = try? await client.prefetchReaderPages(
+            sessionId: sessionID,
+            pageIndices: indices,
+            preferSuperResolution: preferSuperResolution
+        )
     }
 
     @discardableResult
@@ -2130,21 +2260,26 @@ public struct ReaderView: View {
         }
         if previous?.loadedFilePath == nil { pageStates[index] = .loading }
         let revision = translationRevision
+        let seq = nextPageLoadSeq
+        nextPageLoadSeq += 1
         let task = Task {
             try await client.getReaderPageImage(
                 sessionId: sessionId,
                 pageIndex: index,
                 preferSuperResolution: useSuperRes,
                 preferTranslation: useTranslation,
-                forceRefresh: forceRefresh
+                forceRefresh: forceRefresh,
+                requestGeneration: seq
             )
         }
         let generation = UUID()
         pageLoadGeneration[index] = generation
+        pageLoadSeq[index] = seq
         inFlightPages[index] = task
         defer {
             if pageLoadGeneration[index] == generation {
                 pageLoadGeneration[index] = nil
+                pageLoadSeq[index] = nil
                 inFlightPages[index] = nil
             }
         }
@@ -2202,7 +2337,13 @@ public struct ReaderView: View {
             }
             return !useTranslation || (dto.isTranslated && dto.translationError == nil)
         } catch {
-            guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
+            if Task.isCancelled || error is CancellationError || pageLoadGeneration[index] != generation {
+                if case .loading = pageStates[index] {
+                    pageStates[index] = .idle
+                }
+                return false
+            }
+            guard session?.sessionId == sessionId else { return false }
             let message: String
             if case NativeBridgeError.remoteError(let code, _) = error,
                code == "LAN_PAGE_UNAVAILABLE" {
@@ -2237,31 +2378,67 @@ public struct ReaderView: View {
         }
 
         showTranslationOverlay = true
+        let alreadyTranslated: Set<Int> = Set(
+            pageStates.compactMap { index, state in
+                if case .loaded(let dto) = state, dto.isTranslated {
+                    return index
+                }
+                return nil
+            }
+        )
         let targets = ReaderVisiblePageResolver.translationTargets(
             visiblePages: seedPages,
             totalPages: totalPages,
-            batchCount: max(1, translateBatchCount)
+            batchCount: max(1, translateBatchCount),
+            alreadyTranslated: alreadyTranslated
         )
         startBatchTranslation(targets: targets)
     }
 
-    private func cancelBatchTranslation() {
+    private var currentVisiblePagesAllTranslated: Bool {
+        let seedPages: [Int] = activeMode.isDoublePage ? currentVisibleActionPages : [currentPage]
+        guard !seedPages.isEmpty else { return false }
+        return seedPages.allSatisfy { page in
+            if case .loaded(let dto) = pageStates[page] {
+                return dto.isTranslated
+            }
+            return false
+        }
+    }
+
+    private func cancelBatchTranslation(silent: Bool = false) {
         batchTranslateTask?.cancel()
         batchTranslateTask = nil
         translationBatchID = UUID()
         translatingPages.removeAll()
         translateBatchProgress = nil
         preferTranslation = false
-        client.showLocalToast(client.t("translationHidden"))
+        Task { try? await client.cancelTranslation() }
+        if !silent {
+            client.showLocalToast("已暂停翻译")
+        }
     }
 
     private func startBatchTranslation(targets: [Int], retranslate: Bool = false) {
-        guard batchTranslateTask == nil, let sessionId = session?.sessionId, !targets.isEmpty else { return }
+        guard let sessionId = session?.sessionId, !targets.isEmpty else { return }
+
+        // If a batch is already running in this gallery, cancel it and start the new one.
+        let hadRunningTask = batchTranslateTask != nil || !translatingPages.isEmpty
+        if hadRunningTask {
+            batchTranslateTask?.cancel()
+            batchTranslateTask = nil
+            translatingPages.removeAll()
+            translateBatchProgress = nil
+        }
 
         let batchID = UUID()
         translationBatchID = batchID
         preferTranslation = true
         batchTranslateTask = Task {
+            if hadRunningTask {
+                try? await client.cancelTranslation()
+                guard !Task.isCancelled, session?.sessionId == sessionId, translationBatchID == batchID else { return }
+            }
             defer {
                 if translationBatchID == batchID {
                     translateBatchProgress = nil
@@ -2378,12 +2555,82 @@ public struct ReaderView: View {
         if textSource == "ocrOriginal" {
             return (dto.ocrText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let translated = (dto.translatedBlocks ?? [])
+        let rawBlocks = dto.translatedBlocks ?? []
+        let verticalCount = rawBlocks.filter { $0.height > $0.width * 1.25 }.count
+        let rtl = activeMode.isRTL || (verticalCount * 2 > rawBlocks.count && !rawBlocks.isEmpty)
+        let ordered = sortBlocksInMangaReadingOrder(rawBlocks, rightToLeft: rtl)
+        let translated = ordered
             .map(\.text)
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !translated.isEmpty { return translated }
         return (dto.ocrText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Recursive XY-Cut manga reading order sorting for TTS speech playback.
+    private func sortBlocksInMangaReadingOrder(
+        _ blocks: [TranslatedTextBlockDTO],
+        rightToLeft: Bool
+    ) -> [TranslatedTextBlockDTO] {
+        guard blocks.count > 1 else { return blocks }
+        let positioned = blocks.filter { $0.width > 0 && $0.height > 0 }
+        let unpositioned = blocks.filter { $0.width <= 0 || $0.height <= 0 }
+        guard positioned.count > 1 else { return positioned + unpositioned }
+        return xyCutSortBlocks(positioned, rightToLeft: rightToLeft) + unpositioned
+    }
+
+    private func xyCutSortBlocks(
+        _ blocks: [TranslatedTextBlockDTO],
+        rightToLeft: Bool
+    ) -> [TranslatedTextBlockDTO] {
+        guard blocks.count > 1 else { return blocks }
+        let byTop = blocks.sorted { $0.y < $1.y }
+        var maxBottom = byTop[0].y + byTop[0].height
+        var bestHGap: Double = 0
+        var bestHSplit = -1
+        for i in 1..<byTop.count {
+            let gap = byTop[i].y - maxBottom
+            if gap > bestHGap {
+                bestHGap = gap
+                bestHSplit = i
+            }
+            maxBottom = max(maxBottom, byTop[i].y + byTop[i].height)
+        }
+
+        let byLeft = blocks.sorted { $0.x < $1.x }
+        var maxRight = byLeft[0].x + byLeft[0].width
+        var bestVGap: Double = 0
+        var bestVSplit = -1
+        for i in 1..<byLeft.count {
+            let gap = byLeft[i].x - maxRight
+            if gap > bestVGap {
+                bestVGap = gap
+                bestVSplit = i
+            }
+            maxRight = max(maxRight, byLeft[i].x + byLeft[i].width)
+        }
+
+        if bestHSplit > 0 || bestVSplit > 0 {
+            if bestHSplit > 0 && bestHGap >= bestVGap {
+                return xyCutSortBlocks(Array(byTop[..<bestHSplit]), rightToLeft: rightToLeft)
+                    + xyCutSortBlocks(Array(byTop[bestHSplit...]), rightToLeft: rightToLeft)
+            }
+            let leftSide = xyCutSortBlocks(Array(byLeft[..<bestVSplit]), rightToLeft: rightToLeft)
+            let rightSide = xyCutSortBlocks(Array(byLeft[bestVSplit...]), rightToLeft: rightToLeft)
+            return rightToLeft ? (rightSide + leftSide) : (leftSide + rightSide)
+        }
+
+        let heights = blocks.map(\.height).sorted()
+        let medianH = heights[heights.count / 2]
+        let bandTol = max(12.0, medianH * 0.5)
+        return blocks.sorted { a, b in
+            if abs(a.y - b.y) > bandTol {
+                return a.y < b.y
+            }
+            return rightToLeft
+                ? (a.x + a.width) > (b.x + b.width)
+                : a.x < b.x
+        }
     }
 
     private func isSpeechRequestLive(_ ticket: ReaderSpeechRequestGate.Ticket) -> Bool {
@@ -2729,7 +2976,7 @@ public struct ReaderView: View {
     }
 
     private func applyPageTurn(forward: Bool, _ update: () -> Void) {
-        pageTurnForward = activeMode.isRTL ? !forward : forward
+        preparePageTurn(forward: forward)
         if pageTurnAnimation {
             withAnimation(.easeInOut(duration: 0.22), update)
         } else {
@@ -2879,6 +3126,51 @@ public struct ReaderView: View {
         return ReaderSpreadHitTesting.pageIndex(x: location.x, width: size.width, pagesLeftToRight: visual)
     }
 
+    #if os(macOS)
+    /// Trackpad swipes and wheel notches turn pages, or pan while zoomed in. The
+    /// continuous modes keep their native scrolling.
+    private func handlePagedScroll(_ event: NSEvent, location: CGPoint, viewSize: CGSize) -> Bool {
+        guard currentZoomAxis == .paged else { return false }
+        let canvas = pointerState.canvasFrame
+        let point = CGPoint(x: canvas.minX + location.x, y: canvas.minY + viewSize.height - location.y)
+        guard point.x >= pointerState.safeFrame.minX, point.x <= pointerState.safeFrame.maxX,
+              !(isHUDVisible && pointerState.hudFrame.contains(point)) else { return false }
+
+        let isPrecise = event.hasPreciseScrollingDeltas
+        let delta = CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY)
+        if zoomController.isZoomed {
+            // Wheel notches are reported in lines.
+            let unit: CGFloat = isPrecise ? 1 : 16
+            zoomController.commitPan(
+                delta: CGSize(width: delta.width * unit, height: delta.height * unit),
+                in: viewSize
+            )
+            return true
+        }
+
+        let phase: ReaderScrollPaging.Phase
+        if !event.momentumPhase.isEmpty {
+            phase = .momentum
+        } else if event.phase.contains(.began) {
+            phase = .began
+        } else if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
+            phase = .ended
+        } else {
+            phase = event.phase.isEmpty ? .unphased : .changed
+        }
+        if let step = pointerState.paging.step(
+            delta: delta,
+            phase: phase,
+            isPrecise: isPrecise,
+            time: event.timestamp,
+            isRTL: activeMode.isRTL
+        ) {
+            handleStep(step)
+        }
+        return true
+    }
+    #endif
+
     private func toggleSpreadZoom(_ page: Int) {
         toggleViewportDoubleTapZoom()
     }
@@ -2938,13 +3230,51 @@ private final class ReaderSessionLifetime {
     var openTask: Task<Void, Never>?
 }
 
+/// Direction and distance of the next page turn. A reference, so that the page being
+/// removed reads the current direction instead of the one it was last rendered with.
+@MainActor
+private final class ReaderPageTurnMotion {
+    var movesLeft = true
+    var width: CGFloat = 0
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct ReaderPageTurnTransition: Transition {
+    let motion: ReaderPageTurnMotion
+    let reduceMotion: Bool
+
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content
+            .offset(x: offset(for: phase))
+            .opacity(phase.isIdentity ? 1 : 0)
+    }
+
+    private func offset(for phase: TransitionPhase) -> CGFloat {
+        guard !reduceMotion, !phase.isIdentity else { return 0 }
+        // `phase.value` is -1 before a page appears and 1 after it left.
+        return (motion.movesLeft ? -motion.width : motion.width) * CGFloat(phase.value)
+    }
+}
+
 #if os(macOS)
+/// Frames (in global coordinates) and gesture progress for wheel and trackpad paging.
+/// Not observed: nothing is drawn from it.
+@MainActor
+private final class ReaderPointerState {
+    var canvasFrame: CGRect = .zero
+    var safeFrame: CGRect = .zero
+    var hudFrame: CGRect = .zero
+    var paging = ReaderScrollPaging()
+}
+
 @available(macOS 26.0, *)
 private struct ReaderInputMonitor: NSViewRepresentable {
+    let isEnabled: Bool
     let reloadBindings: [String]
     let keyboardFocused: Bool
     let reload: (CGPoint, CGSize, Bool) -> Void
     let zoom: (CGFloat, CGPoint, CGSize) -> Void
+    let scroll: (NSEvent, CGPoint, CGSize) -> Bool
 
     final class MonitorView: NSView {
         var handleInput: ((NSEvent, Bool, CGPoint, CGSize) -> Bool)?
@@ -2982,11 +3312,14 @@ private struct ReaderInputMonitor: NSViewRepresentable {
 
     func updateNSView(_ view: MonitorView, context: Context) {
         view.handleInput = { event, overReader, location, viewSize in
+            guard isEnabled else { return false }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option])
             switch event.type {
             case .scrollWheel where overReader && !modifiers.intersection([.command, .control]).isEmpty && event.scrollingDeltaY != 0:
                 zoom(exp(event.scrollingDeltaY * 0.008), location, viewSize)
                 return true
+            case .scrollWheel where overReader && modifiers.intersection([.command, .control]).isEmpty:
+                return scroll(event, location, viewSize)
             case .otherMouseDown where overReader:
                 let name = event.buttonNumber == 4 ? "mouseButton4" : event.buttonNumber == 3 ? "mouseButton5" : ""
                 guard reloadBindings.contains(name), !name.isEmpty else { return false }
@@ -3110,6 +3443,8 @@ private struct ReaderVoiceConfigSheetView: View {
     @State private var isLoadingModels = true
     @State private var showAdvanced = false
     @State private var isRefAudioImporterPresented = false
+    @State private var isTranscribingRefAudio = false
+    @State private var transcribeError: String?
     @State private var inferenceDeviceId: String = ""
 
     private var targetVoiceDeviceId: String? {
@@ -3252,10 +3587,39 @@ private struct ReaderVoiceConfigSheetView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
-                    TextField(
-                        l10n.t("aiVoiceReferenceText"),
-                        text: stringBinding("referenceAudioText", defaultValue: "")
-                    )
+                    HStack(spacing: 8) {
+                        TextField(
+                            l10n.t("aiVoiceReferenceText"),
+                            text: stringBinding("referenceAudioText", defaultValue: "")
+                        )
+                        Button {
+                            Task { await runAutoTranscribe(path: refPath) }
+                        } label: {
+                            if isTranscribingRefAudio {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("自动转写")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(refPath.isEmpty || isTranscribingRefAudio)
+                    }
+                    if let transcribeError, !transcribeError.isEmpty {
+                        Text(transcribeError)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+                    let activeVoiceModel = values["selectedModelId"]?.stringValue ?? ""
+                    let refTextValue = values["referenceAudioText"]?.stringValue ?? ""
+                    if activeVoiceModel.lowercased().hasPrefix("ming3"),
+                       !refPath.isEmpty,
+                       refTextValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("Ming 3.0 音色克隆建议填写参考音频对应的文字内容，否则克隆效果会下降或回退默认音色")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                     Picker(l10n.t("aiVoiceToneMode"), selection: stringBinding("toneMode", defaultValue: "adaptive")) {
                         Text(l10n.t("aiVoiceToneAdaptive")).tag("adaptive")
                         Text(l10n.t("aiVoiceToneOff")).tag("off")
@@ -3315,14 +3679,54 @@ private struct ReaderVoiceConfigSheetView: View {
             guard case .success(let urls) = result, let url = urls.first else { return }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            let path = url.path
+            let savedPath: String
+            let absPathForAsr: String
+            if let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let refDir = docsDir.appendingPathComponent("JHTData/voice_refs", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: refDir, withIntermediateDirectories: true)
+                    if let prevRaw = values["referenceAudioPath"]?.stringValue, !prevRaw.isEmpty {
+                        let prevURL = prevRaw.hasPrefix("/")
+                            ? URL(fileURLWithPath: prevRaw)
+                            : docsDir.appendingPathComponent("JHTData/\(prevRaw)")
+                        if prevURL.deletingLastPathComponent().standardizedFileURL == refDir.standardizedFileURL {
+                            try? FileManager.default.removeItem(at: prevURL)
+                        }
+                    }
+                    let safeName = url.lastPathComponent.replacingOccurrences(of: "/", with: "_")
+                    let fileName = "ref_\(Int(Date().timeIntervalSince1970 * 1000))_\(safeName)"
+                    let destURL = refDir.appendingPathComponent(fileName)
+                    if FileManager.default.fileExists(atPath: destURL.path) {
+                        try? FileManager.default.removeItem(at: destURL)
+                    }
+                    do {
+                        try FileManager.default.copyItem(at: url, to: destURL)
+                    } catch {
+                        let data = try Data(contentsOf: url)
+                        try data.write(to: destURL, options: .atomic)
+                    }
+                    savedPath = "voice_refs/\(fileName)"
+                    absPathForAsr = destURL.path
+                } catch {
+                    savedPath = url.path
+                    absPathForAsr = url.path
+                }
+            } else {
+                savedPath = url.path
+                absPathForAsr = url.path
+            }
             let prev = values["referenceAudioPath"]
             SettingsWrite.commit(
                 client: client,
-                apply: { values["referenceAudioPath"] = .string(path) },
+                apply: { values["referenceAudioPath"] = .string(savedPath) },
                 restore: { values["referenceAudioPath"] = prev },
-                save: { try await client.updateAIConfig(area: "fishAudio", values: ["referenceAudioPath": .string(path)]) }
+                save: { try await client.updateAIConfig(area: "fishAudio", values: ["referenceAudioPath": .string(savedPath)]) }
             )
+            let existingText = (values["referenceAudioText"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingText.isEmpty {
+                Task { await runAutoTranscribe(path: absPathForAsr) }
+            }
         }
         .task {
             await client.refreshLanStatus()
@@ -3355,7 +3759,7 @@ private struct ReaderVoiceConfigSheetView: View {
             }
             return model.isInstalled
         }()
-        let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
+        let isDownloading = live?.isActive ?? model.isDownloading
         let progress = live?.progress ?? model.progress
         let isSelected = selectedModelId == model.id
 
@@ -3372,16 +3776,7 @@ private struct ReaderVoiceConfigSheetView: View {
                 }
                 Spacer()
                 if isDownloading {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if let speed = live?.formattedSpeed {
-                            Text(speed)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.blue)
-                        }
-                    }
+                    AIModelDownloadProgressLabel(client: client, model: model, live: live, isLocal: targetId == nil)
                 } else if isInstalled {
                     if isSelected {
                         Text(l10n.t("lanModelActiveBadge"))
@@ -3413,6 +3808,11 @@ private struct ReaderVoiceConfigSheetView: View {
             if isDownloading {
                 ProgressView(value: min(1.0, max(0.0, progress)))
             }
+            if isInstalled && !isDownloading {
+                AIModelRuntimeHint(client: client, model: model, targetDeviceId: targetId) {
+                    await reloadModels()
+                }
+            }
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -3423,6 +3823,21 @@ private struct ReaderVoiceConfigSheetView: View {
                 _ = try? await client.selectAIModel(id: model.id, area: model.area, deviceId: targetId)
                 await reloadModels()
             }
+        }
+    }
+
+    private func runAutoTranscribe(path: String) async {
+        guard !path.isEmpty, !isTranscribingRefAudio else { return }
+        isTranscribingRefAudio = true
+        transcribeError = nil
+        defer { isTranscribingRefAudio = false }
+        do {
+            let result = try await client.transcribeReferenceAudio(path: path, autoDownload: true)
+            if !result.text.isEmpty {
+                values["referenceAudioText"] = .string(result.text)
+            }
+        } catch {
+            transcribeError = error.localizedDescription
         }
     }
 

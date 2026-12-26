@@ -131,13 +131,6 @@ public actor NativeImageLoader {
         }
     }
 
-    public nonisolated static func purgeDefaultDiskThumbnails() {
-        if let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("JHenTaiNativeThumbnails", isDirectory: true) {
-            try? FileManager.default.removeItem(at: dir)
-        }
-    }
-
     public func storeMemoryImageBytes(_ data: Data, forKey key: String) {
         if let existing = memoryImageStore.removeValue(forKey: key) {
             memoryImageTotalBytes -= existing.count
@@ -408,10 +401,22 @@ public actor NativeImageLoader {
         return resolved
     }
 
+    /// iOS moves the app container on update; a name built from the full path
+    /// would orphan every saved thumbnail.
+    nonisolated static func withoutContainerPath(_ text: String, home: String = NSHomeDirectory()) -> String {
+        #if os(iOS)
+        let strip = true
+        #else
+        let strip = home != NSHomeDirectory()
+        #endif
+        return strip && !home.isEmpty ? text.replacingOccurrences(of: home, with: "~") : text
+    }
+
     private func thumbnailDiskURL(key: String, sourcePath: String) -> URL? {
         let attrs = try? FileManager.default.attributesOfItem(atPath: sourcePath)
         let stamp = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let hash = SHA256.hash(data: Data("\(key)|\(sourcePath)|\(stamp)".utf8))
+        let identity = Self.withoutContainerPath("\(key)|\(sourcePath)|\(stamp)")
+        let hash = SHA256.hash(data: Data(identity.utf8))
             .map { String(format: "%02x", $0) }.joined()
         return thumbnailDirectory?.appendingPathComponent(hash + ".png")
     }

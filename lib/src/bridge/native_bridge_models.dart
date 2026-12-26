@@ -87,6 +87,8 @@ class NativeBridgeMethod {
   static const String readerToggleBookmark = 'reader.toggleBookmark';
   static const String readerRemoveBookmark = 'reader.removeBookmark';
   static const String readerCloseSession = 'reader.closeSession';
+  static const String readerCancelTranslation = 'reader.cancelTranslation';
+  static const String readerCancelPageLoad = 'reader.cancelPageLoad';
   static const String readerExtractPageSpeechText =
       'reader.extractPageSpeechText';
 
@@ -150,6 +152,7 @@ class NativeBridgeMethod {
   static const String lanFetchPeerGalleries = 'lan.fetchPeerGalleries';
   static const String lanTrustPeer = 'lan.trustPeer';
   static const String lanRevokePeer = 'lan.revokePeer';
+  static const String lanReconnectPeer = 'lan.reconnectPeer';
   static const String lanRespondPairingRequest = 'lan.respondPairingRequest';
   static const String lanTriggerHandoffSync = 'lan.triggerHandoffSync';
   static const String lanGetHostDashboardStats = 'lan.getHostDashboardStats';
@@ -170,10 +173,15 @@ class NativeBridgeMethod {
   static const String aiTranslateGalleryText = 'ai.translateGalleryText';
   static const String aiListModels = 'ai.listModels';
   static const String aiDownloadModel = 'ai.downloadModel';
+  static const String aiCancelModelDownload = 'ai.cancelModelDownload';
   static const String aiDeleteModel = 'ai.deleteModel';
   static const String aiSelectModel = 'ai.selectModel';
   static const String aiSpeakText = 'ai.speakText';
   static const String aiStopSpeech = 'ai.stopSpeech';
+  static const String aiTranscribeReferenceAudio =
+      'ai.transcribeReferenceAudio';
+  static const String lanCancelTask = 'lan.cancelTask';
+  static const String lanCancelAllTasks = 'lan.cancelAllTasks';
 
   // Cloud Sync, Logs & Deep Links (v3)
   static const String cloudGetStatus = 'cloud.getStatus';
@@ -183,6 +191,7 @@ class NativeBridgeMethod {
   static const String logsListFiles = 'logs.listFiles';
   static const String logsReadFile = 'logs.readFile';
   static const String logsClearAll = 'logs.clearAll';
+  static const String logsUploadToLan = 'logs.uploadToLan';
   static const String galleryResolveImagePageUrl =
       'gallery.resolveImagePageUrl';
 }

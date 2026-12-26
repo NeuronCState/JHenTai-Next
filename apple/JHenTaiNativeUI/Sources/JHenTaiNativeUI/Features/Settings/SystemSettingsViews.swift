@@ -292,6 +292,7 @@ public struct LogListView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @State private var files: [LogFileDTO] = []
     @State private var isLoading = true
+    @State private var isUploading = false
     @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
@@ -342,6 +343,31 @@ public struct LogListView: View {
         }
         .navigationTitle(l10n.t("logs"))
         .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    Task {
+                        isUploading = true
+                        defer { isUploading = false }
+                        do {
+                            let count = try await client.uploadLogsToLan()
+                            if count > 0 {
+                                client.showLocalToast("\(l10n.t("uploadLogsDone")): \(count)")
+                            } else {
+                                client.showLocalToast(l10n.t("lanNoConnectedPeer"))
+                            }
+                        } catch {
+                            client.showLocalToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    if isUploading {
+                        ProgressView()
+                    } else {
+                        Label(l10n.t("uploadLogsToLan"), systemImage: "square.and.arrow.up")
+                    }
+                }
+                .disabled(files.isEmpty || isUploading)
+            }
             ToolbarItem(placement: .automatic) {
                 Button(role: .destructive) {
                     Task {

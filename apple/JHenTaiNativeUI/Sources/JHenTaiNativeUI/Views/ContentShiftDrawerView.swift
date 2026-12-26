@@ -65,6 +65,7 @@ public struct ContentShiftDrawerView<DrawerContent: View, MainContent: View>: Vi
     private let mainContent: MainContent
 
     @Environment(\.duoLayoutMetrics) private var duo
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredWidth: CGFloat = 393
     @State private var dragTranslationX: CGFloat = 0
     @State private var isDragging: Bool = false
@@ -123,7 +124,7 @@ public struct ContentShiftDrawerView<DrawerContent: View, MainContent: View>: Vi
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                            withAnimation(drawerAnimation) {
                                 isOpen = false
                             }
                         }
@@ -153,7 +154,11 @@ public struct ContentShiftDrawerView<DrawerContent: View, MainContent: View>: Vi
         .simultaneousGesture(
             (isGestureEnabled || isOpen) ? drawerDragGesture(drawerWidth: width) : nil
         )
-        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: isOpen)
+        .animation(drawerAnimation, value: isOpen)
+    }
+
+    private var drawerAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86)
     }
 
     private var drawerCanvasBackground: Color {
@@ -197,7 +202,7 @@ public struct ContentShiftDrawerView<DrawerContent: View, MainContent: View>: Vi
                     predictedEndTranslationX: value.predictedEndTranslation.width,
                     drawerWidth: drawerWidth
                 )
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                withAnimation(drawerAnimation) {
                     isOpen = shouldOpen
                     isDragging = false
                     dragTranslationX = 0

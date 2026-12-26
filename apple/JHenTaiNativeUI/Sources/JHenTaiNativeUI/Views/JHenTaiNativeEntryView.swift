@@ -129,12 +129,13 @@ private struct PairingAlertModifier: ViewModifier {
             ),
             presenting: client.incomingPairingRequest
         ) { req in
-            Button(client.t("lanAllow")) {
+            Button(client.t(req.isLegacy ? "lanLegacyPairingContinue" : "lanAllow")) {
                 Task {
                     _ = try? await client.respondLanPairingRequest(
                         requestId: req.requestId,
                         approve: true,
-                        permissions: req.permissions
+                        permissions: req.permissions,
+                        acceptInsecureLegacy: req.isLegacy
                     )
                     client.incomingPairingRequest = nil
                 }
@@ -149,7 +150,9 @@ private struct PairingAlertModifier: ViewModifier {
                 }
             }
         } message: { req in
-            Text("\(req.deviceName) (\(req.host)) \(client.t("lanPairingRequestMessage"))")
+            let detail = req.formattedCode.map { "\($0)\n\(client.t("lanPairingCodeHint"))" }
+                ?? (req.isLegacy ? client.t("lanLegacyPairingWarning") : "")
+            Text("\(req.deviceName) (\(req.host)) \(client.t("lanPairingRequestMessage"))\n\n\(detail)")
         }
         #else
         content
@@ -258,34 +261,47 @@ public struct JHenTaiRootView: View {
         } message: {
             Text(client.t("lanUnauthPromptMessage"))
         }
+        .onReceive(client.$lastSettingsChange) { change in
+            // Site, account and filter changes make kept list pages wrong.
+            if let change, !["lan", "read", "style", "history"].contains(change.section) {
+                navModel.clearListSnapshots()
+            }
+        }
         .onChange(of: navModel.isCompactDrawerOpen) { _, isOpen in
             if isOpen {
                 Task { await client.refreshLanStatus() }
             }
         }
         .modifier(PairingAlertModifier(client: client, presentedSheet: presentedSheet))
+        .modifier(LanOutgoingPairingAlert(client: client, isActive: presentedSheet == nil))
         .dynamicTypeSize(JHAdaptiveChrome.typeSize(for: duo.viewportSize.width))
+        #if !os(macOS)
         .controlSize(JHAdaptiveChrome.controlSize(for: duo.viewportSize.width))
+        #endif
     }
 
     private var shell: some View {
         ZStack {
             #if os(macOS)
-            if navModel.isLanSilentModePresented {
-                LanSilentModeView(
-                    client: client,
-                    onExit: {
-                        navModel.isLanSilentModePresented = false
-                    }
-                )
-                .transition(.opacity)
-            } else if !client.isEngineReady {
-                engineBootPlaceholder
-            } else if duo.layoutMode.usesSplitView {
-                splitViewShell
-            } else {
-                compactTabShell
+            Group {
+                if navModel.isLanSilentModePresented {
+                    LanSilentModeView(
+                        client: client,
+                        onExit: {
+                            navModel.isLanSilentModePresented = false
+                        }
+                    )
+                    .transition(.opacity)
+                } else if !client.isEngineReady {
+                    engineBootPlaceholder
+                } else if duo.layoutMode.usesSplitView {
+                    splitViewShell
+                } else {
+                    compactTabShell
+                }
             }
+            // The lock overlay does not cover the window toolbar or keyboard focus.
+            .disabled(client.isLocked)
             #else
             if !client.isEngineReady {
                 engineBootPlaceholder
@@ -504,6 +520,10 @@ public struct JHenTaiRootView: View {
                         onEnterSilentMode: {
                             isQuickLanSheetPresented = false
                             navModel.isLanSilentModePresented = true
+                        },
+                        onOpenGallery: { gallery in
+                            isQuickLanSheetPresented = false
+                            navModel.openGallery(gallery)
                         }
                     )
                 }
@@ -515,6 +535,7 @@ public struct JHenTaiRootView: View {
                     }
                 }
             }
+            .jhSettingsSheet()
         case .pairing(let request):
             LanSyncOptionsSheet(client: client, request: request) { _ in
                 client.incomingPairingRequest = nil
@@ -818,120 +839,271 @@ public struct JHenTaiRootView: View {
     private var splitViewShell: some View {
         let l10n = client.l10n
         return NavigationSplitView(columnVisibility: $navModel.columnVisibility) {
-            VStack(spacing: 0) {
-                List(selection: sidebarSelection) {
-                    Section(l10n.t("browse")) {
-                        ForEach(JHenTaiDestination.browseDestinations) { destination in
-                            Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
-                                .tag(destination)
-                        }
+            Group {
+                if let activeReader = navModel.activeReaderRequest {
+                    let galleries = navModel.readerParentGalleries()
+                    if !galleries.isEmpty {
+                        readerParentSidebar(
+                            activeReader: activeReader,
+                            source: navModel.readerParentSourceDestination,
+                            galleries: galleries,
+                            l10n: l10n
+                        )
+                    } else {
+                        defaultChannelSidebar(l10n: l10n)
                     }
-
-                    Section(l10n.t("library")) {
-                        ForEach(JHenTaiDestination.libraryDestinations) { destination in
-                            Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
-                                .tag(destination)
-                        }
-                    }
-
-                    Section(l10n.t("shortcuts")) {
-                        Button {
-                            navModel.isQuickSearchPresented = true
-                        } label: {
-                            Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
-                        }
-                        .buttonStyle(.plain)
-                        appearanceToggle
-                    }
+                } else {
+                    defaultChannelSidebar(l10n: l10n)
                 }
-
-                Divider()
-                    .opacity(0.35)
-
-                Button {
-                    navModel.openUserProfileSheet()
-                } label: {
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.16))
-                            .frame(
-                                width: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width),
-                                height: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width)
-                            )
-                            .overlay {
-                                if let user = client.bootstrapState.userName, let first = user.first {
-                                    Text(String(first).uppercased())
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                } else {
-                                    Image(systemName: "person.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(
-                                client.bootstrapState.hasLoggedIn
-                                    ? (client.bootstrapState.userName ?? l10n.t("signedIn"))
-                                    : l10n.t("signIn")
-                            )
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                            drawerLanStatusBadge(l10n: l10n)
-                        }
-                        Spacer(minLength: 0)
-                        Button {
-                            isQuickLanSheetPresented = true
-                        } label: {
-                            Image(systemName: (client.cachedLanStatus?.indicatorState == .disabled) ? "wifi.slash" : "wifi")
-                                .font(.caption)
-                                .foregroundStyle(
-                                    client.cachedLanStatus?.indicatorState == .connected
-                                        ? Color.green
-                                        : (client.cachedLanStatus?.indicatorState == .enabledIdle ? Color.blue : Color.red)
-                                )
-                                .padding(4)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(l10n.t("lanSharing"))
-
-                        Image(systemName: "ellipsis")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
             .navigationTitle("JHenTai-Next")
-            .backgroundExtensionEffect()
             .navigationSplitViewColumnWidth(
-                min: JHAdaptiveChrome.sidebarMin(for: duo.viewportSize.width),
-                ideal: JHAdaptiveChrome.sidebarIdeal(for: duo.viewportSize.width),
-                max: JHAdaptiveChrome.sidebarMax(for: duo.viewportSize.width)
+                min: 220,
+                ideal: 250,
+                max: 360
             )
         } detail: {
             ZStack {
+            #if os(macOS)
+            macDetailHost(for: navModel.selectedDestination)
+                .opacity(navModel.activeReaderRequest == nil ? 1 : 0)
+                .allowsHitTesting(navModel.activeReaderRequest == nil)
+                .navigationBarBackButtonHidden(hidesHostToolbar)
+                .toolbar(hidesHostWindowToolbar ? .hidden : .automatic)
+            #else
             destinationStack(for: navModel.selectedDestination)
-                .id(navModel.selectedDestination)
                 .navigationBarBackButtonHidden(hidesHostToolbar)
                 .toolbar(hidesHostToolbar ? .hidden : .automatic)
-                .animation(.snappy, value: navModel.selectedDestination)
+            #endif
 
                 readerOverlay
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .onChange(of: navModel.columnVisibility) { previous, current in
-            guard navModel.activeReaderRequest != nil else { return }
-            if previous == .detailOnly && current != .detailOnly {
-                navModel.returnToReaderSourceList()
+        // Only collapse the sidebar when first entering the reader (nil -> non-nil).
+        // Switching galleries from the reader's parent-directory sidebar keeps it open.
+        // Do not call returnToReaderSourceList() synchronously inside columnVisibility's
+        // onChange: mutating NavigationStack's bound path during a split-view layout pass
+        // triggers SwiftUI's fatal NavigationColumnState.boundPathChange assertion on macOS.
+        .onAppear {
+            if navModel.activeReaderRequest == nil &&
+                duo.viewportSize.width >= duo.viewportSize.height &&
+                navModel.columnVisibility != .all {
+                Task { @MainActor in
+                    navModel.columnVisibility = .all
+                }
             }
+        }
+        .onChange(of: navModel.activeReaderRequest != nil) { wasReading, isReading in
+            let isLandscape = duo.viewportSize.width >= duo.viewportSize.height
+            if !wasReading && isReading && navModel.columnVisibility != .detailOnly {
+                Task { @MainActor in
+                    navModel.columnVisibility = .detailOnly
+                }
+            } else if wasReading && !isReading && isLandscape && navModel.columnVisibility != .all {
+                Task { @MainActor in
+                    navModel.columnVisibility = .all
+                }
+            }
+        }
+    }
+
+    private func readerParentSidebar(
+        activeReader: ReaderLaunchRequest,
+        source: JHenTaiDestination,
+        galleries: [GalleryDTO],
+        l10n: JHL10n
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Label(l10n.destinationTitle(source), systemImage: source.systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    Task { @MainActor in
+                        navModel.returnToReaderSourceList()
+                    }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(5)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(l10n.destinationTitle(source))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+                .opacity(0.35)
+
+            ScrollViewReader { proxy in
+                List(galleries) { gallery in
+                    let isCurrent = activeReader.gid == gallery.gid
+                    Button {
+                        if !isCurrent {
+                            navModel.switchReader(to: gallery)
+                        }
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            EHNativeImage(
+                                url: gallery.coverUrl,
+                                localPath: gallery.coverPath,
+                                galleryId: gallery.gid,
+                                maxPixelSize: 240
+                            )
+                            .frame(width: 44, height: 62)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(gallery.title)
+                                    .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                    .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                    .lineLimit(3)
+                                    .multilineTextAlignment(.leading)
+
+                                HStack(spacing: 6) {
+                                    if let count = gallery.pageCount, count > 0 {
+                                        Text("\(count)P")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if gallery.rating > 0 {
+                                        Label(
+                                            String(format: "%.1f", gallery.rating),
+                                            systemImage: "star.fill"
+                                        )
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.orange)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isCurrent ? Color.accentColor.opacity(0.14) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
+                    .listRowSeparator(.hidden)
+                    .id(gallery.gid)
+                }
+                .listStyle(.sidebar)
+                .onAppear {
+                    if let gid = activeReader.gid {
+                        proxy.scrollTo(gid, anchor: .center)
+                    }
+                }
+                .onChange(of: activeReader.gid) { _, newGid in
+                    if let newGid {
+                        withAnimation(.snappy) {
+                            proxy.scrollTo(newGid, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func defaultChannelSidebar(l10n: JHL10n) -> some View {
+        VStack(spacing: 0) {
+            List(selection: sidebarSelection) {
+                Section(l10n.t("browse")) {
+                    ForEach(JHenTaiDestination.browseDestinations) { destination in
+                        Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
+                            .tag(destination)
+                    }
+                }
+
+                Section(l10n.t("library")) {
+                    ForEach(JHenTaiDestination.libraryDestinations) { destination in
+                        Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
+                            .tag(destination)
+                    }
+                }
+
+                Section(l10n.t("shortcuts")) {
+                    Button {
+                        navModel.isQuickSearchPresented = true
+                    } label: {
+                        Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
+                    }
+                    .buttonStyle(.plain)
+                    appearanceToggle
+                }
+            }
+
+            Divider()
+                .opacity(0.35)
+
+            Button {
+                navModel.openUserProfileSheet()
+            } label: {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(Color.accentColor.opacity(0.16))
+                        .frame(
+                            width: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width),
+                            height: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width)
+                        )
+                        .overlay {
+                            if let user = client.bootstrapState.userName, let first = user.first {
+                                Text(String(first).uppercased())
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            } else {
+                                Image(systemName: "person.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(
+                            client.bootstrapState.hasLoggedIn
+                                ? (client.bootstrapState.userName ?? l10n.t("signedIn"))
+                                : l10n.t("signIn")
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                        drawerLanStatusBadge(l10n: l10n)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        isQuickLanSheetPresented = true
+                    } label: {
+                        Image(systemName: (client.cachedLanStatus?.indicatorState == .disabled) ? "wifi.slash" : "wifi")
+                            .font(.caption)
+                            .foregroundStyle(
+                                client.cachedLanStatus?.indicatorState == .connected
+                                    ? Color.green
+                                    : (client.cachedLanStatus?.indicatorState == .enabledIdle ? Color.blue : Color.red)
+                            )
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(l10n.t("lanSharing"))
+
+                    Image(systemName: "ellipsis")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -940,6 +1112,16 @@ public struct JHenTaiRootView: View {
             || navModel.isLanSilentModePresented
             || client.isLocked
     }
+
+    #if os(macOS)
+    /// On macOS, `destinationStack` and `readerOverlay` share the single
+    /// `NSWindow` toolbar. Passing `.toolbar(.hidden)` from `destinationStack`
+    /// while `ReaderView` is visible hides the reader's back/action buttons and
+    /// the sidebar toggle button too.
+    private var hidesHostWindowToolbar: Bool {
+        navModel.isLanSilentModePresented || client.isLocked
+    }
+    #endif
 
     @ViewBuilder
     private var readerOverlay: some View {
@@ -962,7 +1144,11 @@ public struct JHenTaiRootView: View {
             get: { navModel.selectedDestination },
             set: { newValue in
                 if let newValue {
-                    navModel.selectSidebarDestination(newValue)
+                    // Defer out of NavigationSplitView's selection/layout pass
+                    // to avoid SwiftUI's macOS NavigationColumnState.boundPathChange crash.
+                    Task { @MainActor in
+                        navModel.selectSidebarDestination(newValue)
+                    }
                 }
             }
         )
@@ -983,6 +1169,53 @@ public struct JHenTaiRootView: View {
         }
     }
 
+    #if os(macOS)
+    /// macOS NavigationSplitView detail host that avoids nesting a
+    /// `NavigationStack(path:)` bound to `[GalleryDTO]`, which triggers
+    /// SwiftUI's fatal `NavigationColumnState.boundPathChange` assertion on
+    /// macOS 27.4 and stalls sidebar animations.
+    @ViewBuilder
+    private func macDetailHost(for destination: JHenTaiDestination) -> some View {
+        let activeGallery = navModel.detailPath.last
+        ZStack {
+            destinationRootContent(for: destination)
+                .id(destination)
+                .opacity(activeGallery == nil ? 1 : 0)
+                .allowsHitTesting(activeGallery == nil)
+
+            if let gallery = activeGallery {
+                GalleryDetailView(
+                    client: client,
+                    gallery: gallery,
+                    onOpenReader: { request in
+                        navModel.openReader(request)
+                    },
+                    onTagSelected: { tagQuery in
+                        navModel.navigateToSearch(keyword: tagQuery)
+                    },
+                    onBack: {
+                        navModel.popGallery()
+                    }
+                )
+                .id(gallery.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            navModel.popGallery()
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                        }
+                        .help(client.l10n.t("back"))
+                    }
+                }
+                .zIndex(10)
+            }
+        }
+    }
+    #endif
+
     @ViewBuilder
     private func destinationStack(
         for destination: JHenTaiDestination,
@@ -1001,6 +1234,7 @@ public struct JHenTaiRootView: View {
                     }
                 } else {
                     destinationRootContent(for: destination)
+                        .id(destination)
                 }
             }
             .navigationDestination(for: GalleryDTO.self) { gallery in
@@ -1088,8 +1322,5 @@ private struct GalleryZoomNavigationStack<Content: View>: View {
             content(galleryZoomNamespace)
         }
         .environment(\.galleryZoomNamespace, galleryZoomNamespace)
-        #if os(macOS)
-        .animation(.easeInOut(duration: 0.22), value: path)
-        #endif
     }
 }

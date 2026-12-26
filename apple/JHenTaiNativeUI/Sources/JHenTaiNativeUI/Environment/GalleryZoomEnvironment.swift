@@ -18,12 +18,13 @@ extension View {
         modifier(GalleryZoomSource(id: id, cornerRadius: cornerRadius))
     }
 
-    /// macOS has no zoom navigation transition, so the cover uses matched geometry instead.
+    /// macOS has no zoom navigation transition, and matched geometry does not work across
+    /// a navigation push, so the detail cover grows into place on its own.
     @available(iOS 26.0, macOS 26.0, *)
     @ViewBuilder
-    func galleryCoverMatch(id: GalleryDTO.ID) -> some View {
+    func galleryCoverEntrance() -> some View {
         #if os(macOS)
-        modifier(GalleryCoverMatch(id: id))
+        modifier(GalleryCoverEntrance())
         #else
         self
         #endif
@@ -49,16 +50,17 @@ private struct GalleryZoomSource: ViewModifier {
 
 #if os(macOS)
 @available(macOS 26.0, *)
-private struct GalleryCoverMatch: ViewModifier {
-    @Environment(\.galleryZoomNamespace) private var zoomNamespace
-    let id: GalleryDTO.ID
+private struct GalleryCoverEntrance: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasAppeared = false
 
     func body(content: Content) -> some View {
-        if let zoomNamespace {
-            content.matchedGeometryEffect(id: id, in: zoomNamespace)
-        } else {
-            content
-        }
+        content
+            .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.86)
+            .opacity(hasAppeared ? 1 : 0)
+            .onAppear {
+                withAnimation(.spring(duration: 0.32, bounce: 0.12)) { hasAppeared = true }
+            }
     }
 }
 #endif

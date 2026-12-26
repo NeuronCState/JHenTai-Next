@@ -481,8 +481,8 @@ public struct LanSilentModeView: View {
                 )
                 metricCard(
                     title: l10n.t("lanTrafficTotal"),
-                    value: formatBytes(stats?.totalTransferredBytes ?? 0),
-                    detail: "↑ \(formatBytes(stats?.sentBytes ?? 0)) · ↓ \(formatBytes(stats?.receivedBytes ?? 0))",
+                    value: formatTraffic(stats?.totalTransferredBytes ?? 0),
+                    detail: "\(l10n.t("lanUiSent")) \(formatTraffic(stats?.sentBytes ?? 0)) · \(l10n.t("lanUiReceived")) \(formatTraffic(stats?.receivedBytes ?? 0))",
                     systemImage: "arrow.up.arrow.down.circle"
                 )
             }
@@ -534,13 +534,16 @@ public struct LanSilentModeView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(device.name)
                                     .font(.subheadline.weight(.semibold))
-                                Text("↑ \(formatBytes(device.sentBytes)) · ↓ \(formatBytes(device.receivedBytes))")
+                                Text("\(l10n.t("lanUiSent")) \(formatTraffic(device.sentBytes)) · \(l10n.t("lanUiReceived")) \(formatTraffic(device.receivedBytes))")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Text(formatBytes(device.transferredBytes))
-                                .font(.subheadline.weight(.medium))
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("\(l10n.t("lanSendRate")) \(formatTraffic(device.sendBytesPerSecond ?? 0))/s")
+                                Text("\(l10n.t("lanReceiveRate")) \(formatTraffic(device.receiveBytesPerSecond ?? 0))/s")
+                            }
+                            .font(.caption.weight(.medium).monospacedDigit())
                         }
                         .padding(12)
                         .jhGlassCard(cornerRadius: 12)
@@ -568,6 +571,17 @@ public struct LanSilentModeView: View {
                     Text("\(l10n.t("lanTaskRunning")) \(activeCount) · \(l10n.t("lanTaskQueued")) \(queuedCount)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.orange)
+                    Button(role: .destructive) {
+                        Task {
+                            await client.cancelAllLanTasks()
+                            await refresh()
+                        }
+                    } label: {
+                        Label("全部终止", systemImage: "stop.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
 
@@ -644,6 +658,18 @@ public struct LanSilentModeView: View {
                 .background((isRunning ? Color.orange : Color.secondary).opacity(0.14))
                 .clipShape(Capsule())
                 .fixedSize(horizontal: true, vertical: false)
+            Button(role: .destructive) {
+                Task {
+                    await client.cancelLanTask(taskId: task.id)
+                    await refresh()
+                }
+            } label: {
+                Label("终止", systemImage: "stop.circle.fill")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -712,7 +738,7 @@ public struct LanSilentModeView: View {
             }
             return model.isInstalled
         }()
-        let isDownloading = (live?.status == "downloading") || (live == nil && model.isDownloading)
+        let isDownloading = live?.isActive ?? model.isDownloading
         let isFailed = live?.status == "failed"
         let progress = live?.progress ?? model.progress
         let isSelected = model.isSelected && isInstalled
@@ -756,16 +782,7 @@ public struct LanSilentModeView: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     ProgressView(value: min(1.0, max(0.0, progress)))
                         .frame(width: 90)
-                    HStack(spacing: 4) {
-                        Text("\(Int((progress * 100).rounded()))%")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        if let speed = live?.formattedSpeed {
-                            Text("· \(speed)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.blue)
-                        }
-                    }
+                    AIModelDownloadProgressLabel(client: client, model: model, live: live, isLocal: true)
                 }
             } else if isInstalled {
                 if isSelected {
@@ -831,6 +848,12 @@ public struct LanSilentModeView: View {
             }
         }
         loadError = firstError
+    }
+
+    /// 1024-based, like the traffic shown on the other platforms.
+    private func formatTraffic(_ bytes: Int) -> String {
+        guard bytes > 0 else { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
 
     private func formatBytes(_ bytes: Int) -> String {

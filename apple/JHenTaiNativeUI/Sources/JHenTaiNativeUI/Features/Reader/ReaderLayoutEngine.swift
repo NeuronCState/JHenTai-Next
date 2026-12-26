@@ -488,33 +488,42 @@ public enum ReaderVisiblePageResolver {
 
     /// Builds ordered translation target page indices starting with `visiblePages`
     /// and expanding forward up to `batchCount` total pages from the highest visible page.
+    ///
+    /// When `alreadyTranslated` is provided, pages within the target window that
+    /// are already translated are skipped and subtracted from the remaining budget
+    /// (e.g. if pages 1–5 are translated and the user triggers at page 4 with
+    /// `batchCount = 5`, it skips pages 4–5 and returns pages 6–8).
     public static func translationTargets(
         visiblePages: [Int],
         totalPages: Int,
-        batchCount: Int
+        batchCount: Int,
+        alreadyTranslated: Set<Int> = []
     ) -> [Int] {
         guard totalPages > 0 else { return [] }
         var seen: Set<Int> = []
-        var result: [Int] = []
+        var window: [Int] = []
 
         for page in visiblePages where page >= 0 && page < totalPages {
             if seen.insert(page).inserted {
-                result.append(page)
+                window.append(page)
             }
         }
-        guard !result.isEmpty else { return [] }
+        guard !window.isEmpty else { return [] }
 
-        let targetTotal = max(result.count, max(1, batchCount))
-        if let anchor = result.max() {
+        let targetTotal = max(window.count, max(1, batchCount))
+        if let anchor = window.max() {
             var next = anchor + 1
-            while result.count < targetTotal && next < totalPages {
+            while window.count < targetTotal && next < totalPages {
                 if seen.insert(next).inserted {
-                    result.append(next)
+                    window.append(next)
                 }
                 next += 1
             }
         }
-        return result
+        if alreadyTranslated.isEmpty {
+            return window
+        }
+        return window.filter { !alreadyTranslated.contains($0) }
     }
 }
 

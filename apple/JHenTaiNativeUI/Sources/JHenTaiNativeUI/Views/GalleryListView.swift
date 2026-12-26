@@ -22,10 +22,16 @@ public struct GalleryListView: View {
     @State private var selectedRanklist: RanklistType = .allTime
     @State private var selectedFavCat: Int? = nil
     @State private var lastLoadedFilterKey: String? = nil
+    /// Task id whose data is on screen; coming back to it must not reload the first page.
+    @State private var loadedTaskID: String?
+    @State private var scrollPosition = ScrollPosition()
+    @State private var scrollTracker = GalleryListScrollTracker()
 
     private var filterKey: String {
         "\(source.rawValue)-\(selectedRanklist.rawValue)-\(selectedFavCat.map(String.init) ?? "all")"
     }
+
+    private var taskID: String { "\(filterKey)-\(sourceRefreshRevision)" }
 
     private var listMode: NativeGalleryListMode {
         client.bootstrapState.galleryListMode(for: source)
@@ -47,6 +53,41 @@ public struct GalleryListView: View {
         self.client = client
         self.source = source
         self.navModel = navModel
+        if let snapshot = navModel.listSnapshot(for: source, context: Self.listContext(client)) {
+            _galleries = State(initialValue: snapshot.galleries)
+            _nextGid = State(initialValue: snapshot.nextGid)
+            _pageIndex = State(initialValue: snapshot.pageIndex)
+            _hasMore = State(initialValue: snapshot.hasMore)
+            _selectedRanklist = State(initialValue: snapshot.ranklist)
+            _selectedFavCat = State(initialValue: snapshot.favCat)
+            _lastLoadedFilterKey = State(initialValue: snapshot.filterKey)
+            _loadedTaskID = State(initialValue: snapshot.taskID)
+            _scrollTracker = State(initialValue: GalleryListScrollTracker(restoring: snapshot))
+        }
+    }
+
+    private static func listContext(_ client: JHenTaiBridgeClient) -> String {
+        let state = client.bootstrapState
+        return "\(state.site)|\(state.hasLoggedIn)|\(state.userName ?? "")"
+    }
+
+    private func saveSnapshot() {
+        guard let loadedTaskID, let lastLoadedFilterKey, !galleries.isEmpty else { return }
+        navModel.saveListSnapshot(
+            GalleryListSnapshot(
+                context: Self.listContext(client),
+                filterKey: lastLoadedFilterKey,
+                taskID: loadedTaskID,
+                galleries: galleries,
+                nextGid: nextGid,
+                pageIndex: pageIndex,
+                hasMore: hasMore,
+                ranklist: selectedRanklist,
+                favCat: selectedFavCat,
+                scrollOffset: scrollTracker.offset
+            ),
+            for: source
+        )
     }
 
     public var body: some View {
@@ -132,6 +173,32 @@ public struct GalleryListView: View {
                             }
                         }
                     }
+                    .scrollPosition($scrollPosition)
+                    .onScrollPhaseChange { _, phase in
+                        if phase != .idle { scrollTracker.pendingOffset = nil }
+                    }
+                    .onScrollGeometryChange(for: GalleryListScrollMetrics.self) { geometry in
+                        GalleryListScrollMetrics(
+                            offset: geometry.contentOffset.y,
+                            contentHeight: geometry.contentSize.height
+                        )
+                    } action: { _, metrics in
+                        if let target = scrollTracker.pendingOffset {
+                            guard metrics.contentHeight > target else { return }
+                            scrollTracker.pendingOffset = nil
+                            scrollTracker.offset = target
+                            scrollPosition.scrollTo(y: target)
+                        } else {
+                            scrollTracker.offset = metrics.offset
+                        }
+                    }
+                    .task {
+                        // Fallback when the geometry never changes after the first layout.
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled, let target = scrollTracker.pendingOffset else { return }
+                        scrollTracker.pendingOffset = nil
+                        scrollPosition.scrollTo(y: target)
+                    }
                     .refreshable {
                         await Task { @MainActor in
                             await loadInitial(useCacheIfAvailable: false)
@@ -174,7 +241,7 @@ public struct GalleryListView: View {
                     Label(l10n.t("refresh"), systemImage: "arrow.clockwise")
                 }
                 .disabled(isLoading)
-                .symbolEffect(.rotate, value: isLoading)
+                .symbolEffect(.rotate, isActive: isLoading)
 
                 Button {
                     navModel.isQuickSearchPresented = true
@@ -206,12 +273,17 @@ public struct GalleryListView: View {
             }
         }
         .onAppear { GalleryStatusBroadcast.register(navModel) }
-        .task(id: "\(filterKey)-\(sourceRefreshRevision)") {
+        .onDisappear { saveSnapshot() }
+        .task(id: taskID) {
+            // Runs again on every return from a detail page or another sidebar item.
+            if loadedTaskID == taskID, !galleries.isEmpty { return }
             if lastLoadedFilterKey != filterKey {
                 galleries = []
                 nextGid = nil
                 hasMore = false
                 errorMessage = nil
+                loadedTaskID = nil
+                scrollTracker.pendingOffset = nil
                 lastLoadedFilterKey = filterKey
             }
             await loadInitial(useCacheIfAvailable: source != .favorite && source != .history)
@@ -255,6 +327,7 @@ public struct GalleryListView: View {
         let generation = refreshGeneration.begin()
         _ = pageGeneration.begin()
         let statusRevision = navModel.galleryStatusRevision
+        let requestedTaskID = taskID
         isLoading = true
         isLoadingMore = false
         errorMessage = nil
@@ -272,9 +345,11 @@ public struct GalleryListView: View {
             guard refreshGeneration.accepts(generation), !Task.isCancelled else { return }
             _ = pageGeneration.begin()
             galleries = response.galleries.uniqueGalleries()
+            loadedTaskID = requestedTaskID
             nextGid = response.nextGid
             pageIndex = 0
             hasMore = response.hasMore
+            saveSnapshot()
             if !useCacheIfAvailable {
                 navModel.clearGalleryStatusOverlays(
                     for: response.galleries.map(\.gid),
@@ -329,11 +404,32 @@ public struct GalleryListView: View {
             nextGid = response.nextGid
             pageIndex = nextPage
             hasMore = response.hasMore && !newItems.isEmpty
+            saveSnapshot()
         } catch {
             guard refreshGeneration.accepts(generation), pageGeneration.accepts(page),
                   !Task.isCancelled else { return }
             loadMoreError = error.localizedDescription
         }
+    }
+}
+
+private struct GalleryListScrollMetrics: Equatable, Sendable {
+    let offset: CGFloat
+    let contentHeight: CGFloat
+}
+
+/// Scroll offset to keep, and the one still to restore. Not observed: scrolling must not
+/// re-render the list.
+@MainActor
+private final class GalleryListScrollTracker {
+    var offset: CGFloat = 0
+    var pendingOffset: CGFloat?
+
+    init() {}
+
+    init(restoring snapshot: GalleryListSnapshot) {
+        offset = snapshot.scrollOffset
+        pendingOffset = snapshot.scrollOffset > 1 ? snapshot.scrollOffset : nil
     }
 }
 
@@ -361,7 +457,6 @@ public struct GalleryGridCard: View {
                     }
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .galleryCoverMatch(id: gallery.id)
 
                 HStack {
                     CategoryBadge(category: gallery.category)
@@ -441,7 +536,6 @@ public struct GalleryRowCard: View {
             .frame(width: mode.showsTags ? 96 : 72, height: mode.showsTags ? 136 : 102)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .galleryCoverMatch(id: gallery.id)
 
             VStack(alignment: .leading, spacing: 6) {
                 NativeTranslatedText(gallery.title)

@@ -104,6 +104,7 @@ public struct AppLockOverlayView: View {
     @State private var authError: String?
     @State private var isAuthenticating = false
     @State private var didRetrySystemCancel = false
+    @FocusState private var isPinFocused: Bool
 
     public init(
         l10n: JHL10n = JHL10n(),
@@ -142,6 +143,7 @@ public struct AppLockOverlayView: View {
                 if passwordEnabled {
                     SecureField(l10n.t("password"), text: $pin)
                         .textContentType(.password)
+                        .focused($isPinFocused)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 180)
                         .onChange(of: pin) { _, newValue in
@@ -193,6 +195,10 @@ public struct AppLockOverlayView: View {
                 biometricEnabled = policy.offersBiometric
                 passwordHash = policy.encryptedPassword
             }
+            #if os(macOS)
+            // Typing must reach the PIN field, not the view behind the lock.
+            isPinFocused = passwordEnabled
+            #endif
             if biometricEnabled {
                 await authenticateBiometric()
             }

@@ -137,7 +137,8 @@ public final class ReaderViewportZoomController {
 
     public func toggleDoubleTapZoom(
         configuredScale: CGFloat,
-        anchor: UnitPoint = .center
+        anchor: UnitPoint = .center,
+        animated: Bool = true
     ) {
         let target = ReaderViewportZoomMath.doubleTapTargetScale(
             currentScale: scale,
@@ -152,7 +153,7 @@ public final class ReaderViewportZoomController {
                 viewportSize: viewportSize
             )
             : .zero
-        withAnimation(.spring(duration: 0.25)) {
+        withAnimation(animated ? .spring(duration: 0.25) : nil) {
             scale = target
             offset = nextOffset
         }

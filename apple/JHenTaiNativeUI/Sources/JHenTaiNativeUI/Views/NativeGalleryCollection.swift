@@ -27,6 +27,10 @@ extension Array where Element == GalleryDTO {
 /// Keeps each waterfall column independent so covers retain their aspect ratio.
 /// Assigning to the shortest estimated column also preserves placement on append.
 enum NativeGalleryWaterfall {
+    /// Placement uses this instead of the real width, so that resizing the window does not
+    /// move cards between columns while the column count stays the same.
+    static let nominalCardWidth: CGFloat = 220
+
     static func columns(_ galleries: [GalleryDTO], count: Int, cardWidth: CGFloat) -> [[GalleryDTO]] {
         var columns = Array(repeating: [GalleryDTO](), count: max(1, count))
         var heights = Array(repeating: CGFloat.zero, count: columns.count)
@@ -51,11 +55,18 @@ struct NativeGalleryCollection: View {
     let mode: NativeGalleryListMode
     let onOpen: (GalleryDTO) -> Void
     let onAppear: (GalleryDTO) -> Void
-    @State private var availableWidth: CGFloat = 600
+    /// Starts from the last measured width, so a new page does not lay out twice.
+    @State private var availableWidth: CGFloat = NativeGalleryCollection.lastMeasuredWidth
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static var lastMeasuredWidth: CGFloat = 0
 
     var body: some View {
         Group {
-            if mode.isList {
+            if availableWidth <= 0 {
+                // Tall enough that nothing below it scrolls in and asks for more pages.
+                Color.clear.frame(height: 4000)
+            } else if mode.isList {
                 let count = mode.listColumnCount(availableWidth: availableWidth)
                 let columns = Array(
                     repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
@@ -65,10 +76,10 @@ struct NativeGalleryCollection: View {
                     ForEach(galleries) { gallery in
                         GalleryRowCard(gallery: gallery, mode: mode)
                             .galleryZoomSource(id: gallery.id, cornerRadius: mode.isFlat ? 0 : 16)
-                            .scrollTransition { content, phase in
+                            .scrollTransition { [reduceMotion] content, phase in
                                 content
-                                    .opacity(phase.isIdentity ? 1 : 0.72)
-                                    .scaleEffect(phase.isIdentity ? 1 : 0.98)
+                                    .opacity(phase.isIdentity || reduceMotion ? 1 : 0.72)
+                                    .scaleEffect(phase.isIdentity || reduceMotion ? 1 : 0.98)
                             }
                             .onTapGesture { onOpen(gallery) }
                             .onAppear { onAppear(gallery) }
@@ -76,18 +87,19 @@ struct NativeGalleryCollection: View {
                 }
             } else {
                 let count = mode.columnCount(availableWidth: availableWidth)
-                let width = (availableWidth - CGFloat(count - 1) * 12) / CGFloat(count)
-                let columns = NativeGalleryWaterfall.columns(galleries, count: count, cardWidth: width)
+                let columns = NativeGalleryWaterfall.columns(
+                    galleries, count: count, cardWidth: NativeGalleryWaterfall.nominalCardWidth
+                )
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(columns.indices, id: \.self) { index in
                         LazyVStack(spacing: 14) {
                             ForEach(columns[index]) { gallery in
                                 GalleryGridCard(gallery: gallery)
                                     .galleryZoomSource(id: gallery.id, cornerRadius: 18)
-                                    .scrollTransition { content, phase in
+                                    .scrollTransition { [reduceMotion] content, phase in
                                         content
-                                            .opacity(phase.isIdentity ? 1 : 0.72)
-                                            .scaleEffect(phase.isIdentity ? 1 : 0.98)
+                                            .opacity(phase.isIdentity || reduceMotion ? 1 : 0.72)
+                                            .scaleEffect(phase.isIdentity || reduceMotion ? 1 : 0.98)
                                     }
                                     .onTapGesture { onOpen(gallery) }
                                     .onAppear { onAppear(gallery) }
@@ -99,7 +111,20 @@ struct NativeGalleryCollection: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .animation(.snappy, value: mode)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+        .animation(reduceMotion ? nil : .snappy, value: mode)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            guard width > 0 else { return }
+            Self.lastMeasuredWidth = width
+            if needsUpdate(for: width) { availableWidth = width }
+        }
+    }
+
+    /// The width only decides the column count; ignoring other changes keeps window
+    /// resizing from re-rendering every card.
+    private func needsUpdate(for width: CGFloat) -> Bool {
+        availableWidth <= 0 || NativeGalleryListMode.allCases.contains {
+            $0.columnCount(availableWidth: width) != $0.columnCount(availableWidth: availableWidth)
+                || $0.listColumnCount(availableWidth: width) != $0.listColumnCount(availableWidth: availableWidth)
+        }
     }
 }

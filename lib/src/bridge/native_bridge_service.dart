@@ -27,6 +27,7 @@ import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
@@ -322,12 +323,33 @@ class NativeBridgeService {
 
   void _emitPendingLanPairingRequests() {
     final Set<String> activeIds = <String>{};
+    for (final LanOutgoingPairingConfirmation pairing
+        in lanDeviceTrustService.outgoingPairingConfirmations) {
+      activeIds.add(pairing.requestId);
+      if (_emittedPairingRequestIds.add(pairing.requestId)) {
+        emitEvent(NativeBridgeEvent.lanPairingRequest, <String, dynamic>{
+          'requestId': pairing.requestId,
+          'direction': 'outgoing',
+          'deviceId': pairing.peer.deviceId,
+          'deviceName': pairing.peer.displayName,
+          'host': pairing.peer.host,
+          if (pairing.verificationCode != null)
+            'verificationCode': pairing.verificationCode,
+          'legacy': pairing.legacy,
+          'permissions': const <String>[],
+        });
+      }
+    }
     for (final LanIncomingPairingRequest req
         in lanDeviceTrustService.incomingPairingRequests) {
       activeIds.add(req.requestId);
       if (_emittedPairingRequestIds.add(req.requestId)) {
         emitEvent(NativeBridgeEvent.lanPairingRequest, <String, dynamic>{
           'requestId': req.requestId,
+          'direction': 'incoming',
+          if (req.verificationCode != null)
+            'verificationCode': req.verificationCode,
+          'legacy': req.legacy,
           'deviceId': req.peer.deviceId,
           'deviceName': req.peer.displayName,
           'host': req.peer.host,
@@ -586,7 +608,17 @@ class NativeBridgeService {
       case NativeBridgeMethod.readerToggleBookmark:
         return readerSessionManager.toggleBookmark(args);
       case NativeBridgeMethod.readerCloseSession:
+        imageTranslationService.cancelBatch(
+          ownerId: args['sessionId']?.toString(),
+        );
         return readerSessionManager.closeSession(args);
+      case NativeBridgeMethod.readerCancelTranslation:
+        imageTranslationService.cancelBatch(
+          ownerId: args['sessionId']?.toString(),
+        );
+        return <String, dynamic>{'ok': true};
+      case NativeBridgeMethod.readerCancelPageLoad:
+        return readerSessionManager.cancelPageLoad(args);
       case NativeBridgeMethod.readerExtractPageSpeechText:
         return readerSessionManager.extractPageSpeechText(args);
 
@@ -693,6 +725,8 @@ class NativeBridgeService {
         return v3Handlers.handleLanFetchPeerGalleries(args);
       case NativeBridgeMethod.lanTrustPeer:
         return v3Handlers.handleLanTrustPeer(args);
+      case NativeBridgeMethod.lanReconnectPeer:
+        return v3Handlers.handleLanReconnectPeer(args);
       case NativeBridgeMethod.lanRevokePeer:
         return v3Handlers.handleLanRevokePeer(args);
       case NativeBridgeMethod.lanRespondPairingRequest:
@@ -737,6 +771,8 @@ class NativeBridgeService {
         return v3Handlers.handleAIListModels(args);
       case NativeBridgeMethod.aiDownloadModel:
         return v3Handlers.handleAIDownloadModel(args);
+      case NativeBridgeMethod.aiCancelModelDownload:
+        return v3Handlers.handleAICancelModelDownload(args);
       case NativeBridgeMethod.aiDeleteModel:
         return v3Handlers.handleAIDeleteModel(args);
       case NativeBridgeMethod.aiSelectModel:
@@ -745,6 +781,12 @@ class NativeBridgeService {
         return v3Handlers.handleAISpeakText(args);
       case NativeBridgeMethod.aiStopSpeech:
         return v3Handlers.handleAIStopSpeech();
+      case NativeBridgeMethod.aiTranscribeReferenceAudio:
+        return v3Handlers.handleAITranscribeReferenceAudio(args);
+      case NativeBridgeMethod.lanCancelTask:
+        return v3Handlers.handleLanCancelTask(args);
+      case NativeBridgeMethod.lanCancelAllTasks:
+        return v3Handlers.handleLanCancelAllTasks();
 
       // Cloud Sync, Logs & Deep Links (v3)
       case NativeBridgeMethod.cloudGetStatus:
@@ -761,6 +803,8 @@ class NativeBridgeService {
         return v3Handlers.handleLogsReadFile(args);
       case NativeBridgeMethod.logsClearAll:
         return v3Handlers.handleLogsClearAll();
+      case NativeBridgeMethod.logsUploadToLan:
+        return v3Handlers.handleLogsUploadToLan(args);
       case NativeBridgeMethod.galleryResolveImagePageUrl:
         return v3Handlers.handleGalleryResolveImagePageUrl(args);
 
@@ -1585,7 +1629,7 @@ class NativeBridgeService {
       tagRefreshTime: DateTime.now().toString(),
     );
 
-    if (lanSharingRuntime.isMobileZeroStorageActive) {
+    if (lanSharingRuntime.isMobileOffloadActive) {
       final TrustedLanDevice? host = lanSharingRuntime.trustService
           .connectedOffloadPeer(
             permissions: const {LanSharePermission.downloads},

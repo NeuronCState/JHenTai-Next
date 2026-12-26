@@ -5,8 +5,10 @@ import 'dart:io';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/service/gallery_download/download_path_resolver.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
+import 'package:jhentai/src/service/lan_protocol_v2.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/path_service.dart';
+import 'package:jhentai/src/service/smart_cache_service.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:path/path.dart' as p;
 
@@ -50,6 +52,18 @@ class NativeImageResolver {
     bool forceRefresh,
   )? _lanUrlImageFetcher;
   final bool Function()? _isZeroStorageMode;
+  final bool Function()? _canAskLanHost;
+  final void Function(String key)? _onCacheHit;
+
+  /// How long the LAN host may take before this device also downloads.
+  final Duration _hostHeadStart;
+
+  /// How long the host is skipped after a direct download was faster.
+  final Duration _hostBackoff;
+
+  /// Host budget when nothing may be stored here.
+  final Duration _zeroStorageHostTimeout;
+  DateTime? _hostSlowUntil;
 
   final Map<String, Future<NativeImageResolveResult>> _inFlight =
       <String, Future<NativeImageResolveResult>>{};
@@ -64,13 +78,26 @@ class NativeImageResolver {
       bool forceRefresh,
     )? lanUrlImageFetcher,
     bool Function()? isZeroStorageMode,
+    bool Function()? canAskLanHost,
+    void Function(String key)? onCacheHit,
+    Duration hostHeadStart = const Duration(seconds: 1),
+    Duration hostBackoff = const Duration(seconds: 30),
+    Duration zeroStorageHostTimeout = const Duration(seconds: 8),
   })  : _cacheDirectoryProvider =
             cacheDirectoryProvider ?? _defaultCacheDirectory,
         _downloadFn = downloadFn ?? _defaultDownload,
         _downloadedImagePathLookup =
             downloadedImagePathLookup ?? _defaultDownloadedImagePathLookup,
         _lanUrlImageFetcher = lanUrlImageFetcher,
-        _isZeroStorageMode = isZeroStorageMode;
+        _isZeroStorageMode = isZeroStorageMode,
+        _canAskLanHost = canAskLanHost,
+        _onCacheHit = onCacheHit ??
+            (cacheDirectoryProvider == null
+                ? smartCacheService.recordImageAccess
+                : null),
+        _hostHeadStart = hostHeadStart,
+        _hostBackoff = hostBackoff,
+        _zeroStorageHostTimeout = zeroStorageHostTimeout;
 
   static Future<Directory> _defaultCacheDirectory() async {
     final Directory dir = Directory(
@@ -168,7 +195,24 @@ class NativeImageResolver {
     final String effectiveUrl = effectiveEHImageUrl(trimmed);
     final String cacheKey = normalizedImageCacheKey(effectiveUrl);
 
-    // 3a. Mobile zero-storage mode: fetch via LAN host and return base64 in RAM
+    // 3a. An image already on this device never needs the network or the host.
+    final Directory cacheDir = await _cacheDirectoryProvider();
+    if (!forceRefresh) {
+      final File? existing = await findCompatibleImageCacheFile(
+        directory: cacheDir.path,
+        url: effectiveUrl,
+      );
+      if (existing != null && await existing.length() > 0) {
+        _onCacheHit?.call(p.basename(existing.path));
+        return NativeImageResolveResult(
+          filePath: existing.path,
+          cached: true,
+          mimeType: _guessMimeType(effectiveUrl),
+        );
+      }
+    }
+
+    // 3b. Mobile zero-storage mode: fetch via LAN host and return base64 in RAM
     //     without persisting any image file to mobile flash storage.
     final bool zeroStorage =
         _isZeroStorageMode?.call() ?? lanSharingRuntime.isMobileZeroStorageActive;
@@ -195,36 +239,18 @@ class NativeImageResolver {
       }
     }
 
-    final Directory cacheDir = await _cacheDirectoryProvider();
-    if (!await cacheDir.exists()) {
-      await cacheDir.create(recursive: true);
-    }
-
-    if (!forceRefresh) {
-      final File? existing = await findCompatibleImageCacheFile(
-        directory: cacheDir.path,
-        url: effectiveUrl,
-      );
-      if (existing != null && await existing.length() > 0) {
-        return NativeImageResolveResult(
-          filePath: existing.path,
-          cached: true,
-          mimeType: _guessMimeType(effectiveUrl),
-        );
-      }
-    }
-
     // 4. Deduplicate concurrent downloads for the same cache key.
     final Future<NativeImageResolveResult>? existingFuture = _inFlight[cacheKey];
     if (existingFuture != null && !forceRefresh) {
       return existingFuture;
     }
 
-    final Future<NativeImageResolveResult> downloadFuture = _downloadToCache(
+    final Future<NativeImageResolveResult> downloadFuture = _fetchToCache(
       effectiveUrl: effectiveUrl,
       cacheDir: cacheDir,
       cacheKey: cacheKey,
       headers: headers,
+      forceRefresh: forceRefresh,
     );
 
     _inFlight[cacheKey] = downloadFuture;
@@ -243,16 +269,15 @@ class NativeImageResolver {
     Map<String, String>? headers,
     required bool forceRefresh,
   }) async {
-    final fetcher = _lanUrlImageFetcher ??
-        ((String url, bool refresh) =>
-            lanSharingRuntime.fetchUrlImageBytes(
-              url: url,
-              forceRefresh: refresh,
-            ));
-    final ({List<int> bytes, String? mimeType})? remote = await fetcher(
-      effectiveUrl,
-      forceRefresh,
-    );
+    final LanRequestCancellation cancellation = LanRequestCancellation();
+    final ({List<int> bytes, String? mimeType})? remote =
+        await _fetchFromHost(effectiveUrl, forceRefresh, cancellation).timeout(
+          _zeroStorageHostTimeout,
+          onTimeout: () {
+            cancellation.cancel();
+            return null;
+          },
+        );
     if (remote != null && remote.bytes.isNotEmpty) {
       return NativeImageResolveResult(
         filePath: '',
@@ -269,7 +294,26 @@ class NativeImageResolver {
     );
     final String tempPath = p.join(tempDir.path, 'img');
     try {
-      await _downloadFn(effectiveUrl, tempPath, headers);
+      try {
+        await _downloadFn(effectiveUrl, tempPath, headers);
+      } on Object {
+        // This device may only reach the site through the host: wait for it.
+        final ({List<int> bytes, String? mimeType})? fromHost =
+            await _fetchFromHost(
+              effectiveUrl,
+              forceRefresh,
+              LanRequestCancellation(),
+            );
+        if (fromHost == null || fromHost.bytes.isEmpty) {
+          rethrow;
+        }
+        return NativeImageResolveResult(
+          filePath: '',
+          cached: true,
+          mimeType: fromHost.mimeType ?? _guessMimeType(effectiveUrl),
+          imageBase64: base64Encode(fromHost.bytes),
+        );
+      }
       final File tempFile = File(tempPath);
       if (!await tempFile.exists() || await tempFile.length() == 0) {
         throw const FileSystemException('Downloaded image file is empty');
@@ -295,6 +339,150 @@ class NativeImageResolver {
     }
   }
 
+  /// Asks the LAN host; never throws, null means it has no answer.
+  Future<({List<int> bytes, String? mimeType})?> _fetchFromHost(
+    String url,
+    bool forceRefresh,
+    LanRequestCancellation cancellation,
+  ) async {
+    final fetcher = _lanUrlImageFetcher ??
+        ((String url, bool refresh) =>
+            lanSharingRuntime.fetchUrlImageBytes(
+              url: url,
+              forceRefresh: refresh,
+            ));
+    try {
+      return await LanRequestOptions(
+        priority: LanRequestOptions.current.priority,
+        cancellation: cancellation,
+      ).run(() => fetcher(url, forceRefresh));
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<NativeImageResolveResult?> _hostToCache({
+    required String effectiveUrl,
+    required Directory cacheDir,
+    required String cacheKey,
+    required bool forceRefresh,
+    required LanRequestCancellation cancellation,
+  }) async {
+    final ({List<int> bytes, String? mimeType})? remote = await _fetchFromHost(
+      effectiveUrl,
+      forceRefresh,
+      cancellation,
+    );
+    if (remote == null || remote.bytes.isEmpty || cancellation.isCancelled) {
+      return null;
+    }
+    final String finalPath = p.join(cacheDir.path, cacheKey);
+    final File temp = File(
+      '$finalPath.lan-${DateTime.now().microsecondsSinceEpoch}',
+    );
+    try {
+      await cacheDir.create(recursive: true);
+      await temp.writeAsBytes(remote.bytes, flush: true);
+      await temp.rename(finalPath);
+      return NativeImageResolveResult(
+        filePath: finalPath,
+        cached: false,
+        mimeType: remote.mimeType ?? _guessMimeType(effectiveUrl),
+      );
+    } on FileSystemException {
+      try {
+        await temp.delete();
+      } on FileSystemException {
+        // Never created, or already renamed.
+      }
+      return null;
+    }
+  }
+
+  /// Fills the cache from the LAN host or the site, whichever answers first.
+  /// The host gets a short head start; when it loses, it is skipped for a
+  /// while so a busy or sleeping computer cannot slow down every image.
+  Future<NativeImageResolveResult> _fetchToCache({
+    required String effectiveUrl,
+    required Directory cacheDir,
+    required String cacheKey,
+    Map<String, String>? headers,
+    required bool forceRefresh,
+  }) async {
+    final LanRequestCancellation cancellation = LanRequestCancellation();
+    Future<NativeImageResolveResult> direct() => _downloadToCache(
+      effectiveUrl: effectiveUrl,
+      cacheDir: cacheDir,
+      cacheKey: cacheKey,
+      headers: headers,
+    );
+    Future<NativeImageResolveResult?> host() => _hostToCache(
+      effectiveUrl: effectiveUrl,
+      cacheDir: cacheDir,
+      cacheKey: cacheKey,
+      forceRefresh: forceRefresh,
+      cancellation: cancellation,
+    );
+
+    if (!(_canAskLanHost?.call() ?? lanSharingRuntime.isMobileOffloadActive)) {
+      return direct();
+    }
+    if (_hostSlowUntil?.isAfter(DateTime.now()) ?? false) {
+      try {
+        return await direct();
+      } on Object {
+        final NativeImageResolveResult? fromHost = await host();
+        if (fromHost == null) {
+          rethrow;
+        }
+        return fromHost;
+      }
+    }
+
+    bool hostDone = false;
+    final Future<NativeImageResolveResult?> hostResult = host().whenComplete(
+      () => hostDone = true,
+    );
+    final NativeImageResolveResult? early = await hostResult.timeout(
+      _hostHeadStart,
+      onTimeout: () => null,
+    );
+    if (early != null) {
+      return early;
+    }
+    if (hostDone) {
+      return direct();
+    }
+    final Completer<NativeImageResolveResult> winner =
+        Completer<NativeImageResolveResult>();
+    unawaited(
+      hostResult.then((NativeImageResolveResult? result) {
+        if (result != null && !winner.isCompleted) {
+          winner.complete(result);
+        }
+      }),
+    );
+    unawaited(
+      direct().then(
+        (NativeImageResolveResult result) {
+          if (!winner.isCompleted) {
+            _hostSlowUntil = DateTime.now().add(_hostBackoff);
+            winner.complete(result);
+          }
+          cancellation.cancel();
+        },
+        onError: (Object error, StackTrace stack) async {
+          // The host may still deliver; it completes [winner] itself then.
+          final NativeImageResolveResult? fromHost = await hostResult;
+          if (fromHost == null && !winner.isCompleted) {
+            winner.completeError(error, stack);
+          }
+        },
+      ),
+    );
+    return winner.future;
+  }
+
   Future<NativeImageResolveResult> _downloadToCache({
     required String effectiveUrl,
     required Directory cacheDir,
@@ -306,6 +494,9 @@ class NativeImageResolver {
         '$finalPath.tmp.${DateTime.now().microsecondsSinceEpoch}';
 
     try {
+      if (!await cacheDir.exists()) {
+        await cacheDir.create(recursive: true);
+      }
       await _downloadFn(effectiveUrl, tempPath, headers);
       final File tempFile = File(tempPath);
       if (!await tempFile.exists() || await tempFile.length() == 0) {

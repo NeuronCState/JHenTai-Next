@@ -6,7 +6,6 @@ import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_context_menu.dart';
 
 import '../../model/gallery.dart';
-import '../../model/gallery_history_model.dart';
 import '../../service/history_service.dart';
 import '../../utils/convert_util.dart';
 import '../../service/log.dart';
@@ -25,8 +24,13 @@ class HistoryPageLogic extends OldBasePageLogic {
     log.info('Get history by page index $pageIndex');
 
     int pageCount = await historyService.getPageCount();
-    List<GalleryHistoryModel> galleryModels = await historyService.getByPageIndex(pageIndex);
-    List<Gallery> galleries = galleryModels.map(galleryHistoryModel2Gallery).toList();
+    final entries = await historyService.getEntriesByPageIndex(pageIndex);
+    final List<Gallery> galleries = [];
+    for (final entry in entries) {
+      final Gallery gallery = galleryHistoryModel2Gallery(entry.model);
+      galleries.add(gallery);
+      state.lastReadTimes[gallery.gid] = entry.lastReadTime;
+    }
 
     return [
       galleries,
@@ -34,6 +38,29 @@ class HistoryPageLogic extends OldBasePageLogic {
       pageIndex >= 1 ? pageIndex - 1 : null,
       pageIndex < pageCount - 1 ? pageIndex + 1 : null,
     ];
+  }
+
+  void toggleTimelineMode() {
+    state.isTimelineMode = !state.isTimelineMode;
+    updateSafely();
+  }
+
+  @override
+  Future<void> handleClearAndRefresh() async {
+    state.lastReadTimes.clear();
+    return super.handleClearAndRefresh();
+  }
+
+  @override
+  Future<void> handleRefresh({String? updateId}) async {
+    state.lastReadTimes.clear();
+    return super.handleRefresh(updateId: updateId);
+  }
+
+  @override
+  Future<void> jumpPageByIndex(int pageIndex) async {
+    state.lastReadTimes.clear();
+    return super.jumpPageByIndex(pageIndex);
   }
 
   Future<void> handleTapDeleteButton() async {
@@ -68,6 +95,7 @@ class HistoryPageLogic extends OldBasePageLogic {
   Future<void> delete(int gid) async {
     await historyService.delete(gid);
     state.galleries.removeWhere((g) => g.gid == gid);
+    state.lastReadTimes.remove(gid);
     updateSafely([bodyId]);
   }
 }

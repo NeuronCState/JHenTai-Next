@@ -52,15 +52,19 @@ public extension JHenTaiBridgeClient {
         pageIndex: Int,
         preferSuperResolution: Bool = false,
         preferTranslation: Bool = false,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        requestGeneration: Int? = nil
     ) async throws -> ReaderPageImageDTO {
-        let args: [String: any Sendable] = [
+        var args: [String: any Sendable] = [
             "sessionId": sessionId,
             "pageIndex": pageIndex,
             "preferSuperResolution": preferSuperResolution,
             "preferTranslation": preferTranslation,
             "forceRefresh": forceRefresh,
         ]
+        if let requestGeneration {
+            args["requestGeneration"] = requestGeneration
+        }
         let box = try await transport.invoke(method: "reader.getPageImage", arguments: args)
         return try box.decode(ReaderPageImageDTO.self)
     }
@@ -80,6 +84,17 @@ public extension JHenTaiBridgeClient {
         ]
         let box = try await transport.invoke(method: "reader.prefetchPages", arguments: args)
         return try box.decode(ReaderPrefetchResponse.self)
+    }
+
+    func cancelReaderPageLoad(sessionId: String, pageIndex: Int, requestGeneration: Int? = nil) async {
+        var args: [String: any Sendable] = ["sessionId": sessionId, "pageIndex": pageIndex]
+        if let requestGeneration {
+            args["requestGeneration"] = requestGeneration
+        }
+        _ = try? await transport.invoke(
+            method: "reader.cancelPageLoad",
+            arguments: args
+        )
     }
 
     @discardableResult
