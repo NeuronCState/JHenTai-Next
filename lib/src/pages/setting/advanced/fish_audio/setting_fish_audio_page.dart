@@ -493,6 +493,15 @@ class _SettingFishAudioPageState extends State<SettingFishAudioPage> {
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ],
+          if (ctrl.runtimeInstalls.containsKey(model.id)) ...<Widget>[
+            const SizedBox(height: 8),
+            LinearProgressIndicator(value: ctrl.runtimeInstalls[model.id]),
+            const SizedBox(height: 4),
+            Text(
+              'fishAudioRuntimeInstalling'.tr,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
           if (error != null) ...<Widget>[
             const SizedBox(height: 4),
             Text(
@@ -520,17 +529,25 @@ class _SettingFishAudioPageState extends State<SettingFishAudioPage> {
                   label: Text('fishAudioDownloadAndConfig'.tr),
                 )
               else ...<Widget>[
+                if (ctrl.needsRuntimeInstall(model))
+                  FilledButton.icon(
+                    onPressed: () => ctrl.installRuntime(model.id),
+                    icon: const Icon(Icons.build_outlined, size: 16),
+                    label: Text('fishAudioRuntimeInstall'.tr),
+                  ),
                 if (!isSelected)
                   FilledButton.icon(
                     onPressed: () => ctrl.configureModel(model.id),
                     icon: const Icon(Icons.check, size: 16),
                     label: Text('fishAudioUseModel'.tr),
                   ),
-                OutlinedButton.icon(
-                  onPressed: () => _copyLaunchCommand(model, ctrl),
-                  icon: const Icon(Icons.copy, size: 16),
-                  label: Text('fishAudioCopyCommand'.tr),
-                ),
+                // Only for runtimes the app neither installs nor starts.
+                if (!ctrl.store.runtime.canInstall(model.runtimeKind))
+                  OutlinedButton.icon(
+                    onPressed: () => _copyLaunchCommand(model, ctrl),
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: Text('fishAudioCopyCommand'.tr),
+                  ),
                 TextButton.icon(
                   onPressed: () => ctrl.deleteModel(model.id),
                   icon: const Icon(Icons.delete_outline, size: 16),

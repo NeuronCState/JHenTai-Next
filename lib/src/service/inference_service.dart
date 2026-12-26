@@ -1,14 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:battery_plus/battery_plus.dart';
 import 'package:device_info_plus/device_info_plus.dart';
-import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
+import 'package:flutter/widgets.dart'
+    show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:get/get.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path/path.dart' as p;
 import 'package:jhentai/src/extension/get_logic_extension.dart';
+import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/setting/inference_setting.dart';
 import 'package:jhentai/src/setting/super_resolution_setting.dart';
@@ -150,7 +154,11 @@ class InferenceService extends GetxController
     inferenceSetting,
   );
   final InferenceProbeScheduler _probeScheduler = InferenceProbeScheduler();
+  final InferenceTaskQueue _precompileQueue = InferenceTaskQueue();
+  final Set<String> _precompilingManifestIds = <String>{};
   final InferencePlatform _platform = InferencePlatform.current;
+  AppLifecycleListener? _lifecycleListener;
+  Timer? _exitAbortTimer;
   _InferenceCanaryEnvironment _canaryEnvironment =
       const _InferenceCanaryEnvironment(
         deviceModel: 'unknown',
@@ -170,8 +178,18 @@ class InferenceService extends GetxController
     runtimeReady.value = await OnnxRuntime.instance.initialize();
     _canaryEnvironment = await _readCanaryEnvironment();
     InferenceProviderPolicy.onAcceleratorCancelled = _canaryCancelled;
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: () async {
+        await _releaseForExit();
+        return AppExitResponse.exit;
+      },
+      onDetach: () => unawaited(_releaseForExit()),
+      onResume: _resumeAfterExit,
+    );
     _refreshAvailableBackends();
     await OnnxModelStore.instance.refreshInstalledState();
+    OnnxModelStore.instance.onModelInstalled =
+        (String manifestId) => unawaited(enqueuePrecompile(manifestId));
 
     _ocrEngine = OnnxOcrIsolateEngine(
       providerResolver: () => providersFor(InferenceDomain.ocr),
@@ -197,8 +215,11 @@ class InferenceService extends GetxController
       providerResolver: () => providersFor(InferenceDomain.superResolution),
       modelIdResolver: () => superResolutionSetting.onnxModelId.value,
       safetyConfigResolver:
-          (String hash) =>
-              sessionConfigFor(InferenceDomain.superResolution, hash),
+          (String hash, {int? srScale}) => sessionConfigFor(
+            InferenceDomain.superResolution,
+            hash,
+            srScale: srScale,
+          ),
       onCanaryStarted:
           (String hash, List<ort.OrtProvider> providers) =>
               _canaryStarted(InferenceDomain.superResolution, hash, providers),
@@ -263,6 +284,8 @@ class InferenceService extends GetxController
       worker.dispose();
     }
     InferenceProviderPolicy.onAcceleratorCancelled = null;
+    _lifecycleListener?.dispose();
+    _exitAbortTimer?.cancel();
     _probeScheduler.reset();
     unawaited(OnnxRuntime.instance.dispose());
     final OcrInferenceEngine? ocrEngine = _ocrEngine;
@@ -278,6 +301,24 @@ class InferenceService extends GetxController
       unawaited(disposeVision());
     }
     super.onClose();
+  }
+
+  /// An orderly exit must not leave crash markers behind.
+  Future<void> _releaseForExit() async {
+    _probeScheduler.reset();
+    // Another listener may veto the exit and leave the app running.
+    _exitAbortTimer?.cancel();
+    _exitAbortTimer = Timer(const Duration(seconds: 10), _resumeAfterExit);
+    try {
+      await _gate.releaseForExit().timeout(const Duration(seconds: 2));
+    } catch (e) {
+      log.warning('Failed to clear inference crash markers on exit: $e');
+    }
+  }
+
+  void _resumeAfterExit() {
+    _exitAbortTimer?.cancel();
+    unawaited(_gate.resumeAfterExit());
   }
 
   void registerVisionLifecycle({
@@ -497,20 +538,137 @@ class InferenceService extends GetxController
 
   InferenceSessionSafetyConfig sessionConfigFor(
     InferenceDomain domain,
-    String modelHash,
-  ) => _sessionConfigForBackend(
+    String modelHash, {
+    int? srScale,
+  }) => _sessionConfigForBackend(
     domain,
     resolveBackendFor(domain)?.name ?? 'cpu',
+    srScale: srScale,
   );
+
+  /// Enqueues background ONNX/CoreML compilation for [manifestId] so first
+  /// inference does not stall waiting for CoreML graph compilation.
+  Future<void> enqueuePrecompile(String manifestId) async {
+    if (!runtimeReady.value ||
+        !OnnxModelStore.instance.isManifestDownloaded(manifestId) ||
+        !_precompilingManifestIds.add(manifestId)) {
+      return;
+    }
+    try {
+      await _precompileQueue.run(() async {
+        final OnnxModelManifest? manifest = OnnxModelStore.instance.manifestOf(
+          manifestId,
+        );
+        if (manifest == null) {
+          return;
+        }
+        final Stopwatch sw = Stopwatch()..start();
+        log.info(
+          'ONNX precompile start: $manifestId (kind=${manifest.kind})',
+        );
+        try {
+          if (manifest.kind == 'superResolution') {
+            final SuperResolutionInferenceEngine? srEngine =
+                _superResolutionEngine;
+            if (srEngine is OnnxSuperResolutionIsolateEngine) {
+              final bool ok = await srEngine.precompile(manifestId: manifestId);
+              log.info(
+                'ONNX precompile done: $manifestId ok=$ok '
+                'elapsed=${sw.elapsedMilliseconds}ms',
+              );
+            }
+            return;
+          }
+          final InferenceDomain? domain = switch (manifest.kind) {
+            'ocr' => InferenceDomain.ocr,
+            'detection' => InferenceDomain.detection,
+            'inpaint' || 'inpainting' => InferenceDomain.inpainting,
+            _ => null,
+          };
+          if (domain == null) {
+            return;
+          }
+          final List<ort.OrtProvider> providers = providersFor(domain);
+          final String? fingerprint = OnnxModelStore.instance.fingerprintOf(
+            manifestId,
+          );
+          if (providers.isEmpty || fingerprint == null) {
+            return;
+          }
+          final InferenceSessionSafetyConfig safetyConfig = sessionConfigFor(
+            domain,
+            fingerprint,
+          );
+          await recordCanaryStarted(domain, fingerprint, providers);
+          try {
+            for (final OnnxModelFile file in manifest.files) {
+              if (!file.fileName.toLowerCase().endsWith('.onnx')) {
+                continue;
+              }
+              final String? filePath = OnnxModelStore.instance.filePath(
+                manifestId,
+                file.id,
+              );
+              if (filePath == null) {
+                continue;
+              }
+              await OnnxRuntime.instance.session(
+                filePath,
+                modelFingerprint: fingerprint,
+                providers: providers,
+                safetyConfig: safetyConfig,
+              );
+            }
+            await recordCanarySucceeded(domain, fingerprint, providers);
+          } on Object catch (error) {
+            await recordCanaryFailed(domain, fingerprint, providers, error);
+            rethrow;
+          }
+          log.info(
+            'ONNX precompile done: $manifestId '
+            'elapsed=${sw.elapsedMilliseconds}ms',
+          );
+        } on Object catch (error) {
+          log.warning('ONNX precompile failed: $manifestId: $error');
+        }
+      });
+    } finally {
+      _precompilingManifestIds.remove(manifestId);
+    }
+  }
 
   InferenceSessionSafetyConfig _sessionConfigForBackend(
     InferenceDomain domain,
-    String backend,
-  ) {
+    String backend, {
+    int? srScale,
+  }) {
     final bool mobile = GetPlatform.isAndroid || GetPlatform.isIOS;
-    final int srTileSize = OnnxSuperResolutionInferenceEngine.tileInputSize;
+    final int resolvedScale =
+        srScale ??
+        OnnxModelStore.instance.superResolutionScaleFor(
+          superResolutionSetting.onnxModelId.value,
+        );
+    final int srTileSize = OnnxSuperResolutionInferenceEngine.tileInputSizeForScale(
+      resolvedScale,
+    );
+    String? coreMlCacheDir;
+    if (backend == 'coreml' &&
+        (Platform.isMacOS || Platform.isIOS)) {
+      try {
+        final Directory cacheDir = Directory(
+          p.join(pathService.tempDir.path, 'coreml-cache'),
+        );
+        if (!cacheDir.existsSync()) {
+          cacheDir.createSync(recursive: true);
+        }
+        coreMlCacheDir = cacheDir.path;
+      } on Object {
+        // Best-effort CoreML disk cache directory.
+      }
+    }
     return InferenceProviderPolicy.sessionConfig(
       backend: backend,
+      coreMlCacheDir: coreMlCacheDir,
       freeDimensionOverrides:
           domain == InferenceDomain.superResolution
               ? <String, int>{
@@ -590,11 +748,13 @@ class InferenceService extends GetxController
         autoMode: _autoMode,
         requiresProof: _requiresProof(backend),
       );
-    } on InferenceAcceleratorBlockedException {
+    } on InferenceAcceleratorBlockedException catch (e) {
       // The task runs on the CPU. An unproven accelerator still gets probed
       // once the app is idle.
       _probeScheduler.touch();
-      _scheduleProbe(domain, modelHash);
+      if (e.reason == InferenceFallbackReason.probeUnproven.name) {
+        _scheduleProbe(domain, modelHash);
+      }
       rethrow;
     }
     _probeScheduler.activityStarted();
@@ -645,6 +805,7 @@ class InferenceService extends GetxController
     if (candidate == null) return;
     final InferenceCanaryKey key = _keyForBackend(domain, modelHash, candidate);
     if (inferenceSetting.probeFor(key) != null ||
+        _gate.probeExhausted(key) ||
         inferenceSetting.canaryFor(key)?.status ==
             InferenceCanaryStatus.failed) {
       return;
@@ -664,9 +825,10 @@ class InferenceService extends GetxController
     InferenceCancellationToken token,
   ) async {
     if (inferenceSetting.probeFor(key) != null) return;
-    // A marker left by a crash must survive: do not probe over it.
-    if (_gate.blockReason(key, autoMode: false) != null) return;
-    if (await _shouldDeferProbe()) {
+    // Do not probe a key whose real runs are failing or were interrupted; a
+    // success clears that.
+    if (_gate.blockReason(key, autoMode: false) != null ||
+        await _shouldDeferProbe()) {
       throw const InferenceProbeDeferred();
     }
     token.throwIfCancelled();
@@ -679,7 +841,8 @@ class InferenceService extends GetxController
       config: _sessionConfigForBackend(domain, backend.name),
     );
     final double tolerance = inferenceProbeTolerance(domain);
-    Future<void> Function()? removeMarker;
+    Future<void> Function({required bool completed})? removeMarker;
+    bool completed = false;
     InferenceProbeOutcome outcome;
     try {
       outcome = await runInferenceProbeInIsolate(
@@ -700,8 +863,12 @@ class InferenceService extends GetxController
         token: token,
         beforeAccelerator: () async {
           removeMarker = await _gate.beginProbe(key);
+          if (removeMarker == null) {
+            throw StateError('probe not allowed now');
+          }
         },
       );
+      completed = true;
     } on InferenceCancelledException {
       rethrow;
     } catch (e) {
@@ -712,7 +879,7 @@ class InferenceService extends GetxController
         tolerance: tolerance,
       );
     } finally {
-      await removeMarker?.call();
+      await removeMarker?.call(completed: completed);
     }
     await inferenceSetting.saveProbe(
       InferenceProbeRecord(
@@ -912,7 +1079,7 @@ class InferenceService extends GetxController
     final Stopwatch stopwatch = Stopwatch()..start();
     runtimeReady.value = await OnnxRuntime.instance.initialize();
     _refreshAvailableBackends();
-    await OnnxModelStore.instance.refreshInstalledState();
+    await OnnxModelStore.instance.refreshInstalledState(force: true);
     stopwatch.stop();
     await _saveDetectionSummary();
     await inferenceSetting.saveBenchmarkSummary(
@@ -1003,6 +1170,10 @@ class InferenceService extends GetxController
       srEngine.closeSessions().whenComplete(() {
         _resetSessionMirrors();
         updateSafely();
+        final String nextModelId = superResolutionSetting.onnxModelId.value;
+        if (nextModelId.isNotEmpty) {
+          unawaited(enqueuePrecompile(nextModelId));
+        }
       });
     }
   }

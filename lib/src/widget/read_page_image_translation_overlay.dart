@@ -303,7 +303,11 @@ class ReadPageImageTranslationOverlay extends StatelessWidget {
       case 'TRANSLATION_FAILED':
         return 'imageTranslationTranslationFailed'.tr;
       case 'TRANSLATION_TIMEOUT':
-        return 'imageTranslationTranslationFailed'.tr;
+        return 'imageTranslationTimedOut'.tr;
+      case 'HOST_TRANSLATION_FAILED':
+        return 'imageTranslationHostFailed'.tr;
+      case 'HOST_TRANSLATION_NOT_READY':
+        return 'imageTranslationHostNotReady'.tr;
       case 'TRANSLATION_TASK_FAILED':
         return 'imageTranslationFailed'.tr;
       // Context (multi-page) translation failures. These are grouped to the

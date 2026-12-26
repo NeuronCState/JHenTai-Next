@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -11,7 +12,10 @@ import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 import 'package:path/path.dart';
 
-import '../engine/aria2_downloader.dart';
+import '../engine/download/app_download_proxy.dart';
+import '../engine/download/download_engine.dart';
+import '../engine/download/download_files.dart';
+import '../engine/download/selecting_download_engine.dart';
 import 'onnx_runtime.dart';
 
 enum OnnxModelSource { modelScope, huggingFace, github, gitee }
@@ -61,6 +65,7 @@ class OnnxModelStore extends GetxController {
       'ppocr-v6-det-small-detection';
   static const String bubbleSegmentationManifestId =
       'manga109-segmentation-bubble-onnx';
+  static const String asrWhisperTinyManifestId = 'whisper-tiny-int8';
 
   static const List<OnnxModelManifest> manifests = [
     OnnxModelManifest(
@@ -680,6 +685,57 @@ class OnnxModelStore extends GetxController {
         ),
       ],
     ),
+    OnnxModelManifest(
+      id: asrWhisperTinyManifestId,
+      kind: 'asr',
+      version: 'openai-whisper-tiny-int8',
+      displayName: 'Whisper Tiny INT8（参考音频转写）',
+      description: '端侧多语言轻量语音转写模型（~40 MB），用于自动识别参考音频文本',
+      licenseName: 'MIT',
+      licenseUrl: 'https://github.com/openai/whisper/blob/main/LICENSE',
+      sourceProjectUrl: 'https://huggingface.co/onnx-community/whisper-tiny',
+      files: [
+        OnnxModelFile(
+          id: 'encoder',
+          fileName: 'encoder_model_int8.onnx',
+          sizeBytes: 10124977,
+          sha256:
+              '03ff3c99ce804f79a42afd6212c9492eb75e55625926de66f8fc192e9567d336',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/onnx-community/whisper-tiny/resolve/master/onnx/encoder_model_int8.onnx',
+            OnnxModelSource.huggingFace:
+                'https://huggingface.co/onnx-community/whisper-tiny/resolve/main/onnx/encoder_model_int8.onnx',
+          },
+        ),
+        OnnxModelFile(
+          id: 'decoder',
+          fileName: 'decoder_model_int8.onnx',
+          sizeBytes: 30461071,
+          sha256:
+              '2a160a2a5ccf901f83aa4d4ceec580a269bd2cec582871e0816e98c610594f12',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/onnx-community/whisper-tiny/resolve/master/onnx/decoder_model_int8.onnx',
+            OnnxModelSource.huggingFace:
+                'https://huggingface.co/onnx-community/whisper-tiny/resolve/main/onnx/decoder_model_int8.onnx',
+          },
+        ),
+        OnnxModelFile(
+          id: 'vocab',
+          fileName: 'vocab.json',
+          sizeBytes: 1036584,
+          sha256:
+              '50d6a919f0a0601d56a04eb583c780d18553aa388254ba3158eb6a00f13e2c1a',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/onnx-community/whisper-tiny/resolve/master/vocab.json',
+            OnnxModelSource.huggingFace:
+                'https://huggingface.co/onnx-community/whisper-tiny/resolve/main/vocab.json',
+          },
+        ),
+      ],
+    ),
   ];
 
   final Rx<LoadingState> downloadState = LoadingState.idle.obs;
@@ -687,25 +743,32 @@ class OnnxModelStore extends GetxController {
   final RxnString downloadingManifestId = RxnString();
   final RxnString downloadingFileId = RxnString();
   final RxnString lastError = RxnString();
+
+  /// Called when a model finishes downloading and passes verification.
+  void Function(String manifestId)? onModelInstalled;
   final RxMap<String, OnnxModelInstallState> installStates =
       <String, OnnxModelInstallState>{}.obs;
   final RxMap<String, OnnxModelSource> selectedSources =
       <String, OnnxModelSource>{}.obs;
 
-  final Dio _dio = Dio(
-    BaseOptions(
-      connectTimeout: const Duration(seconds: 20),
-      sendTimeout: const Duration(seconds: 20),
-      receiveTimeout: const Duration(minutes: 10),
-      followRedirects: true,
-    ),
-  );
+  /// Replaced by tests.
+  @visibleForTesting
+  DownloadEngine engine = SelectingDownloadEngine.shared;
+
+  @visibleForTesting
+  Directory? rootOverride;
+
   final Map<String, Future<void>> _activeDownloads = <String, Future<void>>{};
   final Map<String, CancelToken> _downloadCancelTokens =
       <String, CancelToken>{};
 
   Directory rootDir() =>
+      rootOverride ??
       Directory(join(pathService.jhOcrModelDir.path, 'onnx'));
+
+  /// Stable, so an interrupted download resumes on the next attempt.
+  Directory _stagingDir(String manifestId) =>
+      Directory(join(rootDir().path, '.$manifestId.staging'));
 
   Directory manifestDir(String manifestId) =>
       Directory(join(rootDir().path, manifestId));
@@ -815,13 +878,15 @@ class OnnxModelStore extends GetxController {
   String? fingerprintOf(String manifestId) =>
       manifestOf(manifestId)?.fingerprint;
 
-  Future<void> refreshInstalledState() async {
+  /// Without [force], files unchanged since their last check are not hashed
+  /// again.
+  Future<void> refreshInstalledState({bool force = false}) async {
     for (final OnnxModelManifest manifest in manifests) {
-      await validateManifest(manifest.id);
+      await validateManifest(manifest.id, force: force);
     }
   }
 
-  Future<bool> validateManifest(String manifestId) async {
+  Future<bool> validateManifest(String manifestId, {bool force = false}) async {
     final OnnxModelManifest? manifest = manifestOf(manifestId);
     if (manifest == null) {
       return false;
@@ -831,6 +896,11 @@ class OnnxModelStore extends GetxController {
       installStates[manifestId] = OnnxModelInstallState.notInstalled;
       update();
       return false;
+    }
+    if (!force && await _unchangedSinceVerified(dir, manifest)) {
+      installStates[manifestId] = OnnxModelInstallState.ready;
+      update();
+      return true;
     }
     installStates[manifestId] = OnnxModelInstallState.validating;
     update();
@@ -857,10 +927,59 @@ class OnnxModelStore extends GetxController {
     }
   }
 
+  /// Installs [manifestId] from bundled Flutter assets atomically and marks it verified.
+  Future<bool> installBundledManifest(
+    String manifestId, {
+    required String assetPrefix,
+    required Future<ByteData> Function(String assetKey) loadAsset,
+  }) async {
+    final OnnxModelManifest? manifest = manifestOf(manifestId);
+    if (manifest == null) {
+      return false;
+    }
+    if (isManifestDownloaded(manifestId)) {
+      return true;
+    }
+    final Directory destination = manifestDir(manifestId);
+    final Directory staging = Directory(
+      '${destination.path}.bundle-${DateTime.now().microsecondsSinceEpoch}',
+    );
+    try {
+      await staging.create(recursive: true);
+      for (final OnnxModelFile file in manifest.files) {
+        final ByteData data = await loadAsset('$assetPrefix/${file.fileName}');
+        final Uint8List bytes = data.buffer.asUint8List(
+          data.offsetInBytes,
+          data.lengthInBytes,
+        );
+        final File target = File(join(staging.path, file.fileName));
+        await target.writeAsBytes(bytes, flush: true);
+      }
+      await _writeVerifiedMarker(staging, manifest);
+      await destination.parent.create(recursive: true);
+      if (await destination.exists()) {
+        await destination.delete(recursive: true);
+      }
+      await staging.rename(destination.path);
+      installStates[manifestId] = OnnxModelInstallState.ready;
+      update();
+      log.info('ONNX bundled model extracted: ${manifest.displayName}');
+      return true;
+    } on Object catch (error) {
+      if (await staging.exists()) {
+        await staging.delete(recursive: true);
+      }
+      log.warning('Failed to extract bundled ONNX model $manifestId: $error');
+      return false;
+    }
+  }
+
+  /// [onProgress] reports bytes of the whole manifest, not of one file.
   Future<void> downloadManifest(
     String manifestId, {
     OnnxModelSource? source,
     void Function(String fileId, int receivedBytes, int totalBytes)? onProgress,
+    void Function()? onVerifying,
   }) {
     final Future<void>? existing = _activeDownloads[manifestId];
     if (existing != null) {
@@ -870,6 +989,7 @@ class OnnxModelStore extends GetxController {
       manifestId,
       source: preferredSource(manifestId, requested: source),
       onProgress: onProgress,
+      onVerifying: onVerifying,
     );
     _activeDownloads[manifestId] = task;
     return task.whenComplete(() {
@@ -883,6 +1003,7 @@ class OnnxModelStore extends GetxController {
     String manifestId, {
     required OnnxModelSource source,
     void Function(String fileId, int receivedBytes, int totalBytes)? onProgress,
+    void Function()? onVerifying,
   }) async {
     final OnnxModelManifest? manifest = manifestOf(manifestId);
     if (manifest == null) {
@@ -895,12 +1016,13 @@ class OnnxModelStore extends GetxController {
     }
 
     await rootDir().create(recursive: true);
-    final Directory staging = Directory(
-      join(
-        rootDir().path,
-        '.${manifest.id}.staging-${DateTime.now().microsecondsSinceEpoch}',
-      ),
-    );
+    // Staging directories of earlier app versions can never be resumed.
+    await for (final FileSystemEntity entry in rootDir().list()) {
+      if (basename(entry.path).startsWith('.${manifest.id}.staging-')) {
+        await entry.delete(recursive: true);
+      }
+    }
+    final Directory staging = _stagingDir(manifest.id);
     await staging.create(recursive: true);
     final CancelToken cancelToken = CancelToken();
     _downloadCancelTokens[manifestId] = cancelToken;
@@ -916,149 +1038,21 @@ class OnnxModelStore extends GetxController {
       for (final OnnxModelFile file in manifest.files) {
         downloadingFileId.value = file.id;
         update();
-        final String url = file.urls[source]!;
-        final File target = File(join(staging.path, file.fileName));
-        final bool useAria2 =
-            await Aria2Downloader.resolveBinaryPath() != null;
-        bool downloadedWithAria2 = false;
-        if (useAria2) {
-          final Uri? parsedUri = Uri.tryParse(url);
-          final bool bypassProxy =
-              parsedUri != null &&
-              parsedUri.host.toLowerCase().contains('modelscope.cn');
-          try {
-            await Aria2Downloader.downloadFile(
-              uri: Uri.parse(url),
-              targetFile: target,
-              threads: 4,
-              bypassProxy: bypassProxy,
-              expectedTotalBytes: file.sizeBytes,
-              isCancelled: () => cancelToken.isCancelled,
-              onProgress: (int rec, int _, double __) {
-                final int overall = completedBytes + rec;
-                downloadProgress.value =
-                    '${(overall / totalBytes * 100).toStringAsFixed(1)}%';
-                onProgress?.call(file.id, overall, totalBytes);
-                update();
-              },
-            );
-            downloadedWithAria2 = true;
-          } on Aria2DownloadCancelled {
-            cancelToken.cancel('cancelled by user');
-            rethrow;
-          } on Object {
-            // Fall back to resilient Dio Range retry download.
-          }
-        }
-        if (!downloadedWithAria2) {
-          const int maxAttempts = 8;
-          DateTime lastEmit = DateTime.fromMillisecondsSinceEpoch(0);
-          Object? lastErr;
-          bool ok = false;
-          for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            if (cancelToken.isCancelled) {
-              throw DioException(
-                requestOptions: RequestOptions(path: url),
-                type: DioExceptionType.cancel,
-              );
-            }
-            final int existing =
-                await target.exists() ? await target.length() : 0;
-            if (existing == file.sizeBytes) {
-              ok = true;
-              break;
-            }
-            try {
-              final Response<ResponseBody> response =
-                  await _dio.get<ResponseBody>(
-                    url,
-                    cancelToken: cancelToken,
-                    options: Options(
-                      responseType: ResponseType.stream,
-                      headers: <String, dynamic>{
-                        if (existing > 0) 'Range': 'bytes=$existing-',
-                      },
-                      validateStatus:
-                          (int? status) =>
-                              status != null && status >= 200 && status < 400,
-                    ),
-                  );
-              final bool appending =
-                  existing > 0 && response.statusCode == HttpStatus.partialContent;
-              final IOSink sink = target.openWrite(
-                mode: appending ? FileMode.append : FileMode.writeOnly,
-              );
-              int received = appending ? existing : 0;
-              try {
-                await for (final List<int> chunk
-                    in response.data!.stream.timeout(
-                      const Duration(seconds: 20),
-                    )) {
-                  received += chunk.length;
-                  if (received > file.sizeBytes) {
-                    throw StateError(
-                      'model exceeds declared size: ${file.fileName}',
-                    );
-                  }
-                  sink.add(chunk);
-                  final DateTime now = DateTime.now();
-                  if (received >= file.sizeBytes ||
-                      now.difference(lastEmit).inMilliseconds >= 250) {
-                    lastEmit = now;
-                    final int overall = completedBytes + received;
-                    downloadProgress.value =
-                        '${(overall / totalBytes * 100).toStringAsFixed(1)}%';
-                    onProgress?.call(file.id, overall, totalBytes);
-                    update();
-                  }
-                }
-                await sink.flush();
-              } finally {
-                await sink.close();
-              }
-              if (received != file.sizeBytes) {
-                throw TimeoutException(
-                  'model incomplete: ${file.fileName}, $received != ${file.sizeBytes}',
-                );
-              }
-              ok = true;
-              break;
-            } on DioException catch (e) {
-              if (CancelToken.isCancel(e) ||
-                  e.response?.statusCode == 401 ||
-                  e.response?.statusCode == 403 ||
-                  e.response?.statusCode == 404) {
-                rethrow;
-              }
-              lastErr = e;
-            } on StateError {
-              rethrow;
-            } on Object catch (e) {
-              lastErr = e;
-            }
-            if (attempt + 1 < maxAttempts) {
-              await Future<void>.delayed(
-                Duration(seconds: (1 << attempt).clamp(1, 8)),
-              );
-            }
-          }
-          if (!ok) {
-            throw StateError(
-              'ONNX download failed for ${file.fileName}: $lastErr',
-            );
-          }
-        }
-        final int received = await target.length();
-        if (received != file.sizeBytes) {
-          throw StateError(
-            'model size mismatch: ${file.fileName}, $received != ${file.sizeBytes}',
-          );
-        }
-        final String digest = await _sha256Of(target);
-        if (digest != file.sha256) {
-          throw StateError('model SHA-256 mismatch: ${file.fileName}');
-        }
-        completedBytes += received;
+        await _downloadFile(
+          file: file,
+          url: Uri.parse(file.urls[source]!),
+          target: File(join(staging.path, file.fileName)),
+          cancelToken: cancelToken,
+          onReceived: (int received) {
+            final int overall = completedBytes + received;
+            downloadProgress.value =
+                '${(overall / totalBytes * 100).toStringAsFixed(1)}%';
+            onProgress?.call(file.id, overall, totalBytes);
+            update();
+          },
+          onVerifying: onVerifying,
+        );
+        completedBytes += file.sizeBytes;
       }
 
       await _writeVerifiedMarker(staging, manifest);
@@ -1093,6 +1087,9 @@ class OnnxModelStore extends GetxController {
       try {
         unawaited(lanSharingRuntime.refreshComputeCapabilities());
       } catch (_) {}
+      try {
+        onModelInstalled?.call(manifestId);
+      } catch (_) {}
       log.info(
         'ONNX model installed: ${manifest.displayName} from ${source.displayName}',
       );
@@ -1110,7 +1107,8 @@ class OnnxModelStore extends GetxController {
       log.error('ONNX model download failed: $manifestId', e, s);
       rethrow;
     } finally {
-      if (await staging.exists()) {
+      // Cancelling discards; other failures keep the data for resume.
+      if (cancelToken.isCancelled && await staging.exists()) {
         await staging.delete(recursive: true);
       }
       if (identical(_downloadCancelTokens[manifestId], cancelToken)) {
@@ -1129,6 +1127,77 @@ class OnnxModelStore extends GetxController {
     }
   }
 
+  /// Downloads one file, verified against the manifest, into staging.
+  Future<void> _downloadFile({
+    required OnnxModelFile file,
+    required Uri url,
+    required File target,
+    required CancelToken cancelToken,
+    required void Function(int received) onReceived,
+    void Function()? onVerifying,
+  }) async {
+    DioException cancelled() => DioException(
+      requestOptions: RequestOptions(path: '$url'),
+      type: DioExceptionType.cancel,
+    );
+    if (cancelToken.isCancelled) {
+      throw cancelled();
+    }
+    final DownloadHandle handle = engine.start(
+      DownloadRequest(
+        uris: <Uri>[url],
+        targetFile: target,
+        proxy: appDownloadProxyFor(
+          url,
+          bypassProxy: url.host.toLowerCase().contains('modelscope.cn'),
+        ),
+        expectedSize: file.sizeBytes,
+        sha256: file.sha256,
+      ),
+    );
+    var finished = false;
+    unawaited(
+      cancelToken.whenCancel.then((_) async {
+        if (!finished) {
+          await handle.cancel();
+        }
+      }),
+    );
+    final StreamSubscription<DownloadProgress> subscription = handle.progress
+        .listen((DownloadProgress progress) {
+          onReceived(progress.receivedBytes);
+          if (progress.status == DownloadStatus.verifying) {
+            onVerifying?.call();
+          }
+        });
+    try {
+      await handle.result;
+      onReceived(file.sizeBytes);
+    } on DownloadCancelledException {
+      throw cancelled();
+    } on DownloadChecksumException {
+      throw StateError('model SHA-256 mismatch: ${file.fileName}');
+    } on DownloadHttpException catch (error) {
+      final RequestOptions options = RequestOptions(path: '$url');
+      throw DioException(
+        requestOptions: options,
+        response: Response<void>(
+          requestOptions: options,
+          statusCode: error.statusCode,
+        ),
+        type: DioExceptionType.badResponse,
+        message: 'ONNX download failed for ${file.fileName}: ${error.message}',
+      );
+    } on DownloadException catch (error) {
+      throw StateError(
+        'ONNX download failed for ${file.fileName}: ${error.message}',
+      );
+    } finally {
+      finished = true;
+      await subscription.cancel();
+    }
+  }
+
   void cancelDownload([String? manifestId]) {
     if (manifestId != null) {
       _downloadCancelTokens[manifestId]?.cancel('cancelled by user');
@@ -1140,6 +1209,11 @@ class OnnxModelStore extends GetxController {
   }
 
   Future<void> deleteManifest(String manifestId) async {
+    if (manifestId == asrWhisperTinyManifestId) {
+      throw UnsupportedError(
+        'Bundled ASR model $manifestId cannot be deleted',
+      );
+    }
     final Future<void>? active = _activeDownloads[manifestId];
     if (active != null) {
       cancelDownload(manifestId);
@@ -1149,6 +1223,10 @@ class OnnxModelStore extends GetxController {
     }
     final OnnxModelManifest? manifest = manifestOf(manifestId);
     final Directory dir = manifestDir(manifestId);
+    final Directory staging = _stagingDir(manifestId);
+    if (await staging.exists()) {
+      await staging.delete(recursive: true);
+    }
     if (manifest != null) {
       await OnnxRuntime.instance.withPathsInvalidated<void>(
         manifest.files.map(
@@ -1173,6 +1251,38 @@ class OnnxModelStore extends GetxController {
   Future<String> _sha256Of(File file) async =>
       (await sha256.bind(file.openRead()).first).toString();
 
+  Future<bool> _unchangedSinceVerified(
+    Directory dir,
+    OnnxModelManifest manifest,
+  ) async {
+    try {
+      final Map<String, dynamic> data =
+          jsonDecode(
+                await File(join(dir.path, '.verified.json')).readAsString(),
+              )
+              as Map<String, dynamic>;
+      final Map<dynamic, dynamic> hashes = data['sha256'] as Map;
+      final Map<dynamic, dynamic> stamps = data['stamps'] as Map;
+      if (data['id'] != manifest.id || data['version'] != manifest.version) {
+        return false;
+      }
+      for (final OnnxModelFile file in manifest.files) {
+        final String? stamp = await fileStamp(
+          File(join(dir.path, file.fileName)),
+        );
+        if (stamp == null ||
+            stamp != stamps[file.id] ||
+            hashes[file.id] != file.sha256) {
+          return false;
+        }
+      }
+      return true;
+    } on Object {
+      // Missing, damaged or older marker: check the files themselves.
+      return false;
+    }
+  }
+
   Future<void> _writeVerifiedMarker(
     Directory dir,
     OnnxModelManifest manifest,
@@ -1185,6 +1295,10 @@ class OnnxModelStore extends GetxController {
         'version': manifest.version,
         'sha256': {
           for (final OnnxModelFile file in manifest.files) file.id: file.sha256,
+        },
+        'stamps': {
+          for (final OnnxModelFile file in manifest.files)
+            file.id: await fileStamp(File(join(dir.path, file.fileName))),
         },
       }),
       flush: true,

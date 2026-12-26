@@ -3,8 +3,10 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/services.dart' show MethodChannel, MissingPluginException;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:image/image.dart' as image;
+import 'package:swipelab_webp/swipelab_webp.dart';
 
 import 'inference_exception.dart';
 import 'inference_task.dart';
@@ -53,6 +55,7 @@ class OnnxSuperResolutionInferenceEngine
     required this.providerResolver,
     required this.model,
     this.safetyConfig,
+    this.onDiagnosticLog,
     @visibleForTesting this.tileRunnerOverride,
     @visibleForTesting this.maxOutputPixelsOverride,
   });
@@ -61,6 +64,7 @@ class OnnxSuperResolutionInferenceEngine
   final OnnxProviderResolver providerResolver;
   final OnnxSuperResolutionModelInfo model;
   final InferenceSessionSafetyConfig? safetyConfig;
+  final void Function(String message)? onDiagnosticLog;
 
   /// Replaces the native session so the file pipeline can be tested.
   final SuperResolutionTileRunner? tileRunnerOverride;
@@ -68,13 +72,22 @@ class OnnxSuperResolutionInferenceEngine
 
   int get _modelScale => model.scale;
   static bool get _isMobile => Platform.isIOS || Platform.isAndroid;
-  static int get _tileCore => _isMobile ? 192 : 384;
-  static int get _tileOverlap => _isMobile ? 16 : 24;
-  static int get tileInputSize => _tileCore + _tileOverlap * 2;
+  static int get _tileOverlap => 16;
+
+  /// Adaptive tile core size: desktop 4x uses smaller 288px core (320px input)
+  /// so per-tile output tensor stays ~20 MB instead of ~57 MB, preventing CoreML
+  /// memory spikes/crashes on large 4x models.
+  static int tileCoreForScale(int scale) =>
+      _isMobile ? 192 : (scale >= 4 ? 288 : 512);
+  static int tileInputSizeForScale(int scale) =>
+      tileCoreForScale(scale) + _tileOverlap * 2;
+  static int get tileInputSize => tileInputSizeForScale(2);
 
   /// Float count of one tile's RGB output for a model with [scale].
   static int tileOutputElements(int scale) =>
-      (tileInputSize * scale) * (tileInputSize * scale) * 3;
+      (tileInputSizeForScale(scale) * scale) *
+      (tileInputSizeForScale(scale) * scale) *
+      3;
   static const int _maxInputBytes = 150 * 1024 * 1024;
   static int get maxOutputPixels =>
       (_isMobile ? 16 : 100) * 1024 * 1024;
@@ -92,9 +105,12 @@ class OnnxSuperResolutionInferenceEngine
     required String inputPath,
     required String outputPath,
     required int scale,
+    String? modelIdOverride,
+    int? maxOutputLongEdge,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) async {
+    final Stopwatch totalSw = Stopwatch()..start();
     final InferenceCancellationToken token =
         cancellationToken ?? InferenceCancellationToken();
     token.throwIfCancelled();
@@ -135,14 +151,31 @@ class OnnxSuperResolutionInferenceEngine
     // do not read + decode + allocate the output canvas only to discard it.
     token.throwIfCancelled();
 
-    final SuperResolutionPixels source = await _decodeSource(sourceFile);
+    final bool wantWebp = outputPath.toLowerCase().endsWith('.webp');
+    final Stopwatch decodeSw = Stopwatch()..start();
+    final ({SuperResolutionPixels pixels, int originalWidth, int originalHeight})
+    decoded = await _decodeSource(
+      sourceFile,
+      scale: scale,
+      maxOutputLongEdge: maxOutputLongEdge,
+    );
+    decodeSw.stop();
+    final SuperResolutionPixels source = decoded.pixels;
     token.throwIfCancelled();
+
+    final int tileCore = tileCoreForScale(_modelScale);
+    final int tileSize = tileInputSizeForScale(_modelScale);
+    final int tilesX = (source.width / tileCore).ceil();
+    final int tilesY = (source.height / tileCore).ceil();
+    final int totalTiles = tilesX * tilesY;
+    final Stopwatch inferSw = Stopwatch()..start();
     final SuperResolutionRaster raster = await stitchTiles(
       source: source,
       scale: scale,
-      tileCore: _tileCore,
+      tileCore: tileCore,
       tileOverlap: _tileOverlap,
       maxOutputPixels: maxOutputPixelsOverride ?? maxOutputPixels,
+      includePngFilterByte: !wantWebp,
       runner:
           tileRunnerOverride ??
           (Float32List input, int size) =>
@@ -150,25 +183,71 @@ class OnnxSuperResolutionInferenceEngine
       token: token,
       onProgress: onProgress,
     );
+    inferSw.stop();
 
     token.throwIfCancelled();
-    final Uint8List png = _encodeScanlines(
-      raster.width,
-      raster.height,
-      raster.scanlines,
-      level: 3,
-    );
+    final Stopwatch encodeSw = Stopwatch()..start();
+    Uint8List? encoded;
+    String formatLabel = 'png';
+    if (wantWebp) {
+      try {
+        encoded = WebPEncoder.encodeRgba(
+          rgba: raster.scanlines,
+          width: raster.width,
+          height: raster.height,
+          quality: 80.0,
+        );
+        if (encoded != null && encoded.isNotEmpty) {
+          formatLabel = 'webp80';
+        }
+      } on Object catch (error) {
+        onDiagnosticLog?.call(
+          'SR direct WebP encode failed ($error), falling back to PNG',
+        );
+      }
+    }
+    if (encoded == null || encoded.isEmpty) {
+      final Uint8List pngScanlines =
+          raster.includePngFilterByte
+              ? raster.scanlines
+              : _addPngFilterByte(
+                raster.scanlines,
+                raster.width,
+                raster.height,
+              );
+      encoded = _encodeScanlines(
+        raster.width,
+        raster.height,
+        pngScanlines,
+        level: 3,
+      );
+      formatLabel = 'png';
+    }
+    encodeSw.stop();
     token.throwIfCancelled();
     final File destination = File(outputPath);
     await destination.parent.create(recursive: true);
     final File temporary = File('$outputPath.aicore.tmp');
     try {
-      await temporary.writeAsBytes(png, flush: true);
+      await temporary.writeAsBytes(encoded, flush: true);
       token.throwIfCancelled();
       if (await destination.exists()) {
         await destination.delete();
       }
       await temporary.rename(destination.path);
+      totalSw.stop();
+      onDiagnosticLog?.call(
+        'SR timing ($formatLabel): '
+        'in=${decoded.originalWidth}x${decoded.originalHeight} '
+        'work=${source.width}x${source.height} '
+        'out=${raster.width}x${raster.height} '
+        'tiles=$totalTiles tile=${tileSize}px '
+        'decode=${decodeSw.elapsedMilliseconds}ms '
+        'infer=${inferSw.elapsedMilliseconds}ms '
+        'encode=${encodeSw.elapsedMilliseconds}ms '
+        'total=${totalSw.elapsedMilliseconds}ms '
+        'bytes=${encoded.length}',
+      );
       onProgress?.call(1);
     } finally {
       if (await temporary.exists()) {
@@ -177,12 +256,120 @@ class OnnxSuperResolutionInferenceEngine
     }
   }
 
-  static Future<SuperResolutionPixels> _decodeSource(File file) async {
+  static Uint8List _addPngFilterByte(
+    Uint8List packedRgba,
+    int width,
+    int height,
+  ) {
+    final int rowBytes = width * 4;
+    final Uint8List out = Uint8List(height * (1 + rowBytes));
+    for (int y = 0; y < height; y++) {
+      final int srcRow = y * rowBytes;
+      final int dstRow = y * (1 + rowBytes);
+      out[dstRow] = 0;
+      out.setRange(dstRow + 1, dstRow + 1 + rowBytes, packedRgba, srcRow);
+    }
+    return out;
+  }
+
+  static const MethodChannel _nativeDecoderChannel = MethodChannel(
+    'jhentai/native_image_decoder',
+  );
+
+  static Future<
+    ({SuperResolutionPixels pixels, int originalWidth, int originalHeight})
+  >
+  _decodeSource(
+    File file, {
+    required int scale,
+    int? maxOutputLongEdge,
+  }) async {
+    final int? maxInputLongEdge =
+        (maxOutputLongEdge != null && maxOutputLongEdge > 0 && scale > 0)
+            ? math.max(1, (maxOutputLongEdge / scale).round())
+            : null;
+    if (Platform.isMacOS || Platform.isIOS) {
+      try {
+        final Map<Object?, Object?>? nativeResult = await _nativeDecoderChannel
+            .invokeMethod<Map<Object?, Object?>>(
+              'decodeRgb',
+              <String, dynamic>{
+                'path': file.path,
+                if (maxInputLongEdge != null) 'maxLongEdge': maxInputLongEdge,
+              },
+            );
+        if (nativeResult != null) {
+          final int? width = (nativeResult['width'] as num?)?.toInt();
+          final int? height = (nativeResult['height'] as num?)?.toInt();
+          final int? originalWidth =
+              (nativeResult['originalWidth'] as num?)?.toInt();
+          final int? originalHeight =
+              (nativeResult['originalHeight'] as num?)?.toInt();
+          final Object? rawRgb = nativeResult['rgb'];
+          final Object? rawAlpha = nativeResult['alpha'];
+          if (width != null &&
+              width > 0 &&
+              height != null &&
+              height > 0 &&
+              originalWidth != null &&
+              originalWidth > 0 &&
+              originalHeight != null &&
+              originalHeight > 0 &&
+              rawRgb is Uint8List &&
+              rawRgb.length == width * height * 3 &&
+              (rawAlpha == null ||
+                  (rawAlpha is Uint8List &&
+                      rawAlpha.length == width * height))) {
+            return (
+              pixels: SuperResolutionPixels.fromBuffers(
+                width: width,
+                height: height,
+                rgb: rawRgb,
+                alpha: rawAlpha is Uint8List ? rawAlpha : null,
+              ),
+              originalWidth: originalWidth,
+              originalHeight: originalHeight,
+            );
+          }
+        }
+      } on MissingPluginException {
+        // Headless test isolate or plugin not registered; fall back to Dart codec.
+      } on Object {
+        // Fall back to pure-Dart decoder for exotic/unsupported formats.
+      }
+    }
     final image.Image? decoded = image.decodeImage(await file.readAsBytes());
     if (decoded == null) {
       throw StateError('unsupported super-resolution image');
     }
-    return SuperResolutionPixels.fromImage(image.bakeOrientation(decoded));
+    image.Image baked = image.bakeOrientation(decoded);
+    final int originalWidth = baked.width;
+    final int originalHeight = baked.height;
+    if (maxOutputLongEdge != null && maxOutputLongEdge > 0 && scale > 0) {
+      final int longEdge = math.max(baked.width, baked.height);
+      if (longEdge * scale > maxOutputLongEdge) {
+        final int maxInputLongEdge = math.max(
+          1,
+          (maxOutputLongEdge / scale).round(),
+        );
+        if (longEdge > maxInputLongEdge) {
+          final double ratio = maxInputLongEdge / longEdge;
+          final int targetWidth = math.max(1, (baked.width * ratio).round());
+          final int targetHeight = math.max(1, (baked.height * ratio).round());
+          baked = image.copyResize(
+            baked,
+            width: targetWidth,
+            height: targetHeight,
+            interpolation: image.Interpolation.average,
+          );
+        }
+      }
+    }
+    return (
+      pixels: SuperResolutionPixels.fromImage(baked),
+      originalWidth: originalWidth,
+      originalHeight: originalHeight,
+    );
   }
 
   /// Tiles [source] through [runner] and assembles the output one tile row at a
@@ -195,6 +382,7 @@ class OnnxSuperResolutionInferenceEngine
     required int tileOverlap,
     required int maxOutputPixels,
     required SuperResolutionTileRunner runner,
+    bool includePngFilterByte = true,
     InferenceCancellationToken? token,
     InferenceProgressCallback? onProgress,
   }) async {
@@ -210,6 +398,7 @@ class OnnxSuperResolutionInferenceEngine
       sourceHeight: fullHeight,
       width: size.width,
       height: size.height,
+      includePngFilterByte: includePngFilterByte,
     );
 
     final int tileSize = tileCore + tileOverlap * 2;
@@ -257,7 +446,12 @@ class OnnxSuperResolutionInferenceEngine
     }
     token?.throwIfCancelled();
     writer.applyAlpha(source);
-    return SuperResolutionRaster(size.width, size.height, writer.scanlines);
+    return SuperResolutionRaster(
+      size.width,
+      size.height,
+      writer.scanlines,
+      includePngFilterByte: includePngFilterByte,
+    );
   }
 
   Future<Float32List> _runTile(

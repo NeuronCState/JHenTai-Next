@@ -27,8 +27,21 @@ enum OrtError: Error {
 public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
   private var sessions = [String: ORTSession]()
   private var env: ORTEnv?
-  // Lock to serialize method handler and cleanup to prevent use-after-close races
+  // Concurrent background queue so CoreML compilation and heavy SR inference
+  // never block the main thread or unrelated OCR / Whisper sessions.
+  private let workQueue = DispatchQueue(
+    label: "com.masicai.flutter_onnxruntime.worker",
+    qos: .userInitiated,
+    attributes: .concurrent
+  )
+  // Guards ONLY shared dictionary/env state, never held across ORTSession init or run().
   private let lock = NSLock()
+
+  private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return try body()
+  }
 
   public static func register(with registrar: FlutterPluginRegistrar) {
     let messenger = registrar.messenger
@@ -76,16 +89,35 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
 
   // swiftlint:disable:next cyclomatic_complexity
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-    lock.lock()
-    defer { lock.unlock() }
-
-    if env == nil {
-      do {
-        env = try ORTEnv(loggingLevel: ORTLoggingLevel.warning)
-      } catch {
-        result(FlutterError(code: "ENV_INIT_FAILED", message: error.localizedDescription, details: nil))
+    let mainResult: FlutterResult = { value in
+      DispatchQueue.main.async {
+        result(value)
+      }
+    }
+    workQueue.async { [weak self] in
+      guard let self = self else {
+        mainResult(FlutterError(code: "PLUGIN_DEALLOCATED", message: "Plugin deallocated", details: nil))
         return
       }
+      self.handleOnWorkQueue(call, result: mainResult)
+    }
+  }
+
+  // swiftlint:disable:next cyclomatic_complexity
+  private func handleOnWorkQueue(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let envError: Error? = withLock {
+      if env == nil {
+        do {
+          env = try ORTEnv(loggingLevel: ORTLoggingLevel.warning)
+        } catch {
+          return error
+        }
+      }
+      return nil
+    }
+    if let envError {
+      result(FlutterError(code: "ENV_INIT_FAILED", message: envError.localizedDescription, details: nil))
+      return
     }
 
     switch call.method {
@@ -253,14 +285,16 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       }
 
       // Create session from file path
-      guard let safeEnv = env else {
+      guard let safeEnv = withLock({ self.env }) else {
         result(FlutterError(code: "ENV_NOT_INITIALIZED", message: "ONNX Runtime environment not initialized", details: nil))
         return
       }
 
       let session = try ORTSession(env: safeEnv, modelPath: modelPath, sessionOptions: sessionOptions)
       let sessionId = UUID().uuidString
-      sessions[sessionId] = session
+      withLock {
+        sessions[sessionId] = session
+      }
 
       // Get input and output names
       var inputNames: [String] = []
@@ -352,7 +386,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       }
 
       // Get session
-      guard let session = sessions[sessionId] else {
+      guard let session = withLock({ sessions[sessionId] }) else {
         throw OrtError.flutterError(FlutterError(code: "INVALID_SESSION", message: "Session not found", details: nil))
       }
 
@@ -362,7 +396,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       for (name, value) in inputs {
         // Only process OrtValue references (sent as dictionary with valueId)
         if let valueDict = value as? [String: Any], let valueId = valueDict["valueId"] as? String {
-          if let existingValue = ortValues[valueId] {
+          if let existingValue = withLock({ ortValues[valueId] }) {
             ortInputs[name] = existingValue
           } else {
             throw OrtError.flutterError(FlutterError(code: "INVALID_ORT_VALUE", message: "OrtValue with ID \(valueId) not found", details: nil))
@@ -384,7 +418,9 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       var flutterOutputs: [String: Any] = [:]
       for (outputName, outputTensor) in outputs {
         let valueId = UUID().uuidString
-        ortValues[valueId] = outputTensor
+        withLock {
+          ortValues[valueId] = outputTensor
+        }
 
         // Check if output is float16 or bool (ObjC enum doesn't support them, use C++ API)
         if Float16Helper.isFloat16Tensor(outputTensor) || BoolHelper.isBoolTensor(outputTensor) {
@@ -415,7 +451,8 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    if sessions.removeValue(forKey: sessionId) != nil {
+    let removed = withLock { sessions.removeValue(forKey: sessionId) }
+    if removed != nil {
       result(nil)
     } else {
       result(FlutterError(code: "INVALID_SESSION", message: "Session not found", details: nil))
@@ -429,7 +466,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    guard sessions[sessionId] != nil else {
+    guard withLock({ sessions[sessionId] }) != nil else {
       result(FlutterError(code: "INVALID_SESSION", message: "Session not found", details: nil))
       return
     }
@@ -445,7 +482,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    guard let session = sessions[sessionId] else {
+    guard let session = withLock({ sessions[sessionId] }) else {
       result(FlutterError(code: "INVALID_SESSION", message: "Session not found", details: nil))
       return
     }
@@ -473,7 +510,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    guard let session = sessions[sessionId] else {
+    guard let session = withLock({ sessions[sessionId] }) else {
       result(FlutterError(code: "INVALID_SESSION", message: "Session not found", details: nil))
       return
     }
@@ -746,7 +783,9 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
 
       // Generate unique ID for the tensor
       let valueId = UUID().uuidString
-      ortValues[valueId] = tensor
+      withLock {
+        ortValues[valueId] = tensor
+      }
 
       // Return tensor information
       let tensorInfo: [String: Any] = [
@@ -770,7 +809,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    guard let tensor = ortValues[valueId] else {
+    guard let tensor = withLock({ ortValues[valueId] }) else {
       result(FlutterError(code: "INVALID_VALUE", message: "OrtValue with ID \(valueId) not found", details: nil))
       return
     }
@@ -1050,7 +1089,9 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
 
       // Generate unique ID for the new tensor
       let newValueId = UUID().uuidString
-      ortValues[newValueId] = newTensor
+      withLock {
+        ortValues[newValueId] = newTensor
+      }
 
       // Return tensor information
       let resultInfo: [String: Any] = [
@@ -1073,7 +1114,7 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
       return
     }
 
-    guard let tensor = ortValues[valueId] else {
+    guard let tensor = withLock({ ortValues[valueId] }) else {
       result(FlutterError(code: "INVALID_VALUE", message: "Tensor not found or already being disposed", details: nil))
       return
     }
@@ -1203,7 +1244,9 @@ public class FlutterOnnxruntimePlugin: NSObject, FlutterPlugin {
     }
 
     // Remove and release tensor
-    ortValues.removeValue(forKey: valueId)
+    withLock {
+      _ = ortValues.removeValue(forKey: valueId)
+    }
 
     result(nil)
   }

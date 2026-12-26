@@ -1,12 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
-import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../../utils/archive_util.dart';
 import '../path_service.dart';
+import 'download/app_download_proxy.dart';
+import 'download/dart_download_engine.dart';
+import 'download/download_engine.dart';
+import 'download/selecting_download_engine.dart';
 import 'model_catalog.dart';
 
 class LlamaRuntimeArtifact {
@@ -108,8 +112,16 @@ class LlamaRuntimeStore {
     Directory? rootDirectory,
     HttpClient? client,
     LlamaRuntimeArtifact? artifact,
+    DownloadEngine? engine,
   }) : _rootDirectory = rootDirectory,
-       _client = client ?? HttpClient(),
+       _engine =
+           engine ??
+           (client == null
+               ? SelectingDownloadEngine.shared
+               : DartDownloadEngine(
+                 clientFactory: (_) => client,
+                 closesClients: false,
+               )),
        _artifact = artifact;
 
   static LlamaRuntimeStore? _instance;
@@ -117,9 +129,9 @@ class LlamaRuntimeStore {
   static LlamaRuntimeStore get instance => _instance ??= LlamaRuntimeStore();
 
   final Directory? _rootDirectory;
-  final HttpClient _client;
+  final DownloadEngine _engine;
   final LlamaRuntimeArtifact? _artifact;
-  HttpClientRequest? _activeRequest;
+  DownloadHandle? _activeDownload;
   bool _cancelled = false;
 
   LlamaRuntimeArtifact? get artifact =>
@@ -178,39 +190,11 @@ class LlamaRuntimeStore {
     }
     _cancelled = false;
     await rootDirectory.create(recursive: true);
-    final File archive = File(
-      p.join(rootDirectory.path, '${selected.id}.${selected.archiveType}.part'),
-    );
-    if (await archive.exists()) {
-      await archive.delete();
-    }
+    final File archive = _archiveFile(selected);
+    await _fetch(selected, archive, onProgress);
     try {
-      final HttpClientRequest request = await _client.getUrl(selected.url);
-      _activeRequest = request;
-      final HttpClientResponse response = await request.close();
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException(
-          'llama.cpp runtime download failed: HTTP ${response.statusCode}',
-          uri: selected.url,
-        );
-      }
-      final IOSink sink = archive.openWrite();
-      int received = 0;
-      try {
-        await for (final List<int> chunk in response) {
-          if (_cancelled) {
-            throw const LlamaRuntimeDownloadCancelled();
-          }
-          sink.add(chunk);
-          received += chunk.length;
-          onProgress?.call((received / selected.sizeBytes).clamp(0.0, 1.0));
-        }
-      } finally {
-        await sink.close();
-      }
-      final Digest digest = await sha256.bind(archive.openRead()).first;
-      if (digest.toString() != selected.sha256) {
-        throw StateError('llama.cpp runtime SHA-256 mismatch.');
+      if (_cancelled) {
+        throw const LlamaRuntimeDownloadCancelled();
       }
       final bool extracted =
           selected.archiveType == 'zip'
@@ -246,26 +230,75 @@ class LlamaRuntimeStore {
         flush: true,
       );
       onProgress?.call(1);
-    } on Object {
-      if (_cancelled) {
-        throw const LlamaRuntimeDownloadCancelled();
-      }
-      rethrow;
     } finally {
-      _activeRequest = null;
       if (await archive.exists()) {
         await archive.delete();
       }
     }
   }
 
+  File _archiveFile(LlamaRuntimeArtifact selected) => File(
+    p.join(rootDirectory.path, '${selected.id}.${selected.archiveType}'),
+  );
+
+  /// Leaves partial data behind on failure or cancel so a retry resumes.
+  Future<void> _fetch(
+    LlamaRuntimeArtifact selected,
+    File archive,
+    void Function(double progress)? onProgress,
+  ) async {
+    // The previous downloader streamed sequentially into `<archive>.part`.
+    final File legacy = File('${archive.path}.part');
+    final DownloadHandle handle = _engine.start(
+      DownloadRequest(
+        uris: <Uri>[selected.url],
+        targetFile: archive,
+        proxy: appDownloadProxyFor(selected.url),
+        expectedSize: selected.sizeBytes,
+        sha256: selected.sha256,
+        seeds: <DownloadSeed>[
+          if (await legacy.exists()) DownloadSeed(file: legacy, offset: 0),
+        ],
+      ),
+    );
+    _activeDownload = handle;
+    if (_cancelled) {
+      unawaited(handle.cancel(keepPartial: true));
+    }
+    final StreamSubscription<DownloadProgress> subscription = handle.progress
+        .listen((DownloadProgress progress) {
+          onProgress?.call(
+            (progress.receivedBytes / selected.sizeBytes).clamp(0.0, 1.0),
+          );
+        });
+    try {
+      await handle.result;
+    } on DownloadCancelledException {
+      throw const LlamaRuntimeDownloadCancelled();
+    } on DownloadHttpException catch (error) {
+      throw HttpException(
+        'llama.cpp runtime download failed: HTTP ${error.statusCode}',
+        uri: selected.url,
+      );
+    } on DownloadChecksumException {
+      throw StateError('llama.cpp runtime SHA-256 mismatch.');
+    } on DownloadException catch (error) {
+      throw StateError('llama.cpp runtime download failed: ${error.message}');
+    } finally {
+      await subscription.cancel();
+      _activeDownload = null;
+    }
+  }
+
   void cancel() {
     _cancelled = true;
-    _activeRequest?.abort(const LlamaRuntimeDownloadCancelled());
+    unawaited(_activeDownload?.cancel(keepPartial: true));
   }
 
   Future<void> delete() async {
-    cancel();
+    _cancelled = true;
+    await _activeDownload?.cancel();
+    await _engine.discardPartial(_archiveFile(_requireArtifact()));
     if (await installDirectory.exists()) {
       await installDirectory.delete(recursive: true);
     }

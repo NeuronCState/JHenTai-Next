@@ -6,9 +6,14 @@ import 'dart:math' as math;
 import 'package:path/path.dart' as p;
 
 import '../path_service.dart';
-import 'aria2_downloader.dart';
+import 'download/app_download_proxy.dart';
+import 'download/dart_download_engine.dart';
+import 'download/download_engine.dart';
+import 'download/selecting_download_engine.dart';
+import 'fish_audio_host_probe.dart';
 import 'fish_audio_model_catalog.dart';
 import 'model_catalog.dart';
+import 'voice_runtime_installer.dart';
 
 typedef FishAudioHttpClientFactory =
     HttpClient Function({required bool bypassProxy});
@@ -82,23 +87,27 @@ class _ResolvedSource {
   final String? baseUrlOverride;
   final List<_RepoFileEntry> files;
 
-  String fileUrlFor(FishAudioModelDescriptor model, String relativePath) =>
-      switch (kind) {
-        _FishSourceKind.modelScope => model.resolveModelScopeFileUrl(
-          relativePath,
-          baseUrlOverride: baseUrlOverride,
-        ),
-        _FishSourceKind.hfMirror => model.resolveFileUrl(
-          relativePath,
-          useMirror: true,
-          baseUrlOverride: baseUrlOverride,
-        ),
-        _FishSourceKind.huggingFace => model.resolveFileUrl(
-          relativePath,
-          useMirror: false,
-          baseUrlOverride: baseUrlOverride,
-        ),
-      };
+  String fileUrlFor(FishAudioModelDescriptor model, String relativePath) {
+    final String? folder = model.repoSubfolder;
+    final String repoPath =
+        folder == null ? relativePath : '$folder/$relativePath';
+    return switch (kind) {
+      _FishSourceKind.modelScope => model.resolveModelScopeFileUrl(
+        repoPath,
+        baseUrlOverride: baseUrlOverride,
+      ),
+      _FishSourceKind.hfMirror => model.resolveFileUrl(
+        repoPath,
+        useMirror: true,
+        baseUrlOverride: baseUrlOverride,
+      ),
+      _FishSourceKind.huggingFace => model.resolveFileUrl(
+        repoPath,
+        useMirror: false,
+        baseUrlOverride: baseUrlOverride,
+      ),
+    };
+  }
 }
 
 /// Multi-threaded, resumable, mirror-first downloader and configuration store
@@ -117,7 +126,13 @@ class FishAudioModelStore {
     this.upstreamBaseUrlOverride,
     this.minChunkBytes = defaultMinChunkBytes,
     this.safetyReserveBytes = defaultSafetyReserveBytes,
-  }) : _rootDirectory = rootDirectory,
+    DownloadEngine? engine,
+    FishAudioHostProbe? hostProbe,
+    VoiceRuntimeInstaller? runtime,
+  }) : _injectedEngine = engine,
+       _injectedHostProbe = hostProbe,
+       _injectedRuntime = runtime,
+       _rootDirectory = rootDirectory,
        _usesInjectedClientFactory = clientFactory != null,
        _clientFactory = clientFactory ?? defaultHttpClientFactory,
        _diskSpaceProbe = diskSpaceProbe ?? _defaultDiskSpaceProbe;
@@ -130,6 +145,17 @@ class FishAudioModelStore {
   static const int defaultSafetyReserveBytes = 256 * 1024 * 1024;
   static const String installMarkerFileName = 'install.json';
   static const String runtimeConfigFileName = 'fish_audio_config.json';
+  static const String audioCppConfigFileName = 'server.json';
+
+  final FishAudioHostProbe? _injectedHostProbe;
+  final VoiceRuntimeInstaller? _injectedRuntime;
+
+  late final VoiceRuntimeInstaller runtime =
+      _injectedRuntime ??
+      VoiceRuntimeInstaller(rootDirectory: () => rootDirectory);
+
+  /// The model whose runtime is being installed.
+  String? _runtimeInstallModelId;
 
   final Directory? _rootDirectory;
   final bool _usesInjectedClientFactory;
@@ -141,9 +167,9 @@ class FishAudioModelStore {
   final int minChunkBytes;
   final int safetyReserveBytes;
 
-  final Map<String, Set<HttpClientRequest>> _activeRequests =
-      <String, Set<HttpClientRequest>>{};
-  final Map<String, Set<Process>> _activeProcesses = <String, Set<Process>>{};
+  final DownloadEngine? _injectedEngine;
+  final Map<String, Set<DownloadHandle>> _activeDownloads =
+      <String, Set<DownloadHandle>>{};
   final Set<String> _cancelledModels = <String>{};
 
   static HttpClient defaultHttpClientFactory({required bool bypassProxy}) {
@@ -154,6 +180,24 @@ class FishAudioModelStore {
     }
     return client;
   }
+
+  /// Small files and injected client factories stay on the Dart engine.
+  late final DownloadEngine _dartEngine = DartDownloadEngine(
+    clientFactory:
+        _usesInjectedClientFactory
+            ? (DownloadProxy proxy) => _clientFactory(
+              bypassProxy: proxy.kind == DownloadProxyKind.direct,
+            )
+            : null,
+  );
+
+  DownloadEngine get _largeFileEngine =>
+      _injectedEngine ??
+      (_usesInjectedClientFactory
+          ? _dartEngine
+          : SelectingDownloadEngine.shared);
+
+  DownloadEngine get _smallFileEngine => _injectedEngine ?? _dartEngine;
 
   Directory get rootDirectory {
     final Directory? explicit = _rootDirectory;
@@ -212,6 +256,61 @@ class FishAudioModelStore {
     }
   }
 
+  /// Installs what runs [model] unless something already can. Does nothing for
+  /// runtimes the app cannot install.
+  Future<void> ensureRuntime(
+    FishAudioModelDescriptor model, {
+    required String endpointUrl,
+    bool preferDomesticMirror = true,
+    bool bypassProxyForMirror = true,
+    VoiceRuntimeProgress? onProgress,
+  }) async {
+    if (!runtime.canInstall(model.runtimeKind) ||
+        await runtimeReady(model, endpointUrl: endpointUrl)) {
+      return;
+    }
+    _runtimeInstallModelId = model.id;
+    try {
+      await runtime.install(
+        model.runtimeKind,
+        preferDomesticMirror: preferDomesticMirror,
+        bypassProxyForMirror: bypassProxyForMirror,
+        onProgress: onProgress,
+      );
+    } finally {
+      _runtimeInstallModelId = null;
+    }
+  }
+
+  /// Whether something can run [model]: a configured remote server, a runtime
+  /// this app starts by itself, or a local server already running.
+  Future<bool> runtimeReady(
+    FishAudioModelDescriptor model, {
+    required String endpointUrl,
+  }) async {
+    final Uri? uri = Uri.tryParse(endpointUrl);
+    if (uri == null || uri.host.isEmpty) {
+      return false;
+    }
+    if (uri.host != '127.0.0.1' && uri.host != 'localhost') {
+      return true;
+    }
+    if (await runtime.executableFor(model.runtimeKind) != null) {
+      return true;
+    }
+    try {
+      final Socket socket = await Socket.connect(
+        uri.host,
+        uri.port,
+        timeout: const Duration(milliseconds: 500),
+      );
+      socket.destroy();
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
   Future<Map<String, dynamic>?> readInstallRecord(String modelId) async {
     final File marker = File(
       p.join(modelDirectory(modelId).path, installMarkerFileName),
@@ -233,6 +332,9 @@ class FishAudioModelStore {
     final Uri? parsed = Uri.tryParse(endpointUrl);
     final int port =
         parsed != null && parsed.hasPort ? parsed.port : 8080;
+    if (model.runtimeKind == FishAudioRuntimeKind.audioCpp) {
+      await _writeAudioCppConfig(model, port: port);
+    }
     final File file = configFile(model.id);
     final Map<String, dynamic> config = <String, dynamic>{
       'modelId': model.id,
@@ -252,6 +354,40 @@ class FishAudioModelStore {
     return file;
   }
 
+  /// `server.json` for `audiocpp_server`: CUDA when nvidia-smi reports a GPU,
+  /// otherwise Vulkan.
+  Future<void> _writeAudioCppConfig(
+    FishAudioModelDescriptor model, {
+    required int port,
+  }) async {
+    final Directory dir = modelDirectory(model.id);
+    final FishAudioHostEnvironment env = await (_injectedHostProbe ??
+            FishAudioHostProbe())
+        .probe(storagePath: dir.path);
+    final Map<String, dynamic> config = <String, dynamic>{
+      'host': '127.0.0.1',
+      'port': port,
+      'backend': env.vramBytes != null ? 'cuda' : 'vulkan',
+      'device': 0,
+      'threads': 4,
+      'lazy_load': true,
+      'max_loaded_models': 1,
+      'models': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'id': 'ming-tts',
+          'family': 'ming3_tts',
+          'path': p.absolute(dir.path, model.includeFiles!.first),
+          'task': 'tts',
+          'mode': 'offline',
+        },
+      ],
+    };
+    await File(p.join(dir.path, audioCppConfigFileName)).writeAsString(
+      const JsonEncoder.withIndent('  ').convert(config),
+      flush: true,
+    );
+  }
+
   Future<void> download(
     String modelId, {
     bool preferDomesticMirror = true,
@@ -260,6 +396,7 @@ class FishAudioModelStore {
     bool autoConfigure = true,
     String endpointUrl = 'http://127.0.0.1:8080',
     void Function(FishAudioDownloadProgress progress)? onProgress,
+    void Function()? onVerifying,
   }) async {
     final FishAudioModelDescriptor model =
         FishAudioModelCatalog.find(modelId) ??
@@ -292,6 +429,7 @@ class FishAudioModelStore {
         partial,
         entry,
         effectiveThreads,
+        entry.sizeBytes >= minChunkBytes ? _largeFileEngine : _smallFileEngine,
       );
     }
 
@@ -303,11 +441,6 @@ class FishAudioModelStore {
         'Insufficient disk space: need $remainingBytes bytes plus reserve, have $freeBytes bytes.',
       );
     }
-
-    final HttpClient client = _clientFactory(
-      bypassProxy: resolved.bypassProxy,
-    );
-    client.maxConnectionsPerHost = math.max(effectiveThreads, 4);
 
     int receivedTotal = existingBytes;
     int completedFiles = 0;
@@ -394,14 +527,15 @@ class FishAudioModelStore {
             }
             if (cursor >= smallFiles.length) return;
             final _RepoFileEntry entry = smallFiles[cursor++];
-            await _downloadSingleStreamFile(
+            await _downloadFile(
               modelId: modelId,
-              client: client,
               model: model,
               resolved: resolved,
               partial: partial,
               entry: entry,
-              onDeltaBytes: (int delta) {
+              engine: _smallFileEngine,
+              threads: 1,
+              onDeltaBytes: (int delta, {double? speedOverride}) {
                 receivedTotal += delta;
                 emitProgress(fileName: entry.relativePath);
               },
@@ -421,9 +555,9 @@ class FishAudioModelStore {
         if (_cancelledModels.contains(modelId)) {
           throw const FishAudioModelDownloadCancelled();
         }
-        await _downloadChunkedFile(
+        await _downloadFile(
           modelId: modelId,
-          client: client,
+          engine: _largeFileEngine,
           model: model,
           resolved: resolved,
           partial: partial,
@@ -436,6 +570,7 @@ class FishAudioModelStore {
               speedOverride: speedOverride,
             );
           },
+          onVerifying: onVerifying,
         );
         completedFiles++;
         emitProgress(fileName: entry.relativePath, force: true);
@@ -471,34 +606,33 @@ class FishAudioModelStore {
 
       if (autoConfigure) {
         await writeRuntimeConfig(model, endpointUrl: endpointUrl);
+      } else if (model.runtimeKind == FishAudioRuntimeKind.audioCpp) {
+        // The launch command needs server.json even without auto-configure.
+        final Uri? parsed = Uri.tryParse(endpointUrl);
+        await _writeAudioCppConfig(
+          model,
+          port: parsed != null && parsed.hasPort ? parsed.port : 8080,
+        );
       }
       emitProgress(force: true);
     } finally {
-      _activeRequests.remove(modelId);
-      _activeProcesses.remove(modelId);
-      client.close(force: true);
+      _activeDownloads.remove(modelId);
     }
   }
 
   Future<void> cancel(String modelId) async {
     _cancelledModels.add(modelId);
-    final Set<HttpClientRequest>? requests = _activeRequests.remove(modelId);
-    if (requests != null) {
-      for (final HttpClientRequest request in requests.toList()) {
-        request.abort('fish audio download cancelled');
-      }
+    if (_runtimeInstallModelId == modelId) {
+      runtime.cancel();
     }
-    final Set<Process>? processes = _activeProcesses.remove(modelId);
-    if (processes != null) {
-      for (final Process proc in processes.toList()) {
-        try {
-          proc.kill(ProcessSignal.sigterm);
-        } on Object {
-          // Ignore already-exited processes.
-        }
-      }
-    }
+    await _cancelActive(modelId);
   }
+
+  Future<void> _cancelActive(String modelId) => Future.wait(<Future<void>>[
+    for (final DownloadHandle handle
+        in _activeDownloads[modelId]?.toList() ?? const <DownloadHandle>[])
+      handle.cancel(keepPartial: true),
+  ]);
 
   Future<void> delete(String modelId) async {
     await cancel(modelId);
@@ -603,6 +737,7 @@ class FishAudioModelStore {
           client,
           apiUrl,
           kind: candidate.kind,
+          model: model,
         );
         if (files.isNotEmpty) {
           return _ResolvedSource(
@@ -630,6 +765,7 @@ class FishAudioModelStore {
     HttpClient client,
     String apiUrl, {
     required _FishSourceKind kind,
+    required FishAudioModelDescriptor model,
   }) async {
     final HttpClientRequest request = await client.getUrl(Uri.parse(apiUrl));
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -669,7 +805,7 @@ class FishAudioModelStore {
         if (raw is! Map) continue;
         final String type = raw['Type']?.toString().toLowerCase() ?? 'blob';
         if (type != 'blob') continue;
-        final String relPath = raw['Path']?.toString() ?? '';
+        final String relPath = _localPath(model, raw['Path']?.toString() ?? '');
         if (relPath.isEmpty ||
             _isUnsafeRelativePath(relPath) ||
             _shouldSkipFile(relPath)) {
@@ -695,7 +831,7 @@ class FishAudioModelStore {
     for (final Object? raw in decoded) {
       if (raw is! Map) continue;
       if (raw['type']?.toString() != 'file') continue;
-      final String relPath = raw['path']?.toString() ?? '';
+      final String relPath = _localPath(model, raw['path']?.toString() ?? '');
       if (relPath.isEmpty ||
           _isUnsafeRelativePath(relPath) ||
           _shouldSkipFile(relPath)) {
@@ -719,356 +855,171 @@ class FishAudioModelStore {
     return result;
   }
 
-  static const int _maxRetryAttempts = 12;
-  static const Duration _stallTimeout = Duration(seconds: 20);
-
-  Duration _backoffForAttempt(int attempt) =>
-      Duration(seconds: math.min(10, 1 << math.min(attempt, 3)));
-
-  Future<void> _downloadSingleStreamFile({
-    required String modelId,
-    required HttpClient client,
-    required FishAudioModelDescriptor model,
-    required _ResolvedSource resolved,
-    required Directory partial,
-    required _RepoFileEntry entry,
-    required void Function(int delta) onDeltaBytes,
-  }) async {
-    final File target = _resolvePartialFile(partial, entry.relativePath);
-    await target.parent.create(recursive: true);
-    if (await target.exists() &&
-        entry.sizeBytes > 0 &&
-        await target.length() == entry.sizeBytes) {
-      return;
+  /// Path of a repository file inside the model directory, or '' when the
+  /// descriptor does not include it.
+  static String _localPath(FishAudioModelDescriptor model, String repoPath) {
+    String path = repoPath;
+    final String? folder = model.repoSubfolder;
+    if (folder != null) {
+      if (!path.startsWith('$folder/')) return '';
+      path = path.substring(folder.length + 1);
     }
-
-    final Uri uri = Uri.parse(resolved.fileUrlFor(model, entry.relativePath));
-    final Set<HttpClientRequest> pool = _activeRequests.putIfAbsent(
-      modelId,
-      () => <HttpClientRequest>{},
-    );
-
-    Object? lastError;
-    for (int attempt = 0; attempt < _maxRetryAttempts; attempt++) {
-      if (_cancelledModels.contains(modelId)) {
-        throw const FishAudioModelDownloadCancelled();
-      }
-      final int existing =
-          await target.exists() ? await target.length() : 0;
-      if (entry.sizeBytes > 0 && existing >= entry.sizeBytes) {
-        return;
-      }
-      HttpClientRequest? request;
-      try {
-        request = await client.getUrl(uri).timeout(_stallTimeout);
-        if (existing > 0) {
-          request.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
-        }
-        pool.add(request);
-        final HttpClientResponse response = await request.close().timeout(
-          _stallTimeout,
-        );
-        if (response.statusCode == HttpStatus.unauthorized ||
-            response.statusCode == HttpStatus.forbidden ||
-            response.statusCode == HttpStatus.notFound) {
-          await response.drain<void>();
-          throw StateError(
-            'HTTP ${response.statusCode} downloading ${entry.relativePath}',
-          );
-        }
-        if (response.statusCode != HttpStatus.ok &&
-            response.statusCode != HttpStatus.partialContent) {
-          await response.drain<void>();
-          throw _RetryableHttpException(
-            'HTTP ${response.statusCode} downloading ${entry.relativePath}',
-          );
-        }
-        final bool appending =
-            existing > 0 && response.statusCode == HttpStatus.partialContent;
-        final IOSink sink = target.openWrite(
-          mode: appending ? FileMode.append : FileMode.writeOnly,
-        );
-        int received = appending ? existing : 0;
-        try {
-          await for (final List<int> data in response.timeout(_stallTimeout)) {
-            if (_cancelledModels.contains(modelId)) {
-              throw const FishAudioModelDownloadCancelled();
-            }
-            sink.add(data);
-            received += data.length;
-            onDeltaBytes(data.length);
-          }
-          await sink.flush();
-        } finally {
-          await sink.close();
-        }
-        if (entry.sizeBytes > 0 && received < entry.sizeBytes) {
-          throw _RetryableHttpException(
-            'Incomplete download ${entry.relativePath}: $received/${entry.sizeBytes}',
-          );
-        }
-        return;
-      } on FishAudioModelDownloadCancelled {
-        rethrow;
-      } on StateError {
-        rethrow;
-      } on Object catch (error) {
-        lastError = error;
-        if (attempt + 1 >= _maxRetryAttempts ||
-            _cancelledModels.contains(modelId)) {
-          break;
-        }
-        await Future<void>.delayed(_backoffForAttempt(attempt));
-      } finally {
-        if (request != null) {
-          pool.remove(request);
-        }
-      }
-    }
-    throw StateError(
-      'Failed to download ${entry.relativePath} after $_maxRetryAttempts attempts: $lastError',
-    );
+    final Set<String>? only = model.includeFiles;
+    return only == null || only.contains(path) ? path : '';
   }
 
-  Future<void> _downloadChunkedFile({
+  Future<void> _downloadFile({
     required String modelId,
-    required HttpClient client,
+    required DownloadEngine engine,
     required FishAudioModelDescriptor model,
     required _ResolvedSource resolved,
     required Directory partial,
     required _RepoFileEntry entry,
     required int threads,
     required void Function(int delta, {double? speedOverride}) onDeltaBytes,
+    void Function()? onVerifying,
   }) async {
     final File target = _resolvePartialFile(partial, entry.relativePath);
     await target.parent.create(recursive: true);
-    if (await target.exists() && await target.length() == entry.sizeBytes) {
+    if (await _isFetched(target, entry)) {
       return;
     }
-
-    final Uri uri = Uri.parse(resolved.fileUrlFor(model, entry.relativePath));
-
-    if (!_usesInjectedClientFactory &&
-        await Aria2Downloader.resolveBinaryPath() != null) {
-      int lastReported =
-          await target.exists() ? await target.length() : 0;
-      Process? startedProc;
-      try {
-        await Aria2Downloader.downloadFile(
-          uri: uri,
-          targetFile: target,
-          threads: threads,
-          bypassProxy: resolved.bypassProxy,
-          expectedTotalBytes: entry.sizeBytes,
-          isCancelled: () => _cancelledModels.contains(modelId),
-          onProcessStarted: (Process proc) {
-            startedProc = proc;
-            _activeProcesses
-                .putIfAbsent(modelId, () => <Process>{})
-                .add(proc);
-          },
-          onProgress: (int received, int total, double speedBps) {
-            final int delta = math.max(0, received - lastReported);
-            if (delta > 0) {
-              lastReported = received;
-            }
-            onDeltaBytes(delta, speedOverride: speedBps);
-          },
-        );
-        return;
-      } on Aria2DownloadCancelled {
-        throw const FishAudioModelDownloadCancelled();
-      } on Object {
-        // Fall back seamlessly to built-in resilient Dart Range downloader.
-      } finally {
-        if (startedProc != null) {
-          _activeProcesses[modelId]?.remove(startedProc);
-        }
-      }
+    if (_cancelledModels.contains(modelId)) {
+      throw const FishAudioModelDownloadCancelled();
     }
 
-    final int chunkCount = _chunkCountFor(entry.sizeBytes, threads);
-    if (chunkCount <= 1) {
-      await _downloadSingleStreamFile(
-        modelId: modelId,
-        client: client,
-        model: model,
-        resolved: resolved,
-        partial: partial,
-        entry: entry,
-        onDeltaBytes: (int d) => onDeltaBytes(d),
-      );
-      return;
-    }
-
-    final List<_ChunkPlan> chunks = _buildChunks(
-      target,
-      entry.sizeBytes,
-      chunkCount,
+    int lastReported = await _existingBytesForFile(
+      partial,
+      entry,
+      threads,
+      engine,
     );
+    final Uri uri = Uri.parse(resolved.fileUrlFor(model, entry.relativePath));
+    final String? digest = entry.sha256?.toLowerCase();
+    final DownloadHandle handle = engine.start(
+      DownloadRequest(
+        uris: <Uri>[uri],
+        targetFile: target,
+        // An injected factory only understands the bypass flag.
+        proxy:
+            _usesInjectedClientFactory
+                ? (resolved.bypassProxy
+                    ? const DownloadProxy.direct()
+                    : const DownloadProxy.environment())
+                : appDownloadProxyFor(uri, bypassProxy: resolved.bypassProxy),
+        expectedSize: entry.sizeBytes > 0 ? entry.sizeBytes : null,
+        // Repository trees report git SHA-1 ids for non-LFS files.
+        sha256: _isSha256(digest) ? digest : null,
+        maxConnections: threads,
+        minSegmentSize: math.max(1, minChunkBytes),
+        seeds: await _legacySeeds(target, entry, threads),
+      ),
+    );
+    final Set<DownloadHandle> handles = _activeDownloads.putIfAbsent(
+      modelId,
+      () => <DownloadHandle>{},
+    );
+    handles.add(handle);
+    void advance(int received, double speed) {
+      final int delta = received - lastReported;
+      lastReported = received;
+      onDeltaBytes(delta, speedOverride: speed > 0 ? speed : null);
+    }
 
-    bool rangeUnsupported = false;
+    final StreamSubscription<DownloadProgress> subscription = handle.progress
+        .listen((DownloadProgress progress) {
+          if (progress.status == DownloadStatus.running) {
+            advance(progress.receivedBytes, progress.bytesPerSecond);
+          } else if (progress.status == DownloadStatus.verifying) {
+            onVerifying?.call();
+          }
+        });
     try {
-      await Future.wait(
-        chunks.map(
-          (_ChunkPlan chunk) => _downloadChunk(
-            modelId: modelId,
-            client: client,
-            uri: uri,
-            chunk: chunk,
-            onDeltaBytes: (int d) => onDeltaBytes(d),
-          ),
-        ),
+      await handle.result;
+      advance(await target.length(), 0);
+    } on DownloadCancelledException {
+      throw const FishAudioModelDownloadCancelled();
+    } on DownloadException catch (error) {
+      throw StateError(
+        'Failed to download ${entry.relativePath}: ${error.message}',
       );
-    } on _RangeUnsupportedException {
-      rangeUnsupported = true;
+    } finally {
+      await subscription.cancel();
+      handles.remove(handle);
     }
-
-    if (rangeUnsupported) {
-      for (final _ChunkPlan chunk in chunks) {
-        if (await chunk.file.exists()) {
-          await chunk.file.delete();
-        }
-      }
-      await _downloadSingleStreamFile(
-        modelId: modelId,
-        client: client,
-        model: model,
-        resolved: resolved,
-        partial: partial,
-        entry: entry,
-        onDeltaBytes: (int d) => onDeltaBytes(d),
-      );
-      return;
-    }
-
-    await _concatenateChunks(target, chunks);
   }
 
-  Future<void> _downloadChunk({
-    required String modelId,
-    required HttpClient client,
-    required Uri uri,
-    required _ChunkPlan chunk,
-    required void Function(int delta) onDeltaBytes,
-  }) async {
-    final Set<HttpClientRequest> pool = _activeRequests.putIfAbsent(
-      modelId,
-      () => <HttpClientRequest>{},
-    );
-    Object? lastError;
-    for (int attempt = 0; attempt < _maxRetryAttempts; attempt++) {
-      if (_cancelledModels.contains(modelId)) {
-        throw const FishAudioModelDownloadCancelled();
-      }
-      final int existing =
-          await chunk.file.exists() ? await chunk.file.length() : 0;
-      if (existing >= chunk.length) {
-        return;
-      }
-      final int start = chunk.start + existing;
-      final int endInclusive = chunk.end - 1;
-      HttpClientRequest? request;
-      try {
-        request = await client.getUrl(uri).timeout(_stallTimeout);
-        request.headers.set(
-          HttpHeaders.rangeHeader,
-          'bytes=$start-$endInclusive',
-        );
-        pool.add(request);
-        final HttpClientResponse response = await request.close().timeout(
-          _stallTimeout,
-        );
-        if (response.statusCode == HttpStatus.ok) {
-          await response.drain<void>();
-          throw const _RangeUnsupportedException();
-        }
-        if (response.statusCode == HttpStatus.unauthorized ||
-            response.statusCode == HttpStatus.forbidden ||
-            response.statusCode == HttpStatus.notFound) {
-          await response.drain<void>();
-          throw StateError(
-            'HTTP ${response.statusCode} downloading chunk $start-$endInclusive',
-          );
-        }
-        if (response.statusCode != HttpStatus.partialContent) {
-          await response.drain<void>();
-          throw _RetryableHttpException(
-            'HTTP ${response.statusCode} downloading chunk $start-$endInclusive',
-          );
-        }
-        final IOSink sink = chunk.file.openWrite(mode: FileMode.append);
-        int received = existing;
-        try {
-          await for (final List<int> data in response.timeout(_stallTimeout)) {
-            if (_cancelledModels.contains(modelId)) {
-              throw const FishAudioModelDownloadCancelled();
-            }
-            final int take =
-                received + data.length <= chunk.length
-                    ? data.length
-                    : chunk.length - received;
-            if (take > 0) {
-              sink.add(take == data.length ? data : data.sublist(0, take));
-              received += take;
-              onDeltaBytes(take);
-            }
-            if (received >= chunk.length) {
-              break;
-            }
-          }
-          await sink.flush();
-        } finally {
-          await sink.close();
-        }
-        if (received < chunk.length) {
-          throw _RetryableHttpException(
-            'Incomplete chunk ${chunk.file.path}: $received/${chunk.length}',
-          );
-        }
-        return;
-      } on FishAudioModelDownloadCancelled {
-        rethrow;
-      } on _RangeUnsupportedException {
-        rethrow;
-      } on StateError {
-        rethrow;
-      } on Object catch (error) {
-        lastError = error;
-        if (attempt + 1 >= _maxRetryAttempts ||
-            _cancelledModels.contains(modelId)) {
-          break;
-        }
-        await Future<void>.delayed(_backoffForAttempt(attempt));
-      } finally {
-        if (request != null) {
-          pool.remove(request);
-        }
-      }
+  static bool _isSha256(String? value) =>
+      value != null && RegExp(r'^[0-9a-f]{64}$').hasMatch(value);
+
+  Future<bool> _isFetched(File target, _RepoFileEntry entry) async =>
+      entry.sizeBytes > 0 &&
+      await target.exists() &&
+      await target.length() == entry.sizeBytes &&
+      // A preallocated file left by the previous aria2 downloader.
+      !await File('${target.path}.aria2').exists();
+
+  /// Partial files written by the previous downloader: a short file at the
+  /// target path itself, or `.part.<i>` range chunks.
+  Future<List<DownloadSeed>> _legacySeeds(
+    File target,
+    _RepoFileEntry entry,
+    int threads,
+  ) async {
+    final File control = File('${target.path}.aria2');
+    if (await control.exists()) {
+      await control.delete();
+      if (await target.exists()) await target.delete();
     }
-    throw StateError(
-      'Failed downloading chunk ${chunk.file.path} after $_maxRetryAttempts attempts: $lastError',
-    );
+    if (entry.sizeBytes <= 0) return const <DownloadSeed>[];
+    if (await target.exists() && await target.length() < entry.sizeBytes) {
+      return <DownloadSeed>[
+        DownloadSeed(
+          file: await target.rename('${target.path}.legacy-part'),
+          offset: 0,
+        ),
+      ];
+    }
+    final File legacy = File('${target.path}.legacy-part');
+    if (await legacy.exists()) {
+      return <DownloadSeed>[DownloadSeed(file: legacy, offset: 0)];
+    }
+    // Chunk offsets depended on the thread count, so only adopt them when the
+    // result can be verified. Others must not end up in the installed model.
+    if (!_isSha256(entry.sha256?.toLowerCase())) {
+      for (int i = 0; i < 16; i++) {
+        final File chunk = File('${target.path}.part.$i');
+        if (await chunk.exists()) {
+          await chunk.delete();
+        }
+      }
+      return const <DownloadSeed>[];
+    }
+    final int count = _chunkCountFor(entry.sizeBytes, threads);
+    final int chunkSize = (entry.sizeBytes / count).ceil();
+    return <DownloadSeed>[
+      for (int i = 0; i < count; i++)
+        if (await File('${target.path}.part.$i').exists())
+          DownloadSeed(
+            file: File('${target.path}.part.$i'),
+            offset: i * chunkSize,
+          ),
+    ];
   }
 
   Future<int> _existingBytesForFile(
     Directory partial,
     _RepoFileEntry entry,
     int threads,
+    DownloadEngine engine,
   ) async {
     final File target = _resolvePartialFile(partial, entry.relativePath);
-    if (await target.exists() &&
-        entry.sizeBytes > 0 &&
-        await target.length() == entry.sizeBytes) {
+    if (await _isFetched(target, entry)) {
       return entry.sizeBytes;
     }
-    int sum = 0;
-    final int maxProbe = math.max(threads, 16);
-    for (int i = 0; i < maxProbe; i++) {
-      final File chunkFile = File('${target.path}.part.$i');
-      if (await chunkFile.exists()) {
-        sum += await chunkFile.length();
-      }
+    int sum = await engine.partialBytes(target);
+    for (final DownloadSeed seed in await _legacySeeds(target, entry, threads)) {
+      sum += await seed.file.length();
     }
     return math.min(sum, entry.sizeBytes);
   }
@@ -1077,44 +1028,6 @@ class FishAudioModelStore {
     if (totalBytes < minChunkBytes || maxThreads <= 1) return 1;
     final int bySize = (totalBytes / minChunkBytes).floor();
     return math.max(1, math.min(maxThreads, bySize));
-  }
-
-  List<_ChunkPlan> _buildChunks(File target, int totalBytes, int chunkCount) {
-    final int chunkSize = (totalBytes / chunkCount).ceil();
-    final List<_ChunkPlan> chunks = <_ChunkPlan>[];
-    for (int i = 0; i < chunkCount; i++) {
-      final int start = i * chunkSize;
-      if (start >= totalBytes) break;
-      final int end = math.min(start + chunkSize, totalBytes);
-      chunks.add(
-        _ChunkPlan(
-          index: i,
-          start: start,
-          end: end,
-          file: File('${target.path}.part.$i'),
-        ),
-      );
-    }
-    return chunks;
-  }
-
-  Future<void> _concatenateChunks(File target, List<_ChunkPlan> chunks) async {
-    final IOSink sink = target.openWrite(mode: FileMode.writeOnly);
-    try {
-      for (final _ChunkPlan chunk in chunks) {
-        await for (final List<int> bytes in chunk.file.openRead()) {
-          sink.add(bytes);
-        }
-      }
-      await sink.flush();
-    } finally {
-      await sink.close();
-    }
-    for (final _ChunkPlan chunk in chunks) {
-      if (await chunk.file.exists()) {
-        await chunk.file.delete();
-      }
-    }
   }
 
   Future<void> _promote(Directory partial, Directory destination) async {
@@ -1209,32 +1122,4 @@ class FishAudioModelStore {
       return null;
     }
   }
-}
-
-class _RangeUnsupportedException implements Exception {
-  const _RangeUnsupportedException();
-}
-
-class _RetryableHttpException implements Exception {
-  const _RetryableHttpException(this.message);
-  final String message;
-
-  @override
-  String toString() => message;
-}
-
-class _ChunkPlan {
-  const _ChunkPlan({
-    required this.index,
-    required this.start,
-    required this.end,
-    required this.file,
-  });
-
-  final int index;
-  final int start;
-  final int end;
-  final File file;
-
-  int get length => end - start;
 }

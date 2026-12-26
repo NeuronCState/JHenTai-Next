@@ -7,7 +7,9 @@ import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/engine/fish_audio_model_catalog.dart';
 import 'package:jhentai/src/service/fish_audio_speech_service.dart';
+import 'package:jhentai/src/service/inference/onnx_whisper_asr_service.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
@@ -46,6 +48,8 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
     _isMobile =
         widget.isMobileOverride ?? (GetPlatform.isAndroid || GetPlatform.isIOS);
   }
+
+  bool _isTranscribing = false;
 
   @override
   Widget build(BuildContext context) {
@@ -286,7 +290,27 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      trailing: const Icon(Icons.edit_outlined, size: 18),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (fishAudioSetting.referenceAudioPath.value != null)
+                            TextButton(
+                              onPressed:
+                                  _isTranscribing ? null : _autoTranscribeRef,
+                              child:
+                                  _isTranscribing
+                                      ? const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                      : const Text('自动转写'),
+                            ),
+                          const Icon(Icons.edit_outlined, size: 18),
+                        ],
+                      ),
                       onTap: () => _editReferenceText(context),
                     ),
                     _dropdownRow(
@@ -509,12 +533,73 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
       final FilePickerResult? result = await FilePicker.platform.pickFiles(
         type: FileType.audio,
       );
-      final String? path = result?.files.single.path;
-      if (path != null && path.isNotEmpty && await File(path).exists()) {
-        await fishAudioSetting.saveReferenceAudioPath(path);
+      final String? pickedPath = result?.files.single.path;
+      if (pickedPath != null &&
+          pickedPath.isNotEmpty &&
+          await File(pickedPath).exists()) {
+        String savedPath = pickedPath;
+        String? resolvedForAsr = pickedPath;
+        try {
+          final String? prevResolved =
+              fishAudioSetting.resolveReferenceAudioPath();
+          final Directory refDir = Directory(
+            p.join(pathService.jhDataDir.path, 'voice_refs'),
+          );
+          await refDir.create(recursive: true);
+          final String fileName =
+              'ref_${DateTime.now().millisecondsSinceEpoch}_${p.basename(pickedPath)}';
+          final String destPath = p.join(refDir.path, fileName);
+          await File(pickedPath).copy(destPath);
+          if (prevResolved != null &&
+              prevResolved != destPath &&
+              p.isWithin(refDir.path, prevResolved)) {
+            final File prevFile = File(prevResolved);
+            if (await prevFile.exists()) {
+              await prevFile.delete();
+            }
+          }
+          savedPath = p.join('voice_refs', fileName);
+          resolvedForAsr = destPath;
+        } on Object {
+          savedPath = pickedPath;
+          resolvedForAsr = pickedPath;
+        }
+        fishAudioSetting.referenceAudioMissing.value = false;
+        await fishAudioSetting.saveReferenceAudioPath(savedPath);
+        if (fishAudioSetting.referenceAudioText.value.trim().isEmpty) {
+          await _autoTranscribeRef(audioPath: resolvedForAsr);
+        }
       }
     } on Object catch (error) {
       toast(error.toString());
+    }
+  }
+
+  Future<void> _autoTranscribeRef({String? audioPath}) async {
+    final String? target =
+        audioPath ?? fishAudioSetting.resolveReferenceAudioPath();
+    if (target == null || target.isEmpty || _isTranscribing) {
+      return;
+    }
+    setState(() => _isTranscribing = true);
+    try {
+      final ({String text, String language, int elapsedMs}) res =
+          await onnxWhisperAsrService.transcribeFile(
+            target,
+            autoDownload: true,
+          );
+      if (res.text.isNotEmpty) {
+        await fishAudioSetting.saveReferenceAudioText(res.text);
+        toast('已自动转写（${res.language}，${(res.elapsedMs / 1000).toStringAsFixed(1)}s）');
+      } else {
+        toast('未识别到语音内容');
+      }
+    } on Object catch (error) {
+      toast('转写失败：$error');
+    } finally {
+      if (mounted) {
+        setState(() => _isTranscribing = false);
+      }
     }
   }
 

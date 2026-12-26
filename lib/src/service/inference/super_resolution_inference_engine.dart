@@ -11,12 +11,14 @@ abstract class SuperResolutionInferenceEngine {
   /// 引擎展示名。
   String get displayName;
 
-  /// 把 [inputPath] 放大 [scale] 倍写入 [outputPath]（png）。
+  /// 把 [inputPath] 放大 [scale] 倍写入 [outputPath]（png / webp）。
   /// 未就绪时抛 [InferenceNotReadyException]。
   Future<void> upscale({
     required String inputPath,
     required String outputPath,
     required int scale,
+    String? modelIdOverride,
+    int? maxOutputLongEdge,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   });
@@ -38,6 +40,8 @@ class NotConfiguredSuperResolutionInferenceEngine
     required String inputPath,
     required String outputPath,
     required int scale,
+    String? modelIdOverride,
+    int? maxOutputLongEdge,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) {

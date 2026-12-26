@@ -9,6 +9,13 @@ import 'package:image/image.dart' as image;
 class SuperResolutionPixels {
   SuperResolutionPixels._(this.width, this.height, this.rgb, this.alpha);
 
+  factory SuperResolutionPixels.fromBuffers({
+    required int width,
+    required int height,
+    required Uint8List rgb,
+    Uint8List? alpha,
+  }) => SuperResolutionPixels._(width, height, rgb, alpha);
+
   final int width;
   final int height;
   final Uint8List rgb;
@@ -189,12 +196,21 @@ int _toByte(double value) {
 }
 
 class SuperResolutionRaster {
-  const SuperResolutionRaster(this.width, this.height, this.scanlines);
+  const SuperResolutionRaster(
+    this.width,
+    this.height,
+    this.scanlines, {
+    this.includePngFilterByte = true,
+  });
 
   final int width;
   final int height;
 
-  /// RGBA rows, each prefixed with PNG filter type 0.
+  /// When true, each RGBA row is prefixed with PNG filter type 0.
+  /// When false, rows are tightly packed RGBA suitable for direct WebP encoding.
+  final bool includePngFilterByte;
+
+  /// RGBA rows, optionally prefixed with PNG filter type 0.
   final Uint8List scanlines;
 }
 
@@ -210,8 +226,13 @@ class SuperResolutionRasterWriter {
     required this.sourceHeight,
     required this.width,
     required this.height,
+    this.includePngFilterByte = true,
   }) : assert(width <= sourceWidth && height <= sourceHeight),
-       scanlines = Uint8List(height * (1 + width * 4)),
+       _rowPrefix = includePngFilterByte ? 1 : 0,
+       _rowStride = (includePngFilterByte ? 1 : 0) + width * 4,
+       scanlines = Uint8List(
+         height * ((includePngFilterByte ? 1 : 0) + width * 4),
+       ),
        _resample = width != sourceWidth || height != sourceHeight {
     if (_resample) {
       _rowSum = Int64List(width * 3);
@@ -223,6 +244,9 @@ class SuperResolutionRasterWriter {
   final int sourceHeight;
   final int width;
   final int height;
+  final bool includePngFilterByte;
+  final int _rowPrefix;
+  final int _rowStride;
   final Uint8List scanlines;
   final bool _resample;
   late final Int64List _rowSum;
@@ -233,7 +257,7 @@ class SuperResolutionRasterWriter {
   void addRow(Uint8List rgb, int offset) {
     if (!_resample) {
       int from = offset;
-      int to = _sourceY++ * (1 + width * 4) + 1;
+      int to = _sourceY++ * _rowStride + _rowPrefix;
       for (int x = 0; x < width; x++) {
         scanlines[to] = rgb[from];
         scanlines[to + 1] = rgb[from + 1];
@@ -290,7 +314,7 @@ class SuperResolutionRasterWriter {
 
     final int total = sourceWidth * sourceHeight;
     final int half = total ~/ 2;
-    int out = _y * (1 + width * 4) + 1;
+    int out = _y * _rowStride + _rowPrefix;
     for (int i = 0; i < column.length; i += 3) {
       scanlines[out] = (column[i] + half) ~/ total;
       scanlines[out + 1] = (column[i + 1] + half) ~/ total;
@@ -333,7 +357,7 @@ class SuperResolutionRasterWriter {
       final double fy = at - y0;
       final int top = y0 * source.width;
       final int bottom = math.min(y0 + 1, source.height - 1) * source.width;
-      int to = y * (1 + width * 4) + 4;
+      int to = y * _rowStride + _rowPrefix + 3;
       for (int x = 0; x < width; x++) {
         final int left = x0[x];
         final int right = x1[x];

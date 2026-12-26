@@ -40,10 +40,13 @@ class AppleLiveTextOcrEngine implements OcrEngine {
       }
       context.report(EngineTaskStage.processing, 0.1);
       final String languageSetting =
-          request.configuration['language']?.toString() ?? 'auto';
+          request.configuration['language']?.toString().trim() ?? 'auto';
+      final bool isAuto = languageSetting.isEmpty || languageSetting == 'auto';
+      // Pass an empty list in auto mode so Apple Vision detects across all
+      // system-supported languages rather than a hardcoded 5-language subset.
       final List<String> languages =
-          languageSetting.trim().isEmpty || languageSetting.trim() == 'auto'
-              ? const <String>['ja-JP', 'zh-Hans', 'zh-Hant', 'ko-KR', 'en-US']
+          isAuto
+              ? const <String>[]
               : languageSetting
                   .split(',')
                   .map((String language) => language.trim())
@@ -55,9 +58,7 @@ class AppleLiveTextOcrEngine implements OcrEngine {
         >('recognizeText', <String, dynamic>{
           'path': request.imagePath,
           'languages': languages,
-          'automaticallyDetectsLanguage':
-              languageSetting.trim().isEmpty ||
-              languageSetting.trim() == 'auto',
+          'automaticallyDetectsLanguage': isAuto,
           'recognitionLevel': 'accurate',
           'maxDimension': request.maxDimension,
         });
@@ -166,18 +167,25 @@ class AppleTranslationEngine implements TranslationEngine {
           'source': request.sourceLanguage,
         });
         context.cancellation.throwIfCancelled();
-        final List<String> translatedGroups =
+        final List<String> rawTranslatedGroups =
             (response?['lines'] as List?)
                 ?.map((Object? line) => line?.toString() ?? '')
                 .toList(growable: false) ??
             const <String>[];
-        if (translatedGroups.isEmpty) {
+        if (rawTranslatedGroups.isEmpty) {
           throw const EngineException(
             code: 'translation_failed',
             message: 'Apple Translation returned no lines.',
             engineId: 'apple-translation',
           );
         }
+        final List<String> translatedGroups = <String>[
+          for (int index = 0; index < rawTranslatedGroups.length; index++)
+            sanitizeAppleTranslationOutput(
+              rawTranslatedGroups[index],
+              source: index < groupSources.length ? groupSources[index] : '',
+            ),
+        ];
         // Expand back into the ORIGINAL OCR-block order. Group creation order
         // is not necessarily block order when two side-by-side bubbles
         // interleave (for example [A1, B1, A2, B2] => groups [0, 2], [1, 3]).
@@ -236,4 +244,86 @@ class AppleTranslationEngine implements TranslationEngine {
     ).hasMatch(lines.join());
     return hasCjk ? lines.join() : lines.join(' ');
   }
+}
+
+/// Collapses unintended back-to-back repetition in Apple on-device translation
+/// output (e.g. `"你好！你好！"` or `"你好\n你好"`) when [source] itself is not
+/// a doubled repeat.
+String sanitizeAppleTranslationOutput(String raw, {String source = ''}) {
+  final String trimmed = raw.trim();
+  if (trimmed.length < 4) {
+    return trimmed;
+  }
+  if (_hasDoubledRepeat(source.trim())) {
+    return trimmed;
+  }
+  final List<String> nonEmptyLines = trimmed
+      .split(RegExp(r'\r?\n'))
+      .map((String line) => line.trim())
+      .where((String line) => line.isNotEmpty)
+      .toList(growable: false);
+  if (nonEmptyLines.length >= 2) {
+    final String first = nonEmptyLines.first;
+    if (first.length >= 2 &&
+        nonEmptyLines.every((String line) => line == first)) {
+      return first;
+    }
+  }
+  return _collapseExactRepeat(trimmed) ?? trimmed;
+}
+
+bool _hasDoubledRepeat(String text) {
+  if (text.length < 4) {
+    return false;
+  }
+  final List<String> nonEmptyLines = text
+      .split(RegExp(r'\r?\n'))
+      .map((String line) => line.trim())
+      .where((String line) => line.isNotEmpty)
+      .toList(growable: false);
+  if (nonEmptyLines.length >= 2 &&
+      nonEmptyLines.first.length >= 2 &&
+      nonEmptyLines.every((String line) => line == nonEmptyLines.first)) {
+    return true;
+  }
+  return _collapseExactRepeat(text) != null;
+}
+
+String? _collapseExactRepeat(String text) {
+  final List<int> runes = text.runes.toList(growable: false);
+  final int n = runes.length;
+  for (final int k in const <int>[2, 3]) {
+    if (n >= k * 2 && n % k == 0) {
+      final int partLen = n ~/ k;
+      final String first = String.fromCharCodes(runes.sublist(0, partLen)).trim();
+      if (first.length >= 2) {
+        bool allMatch = true;
+        for (int copy = 1; copy < k; copy++) {
+          final String slice = String.fromCharCodes(
+            runes.sublist(copy * partLen, (copy + 1) * partLen),
+          ).trim();
+          if (slice != first) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          return first;
+        }
+      }
+    }
+  }
+  final int mid = n ~/ 2;
+  for (int delta = -2; delta <= 2; delta++) {
+    final int splitIdx = mid + delta;
+    if (splitIdx <= 1 || splitIdx >= n - 1) {
+      continue;
+    }
+    final String left = String.fromCharCodes(runes.sublist(0, splitIdx)).trim();
+    final String right = String.fromCharCodes(runes.sublist(splitIdx)).trim();
+    if (left.length >= 2 && left == right) {
+      return left;
+    }
+  }
+  return null;
 }

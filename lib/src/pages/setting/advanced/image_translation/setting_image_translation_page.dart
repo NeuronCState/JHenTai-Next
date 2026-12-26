@@ -39,8 +39,44 @@ const List<_OcrModel> _appleLanguageOptions = [
   _OcrModel('ja-JP,en-US', '日本語 + English'),
   _OcrModel('zh-Hans', '简体中文'),
   _OcrModel('zh-Hant', '繁體中文'),
+  _OcrModel('yue-Hans', '粤语（简体）'),
+  _OcrModel('yue-Hant', '粵語（繁體）'),
   _OcrModel('ko-KR', '한국어'),
+  _OcrModel('fr-FR', 'Français'),
+  _OcrModel('de-DE', 'Deutsch'),
+  _OcrModel('es-ES', 'Español'),
+  _OcrModel('it-IT', 'Italiano'),
+  _OcrModel('pt-BR', 'Português'),
+  _OcrModel('ru-RU', 'Русский'),
+  _OcrModel('uk-UA', 'Українська'),
+  _OcrModel('th-TH', 'ไทย'),
+  _OcrModel('vi-VT', 'Tiếng Việt'),
+  _OcrModel('ar-SA', 'العربية'),
 ];
+
+const Map<String, String> _appleLanguageLegacyMap = {
+  'ja': 'ja-JP',
+  'en': 'en-US',
+  'ko': 'ko-KR',
+  'fr': 'fr-FR',
+  'de': 'de-DE',
+  'es': 'es-ES',
+  'it': 'it-IT',
+  'pt': 'pt-BR',
+  'ru': 'ru-RU',
+  'uk': 'uk-UA',
+  'th': 'th-TH',
+  'vi': 'vi-VT',
+  'ar': 'ar-SA',
+};
+
+String _normalizeAppleLanguageCode(String raw) {
+  final String trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return 'auto';
+  }
+  return _appleLanguageLegacyMap[trimmed] ?? trimmed;
+}
 
 const List<String> _targetLanguageOptions = [
   '简体中文',
@@ -81,8 +117,9 @@ class _SettingImageTranslationPageState
     _apiKeyController = TextEditingController(
       text: imageTranslationSetting.translatorApiKey.value ?? '',
     );
-    _appleLiveTextLanguage =
-        imageTranslationSetting.appleLiveTextLanguage.value;
+    _appleLiveTextLanguage = _normalizeAppleLanguageCode(
+      imageTranslationSetting.appleLiveTextLanguage.value,
+    );
     _targetLanguage = imageTranslationSetting.targetLanguage.value;
     _provider = imageTranslationSetting.translatorProvider.value;
     _ocrEngine = imageTranslationSetting.ocrEngine.value;

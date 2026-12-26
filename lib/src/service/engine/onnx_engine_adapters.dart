@@ -43,9 +43,15 @@ class OnnxOcrEngineAdapter implements OcrEngine {
           );
           try {
             context.report(EngineTaskStage.processing, 0);
+            final String? onnxModelId =
+                (request.configuration['onnxModelId'] as String?)?.trim();
             final OcrInferenceResult result = await _resolver().recognize(
               request.imagePath,
               maxDimension: request.maxDimension,
+              modelIdOverride:
+                  onnxModelId != null && onnxModelId.isNotEmpty
+                      ? onnxModelId
+                      : null,
               cancellationToken: token,
               onProgress: (double progress) =>
                   context.report(EngineTaskStage.processing, progress),
@@ -107,10 +113,17 @@ class OnnxSuperResolutionEngineAdapter implements SuperResolutionEngine {
           );
           try {
             context.report(EngineTaskStage.processing, 0);
+            final String? modelId =
+                (request.configuration['modelId'] as String?)?.trim();
+            final int? maxOutputLongEdge =
+                (request.configuration['maxOutputLongEdge'] as num?)?.toInt();
             await _resolver().upscale(
               inputPath: request.imagePath,
               outputPath: request.outputPath,
               scale: scale,
+              modelIdOverride:
+                  modelId != null && modelId.isNotEmpty ? modelId : null,
+              maxOutputLongEdge: maxOutputLongEdge,
               cancellationToken: token,
               onProgress: (double progress) =>
                   context.report(EngineTaskStage.processing, progress),

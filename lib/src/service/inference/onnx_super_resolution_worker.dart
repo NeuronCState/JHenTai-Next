@@ -109,6 +109,7 @@ class OnnxSuperResolutionWorker {
     required String inputPath,
     required String outputPath,
     required int scale,
+    int? maxOutputLongEdge,
     required InferenceCancellationToken cancellationToken,
     InferenceProgressCallback? onProgress,
     required InferenceSessionSafetyConfig safetyConfig,
@@ -159,6 +160,7 @@ class OnnxSuperResolutionWorker {
       'inputPath': inputPath,
       'outputPath': outputPath,
       'scale': scale,
+      if (maxOutputLongEdge != null) 'maxOutputLongEdge': maxOutputLongEdge,
       'safetyConfig': safetyConfig.toMap(),
       'reply': callPort.sendPort,
     });
@@ -183,6 +185,48 @@ class OnnxSuperResolutionWorker {
       pollTimer.cancel();
       subscription.cancel();
       callPort.close();
+    }
+  }
+
+  /// Pre-compiles and caches a native ONNX session for [model] in the worker
+  /// isolate so first inference does not stall waiting for CoreML compilation.
+  Future<bool> precompile({
+    required OnnxSuperResolutionModelInfo model,
+    required List<ort.OrtProvider> providers,
+    required InferenceSessionSafetyConfig safetyConfig,
+  }) async {
+    if (_closed) {
+      return false;
+    }
+    final ReceivePort reply = ReceivePort();
+    final Completer<Map<dynamic, dynamic>> completer =
+        Completer<Map<dynamic, dynamic>>();
+    reply.listen((dynamic message) {
+      if (message is Map && !completer.isCompleted) {
+        completer.complete(message);
+        reply.close();
+      }
+    });
+    _workerPort.send(<String, dynamic>{
+      'op': 'precompile',
+      'model': <String, dynamic>{
+        'modelPath': model.modelPath,
+        'fingerprint': model.fingerprint,
+        'scale': model.scale,
+      },
+      'providers':
+          providers.map((ort.OrtProvider provider) => provider.name).toList(),
+      'safetyConfig': safetyConfig.toMap(),
+      'reply': reply.sendPort,
+    });
+    try {
+      final Map<dynamic, dynamic> res = await completer.future.timeout(
+        const Duration(minutes: 5),
+      );
+      return res['ok'] == true;
+    } on TimeoutException {
+      reply.close();
+      return false;
     }
   }
 
@@ -284,7 +328,7 @@ class OnnxSuperResolutionIsolateEngine
   /// sessions now live inside the worker isolate.
   final void Function({required bool verified, String? error})?
   onSessionStateChanged;
-  final InferenceSessionSafetyConfig Function(String modelHash)?
+  final InferenceSessionSafetyConfig Function(String modelHash, {int? srScale})?
   safetyConfigResolver;
   final InferenceCanaryLifecycle? onCanaryStarted;
   final InferenceCanaryLifecycle? onCanarySucceeded;
@@ -315,6 +359,8 @@ class OnnxSuperResolutionIsolateEngine
     required String inputPath,
     required String outputPath,
     required int scale,
+    String? modelIdOverride,
+    int? maxOutputLongEdge,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) => _inferenceQueue.run(
@@ -322,6 +368,8 @@ class OnnxSuperResolutionIsolateEngine
       inputPath: inputPath,
       outputPath: outputPath,
       scale: scale,
+      modelIdOverride: modelIdOverride,
+      maxOutputLongEdge: maxOutputLongEdge,
       cancellationToken: cancellationToken,
       onProgress: onProgress,
     ),
@@ -331,20 +379,27 @@ class OnnxSuperResolutionIsolateEngine
     required String inputPath,
     required String outputPath,
     required int scale,
+    String? modelIdOverride,
+    int? maxOutputLongEdge,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) async {
     final InferenceCancellationToken token =
         cancellationToken ?? InferenceCancellationToken();
-    if (!isReady) {
+    final String effectiveManifestId =
+        modelIdOverride != null && modelIdOverride.trim().isNotEmpty
+            ? modelIdOverride.trim()
+            : _activeManifestId;
+    if (!OnnxRuntime.instance.isAvailable ||
+        !OnnxModelStore.instance.isManifestDownloaded(effectiveManifestId)) {
       throw const InferenceNotReadyException('onnx-super-resolution');
     }
     final String? modelPath = OnnxModelStore.instance.filePath(
-      _activeManifestId,
+      effectiveManifestId,
       'model',
     );
     final String? fingerprint = OnnxModelStore.instance.fingerprintOf(
-      _activeManifestId,
+      effectiveManifestId,
     );
     if (modelPath == null || fingerprint == null) {
       throw const InferenceNotReadyException('onnx-super-resolution');
@@ -353,16 +408,16 @@ class OnnxSuperResolutionIsolateEngine
     if (primaryProviders.isEmpty) {
       throw const InferenceNotReadyException('onnx-super-resolution');
     }
+    final int modelScale = OnnxModelStore.instance.superResolutionScaleFor(
+      effectiveManifestId,
+    );
     final InferenceSessionSafetyConfig primarySafetyConfig =
-        safetyConfigResolver?.call(fingerprint) ??
+        safetyConfigResolver?.call(fingerprint, srScale: modelScale) ??
         InferenceProviderPolicy.sessionConfig(
           backend: 'cpu',
           maxInputPixels: 12 * 1024 * 1024,
           memoryBudgetBytes: 256 * 1024 * 1024,
         );
-    final int modelScale = OnnxModelStore.instance.superResolutionScaleFor(
-      _activeManifestId,
-    );
     try {
       final OnnxSuperResolutionWorker worker = await _ensureWorker();
       // One accelerated attempt, then exactly one CPU retry for any catchable
@@ -386,6 +441,7 @@ class OnnxSuperResolutionIsolateEngine
               inputPath: inputPath,
               outputPath: outputPath,
               scale: scale,
+              maxOutputLongEdge: maxOutputLongEdge,
               cancellationToken: token,
               onProgress: onProgress,
               safetyConfig: safetyConfig,
@@ -439,6 +495,52 @@ class OnnxSuperResolutionIsolateEngine
       }
     });
   }
+
+  /// Pre-compiles the native session for [manifestId] in the worker isolate.
+  Future<bool> precompile({String? manifestId}) => _inferenceQueue.run(() async {
+    final String effectiveManifestId =
+        manifestId != null && manifestId.trim().isNotEmpty
+            ? manifestId.trim()
+            : _activeManifestId;
+    if (!OnnxRuntime.instance.isAvailable ||
+        !OnnxModelStore.instance.isManifestDownloaded(effectiveManifestId)) {
+      return false;
+    }
+    final String? modelPath = OnnxModelStore.instance.filePath(
+      effectiveManifestId,
+      'model',
+    );
+    final String? fingerprint = OnnxModelStore.instance.fingerprintOf(
+      effectiveManifestId,
+    );
+    if (modelPath == null || fingerprint == null) {
+      return false;
+    }
+    final List<ort.OrtProvider> primaryProviders = providerResolver();
+    if (primaryProviders.isEmpty) {
+      return false;
+    }
+    final int modelScale = OnnxModelStore.instance.superResolutionScaleFor(
+      effectiveManifestId,
+    );
+    final InferenceSessionSafetyConfig primarySafetyConfig =
+        safetyConfigResolver?.call(fingerprint, srScale: modelScale) ??
+        InferenceProviderPolicy.sessionConfig(
+          backend: 'cpu',
+          maxInputPixels: 12 * 1024 * 1024,
+          memoryBudgetBytes: 256 * 1024 * 1024,
+        );
+    final OnnxSuperResolutionWorker worker = await _ensureWorker();
+    return worker.precompile(
+      model: OnnxSuperResolutionModelInfo(
+        modelPath: modelPath,
+        fingerprint: fingerprint,
+        scale: modelScale,
+      ),
+      providers: primaryProviders,
+      safetyConfig: primarySafetyConfig,
+    );
+  });
 
   /// Closes cached sessions in the worker (backend change / model replace).
   Future<void> closeSessions() async {
@@ -533,6 +635,7 @@ Future<void> onnxSuperResolutionWorkerMain(
             message,
             token,
             reply,
+            logPort,
             () => tokens.remove(id),
           ),
         );
@@ -545,6 +648,8 @@ Future<void> onnxSuperResolutionWorkerMain(
         // Handle off the message loop so a queued cancel/upscale is not
         // delayed while sessions drain; in-flight upscale aborts cooperatively.
         unawaited(_closeSessionsInWorker(runtime, message, tokens));
+      case 'precompile':
+        unawaited(_precompileInWorker(runtime, message));
       case 'reinitialize':
         unawaited(_reinitializeInWorker(runtime, message));
       case 'dispose':
@@ -572,6 +677,50 @@ Future<void> _reinitializeInWorker(
   });
 }
 
+Future<void> _precompileInWorker(
+  OnnxRuntime runtime,
+  Map<dynamic, dynamic> message,
+) async {
+  bool ok = false;
+  String? detail;
+  try {
+    final List<String> providerNames =
+        (message['providers'] as List)
+            .map((dynamic name) => name as String)
+            .toList();
+    final List<ort.OrtProvider> providers =
+        providerNames
+            .map(
+              (String name) => ort.OrtProvider.values.firstWhere(
+                (ort.OrtProvider provider) => provider.name == name,
+                orElse: () => ort.OrtProvider.CPU,
+              ),
+            )
+            .toList();
+    final Map<dynamic, dynamic> model = message['model'] as Map;
+    final ort.OrtSession? session = await runtime.session(
+      model['modelPath'] as String,
+      modelFingerprint: model['fingerprint'] as String,
+      providers: providers,
+      safetyConfig: InferenceSessionSafetyConfig.fromMap(
+        (message['safetyConfig'] as Map?) ?? const <String, dynamic>{},
+      ),
+    );
+    ok = session != null;
+    if (!ok) {
+      detail = runtime.sessionErrorFor(<String>[model['modelPath'] as String]);
+    }
+  } catch (e) {
+    ok = false;
+    detail = e.toString();
+  }
+  (message['reply'] as SendPort?)?.send(<String, dynamic>{
+    'done': true,
+    'ok': ok,
+    if (detail != null) 'detail': detail,
+  });
+}
+
 Future<void> _closeSessionsInWorker(
   OnnxRuntime runtime,
   Map<dynamic, dynamic> message,
@@ -589,6 +738,7 @@ Future<void> _handleUpscale(
   Map<dynamic, dynamic> message,
   InferenceCancellationToken token,
   SendPort reply,
+  SendPort logPort,
   void Function() onFinished,
 ) async {
   try {
@@ -613,6 +763,11 @@ Future<void> _handleUpscale(
           safetyConfig: InferenceSessionSafetyConfig.fromMap(
             (message['safetyConfig'] as Map?) ?? const <String, dynamic>{},
           ),
+          onDiagnosticLog:
+              (String text) => logPort.send(<String, dynamic>{
+                'level': 'info',
+                'message': text,
+              }),
           model: OnnxSuperResolutionModelInfo(
             modelPath: model['modelPath'] as String,
             fingerprint: model['fingerprint'] as String,
@@ -623,6 +778,7 @@ Future<void> _handleUpscale(
       inputPath: message['inputPath'] as String,
       outputPath: message['outputPath'] as String,
       scale: message['scale'] as int,
+      maxOutputLongEdge: (message['maxOutputLongEdge'] as num?)?.toInt(),
       cancellationToken: token,
       onProgress:
           (double progress) =>

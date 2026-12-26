@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:lib_llama_cpp/lib_llama_cpp.dart';
 import 'package:lib_llama_cpp_platform_interface/lib_llama_cpp_platform_interface.dart';
+import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
 
@@ -191,35 +192,66 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
             ]
             : prompt;
 
-    Future<String> runWithOffload({required bool useGpu}) {
+    Future<String> runWithOffload({required bool useGpu}) async {
+      final Stopwatch sw = Stopwatch()..start();
+      final int gpuLayers = useGpu ? 99 : 0;
+      log.info(
+        '[llama.cpp] generate start: model=${modelPath.split(Platform.pathSeparator).last} '
+        'ctx=$defaultContextSize gpuLayers=$gpuLayers maxTokens=$maxOutputTokens '
+        'mmproj=${mmprojPath != null} promptChars=${prompt.length}',
+      );
       final LlamaModelConfig config = LlamaModelConfig(
         modelPath: modelPath,
         contextSize: defaultContextSize,
-        gpuLayerCount: useGpu ? 99 : 0,
+        gpuLayerCount: gpuLayers,
         mmprojPath: mmprojPath,
         mmprojUseGpu: useGpu && mmprojPath != null,
       );
       if (_runnerOverride != null) {
-        return _runnerOverride(
+        final String out = await _runnerOverride(
           config: config,
           input: input,
           instruction: instruction,
           maxOutputTokens: maxOutputTokens,
         );
+        log.info(
+          '[llama.cpp] generate done (override): gpuLayers=$gpuLayers '
+          'outChars=${out.length} elapsed=${sw.elapsedMilliseconds}ms',
+        );
+        return out;
       }
       final LlamaOpenAIClient client = LlamaOpenAIClient(
         models: <String, LlamaModelConfig>{'local': config},
       );
-      return client.responses
-          .create(
-            model: 'local',
-            input: input,
-            instructions: instruction,
-            maxOutputTokens: maxOutputTokens,
-            temperature: 0.2,
-            topP: 0.9,
-          )
-          .then((LlamaResponseObject response) => response.outputText);
+      final String lowerModelPath = modelPath.toLowerCase();
+      final bool isHyMt =
+          lowerModelPath.contains('hy-mt') ||
+          lowerModelPath.contains('hunyuan');
+      final bool isQwen = lowerModelPath.contains('qwen');
+      final List<String> stopTokens =
+          isHyMt
+              ? const <String>['<｜hy_place▁holder▁no▁2｜>']
+              : isQwen
+              ? const <String>['<|im_end|>']
+              : const <String>[];
+      final LlamaResponseObject response = await client.responses.create(
+        model: 'local',
+        input: input,
+        instructions: instruction.isEmpty ? null : instruction,
+        stop: stopTokens,
+        maxOutputTokens: maxOutputTokens,
+        temperature: isHyMt ? 0.1 : 0.2,
+        topP: 0.9,
+      );
+      final String out = response.outputText
+          .replaceAll('<｜hy_place▁holder▁no▁2｜>', '')
+          .replaceAll('<|im_end|>', '')
+          .trim();
+      log.info(
+        '[llama.cpp] generate done: gpuLayers=$gpuLayers '
+        'outChars=${out.length} elapsed=${sw.elapsedMilliseconds}ms',
+      );
+      return out;
     }
 
     if (!_supportsGpuOffload) {
@@ -227,7 +259,9 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
     }
     try {
       return await runWithOffload(useGpu: true);
-    } on Object {
+    } on Object catch (error, stackTrace) {
+      log.warning('llama.cpp GPU offload failed, falling back to CPU: $error');
+      log.error('llama.cpp GPU offload error details', error, stackTrace);
       return runWithOffload(useGpu: false);
     }
   }
@@ -286,6 +320,13 @@ class LlamaCppFfiTranslationEngine
       _runtime.isAvailable &&
       _store.isInstalledSync(_setting.localModelId.value);
 
+  bool get hasRuntimeAvailable => _runtime.isAvailable;
+
+  bool isModelReady(String modelId) =>
+      _runtime.isAvailable &&
+      modelId.isNotEmpty &&
+      _store.isInstalledSync(modelId);
+
   @override
   Future<bool> ensureReady() async {
     final String modelId = _setting.localModelId.value;
@@ -301,11 +342,16 @@ class LlamaCppFfiTranslationEngine
     TranslationEngineRequest request,
   ) => EngineTask<TranslationResult>.start(
     operation: (EngineTaskContext context) async {
-      final String modelId = _setting.localModelId.value;
+      final String? requestedModelId =
+          (request.configuration['model'] as String?)?.trim();
+      final String modelId =
+          requestedModelId != null && requestedModelId.isNotEmpty
+              ? requestedModelId
+              : _setting.localModelId.value;
       final ModelDescriptor model = _model(modelId);
       try {
         await _assertDeviceMemoryAllows(model);
-        if (!await ensureReady()) {
+        if (!await _runtime.ensureAvailable()) {
           throw const EngineException(
             code: 'runtime_unavailable',
             message:
@@ -321,6 +367,7 @@ class LlamaCppFfiTranslationEngine
           request.targetLanguage,
           mergeTextBlocks: request.mergeTextBlocks,
           containers: request.containers,
+          modelId: modelId,
         );
         final String raw = await _runExclusive<String>(() async {
           context.cancellation.throwIfCancelled();
@@ -371,10 +418,11 @@ class LlamaCppFfiTranslationEngine
         );
       } on EngineException {
         rethrow;
-      } on Object catch (error) {
+      } on Object catch (error, stackTrace) {
         if (context.cancellation.isCancelled) {
           throw EngineTaskCancelledException(context.cancellation.reason);
         }
+        log.error('llama-ffi-translation failed', error, stackTrace);
         throw EngineException(
           code: 'native_inference_failed',
           message: error.toString(),
@@ -390,11 +438,16 @@ class LlamaCppFfiTranslationEngine
     ContextTranslationEngineRequest request,
   ) => EngineTask<ContextTranslationResult>.start(
     operation: (EngineTaskContext context) async {
-      final String modelId = _setting.localModelId.value;
+      final String? requestedModelId =
+          (request.configuration['model'] as String?)?.trim();
+      final String modelId =
+          requestedModelId != null && requestedModelId.isNotEmpty
+              ? requestedModelId
+              : _setting.localModelId.value;
       final ModelDescriptor model = _model(modelId);
       try {
         await _assertDeviceMemoryAllows(model);
-        if (!await ensureReady()) {
+        if (!await _runtime.ensureAvailable()) {
           throw const EngineException(
             code: 'runtime_unavailable',
             message:
@@ -421,10 +474,11 @@ class LlamaCppFfiTranslationEngine
         return parseLocalContextTranslationResponse(stripLocalReasoning(raw));
       } on EngineException {
         rethrow;
-      } on Object catch (error) {
+      } on Object catch (error, stackTrace) {
         if (context.cancellation.isCancelled) {
           throw EngineTaskCancelledException(context.cancellation.reason);
         }
+        log.error('llama-ffi-translation failed', error, stackTrace);
         throw EngineException(
           code: 'native_inference_failed',
           message: error.toString(),

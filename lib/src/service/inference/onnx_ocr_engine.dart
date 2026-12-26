@@ -88,6 +88,7 @@ class OnnxOcrInferenceEngine implements OcrInferenceEngine {
   Future<OcrInferenceResult> recognize(
     String imagePath, {
     int maxDimension = 1280,
+    String? modelIdOverride,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) async {

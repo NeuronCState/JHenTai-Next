@@ -1,10 +1,13 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:get/get.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
+import 'package:path/path.dart' as p;
 
 import '../service/jh_service.dart';
 import '../service/log.dart';
+import '../service/path_service.dart';
 
 /// Text source fed to Fish Audio 3 / 2 for reading a comic page aloud.
 enum FishAudioTextSource {
@@ -85,6 +88,7 @@ class FishAudioSetting
 
   // Voice cloning & Drama 3 performance
   final RxnString referenceAudioPath = RxnString();
+  final RxBool referenceAudioMissing = false.obs;
   final RxString referenceAudioText = ''.obs;
   final RxBool enableMultiSpeaker = true.obs;
   final Rx<FishAudioEmotionStyle> emotionStyle =
@@ -348,7 +352,57 @@ class FishAudioSetting
     log.debug('saveFishAudioReferenceAudioPath:$value');
     referenceAudioPath.value =
         value == null || value.trim().isEmpty ? null : value.trim();
+    if (referenceAudioPath.value == null) {
+      referenceAudioMissing.value = false;
+    }
     await saveBeanConfig();
+  }
+
+  /// Resolves [raw] (or [referenceAudioPath]) across iOS container relocations.
+  /// Relative paths are resolved under `JHTData/`. Legacy absolute paths whose
+  /// container UUID changed are recovered from `voice_refs/` or
+  /// `FishAudioModel/reference_audio/` by basename.
+  String? resolveReferenceAudioPath([String? raw]) {
+    final String value = (raw ?? referenceAudioPath.value ?? '').trim();
+    if (value.isEmpty) {
+      return null;
+    }
+    if (!p.isAbsolute(value)) {
+      try {
+        final String candidate = p.join(pathService.jhDataDir.path, value);
+        if (File(candidate).existsSync()) {
+          return candidate;
+        }
+        final String? docPath = pathService.appDocDir?.path;
+        if (docPath != null) {
+          final String docCandidate = p.join(docPath, value);
+          if (File(docCandidate).existsSync()) {
+            return docCandidate;
+          }
+        }
+        return candidate;
+      } on Object {
+        return value;
+      }
+    }
+    if (File(value).existsSync()) {
+      return value;
+    }
+    try {
+      final String base = p.basename(value);
+      for (final String fallback in <String>[
+        p.join(pathService.jhDataDir.path, 'voice_refs', base),
+        p.join(pathService.jhFishAudioModelDir.path, 'reference_audio', base),
+        p.join(pathService.tempDir.path, 'voice_refs', base),
+      ]) {
+        if (File(fallback).existsSync()) {
+          return fallback;
+        }
+      }
+    } on Object {
+      // PathService may not be initialized in isolated unit tests.
+    }
+    return value;
   }
 
   Future<void> saveReferenceAudioText(String value) async {

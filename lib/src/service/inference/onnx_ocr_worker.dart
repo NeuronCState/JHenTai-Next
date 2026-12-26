@@ -321,12 +321,14 @@ class OnnxOcrIsolateEngine implements OcrInferenceEngine {
   Future<OcrInferenceResult> recognize(
     String imagePath, {
     int maxDimension = 1280,
+    String? modelIdOverride,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) => _inferenceQueue.run(
     () => _recognize(
       imagePath,
       maxDimension: maxDimension,
+      modelIdOverride: modelIdOverride,
       cancellationToken: cancellationToken,
       onProgress: onProgress,
     ),
@@ -335,18 +337,23 @@ class OnnxOcrIsolateEngine implements OcrInferenceEngine {
   Future<OcrInferenceResult> _recognize(
     String imagePath, {
     int maxDimension = 1280,
+    String? modelIdOverride,
     InferenceCancellationToken? cancellationToken,
     InferenceProgressCallback? onProgress,
   }) async {
     final InferenceCancellationToken token =
         cancellationToken ?? InferenceCancellationToken();
+    final String effectiveManifestId =
+        modelIdOverride != null && modelIdOverride.trim().isNotEmpty
+            ? modelIdOverride.trim()
+            : _activeManifestId;
     // Resolve the model paths once: manifestFilePaths() already performs the
     // (synchronous, on-disk) download validation, so calling isReady here too
     // would validate the model twice per page for no benefit.
     final Map<String, String>? files = OnnxModelStore.instance
-        .manifestFilePaths(_activeManifestId);
+        .manifestFilePaths(effectiveManifestId);
     final String? fingerprint = OnnxModelStore.instance.fingerprintOf(
-      _activeManifestId,
+      effectiveManifestId,
     );
     final List<ort.OrtProvider> providers = providerResolver();
     if (!OnnxRuntime.instance.isAvailable ||

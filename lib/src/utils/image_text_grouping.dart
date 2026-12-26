@@ -48,7 +48,9 @@ List<RecognizedTextGroup> translationTextGroups(
   List<RecognizedTextBlock> blocks, {
   bool merge = true,
   List<RecognizedTextContainer> containers = const <RecognizedTextContainer>[],
+  bool? rightToLeft,
 }) {
+  final bool rtl = rightToLeft ?? _isMostlyVertical(blocks);
   if (merge && containers.isNotEmpty) {
     final Set<int> assigned = <int>{};
     final List<RecognizedTextGroup> result = <RecognizedTextGroup>[];
@@ -76,6 +78,7 @@ List<RecognizedTextGroup> translationTextGroups(
       result.addAll(
         groupRecognizedTextBlocks(
           remaining.map((int index) => blocks[index]).toList(growable: false),
+          rightToLeft: rtl,
         ).map(
           (RecognizedTextGroup group) => RecognizedTextGroup(
             blockIndices: group.blockIndices
@@ -89,12 +92,12 @@ List<RecognizedTextGroup> translationTextGroups(
         ),
       );
     }
-    return result;
+    return sortRecognizedTextGroupsInReadingOrder(result, rightToLeft: rtl);
   }
   if (merge) {
-    return groupRecognizedTextBlocks(blocks);
+    return groupRecognizedTextBlocks(blocks, rightToLeft: rtl);
   }
-  return <RecognizedTextGroup>[
+  return sortRecognizedTextGroupsInReadingOrder(<RecognizedTextGroup>[
     for (int index = 0; index < blocks.length; index++)
       RecognizedTextGroup(
         blockIndices: <int>[index],
@@ -103,7 +106,117 @@ List<RecognizedTextGroup> translationTextGroups(
         right: blocks[index].left + blocks[index].width,
         bottom: blocks[index].top + blocks[index].height,
       ),
+  ], rightToLeft: rtl);
+}
+
+/// Orders speech bubbles/caption groups using recursive XY-Cut so Japanese
+/// manga multi-panel layouts (e.g. two stacked panels on the right next to a
+/// tall panel on the left) read in the intended panel order.
+List<RecognizedTextGroup> sortRecognizedTextGroupsInReadingOrder(
+  List<RecognizedTextGroup> groups, {
+  required bool rightToLeft,
+}) {
+  if (groups.length <= 1) {
+    return groups;
+  }
+  final List<RecognizedTextGroup> positioned = <RecognizedTextGroup>[];
+  final List<RecognizedTextGroup> unpositioned = <RecognizedTextGroup>[];
+  for (final RecognizedTextGroup g in groups) {
+    if (g.width > 0 && g.height > 0) {
+      positioned.add(g);
+    } else {
+      unpositioned.add(g);
+    }
+  }
+  if (positioned.length <= 1) {
+    return <RecognizedTextGroup>[...positioned, ...unpositioned];
+  }
+  return <RecognizedTextGroup>[
+    ..._xyCutSortGroups(positioned, rightToLeft: rightToLeft),
+    ...unpositioned,
   ];
+}
+
+List<RecognizedTextGroup> _xyCutSortGroups(
+  List<RecognizedTextGroup> groups, {
+  required bool rightToLeft,
+}) {
+  if (groups.length <= 1) {
+    return groups;
+  }
+  // 1. Try horizontal gutter split (top -> bottom bands).
+  final List<RecognizedTextGroup> byTop = List<RecognizedTextGroup>.from(groups)
+    ..sort((a, b) => a.top.compareTo(b.top));
+  double maxBottom = byTop.first.bottom;
+  double bestHGap = 0;
+  int bestHSplit = -1;
+  for (int i = 1; i < byTop.length; i++) {
+    final double gap = byTop[i].top - maxBottom;
+    if (gap > bestHGap) {
+      bestHGap = gap;
+      bestHSplit = i;
+    }
+    if (byTop[i].bottom > maxBottom) {
+      maxBottom = byTop[i].bottom;
+    }
+  }
+
+  // 2. Try vertical gutter split (RTL: right -> left, LTR: left -> right).
+  final List<RecognizedTextGroup> byLeft = List<RecognizedTextGroup>.from(groups)
+    ..sort((a, b) => a.left.compareTo(b.left));
+  double maxRight = byLeft.first.right;
+  double bestVGap = 0;
+  int bestVSplit = -1;
+  for (int i = 1; i < byLeft.length; i++) {
+    final double gap = byLeft[i].left - maxRight;
+    if (gap > bestVGap) {
+      bestVGap = gap;
+      bestVSplit = i;
+    }
+    if (byLeft[i].right > maxRight) {
+      maxRight = byLeft[i].right;
+    }
+  }
+
+  if (bestHSplit > 0 || bestVSplit > 0) {
+    // Prefer the wider gutter; slightly favor horizontal band splits on ties
+    // so full-width rows are always read top-to-bottom.
+    if (bestHSplit > 0 && bestHGap >= bestVGap) {
+      return <RecognizedTextGroup>[
+        ..._xyCutSortGroups(
+          byTop.sublist(0, bestHSplit),
+          rightToLeft: rightToLeft,
+        ),
+        ..._xyCutSortGroups(
+          byTop.sublist(bestHSplit),
+          rightToLeft: rightToLeft,
+        ),
+      ];
+    }
+    final List<RecognizedTextGroup> leftSide = _xyCutSortGroups(
+      byLeft.sublist(0, bestVSplit),
+      rightToLeft: rightToLeft,
+    );
+    final List<RecognizedTextGroup> rightSide = _xyCutSortGroups(
+      byLeft.sublist(bestVSplit),
+      rightToLeft: rightToLeft,
+    );
+    return rightToLeft
+        ? <RecognizedTextGroup>[...rightSide, ...leftSide]
+        : <RecognizedTextGroup>[...leftSide, ...rightSide];
+  }
+
+  // 3. Fallback when boxes overlap on both axes: row bands + horizontal dir.
+  final double medianH = _median(groups.map((g) => g.height).toList());
+  final double bandTol = math.max(12.0, medianH * 0.5);
+  return List<RecognizedTextGroup>.from(groups)..sort((a, b) {
+    if ((a.top - b.top).abs() > bandTol) {
+      return a.top.compareTo(b.top);
+    }
+    return rightToLeft
+        ? b.right.compareTo(a.right)
+        : a.left.compareTo(b.left);
+  });
 }
 
 /// The rectangle used when painting one translated utterance.
@@ -273,6 +386,70 @@ String buildGroupedTranslationSource(
   return source.toString();
 }
 
+/// Compact numeric-only source format (`1: ...`) for translation-specialized
+/// models like HY-MT2 that otherwise translate the literal word "Group".
+String buildNumericGroupedTranslationSource(
+  List<RecognizedTextBlock> blocks,
+  List<RecognizedTextGroup> groups,
+) {
+  final StringBuffer source = StringBuffer();
+  for (int groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+    final String text = groups[groupIndex]
+        .textOf(blocks)
+        .replaceAll(RegExp(r'\s*\n\s*'), ' ')
+        .trim();
+    source.writeln('${groupIndex + 1}: $text');
+  }
+  return source.toString().trimRight();
+}
+
+int? _parseChineseGroupNumber(String raw) {
+  final int? ascii = int.tryParse(raw);
+  if (ascii != null) {
+    return ascii;
+  }
+  const Map<String, int> digits = <String, int>{
+    '零': 0,
+    '一': 1,
+    '二': 2,
+    '两': 2,
+    '三': 3,
+    '四': 4,
+    '五': 5,
+    '六': 6,
+    '七': 7,
+    '八': 8,
+    '九': 9,
+  };
+  if (raw == '十') {
+    return 10;
+  }
+  if (raw.contains('十')) {
+    final List<String> parts = raw.split('十');
+    if (parts.length != 2) {
+      return null;
+    }
+    final int? tens = parts[0].isEmpty ? 1 : digits[parts[0]];
+    final int? ones = parts[1].isEmpty ? 0 : digits[parts[1]];
+    if (tens == null || ones == null) {
+      return null;
+    }
+    final int value = tens * 10 + ones;
+    return value > 0 ? value : null;
+  }
+  return digits[raw];
+}
+
+final RegExp _groupHeaderOnlyPattern = RegExp(
+  r'^\s*(?:(?:group|组)\s*(\d+)|第\s*([0-9零一二两三四五六七八九十]+)\s*组)\s*[:：.)-]?\s*$',
+  caseSensitive: false,
+);
+
+final RegExp _groupLinePattern = RegExp(
+  r'^\s*(?:(?:group|组)\s*(\d+)|第\s*([0-9零一二两三四五六七八九十]+)\s*组|(\d+)(?=[\s:：.)-]))\s*[:：.)-]?\s*(.*)$',
+  caseSensitive: false,
+);
+
 /// Parses the numbered group format requested by the API/local engines.
 ///
 /// Older cached/local runtimes may still return one number per OCR line. When
@@ -300,23 +477,40 @@ List<String> parseNumberedTranslations(
 List<String> _parseNumberedTranslations(String text, int count) {
   final List<String?> result = List<String?>.filled(count, null);
   int fallbackIndex = 0;
+  int? pendingIndex;
   for (final String rawLine in text.split('\n')) {
     final String line = rawLine.replaceFirst(RegExp(r'^\s*[-*]\s+'), '').trim();
-    if (line.isEmpty ||
-        RegExp(
-          r'^\s*(?:group\s*)?\d+\s*:?\s*$',
-          caseSensitive: false,
-        ).hasMatch(line)) {
+    if (line.isEmpty) {
       continue;
     }
-    final RegExpMatch? match = RegExp(
-      r'^\s*(?:group\s*)?(\d+)\s*[:：.)-]?\s*(.*)$',
-      caseSensitive: false,
-    ).firstMatch(line);
-    final int? index = match == null ? null : int.tryParse(match.group(1)!);
+    final RegExpMatch? headerOnly = _groupHeaderOnlyPattern.firstMatch(line);
+    if (headerOnly != null) {
+      final String? rawNum = headerOnly.group(1) ?? headerOnly.group(2);
+      final int? parsed =
+          rawNum == null ? null : _parseChineseGroupNumber(rawNum);
+      if (parsed != null && parsed >= 1 && parsed <= count) {
+        pendingIndex = parsed;
+      }
+      continue;
+    }
+    if (RegExp(r'^\s*\d+\s*[:：]?\s*$').hasMatch(line)) {
+      continue;
+    }
+    final RegExpMatch? match = _groupLinePattern.firstMatch(line);
+    final String? rawNum =
+        match == null ? null : (match.group(1) ?? match.group(2) ?? match.group(3));
+    final int? index =
+        rawNum == null ? null : _parseChineseGroupNumber(rawNum);
     if (index != null && index >= 1 && index <= count) {
-      result[index - 1] = match!.group(2)!.trim();
+      result[index - 1] = match!.group(4)!.trim();
       fallbackIndex = math.max(fallbackIndex, index);
+      pendingIndex = null;
+      continue;
+    }
+    if (pendingIndex != null && result[pendingIndex - 1] == null) {
+      result[pendingIndex - 1] = line;
+      fallbackIndex = math.max(fallbackIndex, pendingIndex);
+      pendingIndex = null;
       continue;
     }
     while (fallbackIndex < count && result[fallbackIndex] != null) {
@@ -404,6 +598,10 @@ List<String> splitGroupTranslationIntoLines({
   if (text.isEmpty) {
     return result;
   }
+  if (text.length <= 1) {
+    result[0] = text;
+    return result;
+  }
   // Weight each target line by its source length, so a long source line
   // receives a proportionally long share of the translated text.
   final List<int> weights =
@@ -426,7 +624,8 @@ List<String> splitGroupTranslationIntoLines({
   }
   int start = 0;
   for (int i = 0; i < lineCount; i++) {
-    final int end = i < cuts.length ? cuts[i] : text.length;
+    final int rawEnd = i < cuts.length ? cuts[i] : text.length;
+    final int end = rawEnd.clamp(start, text.length);
     result[i] = text.substring(start, end).trim();
     start = end;
   }
@@ -503,8 +702,9 @@ const double _maxVerticalOverlapRatio = 0.6;
 /// no box) cannot be placed spatially and always form their own group, so they
 /// still translate but never merge neighbors.
 List<RecognizedTextGroup> groupRecognizedTextBlocks(
-  List<RecognizedTextBlock> blocks,
-) {
+  List<RecognizedTextBlock> blocks, {
+  bool? rightToLeft,
+}) {
   if (blocks.isEmpty) {
     return const [];
   }
@@ -574,7 +774,7 @@ List<RecognizedTextGroup> groupRecognizedTextBlocks(
     }
   }
 
-  return List<RecognizedTextGroup>.generate(
+  final List<RecognizedTextGroup> groups = List<RecognizedTextGroup>.generate(
     groupIndices.length,
     (int group) => RecognizedTextGroup(
       blockIndices: groupIndices[group],
@@ -583,6 +783,10 @@ List<RecognizedTextGroup> groupRecognizedTextBlocks(
       right: groupRight[group],
       bottom: groupBottom[group],
     ),
+  );
+  return sortRecognizedTextGroupsInReadingOrder(
+    groups,
+    rightToLeft: rightToLeft ?? _isMostlyVertical(blocks),
   );
 }
 

@@ -147,6 +147,7 @@ class ReaderPageSuperResolutionService {
     required String galleryKey,
     required int pageIndex,
     required GalleryImage image,
+    String extension = 'webp',
   }) {
     final String sourceIdentity =
         '${image.imageHash ?? image.url}|${image.path ?? ''}|${superResolutionSetting.onnxModelId.value}';
@@ -157,7 +158,7 @@ class ReaderPageSuperResolutionService {
     return path.join(
       _cacheDirectoryPath ?? pathService.tempDir.path,
       'reader-super-resolution',
-      '$key.png',
+      '$key.$extension',
     );
   }
 
@@ -218,7 +219,14 @@ class ReaderPageSuperResolutionService {
       superResolutionSetting.onnxModelId.value,
     );
     final EngineTask<String> task = engine.upscale(
-      ImageProcessingRequest(imagePath: inputPath, outputPath: outputPath),
+      ImageProcessingRequest(
+        imagePath: inputPath,
+        outputPath: outputPath,
+        configuration: <String, dynamic>{
+          'maxOutputLongEdge':
+              (Platform.isIOS || Platform.isAndroid) ? 4200 : 5600,
+        },
+      ),
       scale: scale,
     );
     return task.future;

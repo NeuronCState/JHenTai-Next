@@ -96,6 +96,7 @@ LocalTranslationPrompt buildLocalTranslationPrompt(
   String targetLanguage, {
   bool mergeTextBlocks = true,
   List<RecognizedTextContainer> containers = const <RecognizedTextContainer>[],
+  String? modelId,
 }) {
   final List<String> sourceLines = blocks
       .map((RecognizedTextBlock block) => block.text.trim())
@@ -105,6 +106,25 @@ LocalTranslationPrompt buildLocalTranslationPrompt(
     merge: mergeTextBlocks,
     containers: containers,
   );
+  final String normalizedModelId = (modelId ?? '').toLowerCase();
+  if (normalizedModelId.contains('hy-mt') ||
+      normalizedModelId.contains('hunyuan')) {
+    final String numericSource = buildNumericGroupedTranslationSource(
+      blocks,
+      groups,
+    );
+    final String userPrompt =
+        targetLanguage.contains('中文') ||
+                targetLanguage.toLowerCase().startsWith('zh')
+            ? '将以下文本翻译为$targetLanguage，注意只需要输出翻译后的结果，不要额外解释：\n\n$numericSource'
+            : 'Translate the following segment into $targetLanguage, without additional explanation.\n\n$numericSource';
+    return LocalTranslationPrompt(
+      instruction: '',
+      prompt:
+          '<｜hy_begin▁of▁sentence｜><｜hy_User｜>$userPrompt<｜hy_Assistant｜>',
+      sourceLines: sourceLines,
+    );
+  }
   final String numberedSource = buildGroupedTranslationSource(blocks, groups);
   const String instruction =
       'You translate comic dialogue accurately. Each numbered group is one speech bubble or utterance. '
@@ -112,10 +132,21 @@ LocalTranslationPrompt buildLocalTranslationPrompt(
       'sound effects and profanity faithful to the source. Return exactly one translated line per group, '
       'using the same group number (for example "1: ..."). Do not split a group into extra lines, '
       'add headings or commentary, or include reasoning/think blocks.';
+  final String userPrompt =
+      'Translate the following comic text into $targetLanguage. Keep the same group numbers:\n\n$numberedSource';
+  if (normalizedModelId.contains('qwen')) {
+    return LocalTranslationPrompt(
+      instruction: '',
+      prompt:
+          '<|im_start|>system\n$instruction<|im_end|>\n'
+          '<|im_start|>user\n$userPrompt<|im_end|>\n'
+          '<|im_start|>assistant\n<think>\n</think>\n',
+      sourceLines: sourceLines,
+    );
+  }
   return LocalTranslationPrompt(
     instruction: instruction,
-    prompt:
-        'Translate the following comic text into $targetLanguage. Keep the same group numbers:\n\n$numberedSource',
+    prompt: userPrompt,
     sourceLines: sourceLines,
   );
 }

@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:jhentai/src/model/image_translation.dart';
+import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
 
@@ -43,7 +44,55 @@ class ApiTranslationEngine
     TranslationEngineRequest request,
   ) => EngineTask<TranslationResult>.start(
     operation: (EngineTaskContext context) async {
-      if (!isReady) {
+      final String? configEndpoint =
+          (request.configuration['endpoint'] as String?)?.trim();
+      final String? configApiKey =
+          (request.configuration['apiKey'] as String?)?.trim();
+      final String? configModel =
+          (request.configuration['model'] as String?)?.trim();
+      final String? configProviderName =
+          (request.configuration['provider'] as String?)?.trim();
+      final ImageTranslationProvider provider =
+          configProviderName != null && configProviderName.isNotEmpty
+              ? ImageTranslationProvider.values.firstWhere(
+                (p) => p.name == configProviderName,
+                orElse: () => _setting.translatorProvider.value,
+              )
+              : _setting.translatorProvider.value;
+      final String? hostEndpoint = _setting.translatorEndpoint.value?.trim();
+      final String? hostApiKey = _setting.translatorApiKey.value?.trim();
+      final bool hasClientEndpoint =
+          configEndpoint != null && configEndpoint.isNotEmpty;
+      final bool hasClientApiKey =
+          configApiKey != null && configApiKey.isNotEmpty;
+      // Treat (endpoint, apiKey) as an atomic credential pair so a client-supplied
+      // endpoint can never exfiltrate the host's own API key.
+      final String? effectiveEndpoint;
+      final String? effectiveApiKey;
+      if (hasClientEndpoint && hasClientApiKey) {
+        effectiveEndpoint = configEndpoint;
+        effectiveApiKey = configApiKey;
+      } else if (hasClientEndpoint) {
+        effectiveEndpoint = configEndpoint;
+        effectiveApiKey =
+            configEndpoint == hostEndpoint ? hostApiKey : null;
+      } else {
+        effectiveEndpoint = hostEndpoint;
+        effectiveApiKey = hasClientApiKey ? configApiKey : hostApiKey;
+      }
+      final String effectiveModel =
+          configModel != null && configModel.isNotEmpty
+              ? configModel
+              : _setting.translatorModel.value.trim();
+      final bool? configThinking =
+          request.configuration['thinking'] is bool
+              ? request.configuration['thinking'] as bool
+              : null;
+      if (effectiveEndpoint == null ||
+          effectiveEndpoint.isEmpty ||
+          effectiveApiKey == null ||
+          effectiveApiKey.isEmpty ||
+          effectiveModel.isEmpty) {
         throw const EngineException(
           code: 'not_configured',
           message: 'A translation API endpoint, key and model are required.',
@@ -81,49 +130,70 @@ class ApiTranslationEngine
         (_) => cancelToken.cancel('engine task cancelled'),
       );
       context.report(EngineTaskStage.processing, 0.1);
+      final Stopwatch sw = Stopwatch()..start();
       try {
         final String endpoint = _translationEndpoint(
-          _setting.translatorEndpoint.value!,
-          _setting.translatorProvider.value,
+          effectiveEndpoint,
+          provider,
+        );
+        final Uri parsedEndpoint = Uri.parse(endpoint);
+        log.info(
+          '[api-translation] -> POST ${parsedEndpoint.origin}${parsedEndpoint.path} provider=${provider.name} '
+          'model=$effectiveModel groups=${groups.length}',
         );
         final Response<dynamic> response;
-        if (_setting.translatorProvider.value ==
-            ImageTranslationProvider.anthropic) {
+        if (provider == ImageTranslationProvider.anthropic) {
           response = await dio.post(
             endpoint,
             options: Options(
-              headers: _anthropicHeaders(_setting.translatorApiKey.value!),
+              headers: _anthropicHeaders(effectiveApiKey),
             ),
             cancelToken: cancelToken,
             data: <String, dynamic>{
-              'model': _setting.translatorModel.value,
+              'model': effectiveModel,
               'max_tokens': 2048,
               'system': instruction,
               'messages': <Map<String, String>>[
                 <String, String>{'role': 'user', 'content': prompt},
               ],
-              ...?_thinkingParam(),
+              ...?_thinkingParam(
+                provider: provider,
+                model: effectiveModel,
+                enableThinking: configThinking,
+              ),
             },
           );
         } else {
           response = await dio.post(
             endpoint,
             options: Options(
-              headers: _openAIHeaders(_setting.translatorApiKey.value!),
+              headers: _openAIHeaders(effectiveApiKey),
             ),
             cancelToken: cancelToken,
             data: <String, dynamic>{
-              'model': _setting.translatorModel.value,
+              'model': effectiveModel,
               'temperature': 0.2,
               'messages': <Map<String, String>>[
                 <String, String>{'role': 'system', 'content': instruction},
                 <String, String>{'role': 'user', 'content': prompt},
               ],
-              ...?_thinkingParam(),
+              ...?_thinkingParam(
+                provider: provider,
+                model: effectiveModel,
+                enableThinking: configThinking,
+              ),
             },
           );
         }
-        final String? content = _contentFromResponse(response.data);
+        final String? content = _contentFromResponse(
+          response.data,
+          provider: provider,
+        );
+        log.info(
+          '[api-translation] <- ${response.statusCode} provider=${provider.name} '
+          'model=$effectiveModel elapsed=${sw.elapsedMilliseconds}ms '
+          'contentChars=${content?.length ?? 0}',
+        );
         if (content == null || content.trim().isEmpty) {
           throw const EngineException(
             code: 'invalid_response',
@@ -359,8 +429,11 @@ class ApiTranslationEngine
     return ids;
   }
 
-  String? _contentFromResponse(dynamic data) {
-    if (_setting.translatorProvider.value ==
+  String? _contentFromResponse(
+    dynamic data, {
+    ImageTranslationProvider? provider,
+  }) {
+    if ((provider ?? _setting.translatorProvider.value) ==
         ImageTranslationProvider.anthropic) {
       final dynamic blocks = data is Map ? data['content'] : null;
       return blocks is List
@@ -417,14 +490,23 @@ class ApiTranslationEngine
     return withoutFence.substring(start, end + 1);
   }
 
-  Map<String, dynamic>? _thinkingParam() {
-    final String model = _setting.translatorModel.value.toLowerCase();
-    if (!model.contains('minimax') && !model.contains('m3')) {
+  Map<String, dynamic>? _thinkingParam({
+    ImageTranslationProvider? provider,
+    String? model,
+    bool? enableThinking,
+  }) {
+    final String normalizedModel =
+        (model ?? _setting.translatorModel.value).toLowerCase();
+    if (!normalizedModel.contains('minimax') &&
+        !normalizedModel.contains('m3')) {
       return null;
     }
     return <String, dynamic>{
       'thinking': <String, String>{
-        'type': _setting.enableThinking.value ? 'adaptive' : 'disabled',
+        'type':
+            (enableThinking ?? _setting.enableThinking.value)
+                ? 'adaptive'
+                : 'disabled',
       },
     };
   }

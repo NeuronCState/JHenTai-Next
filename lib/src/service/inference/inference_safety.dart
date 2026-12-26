@@ -102,18 +102,27 @@ class InferenceCanaryRecord {
     required this.key,
     this.failureReason,
     this.timestamp,
+    this.interruptions = 0,
   });
+
+  /// Interrupted runs after which a key stays on the CPU.
+  static const int maxInterruptions = 2;
 
   final InferenceCanaryStatus status;
   final InferenceCanaryKey key;
   final String? failureReason;
   final String? timestamp;
 
+  /// Interrupted runs, since the last success, before this record. A `running`
+  /// record read by a later process stands for one more.
+  final int interruptions;
+
   Map<String, dynamic> toJson() => <String, dynamic>{
     'status': status.name,
     'key': key.toJson(),
     if (failureReason != null) 'failureReason': failureReason,
     if (timestamp != null) 'timestamp': timestamp,
+    if (interruptions > 0) 'interruptions': interruptions,
   };
 
   factory InferenceCanaryRecord.fromJson(Map<dynamic, dynamic> json) {
@@ -139,6 +148,10 @@ class InferenceCanaryRecord {
               ),
       failureReason: json['failureReason']?.toString(),
       timestamp: json['timestamp']?.toString(),
+      interruptions: ((json['interruptions'] as num?)?.toInt() ?? 0).clamp(
+        0,
+        maxInterruptions,
+      ),
     );
   }
 }
@@ -415,6 +428,7 @@ class InferenceProviderPolicy {
     List<int>? inputShape,
     Map<String, int>? freeDimensionOverrides,
     bool? requireStaticShapes,
+    String? coreMlCacheDir,
   }) {
     final bool coreMl = backend == 'coreml';
     final Map<String, Map<String, String>> providerOptions =
@@ -425,6 +439,8 @@ class InferenceProviderPolicy {
       providerOptions['CORE_ML'] = <String, String>{
         'MLComputeUnits': 'ALL',
         'RequireStaticInputShapes': (requireStaticShapes ?? true) ? '1' : '0',
+        if (coreMlCacheDir != null && coreMlCacheDir.isNotEmpty)
+          'ModelCacheDirectory': coreMlCacheDir,
       };
     }
     final bool useArena = !isAccelerated(backend);

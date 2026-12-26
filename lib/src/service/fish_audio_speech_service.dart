@@ -15,6 +15,8 @@ import '../setting/advanced_setting.dart';
 import '../setting/fish_audio_setting.dart';
 import '../utils/toast_util.dart';
 import 'engine/fish_audio_model_catalog.dart';
+import 'engine/fish_audio_model_store.dart';
+import 'engine/voice_runtime_installer.dart';
 import 'fish_audio_adaptive_prosody.dart';
 import 'fish_audio_cancellation.dart';
 import 'fish_audio_playback.dart';
@@ -72,6 +74,9 @@ class FishAudioSpeechService extends GetxController {
   /// last one handed to an external (native) player.
   String? _playingPath;
   String? _handedOutPath;
+
+  /// The last file written while the audio cache was off.
+  String? _uncachedPath;
   int _tempSequence = 0;
 
   bool get isSynthesizing => status == FishAudioSpeechState.synthesizing;
@@ -481,8 +486,26 @@ class FishAudioSpeechService extends GetxController {
     final List<int> audioBytes = await _requestTtsAudio(text, token);
     token.throwIfCancelled();
     final File file = await _writeCacheFile(cached, audioBytes);
+    await _replaceUncached(file.path);
     await trimCache(keep: file.path);
     return file;
+  }
+
+  /// With the cache off only the newest file is kept, so playback still works
+  /// and nothing accumulates.
+  Future<void> _replaceUncached(String path) async {
+    final String? previous = _uncachedPath;
+    _uncachedPath = fishAudioSetting.enableAudioCache.value ? null : path;
+    if (previous == null ||
+        p.equals(previous, path) ||
+        (_playingPath != null && p.equals(previous, _playingPath!))) {
+      return;
+    }
+    try {
+      await File(previous).delete();
+    } on FileSystemException {
+      // In use or already gone.
+    }
   }
 
   Future<File> _writeCacheFile(File target, List<int> bytes) async {
@@ -614,19 +637,30 @@ class FishAudioSpeechService extends GetxController {
             ));
 
     if (shouldTryLan) {
-      final String? refPath = fishAudioSetting.referenceAudioPath.value?.trim();
+      final String? rawRefPath = fishAudioSetting.referenceAudioPath.value?.trim();
+      final String? refPath = fishAudioSetting.resolveReferenceAudioPath(rawRefPath);
       List<Map<String, dynamic>>? references;
       if (refPath != null && refPath.isNotEmpty) {
         final File refFile = File(refPath);
         if (await refFile.exists()) {
+          fishAudioSetting.referenceAudioMissing.value = false;
           final List<int> refBytes = await refFile.readAsBytes();
           references = <Map<String, dynamic>>[
             <String, dynamic>{
               'audio': base64Encode(refBytes),
               'text': fishAudioSetting.referenceAudioText.value,
+              'fileName': p.basename(refPath),
             },
           ];
+        } else {
+          fishAudioSetting.referenceAudioMissing.value = true;
+          log.warning(
+            'TTS reference audio file is inaccessible or missing: $refPath '
+            '(re-select audio file in Voice Settings)',
+          );
         }
+      } else {
+        fishAudioSetting.referenceAudioMissing.value = false;
       }
       final Map<String, dynamic> params = <String, dynamic>{
         'text': text,
@@ -676,6 +710,7 @@ class FishAudioSpeechService extends GetxController {
     String? toneModeOverride,
     String? customToneInstructOverride,
     bool forceRegenerate = false,
+    FishAudioCancelToken? cancelToken,
   }) async {
     final String? refHash =
         referencesOverride != null && referencesOverride.isNotEmpty
@@ -725,6 +760,7 @@ class FishAudioSpeechService extends GetxController {
       emotionStyleOverride: emotionStyleOverride,
       toneModeOverride: toneModeOverride,
       customToneInstructOverride: customToneInstructOverride,
+      cancelToken: cancelToken,
     );
     if (cached != null && bytes.length > 44) {
       try {
@@ -735,6 +771,124 @@ class FishAudioSpeechService extends GetxController {
       }
     }
     return bytes;
+  }
+
+  static final RegExp _markupPattern = RegExp(
+    r'<think>[\s\S]*?</think>|<thinking>[\s\S]*?</thinking>|<\|[^|>]*\|>|\[[a-zA-Z][a-zA-Z0-9\s,_-]{1,40}\]',
+    caseSensitive: false,
+  );
+
+  /// Kana means Japanese, Hangul Korean, other Han Chinese, else English.
+  static String detectSpeechLanguage(String text) {
+    if (RegExp(r'[\u3041-\u3096\u30a1-\u30fa\uff66-\uff9f]').hasMatch(text)) {
+      return 'ja';
+    }
+    if (RegExp(r'[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]').hasMatch(text)) {
+      return 'ko';
+    }
+    if (RegExp(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]').hasMatch(text)) {
+      return 'zh';
+    }
+    return 'en';
+  }
+
+  /// Infers a safe audio file extension from [fileName] or magic bytes so
+  /// mlx_audio/ffmpeg decode MP3/M4A/OGG/FLAC reference clips properly.
+  static String _inferAudioExtension(List<int> bytes, {String? fileName}) {
+    const Set<String> allowed = <String>{
+      '.wav',
+      '.mp3',
+      '.m4a',
+      '.ogg',
+      '.flac',
+      '.aac',
+    };
+    if (fileName != null && fileName.isNotEmpty) {
+      final String ext = p.extension(fileName).toLowerCase();
+      if (allowed.contains(ext)) {
+        return ext;
+      }
+    }
+    if (bytes.length >= 12) {
+      if (bytes[0] == 0x52 &&
+          bytes[1] == 0x49 &&
+          bytes[2] == 0x46 &&
+          bytes[3] == 0x46) {
+        return '.wav';
+      }
+      if (bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33) {
+        return '.mp3';
+      }
+      if (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
+        return '.mp3';
+      }
+      if (bytes[4] == 0x66 &&
+          bytes[5] == 0x74 &&
+          bytes[6] == 0x79 &&
+          bytes[7] == 0x70) {
+        return '.m4a';
+      }
+      if (bytes[0] == 0x4F &&
+          bytes[1] == 0x67 &&
+          bytes[2] == 0x67 &&
+          bytes[3] == 0x53) {
+        return '.ogg';
+      }
+      if (bytes[0] == 0x66 &&
+          bytes[1] == 0x4C &&
+          bytes[2] == 0x61 &&
+          bytes[3] == 0x43) {
+        return '.flac';
+      }
+    }
+    return '.wav';
+  }
+
+  /// `/v1/audio/speech` body for Ming 3.0 TTS, for mlx_audio.server or
+  /// audiocpp_server. [referenceAudio] is a path on the server host (mlx-audio
+  /// also accepts base64); without it a built-in voice is used.
+  @visibleForTesting
+  static Map<String, dynamic> buildMingRequestBody({
+    required FishAudioRuntimeKind runtimeKind,
+    required String model,
+    required String text,
+    String? referenceAudio,
+    String referenceText = '',
+    int? seed,
+  }) {
+    final String input = text.replaceAll(_markupPattern, '').trim();
+    final String language = detectSpeechLanguage(input);
+    final bool clone = referenceAudio != null && referenceAudio.isNotEmpty;
+    if (runtimeKind == FishAudioRuntimeKind.audioCpp) {
+      return <String, dynamic>{
+        'model': 'ming-tts',
+        'input': input,
+        'language': language,
+        'response_format': 'wav',
+        // Built-in voices belong to the `ip` template.
+        if (!clone)
+          'options': <String, dynamic>{
+            'template_name': 'ip',
+            'voice_id': 'US_Emma',
+          },
+        if (clone) 'voice_ref': referenceAudio,
+        if (clone && referenceText.isNotEmpty) 'reference_text': referenceText,
+      };
+    }
+    return <String, dynamic>{
+      'model': model,
+      'input': input,
+      if (language != 'zh' && language != 'en') 'lang_code': language,
+      'temperature': 0.0,
+      'response_format': 'wav',
+      'stream': false,
+      if (seed != null) 'seed': seed,
+      if (!clone) 'voice': language == 'en' ? 'US_Emma' : '灵小柔',
+      if (clone) 'ref_audio': referenceAudio,
+      // mlx_audio's bailingmm checks `ref_audio is not None and ref_text is not None`,
+      // so omitting ref_text silently disables voice cloning.
+      if (clone) 'ref_text': referenceText,
+    };
   }
 
   Future<List<int>> synthesizeAudioBytes({
@@ -782,21 +936,22 @@ class FishAudioSpeechService extends GetxController {
     File? tempRefFile;
     List<Map<String, dynamic>>? references = referencesOverride;
     try {
-      if ((refPath == null ||
-              refPath.isEmpty ||
-              !await File(refPath).exists()) &&
-          references != null &&
-          references.isNotEmpty) {
-        final String? encodedRef = references.first['audio']?.toString();
+      // Prefer a LAN peer's uploaded reference audio over the host's local setting.
+      if (referencesOverride != null && referencesOverride.isNotEmpty) {
+        final String? encodedRef = referencesOverride.first['audio']?.toString();
         if (encodedRef != null && encodedRef.isNotEmpty) {
           try {
             final List<int> refBytes = base64Decode(encodedRef);
             if (refBytes.isNotEmpty) {
+              final String ext = _inferAudioExtension(
+                refBytes,
+                fileName: referencesOverride.first['fileName']?.toString(),
+              );
               await pathService.tempDir.create(recursive: true);
               tempRefFile = File(
                 p.join(
                   pathService.tempDir.path,
-                  'fish_ref_${DateTime.now().microsecondsSinceEpoch}.wav',
+                  'fish_ref_${DateTime.now().microsecondsSinceEpoch}$ext',
                 ),
               );
               await tempRefFile.writeAsBytes(refBytes, flush: true);
@@ -841,19 +996,55 @@ class FishAudioSpeechService extends GetxController {
           fishAudioSetting.customToneInstruct.value;
       final bool isS2Pro =
           modelId == null || !modelId.toLowerCase().contains('drama-3');
-      final AdaptiveProsodyPlan prosody =
-          await FishAudioAdaptiveProsody.build(
-            text: text,
-            toneMode: resolvedToneMode,
-            emotionStyle: resolvedEmotion,
-            customInstruct: customToneInstruct,
-            baseTemperature: temperature,
-            isS2Pro: isS2Pro,
-            llmAnnotator: llmAnnotator,
-          );
+      final Uri? baseUri = Uri.tryParse(base);
+      final bool isLocalEndpoint =
+          baseUri != null &&
+          (baseUri.host == '127.0.0.1' || baseUri.host == 'localhost');
+      final FishAudioModelDescriptor? descriptor =
+          modelId == null ? null : FishAudioModelCatalog.find(modelId);
+      final bool isMing = descriptor?.generation == FishAudioGeneration.ming3;
+      // Ming takes neither Fish emotion tags nor drama markup.
+      final AdaptiveProsodyPlan? prosody =
+          isMing
+              ? null
+              : await FishAudioAdaptiveProsody.build(
+                text: text,
+                toneMode: resolvedToneMode,
+                emotionStyle: resolvedEmotion,
+                customInstruct: customToneInstruct,
+                baseTemperature: temperature,
+                isS2Pro: isS2Pro,
+                llmAnnotator: llmAnnotator,
+              );
 
-      final Map<String, dynamic> body = <String, dynamic>{
-        'text': prosody.annotatedText,
+      String? mingReference;
+      if (isMing && refPath != null && refPath.isNotEmpty) {
+        if (await File(refPath).exists()) {
+          if (isLocalEndpoint) {
+            mingReference = p.absolute(refPath);
+          } else if (descriptor!.runtimeKind == FishAudioRuntimeKind.mlxAudio) {
+            mingReference = base64Encode(await File(refPath).readAsBytes());
+          }
+          if (mingReference != null && refText.trim().isEmpty) {
+            log.warning(
+              'Ming 3.0 TTS reference audio provided without referenceAudioText; '
+              'voice cloning quality may degrade.',
+            );
+          }
+        }
+      }
+
+      final Map<String, dynamic> body = isMing
+          ? buildMingRequestBody(
+            runtimeKind: descriptor!.runtimeKind,
+            model: modelPathOrId!,
+            text: text,
+            referenceAudio: mingReference,
+            referenceText: refText,
+            seed: seed,
+          )
+          : <String, dynamic>{
+        'text': prosody!.annotatedText,
         'input': prosody.annotatedText,
         if (prosody.instruct != null && prosody.instruct!.isNotEmpty)
           'instruct': prosody.instruct,
@@ -875,19 +1066,14 @@ class FishAudioSpeechService extends GetxController {
         if (references != null) 'references': references,
       };
 
-      final Uri? baseUri = Uri.tryParse(base);
-      final bool isLocalEndpoint =
-          baseUri != null &&
-          (baseUri.host == '127.0.0.1' || baseUri.host == 'localhost');
-
       Object? lastErr;
       for (int attempt = 0; attempt < 2; attempt++) {
         final HttpClient client = HttpClient();
         client.connectionTimeout = const Duration(seconds: 10);
         cancelToken?.attach(client);
         try {
-          for (final String route in const <String>[
-            '/v1/tts',
+          for (final String route in <String>[
+            if (!isMing) '/v1/tts',
             '/v1/audio/speech',
           ]) {
             try {
@@ -898,7 +1084,7 @@ class FishAudioSpeechService extends GetxController {
                 request.headers.set('model', modelId);
               }
               final Map<String, dynamic> requestBody =
-                  route == '/v1/audio/speech'
+                  route == '/v1/audio/speech' && !isMing
                       ? (Map<String, dynamic>.from(body)
                         ..remove('references')
                         ..remove('streaming')
@@ -910,7 +1096,9 @@ class FishAudioSpeechService extends GetxController {
               );
               if (response.statusCode >= 200 && response.statusCode < 300) {
                 final BytesBuilder builder = BytesBuilder(copy: false);
-                await for (final List<int> chunk in response) {
+                await for (final List<int> chunk in response.timeout(
+                  const Duration(seconds: 60),
+                )) {
                   builder.add(chunk);
                 }
                 final List<int> bytes = builder.takeBytes();
@@ -919,23 +1107,38 @@ class FishAudioSpeechService extends GetxController {
                 }
                 return bytes;
               }
-              await response.drain<void>();
+              await response.drain<void>().timeout(const Duration(seconds: 60));
               lastErr = StateError('HTTP ${response.statusCode} from $uri');
+              // Only "this route does not take the request" tries the next one.
+              if (!const <int>{
+                400,
+                404,
+                405,
+                422,
+                501,
+              }.contains(response.statusCode)) {
+                break;
+              }
             } on Object catch (error) {
               cancelToken?.throwIfCancelled();
               lastErr = error;
+              // A timeout or broken connection must not repeat the synthesis.
+              break;
             }
           }
         } finally {
           cancelToken?.detach(client);
           client.close(force: true);
         }
+        // Auto-start only when nothing answered the connection.
         if (attempt == 0 &&
-            Platform.isMacOS &&
+            lastErr is SocketException &&
+            !Platform.isIOS &&
+            !Platform.isAndroid &&
             isLocalEndpoint &&
             modelId != null &&
             modelId.isNotEmpty) {
-          final Future<bool> start = _startLocalMlxServerOnce(
+          final Future<bool> start = _startLocalServerOnce(
             modelId: modelId,
             port: baseUri.hasPort ? baseUri.port : 8080,
           );
@@ -946,6 +1149,12 @@ class FishAudioSpeechService extends GetxController {
           }
         }
         break;
+      }
+      if (isLocalEndpoint &&
+          lastErr is SocketException &&
+          descriptor != null &&
+          await _isRuntimeMissing(descriptor)) {
+        throw StateError('语音运行环境还没有安装，请在语音设置里点“安装运行环境”。');
       }
       throw StateError('Fish Audio 服务未启动或不可用: $lastErr');
     } finally {
@@ -1020,54 +1229,80 @@ class FishAudioSpeechService extends GetxController {
     );
   }
 
+  Future<bool> _isRuntimeMissing(FishAudioModelDescriptor model) async {
+    try {
+      final VoiceRuntimeInstaller runtime =
+          FishAudioModelStore.instance.runtime;
+      return runtime.canInstall(model.runtimeKind) &&
+          await runtime.executableFor(model.runtimeKind) == null;
+    } on Object {
+      return false;
+    }
+  }
+
   /// Concurrent requests share one startup attempt.
-  Future<bool> _startLocalMlxServerOnce({
+  Future<bool> _startLocalServerOnce({
     required String modelId,
     required int port,
   }) {
-    return _localServerStart ??= _tryStartLocalMlxServer(
+    return _localServerStart ??= _tryStartLocalServer(
       modelId: modelId,
       port: port,
     ).whenComplete(() => _localServerStart = null);
   }
 
-  Future<bool> _tryStartLocalMlxServer({
+  Future<bool> _tryStartLocalServer({
     required String modelId,
     required int port,
   }) async {
     if (_localServerProcess != null) {
       return false;
     }
-    final String root = pathService.jhFishAudioModelDir.path;
-    final File venvPython = File(p.join(root, '.venv', 'bin', 'python'));
-    final Directory modelDir = Directory(p.join(root, modelId));
-    if (!await venvPython.exists() || !await modelDir.exists()) {
+    final FishAudioModelDescriptor? model = FishAudioModelCatalog.find(modelId);
+    if (model == null) {
       return false;
     }
+    final FishAudioModelStore store = FishAudioModelStore.instance;
     try {
-      log.info(
-        'Starting local mlx_audio.server for $modelId on port $port...',
+      final Directory modelDir = store.modelDirectory(modelId);
+      if (!await modelDir.exists()) {
+        return false;
+      }
+      if (model.runtimeKind == FishAudioRuntimeKind.audioCpp) {
+        // The port may have changed since the model was downloaded.
+        await store.writeRuntimeConfig(
+          model,
+          endpointUrl: fishAudioSetting.endpointUrl.value,
+        );
+      }
+      final VoiceRuntimeLaunch? launch = await store.runtime.launchFor(
+        model.runtimeKind,
+        port: port,
+        configPath: p.join(
+          modelDir.path,
+          FishAudioModelStore.audioCppConfigFileName,
+        ),
       );
+      if (launch == null) {
+        return false;
+      }
+      log.info('Starting the local voice server for $modelId on port $port...');
       final Process proc = await Process.start(
-        venvPython.path,
-        <String>[
-          '-m',
-          'mlx_audio.server',
-          '--host',
-          '127.0.0.1',
-          '--port',
-          '$port',
-        ],
+        launch.executable,
+        launch.arguments,
+        workingDirectory: launch.workingDirectory ?? modelDir.path,
+        environment: launch.environment,
       );
       trackLocalServer(proc);
       unawaited(proc.stdout.drain<void>());
-      proc.stderr.transform(utf8.decoder).listen((String chunk) {
+      proc.stderr.transform(const Utf8Decoder(allowMalformed: true)).listen((String chunk) {
         final String trimmed = chunk.trim();
         if (trimmed.isNotEmpty) {
-          log.debug('mlx_audio.server: $trimmed');
+          log.debug('voice server: $trimmed');
         }
       });
-      final DateTime deadline = DateTime.now().add(const Duration(seconds: 25));
+      // The first start after an installation compiles all Python modules.
+      final DateTime deadline = DateTime.now().add(const Duration(seconds: 60));
       while (DateTime.now().isBefore(deadline) && _localServerProcess != null) {
         final HttpClient probe = HttpClient();
         probe.connectionTimeout = const Duration(seconds: 1);
@@ -1091,7 +1326,7 @@ class FishAudioSpeechService extends GetxController {
       }
       return false;
     } on Object catch (error) {
-      log.warning('Failed to auto-start mlx_audio.server: $error');
+      log.warning('Failed to auto-start the local voice server: $error');
       return false;
     }
   }

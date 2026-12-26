@@ -94,13 +94,18 @@ class InferenceSetting
   static const int maxRecords = 48;
 
   /// Accelerator canaries by [InferenceCanaryKey.stableId]. A `running` record
-  /// is treated like a failure after an app/process interruption.
+  /// left behind by an earlier process counts as one interruption.
   final RxMap<String, InferenceCanaryRecord> canaryRecords =
       <String, InferenceCanaryRecord>{}.obs;
 
   /// First-use probe results by [InferenceCanaryKey.stableId].
   final RxMap<String, InferenceProbeRecord> probeRecords =
       <String, InferenceProbeRecord>{}.obs;
+
+  /// Crash markers of the probe's accelerator phase, kept apart so that a real
+  /// run succeeding does not forgive a probe that kills the process.
+  final Map<String, InferenceCanaryRecord> probeMarkers =
+      <String, InferenceCanaryRecord>{};
 
   final InferenceTaskQueue _saveQueue = InferenceTaskQueue();
 
@@ -148,6 +153,16 @@ class InferenceSetting
       }
     }
     probeRecords.assignAll(probes);
+    final dynamic rawMarkers = config['probeMarkers'];
+    probeMarkers
+      ..clear()
+      ..addAll(<String, InferenceCanaryRecord>{
+        if (rawMarkers is List)
+          for (final dynamic raw in rawMarkers)
+            if (raw is Map)
+              InferenceCanaryRecord.fromJson(raw).key.stableId:
+                  InferenceCanaryRecord.fromJson(raw),
+      });
   }
 
   @override
@@ -165,6 +180,10 @@ class InferenceSetting
     'probes':
         probeRecords.values
             .map((InferenceProbeRecord r) => r.toJson())
+            .toList(),
+    'probeMarkers':
+        probeMarkers.values
+            .map((InferenceCanaryRecord r) => r.toJson())
             .toList(),
   });
 
@@ -216,14 +235,28 @@ class InferenceSetting
   InferenceProbeRecord? probeFor(InferenceCanaryKey key) =>
       probeRecords[key.stableId];
 
-  Future<void> saveCanaryStarted(InferenceCanaryKey key) =>
-      _putCanary(key, InferenceCanaryStatus.running);
+  Future<void> saveCanaryStarted(
+    InferenceCanaryKey key, {
+    int interruptions = 0,
+  }) => _putCanary(
+    key,
+    InferenceCanaryStatus.running,
+    interruptions: interruptions,
+  );
 
   Future<void> saveCanarySucceeded(InferenceCanaryKey key) =>
       _putCanary(key, InferenceCanaryStatus.succeeded);
 
-  Future<void> saveCanaryFailed(InferenceCanaryKey key, Object error) =>
-      _putCanary(key, InferenceCanaryStatus.failed, reason: error.toString());
+  Future<void> saveCanaryFailed(
+    InferenceCanaryKey key,
+    Object error, {
+    int interruptions = 0,
+  }) => _putCanary(
+    key,
+    InferenceCanaryStatus.failed,
+    reason: error.toString(),
+    interruptions: interruptions,
+  );
 
   Future<void> restoreCanary(
     InferenceCanaryKey key,
@@ -232,6 +265,21 @@ class InferenceSetting
     canaryRecords.remove(key.stableId);
     if (previous != null) {
       canaryRecords[previous.key.stableId] = previous;
+    }
+    await _persist();
+  }
+
+  /// Writes or, with a null [marker], removes a probe crash marker.
+  Future<void> setProbeMarker(
+    InferenceCanaryKey key,
+    InferenceCanaryRecord? marker,
+  ) async {
+    probeMarkers.remove(key.stableId);
+    if (marker != null) {
+      probeMarkers[key.stableId] = marker;
+    }
+    while (probeMarkers.length > maxRecords) {
+      probeMarkers.remove(probeMarkers.keys.first);
     }
     await _persist();
   }
@@ -256,6 +304,9 @@ class InferenceSetting
     probeRecords.removeWhere(
       (String _, InferenceProbeRecord r) => matches(r.key),
     );
+    probeMarkers.removeWhere(
+      (String _, InferenceCanaryRecord r) => matches(r.key),
+    );
     await _persist();
   }
 
@@ -263,11 +314,13 @@ class InferenceSetting
     InferenceCanaryKey key,
     InferenceCanaryStatus status, {
     String? reason,
+    int interruptions = 0,
   }) async {
     canaryRecords[key.stableId] = InferenceCanaryRecord(
       status: status,
       key: key,
       failureReason: reason,
+      interruptions: interruptions,
       timestamp: DateTime.now().toUtc().toIso8601String(),
     );
     _trimCanaries(keep: key.stableId);

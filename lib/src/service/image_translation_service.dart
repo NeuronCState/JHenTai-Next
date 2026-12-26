@@ -100,6 +100,7 @@ class ImageTranslationService extends GetxController
   /// newer batch's banner/progress.
   int _batchGeneration = 0;
   final Set<String> _batchRecordedKeys = <String>{};
+  String? _activeBatchOwnerId;
   EngineTask<dynamic>? _activeEngineTask;
   EngineTask<DetectionResult>? _activeDetectionTask;
   EngineCancellationToken? _activeRemoteCancelToken;
@@ -187,7 +188,20 @@ class ImageTranslationService extends GetxController
     }
   }
 
-  void cancelBatch() {
+  void setActiveBatchOwner(String? ownerId) {
+    _activeBatchOwnerId =
+        ownerId != null && ownerId.trim().isNotEmpty ? ownerId.trim() : null;
+  }
+
+  void cancelBatch({String? ownerId}) {
+    final String? normalizedOwner =
+        ownerId != null && ownerId.trim().isNotEmpty ? ownerId.trim() : null;
+    if (normalizedOwner != null &&
+        _activeBatchOwnerId != null &&
+        _activeBatchOwnerId != normalizedOwner) {
+      return;
+    }
+    _activeBatchOwnerId = null;
     _cancelRequested = true;
     final String? activeCacheKey = _activeCacheKey;
     if (activeCacheKey != null) {
@@ -681,7 +695,10 @@ class ImageTranslationService extends GetxController
             blocks: blocks,
             containers: containers,
             mergeTextBlocks: mergeTextBlocks,
-            errorMessage: 'TRANSLATOR_NOT_CONFIGURED',
+            errorMessage:
+                lanSharingRuntime.isMobileOffloadActive
+                    ? 'HOST_TRANSLATION_NOT_READY'
+                    : 'TRANSLATOR_NOT_CONFIGURED',
             needsConfiguration: true,
             imageWidth: imageWidth,
             imageHeight: imageHeight,
@@ -806,6 +823,8 @@ class ImageTranslationService extends GetxController
         mergeTextBlocks: recognized.mergeTextBlocks,
         containers: recognized.containers,
         configuration: <String, dynamic>{
+          'engineId': engine.descriptor.id,
+          'translatorEngine': imageTranslationSetting.translatorEngine.value.name,
           'provider': imageTranslationSetting.translatorProvider.value.name,
           'model':
               imageTranslationSetting.translatorEngine.value ==
@@ -820,9 +839,10 @@ class ImageTranslationService extends GetxController
         promptVersion: 4,
       );
       TranslationResult? translation;
-      if (lanSharingRuntime.hasReadyRemoteCompute(
+      final bool askedHost = lanSharingRuntime.hasReadyRemoteCompute(
         LanComputeCapability.translation,
-      )) {
+      );
+      if (askedHost) {
         _setStage(ImageTranslationStage.translating);
         final EngineCancellationToken remoteCancelToken =
             EngineCancellationToken();
@@ -847,6 +867,20 @@ class ImageTranslationService extends GetxController
         if (_cancelRequested) {
           markCanceled(request.cacheKey);
           return;
+        }
+        // With no usable engine here, the host's failure is what matters.
+        if (!engine.descriptor.supports(currentEnginePlatform) ||
+            !engine.isReady) {
+          if (askedHost) {
+            throw ImageTranslationException(
+              lanSharingRuntime.lastRemoteTranslationTimedOut
+                  ? 'TRANSLATION_TIMEOUT'
+                  : 'HOST_TRANSLATION_FAILED',
+            );
+          }
+          if (lanSharingRuntime.isMobileOffloadActive) {
+            throw const ImageTranslationException('HOST_TRANSLATION_NOT_READY');
+          }
         }
         if (!engine.descriptor.supports(currentEnginePlatform)) {
           throw const ImageTranslationException('UNSUPPORTED_COMBINATION');
@@ -957,8 +991,11 @@ class ImageTranslationService extends GetxController
           request.cacheKey,
         ).copyWith(status: ImageTranslationStatus.failed, errorMessage: code),
       );
-      log.warning('Image translation engine failed: $e');
-      log.trace(stack);
+      log.error(
+        'Image translation engine failed: $e (cause=${e.cause})',
+        e.cause ?? e,
+        stack,
+      );
     } catch (e, stack) {
       if (_cancelRequested) {
         markCanceled(request.cacheKey);
@@ -1480,9 +1517,16 @@ class ImageTranslationService extends GetxController
       })?
       remoteOcr;
       try {
+        final OcrEngine selectedOcrEngine = engineRegistry.selectedOcr;
         remoteOcr = await lanSharingRuntime.executeRemoteOcr(
           imageBytes: sourceBytes,
           sourceHash: sourceHash,
+          configuration: <String, dynamic>{
+            'engineId': selectedOcrEngine.descriptor.id,
+            'ocrEngine': imageTranslationSetting.ocrEngine.value.name,
+            'onnxModelId': imageTranslationSetting.onnxModelId.value,
+            'language': imageTranslationSetting.appleLiveTextLanguage.value,
+          },
           cancellationToken: remoteCancelToken,
         );
       } finally {

@@ -6,6 +6,7 @@ import '../../../../service/engine/fish_audio_host_probe.dart';
 import '../../../../service/engine/fish_audio_model_catalog.dart';
 import '../../../../service/engine/fish_audio_model_store.dart';
 import '../../../../service/engine/model_catalog.dart';
+import '../../../../service/engine/voice_runtime_installer.dart';
 import '../../../../service/path_service.dart';
 import '../../../../setting/fish_audio_setting.dart';
 import '../../../../utils/toast_util.dart';
@@ -45,6 +46,11 @@ class FishAudioController extends GetxController {
       <String, FishAudioDownloadProgress>{};
   final Map<String, String> errors = <String, String>{};
   final Set<String> activeDownloads = <String>{};
+
+  /// Models whose runtime is being installed, with the download fraction or
+  /// null while it is being set up.
+  final Map<String, double?> runtimeInstalls = <String, double?>{};
+  final Map<String, bool> runtimeReady = <String, bool>{};
 
   bool isDownloading(String modelId) => activeDownloads.contains(modelId);
 
@@ -100,6 +106,12 @@ class FishAudioController extends GetxController {
     for (final FishAudioModelDescriptor model in models) {
       try {
         states[model.id] = await store.installState(model.id);
+        if (states[model.id] == ModelInstallState.ready) {
+          runtimeReady[model.id] = await store.runtimeReady(
+            model,
+            endpointUrl: fishAudioSetting.endpointUrl.value,
+          );
+        }
       } on Object {
         states[model.id] = ModelInstallState.notInstalled;
       }
@@ -134,6 +146,8 @@ class FishAudioController extends GetxController {
         await fishAudioSetting.saveSelectedModelId(modelId);
         await fishAudioSetting.saveEnabled(true);
       }
+      progress.remove(modelId);
+      await _ensureRuntime(modelId);
       toast('fishAudioDownloadComplete'.tr);
     } on FishAudioModelDownloadCancelled {
       states[modelId] = await store.installState(modelId);
@@ -145,6 +159,53 @@ class FishAudioController extends GetxController {
       progress.remove(modelId);
       update();
     }
+  }
+
+  bool needsRuntimeInstall(FishAudioModelDescriptor model) =>
+      runtimeReady[model.id] == false &&
+      store.runtime.canInstall(model.runtimeKind);
+
+  Future<void> installRuntime(String modelId) async {
+    if (!activeDownloads.add(modelId)) {
+      return;
+    }
+    errors.remove(modelId);
+    update();
+    try {
+      await _ensureRuntime(modelId);
+    } finally {
+      activeDownloads.remove(modelId);
+      update();
+    }
+  }
+
+  /// A failure is shown on the model, which itself stays usable.
+  Future<void> _ensureRuntime(String modelId) async {
+    final FishAudioModelDescriptor? model = FishAudioModelCatalog.find(modelId);
+    if (model == null) {
+      return;
+    }
+    final String endpointUrl = fishAudioSetting.endpointUrl.value;
+    try {
+      await store.ensureRuntime(
+        model,
+        endpointUrl: endpointUrl,
+        preferDomesticMirror: fishAudioSetting.preferDomesticMirror.value,
+        bypassProxyForMirror: fishAudioSetting.bypassProxyForMirror.value,
+        onProgress: (double? fraction) {
+          runtimeInstalls[modelId] = fraction;
+          update();
+        },
+      );
+    } on VoiceRuntimeInstallCancelled {
+      // The page offers the installation again.
+    } on Object catch (error) {
+      errors[modelId] = '${'fishAudioRuntimeFailed'.tr}: $error';
+    } finally {
+      runtimeInstalls.remove(modelId);
+    }
+    // One runtime serves several models.
+    await refreshStates();
   }
 
   Future<void> cancelDownload(String modelId) async {

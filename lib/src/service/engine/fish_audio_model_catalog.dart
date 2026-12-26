@@ -1,11 +1,13 @@
 import 'fish_audio_host_probe.dart';
 
-enum FishAudioGeneration { fishAudio3, fishAudio2 }
+// Order matters: recommendations sort by index, so append only.
+enum FishAudioGeneration { fishAudio3, fishAudio2, ming3 }
 
-enum FishAudioRuntimeKind { mlxAudio, sglangOmni, fishSpeech }
+enum FishAudioRuntimeKind { mlxAudio, sglangOmni, fishSpeech, audioCpp }
 
 /// Describes a Fish Audio 3 (Drama 3) or Fish Audio 2 (S2-Pro) model
 /// repository hosted on Hugging Face / domestic mirror (`hf-mirror.com`).
+/// Ming 3.0 TTS variants (desktop only) use the same descriptor.
 class FishAudioModelDescriptor {
   const FishAudioModelDescriptor({
     required this.id,
@@ -22,6 +24,8 @@ class FishAudioModelDescriptor {
     this.requiresAppleSilicon = false,
     required this.description,
     required this.recommendedCommandTemplate,
+    this.repoSubfolder,
+    this.includeFiles,
   });
 
   static const String modelScopeHost = 'modelscope.cn';
@@ -45,6 +49,13 @@ class FishAudioModelDescriptor {
   /// Command template containing `{modelDir}` and `{port}` placeholders.
   final String recommendedCommandTemplate;
 
+  /// When set, only this repository folder is downloaded; the folder prefix is
+  /// stripped locally.
+  final String? repoSubfolder;
+
+  /// When set, only these files (relative to [repoSubfolder]) are downloaded.
+  final Set<String>? includeFiles;
+
   String get mirrorTreeApiUrl =>
       'https://$domesticMirrorHost/api/models/$repoId/tree/main?recursive=true';
 
@@ -54,12 +65,14 @@ class FishAudioModelDescriptor {
   String get generationBadge => switch (generation) {
     FishAudioGeneration.fishAudio3 => 'Fish Audio 3',
     FishAudioGeneration.fishAudio2 => 'Fish Audio 2',
+    FishAudioGeneration.ming3 => 'Ming 3.0',
   };
 
   String get runtimeLabel => switch (runtimeKind) {
     FishAudioRuntimeKind.mlxAudio => 'mlx-audio',
     FishAudioRuntimeKind.sglangOmni => 'SGLang-Omni',
     FishAudioRuntimeKind.fishSpeech => 'fish-speech',
+    FishAudioRuntimeKind.audioCpp => 'audio.cpp',
   };
 
   String resolveFileUrl(
@@ -285,6 +298,59 @@ class FishAudioModelCatalog {
           recommendedCommandTemplate:
               'python -m tools.api_server --llama-checkpoint-path "{modelDir}" --listen 127.0.0.1:{port}',
         ),
+        FishAudioModelDescriptor(
+          id: 'ming3-tts-0.5b-mlx-8bit',
+          displayName: 'Ming 3.0 TTS 0.5B · MLX 8-bit',
+          generation: FishAudioGeneration.ming3,
+          quantization: 'MLX 8-bit',
+          runtimeKind: FishAudioRuntimeKind.mlxAudio,
+          // Same weights as moonbox-dev, but also published on ModelScope.
+          repoId: 'mlx-community/Ming-3.0-tts-0.5B-8bit',
+          estimatedSizeBytes: 1500000000,
+          sizeLabel: '~1.5 GB',
+          minRamBytes: 8 * _gib,
+          supportedOs: <FishAudioHostOs>{FishAudioHostOs.macos},
+          requiresAppleSilicon: true,
+          description: '轻量 Ming 3.0 语音模型，适合 8 GB+ Apple Silicon。',
+          recommendedCommandTemplate:
+              'python -m mlx_audio.server --host 127.0.0.1 --port {port}',
+        ),
+        FishAudioModelDescriptor(
+          id: 'ming3-tts-0.5b-mlx-4bit',
+          displayName: 'Ming 3.0 TTS 0.5B · MLX 4-bit',
+          generation: FishAudioGeneration.ming3,
+          quantization: 'MLX 4-bit',
+          runtimeKind: FishAudioRuntimeKind.mlxAudio,
+          repoId: 'moonbox-dev/Ming-3.0-tts-0.5B-MLX',
+          repoSubfolder: '4bit',
+          estimatedSizeBytes: 900000000,
+          sizeLabel: '~0.9 GB',
+          minRamBytes: 8 * _gib,
+          supportedOs: <FishAudioHostOs>{FishAudioHostOs.macos},
+          requiresAppleSilicon: true,
+          description: '实验版：体积最小，但中文错误率较高，且 ModelScope 没有，需从 Hugging Face 镜像下载。',
+          recommendedCommandTemplate:
+              'python -m mlx_audio.server --host 127.0.0.1 --port {port}',
+        ),
+        FishAudioModelDescriptor(
+          id: 'ming3-tts-0.5b-gguf-q8',
+          displayName: 'Ming 3.0 TTS 0.5B · GGUF Q8',
+          generation: FishAudioGeneration.ming3,
+          quantization: 'GGUF Q8_0',
+          runtimeKind: FishAudioRuntimeKind.audioCpp,
+          repoId: 'audio-cpp/Ming-3.0-TTS-0.5B-GGUF',
+          includeFiles: <String>{'ming-3.0-tts-0.5b-q8_0.gguf'},
+          estimatedSizeBytes: 1740000000,
+          sizeLabel: '~1.7 GB',
+          minRamBytes: 8 * _gib,
+          supportedOs: <FishAudioHostOs>{
+            FishAudioHostOs.windows,
+            FishAudioHostOs.linux,
+          },
+          description: '轻量 Ming 3.0 语音模型，支持各品牌显卡（Vulkan）和 CPU。',
+          recommendedCommandTemplate:
+              'audiocpp_server --config "{modelDir}/server.json"',
+        ),
       ];
 
   static FishAudioModelDescriptor? find(String id) {
@@ -318,7 +384,11 @@ class FishAudioModelCatalog {
       String reasonKey = 'not_recommended';
       String reasonText = '不匹配当前系统';
 
-      if (isAppleMac && model.runtimeKind == FishAudioRuntimeKind.mlxAudio) {
+      if (model.id == 'ming3-tts-0.5b-mlx-4bit' && isCompatibleOs) {
+        reasonKey = 'experimental';
+        reasonText = '实验版，中文错误率较高';
+      } else if (isAppleMac &&
+          model.runtimeKind == FishAudioRuntimeKind.mlxAudio) {
         if (hasEnoughMemory && hasEnoughDisk) {
           isRec = true;
           reasonKey = 'mlx_match';
@@ -337,7 +407,9 @@ class FishAudioModelCatalog {
           isRec = true;
           reasonKey = 'gpu_match';
           reasonText =
-              model.id == 'fish-drama-3-int4'
+              model.generation == FishAudioGeneration.ming3
+                  ? '轻量推荐（无需独显）'
+                  : model.id == 'fish-drama-3-int4'
                   ? 'Windows/Linux 推荐 INT4'
                   : model.id == 'fish-drama-3-fp8'
                   ? '大显存推荐 FP8'
@@ -408,8 +480,14 @@ class FishAudioModelCatalog {
       }
     }
 
-    // Prefer Fish Audio 3 first, then lighter Fish Audio 2 variants.
+    // Prefer Fish Audio 3 first, then lighter Fish Audio 2 variants. Hosts with
+    // 16 GB or less list Ming first.
+    final bool preferMing =
+        env.totalRamBytes != null && env.totalRamBytes! <= 17 * _gib;
     recommended.sort((a, b) {
+      final bool aMing = a.model.generation == FishAudioGeneration.ming3;
+      final bool bMing = b.model.generation == FishAudioGeneration.ming3;
+      if (preferMing && aMing != bMing) return aMing ? -1 : 1;
       final int genCmp = a.model.generation.index.compareTo(
         b.model.generation.index,
       );
@@ -441,6 +519,6 @@ class FishAudioModelCatalog {
     }
     // When hardware telemetry is unavailable, treat S2-Pro as safe and
     // Drama 3 as conservatively needing explicit user choice.
-    return model.generation == FishAudioGeneration.fishAudio2;
+    return model.generation != FishAudioGeneration.fishAudio3;
   }
 }
