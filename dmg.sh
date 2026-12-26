@@ -4,7 +4,10 @@ set -eu
 version=$(head -n 5 pubspec.yaml | tail -n 1 | cut -d ' ' -f 2)
 app_path="build/macos/Build/Products/Release/JHenTai-Next.app"
 
-flutter build macos --release -t lib/src/main.dart
+# FLUTTER_BUILD_ARGS passes extra flutter build flags, e.g. a Lite edition
+# --dart-define-from-file; DMG_SUFFIX renames the image (e.g. "-Lite") so a
+# Lite pass does not overwrite the Full one.
+flutter build macos --release -t lib/src/main.dart ${FLUTTER_BUILD_ARGS:-}
 
 xattr -cr "$app_path"
 
@@ -58,5 +61,5 @@ create-dmg \
   --window-size 800 450 \
   --icon-size 100 \
   --app-drop-link 600 185 \
-  "JHenTai-Next-${version}.dmg" \
+  "JHenTai-Next-${version}${DMG_SUFFIX:-}.dmg" \
   "$app_path"

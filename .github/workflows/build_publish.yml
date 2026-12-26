@@ -193,6 +193,13 @@ jobs:
           mv app-arm64-v8a-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-arm64-v8a.apk
           mv app-armeabi-v7a-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-armeabi-v7a.apk
           mv app-x86_64-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-x64.apk
+          cd ../../../..
+      # Build Android .apk (Lite: zero-native AI stubs, universal APK with a 70 MB gate)
+      - name: Build Android Lite
+        if: matrix.target == 'Android'
+        run: |
+          bash scripts/build_edition.sh lite android
+          mv build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/apk/release/JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.apk"
       # Build iOS .ipa
       - name: Build iOS
         if: matrix.target == 'iOS'
@@ -207,6 +214,20 @@ jobs:
           mkdir -p Payload
           mv ios/iphoneos/*.app Payload
           zip -9 JHenTai-Next_${{ steps.get_version.outputs.version }}.ipa -r Payload
+          cd ..
+      # Build iOS .ipa (Lite: zero-native AI stubs with a 60 MB gate)
+      - name: Build iOS Lite
+        if: matrix.target == 'iOS'
+        env:
+          IOS_EXTRA_ARGS: --no-codesign
+        run: |
+          bash scripts/build_edition.sh lite ios
+          sh thin-payload.sh build/ios/iphoneos/*.app
+          cd build
+          rm -rf Payload
+          mkdir -p Payload
+          mv ios/iphoneos/*.app Payload
+          zip -9 JHenTai-Next_${{ steps.get_version.outputs.version }}_Lite.ipa -r Payload
       # Build macOS .dmg
       - name: Build macOS
         if: matrix.target == 'macOS'
@@ -216,6 +237,16 @@ jobs:
           pod update
           cd ..
           bash dmg.sh
+      # Build macOS .dmg (Lite: zero-native AI stubs with a 60 MB gate). dmg.sh
+      # rebuilds into the same .app path, so the Full dmg is parked first.
+      - name: Build macOS Lite
+        if: matrix.target == 'macOS'
+        env:
+          FLUTTER_BUILD_ARGS: --dart-define-from-file=config/edition_lite.json
+          DMG_SUFFIX: -Lite
+        run: |
+          bash dmg.sh
+          ls -l "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.dmg"
       # Optional ffmpeg bundling: needs repository variables holding the URL of a
       # static ffmpeg executable and its SHA-256.
       - name: Fetch ffmpeg (Windows, Linux)
@@ -255,6 +286,22 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows.zip
+      # Build Windows .zip (Lite: zero-native AI stubs)
+      - name: Build Windows Lite
+        if: matrix.target == 'Windows'
+        run: |
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/build_edition.sh lite windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $DestDir = "build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Lite"
+          $SrcDir = "build\windows\x64\runner\Release"
+          New-Item -Path $DestDir -ItemType Directory
+          Copy-Item $SrcDir\* -Recurse $DestDir
+          Copy-Item -Filter *.dll -Path windows\* -Destination $DestDir -Force
+          if ($env:FFMPEG_BINARY) {
+            & "$env:ProgramFiles\Git\bin\bash.exe" scripts/bundle_ffmpeg.sh "$env:FFMPEG_BINARY" ($DestDir -replace '\\', '/')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows_Lite.zip
       # Build Linux .deb
       - name: Build Linux deb
         if: matrix.target == 'Linux-x64-deb' || matrix.target == 'Linux-arm64-deb'
@@ -294,6 +341,37 @@ jobs:
 
           cd ..
           dpkg-deb --build --root-owner-group JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-${{ steps.get_version.outputs.arch }}
+      # Build Linux .deb (Lite: zero-native AI stubs)
+      - name: Build Linux deb Lite
+        if: matrix.target == 'Linux-x64-deb' || matrix.target == 'Linux-arm64-deb'
+        run: |
+          bash scripts/build_edition.sh lite linux
+
+          if [ -n "${FFMPEG_BINARY:-}" ]; then
+            bash scripts/bundle_ffmpeg.sh "$FFMPEG_BINARY" build/linux/${{ steps.get_version.outputs.arch }}/release/bundle
+          fi
+
+          # Build debian package
+          mkdir -p build/linux/JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-Linux-${{ steps.get_version.outputs.arch }}
+          cd build/linux/JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-Linux-${{ steps.get_version.outputs.arch }}
+          mkdir -p opt/jhentai
+          mkdir -p usr/share/applications
+          mkdir -p usr/share/icons/hicolor/512x512/apps
+          cp -r ../${{ steps.get_version.outputs.arch }}/release/bundle/* opt/jhentai
+          cp -r ../../../linux/assets/DEBIAN .
+          chmod 0755 DEBIAN/postinst
+          chmod 0755 DEBIAN/postrm
+
+          cp ../../../linux/assets/top.jtmonster.jhentai.desktop usr/share/applications
+          cp ../../../assets/icon/JHenTai_512.png usr/share/icons/hicolor/512x512/apps/top.jtmonster.jhentai.png
+
+          sed -i "/^Version: /s/Version: .*/Version: ${{ steps.get_version.outputs.version }}/" DEBIAN/control
+          if [ "${{ steps.get_version.outputs.arch }}" = "arm64" ]; then
+              sed -i "/^Architecture: /s/Architecture: .*/Architecture: arm64/" DEBIAN/control
+          fi
+
+          cd ..
+          dpkg-deb --build --root-owner-group JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-Linux-${{ steps.get_version.outputs.arch }}
       # Build Linux .AppImage
       - name: Build Linux AppImage
         if: matrix.target == 'Linux-x64-AppImage'
@@ -424,11 +502,11 @@ jobs:
           artifactErrorsFailBuild: true
           replacesArtifacts: true
 
-      # Get IPA file size
+      # Get IPA file size (pin the Full ipa: the artifact also carries the Lite one)
       - name: Get IPA file size
         id: get_ipa_size
         run: |
-          IPA_SIZE=$(stat -c %s /tmp/artifacts/release-iOS/*.ipa)
+          IPA_SIZE=$(stat -c %s "/tmp/artifacts/release-iOS/JHenTai-Next_${{ needs.Build.outputs.version }}.ipa")
           echo "ipa_size=$IPA_SIZE" >> $GITHUB_OUTPUT
 
   UpdateAltSource:

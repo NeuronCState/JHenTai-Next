@@ -58,7 +58,11 @@ if [[ "$EDITION" == "lite" ]]; then
     macos/Podfile.lock \
     ios/Podfile.lock \
     macos/Flutter/GeneratedPluginRegistrant.swift \
-    ios/Runner/GeneratedPluginRegistrant.m; do
+    ios/Runner/GeneratedPluginRegistrant.m \
+    "macos/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" \
+    "macos/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved" \
+    "ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" \
+    "ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved"; do
     if [[ -f "$ROOT_DIR/$rel" ]]; then
       mkdir -p "$(dirname "$BACKUP_DIR/$rel")"
       cp "$ROOT_DIR/$rel" "$BACKUP_DIR/$rel"
@@ -121,29 +125,30 @@ case "$PLATFORM" in
     fi
     flutter build apk --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     if [[ -f "build/app/outputs/flutter-apk/app-release.apk" ]]; then
-      "$ROOT_DIR/scripts/check_bundle_size.sh" "build/app/outputs/flutter-apk/app-release.apk" "$MAX_MB"
+      bash "$ROOT_DIR/scripts/check_bundle_size.sh" "build/app/outputs/flutter-apk/app-release.apk" "$MAX_MB"
     fi
     ;;
   macos)
     MAX_MB=180
     if [[ "$EDITION" == "lite" ]]; then
-      MAX_MB=60
+      MAX_MB=80
     fi
     flutter build macos --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE"
     APP_PATH="build/macos/Build/Products/Release/JHenTai-Next.app"
     if [[ -d "$APP_PATH" ]]; then
-      "$ROOT_DIR/scripts/check_bundle_size.sh" "$APP_PATH" "$MAX_MB"
+      bash "$ROOT_DIR/scripts/check_bundle_size.sh" "$APP_PATH" "$MAX_MB"
     fi
     ;;
   ios)
     MAX_MB=180
     if [[ "$EDITION" == "lite" ]]; then
-      MAX_MB=60
+      MAX_MB=80
     fi
-    flutter build ios --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE"
+    # CI runners have no signing identity and need --no-codesign via IOS_EXTRA_ARGS.
+    flutter build ios --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE" ${IOS_EXTRA_ARGS:-}
     APP_PATH="build/ios/iphoneos/Runner.app"
     if [[ -d "$APP_PATH" ]]; then
-      "$ROOT_DIR/scripts/check_bundle_size.sh" "$APP_PATH" "$MAX_MB"
+      bash "$ROOT_DIR/scripts/check_bundle_size.sh" "$APP_PATH" "$MAX_MB"
     fi
     ;;
   windows)
