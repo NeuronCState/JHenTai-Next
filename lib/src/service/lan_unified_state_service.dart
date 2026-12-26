@@ -595,6 +595,7 @@ class LanUnifiedStateService extends GetxController
           configKey: ConfigEnum.readIndexRecord,
           subConfigKey: record.key,
           value: index.toString(),
+          utime: record.updatedAt.toLocal().toString(),
         );
         _readProgressService.applySyncedProgress(record.key, index);
       }

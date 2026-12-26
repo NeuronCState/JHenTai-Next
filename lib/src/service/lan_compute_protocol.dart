@@ -494,6 +494,7 @@ class LanComputeTaskRequest extends LanComputeMessage {
   final LanComputeExecutorIdentity executor;
   final LanComputeCommitGate commitGate;
   final String schemaHash;
+  final Map<String, dynamic>? configuration;
 
   LanComputeTaskRequest({
     required this.taskId,
@@ -506,6 +507,7 @@ class LanComputeTaskRequest extends LanComputeMessage {
     required this.commitGate,
     required this.schemaHash,
     this.promptHash,
+    this.configuration,
   }) {
     _Json.identifierValue(taskId, 'taskId');
     _Json.hashValue(modelHash, 'modelHash');
@@ -538,6 +540,7 @@ class LanComputeTaskRequest extends LanComputeMessage {
         'deadlineEpochMs',
         'executor',
         'commitGate',
+        'configuration',
       },
       required: const <String>{
         'schema',
@@ -570,6 +573,10 @@ class LanComputeTaskRequest extends LanComputeMessage {
       executor: LanComputeExecutorIdentity.fromJson(value['executor']),
       commitGate: LanComputeCommitGate.fromJson(value['commitGate']),
       schemaHash: value['schemaHash'] as String,
+      configuration:
+          value['configuration'] is Map
+              ? Map<String, dynamic>.from(value['configuration'] as Map)
+              : null,
     );
   }
 
@@ -588,6 +595,8 @@ class LanComputeTaskRequest extends LanComputeMessage {
     'deadlineEpochMs': deadlineEpochMs,
     'executor': executor.toJson(),
     'commitGate': commitGate.toJson(),
+    if (configuration != null && configuration!.isNotEmpty)
+      'configuration': configuration,
   };
 }
 

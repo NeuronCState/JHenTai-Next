@@ -230,6 +230,26 @@ abstract interface class LanEndpointRepository {
   Future<void> saveListenPort(int port);
 }
 
+/// Optional repository surface for `tokenRotationV1` and crash safety: the old
+/// inbound token stays valid until the peer proves it stored the new one.
+abstract interface class LanTokenRotationRepository {
+  /// Durably records a second accepted inbound token and returns it. An
+  /// unfinished rotation returns its existing token, so concurrent or retried
+  /// requests can never strand the peer. Null when [deviceId] is not trusted.
+  Future<String?> beginInboundRotation(
+    String deviceId,
+    String Function() generator,
+  );
+
+  Future<String?> pendingInboundToken(String deviceId);
+
+  /// Makes the pending token the only accepted one, if it matches [token].
+  Future<bool> promoteInboundToken(String deviceId, String token);
+
+  /// Stores the token the peer issued to this device.
+  Future<void> storeRemoteToken(String deviceId, String token);
+}
+
 abstract interface class LanTrustRepository {
   Future<void> init();
 
@@ -259,14 +279,21 @@ abstract interface class LanTrustRepository {
 }
 
 class FileLanTrustRepository
-    implements LanTrustRepository, LanEndpointRepository {
+    implements
+        LanTrustRepository,
+        LanEndpointRepository,
+        LanTokenRotationRepository {
   static const int schemaVersion = 1;
   static const String _remoteTokenPrefix = 'lan.remote.';
   static const String _inboundTokenPrefix = 'lan.inbound.';
+  static const String _pendingTokenPrefix = 'lan.pending.';
   static const String _localIdentitySeedKey = 'lan.identity.ed25519.seed';
 
   final Directory directory;
   final LanSecretStore secretStore;
+
+  /// Serializes token changes against each other and against revocation.
+  final Lock _tokenLock = Lock();
 
   /// Serializes read-modify-write of the metadata file.
   final Lock _metadataLock = Lock();
@@ -400,6 +427,8 @@ class FileLanTrustRepository
     await secretStore.write(remoteKey, remoteAccessToken);
     await secretStore.write(inboundKey, inboundAccessToken);
     try {
+      // A new pairing supersedes any unfinished rotation.
+      await secretStore.delete('$_pendingTokenPrefix${device.deviceId}');
       await updateDevice(device);
     } on Object {
       await _restoreSecret(remoteKey, oldRemote);
@@ -508,11 +537,64 @@ class FileLanTrustRepository
       await _persist(updated);
       _metadata = updated;
     });
-    await Future.wait([
-      secretStore.delete('$_remoteTokenPrefix$deviceId'),
-      secretStore.delete('$_inboundTokenPrefix$deviceId'),
-    ]);
+    // Behind the token lock: a rotation that already passed its trust check
+    // must not write a secret back afterwards.
+    await _tokenLock.synchronized(
+      () => Future.wait([
+        secretStore.delete('$_remoteTokenPrefix$deviceId'),
+        secretStore.delete('$_inboundTokenPrefix$deviceId'),
+        secretStore.delete('$_pendingTokenPrefix$deviceId'),
+      ]),
+    );
   }
+
+  bool _isTrusted(String deviceId) =>
+      _deviceList().any((device) => device['deviceId'] == deviceId);
+
+  @override
+  Future<String?> beginInboundRotation(
+    String deviceId,
+    String Function() generator,
+  ) => _tokenLock.synchronized(() async {
+    if (!_isTrusted(deviceId)) {
+      return null;
+    }
+    final String key = '$_pendingTokenPrefix$deviceId';
+    final String? existing = await secretStore.read(key);
+    if (existing != null) {
+      return existing;
+    }
+    final String token = generator();
+    _validateAccessToken(token);
+    await secretStore.write(key, token);
+    return token;
+  });
+
+  @override
+  Future<String?> pendingInboundToken(String deviceId) =>
+      secretStore.read('$_pendingTokenPrefix$deviceId');
+
+  @override
+  Future<bool> promoteInboundToken(String deviceId, String token) =>
+      _tokenLock.synchronized(() async {
+        final String key = '$_pendingTokenPrefix$deviceId';
+        if (!_isTrusted(deviceId) || await secretStore.read(key) != token) {
+          return false;
+        }
+        // Order matters: a crash in between leaves both entries equal.
+        await secretStore.write('$_inboundTokenPrefix$deviceId', token);
+        await secretStore.delete(key);
+        return true;
+      });
+
+  @override
+  Future<void> storeRemoteToken(String deviceId, String token) =>
+      _tokenLock.synchronized(() async {
+        _validateAccessToken(token);
+        if (_isTrusted(deviceId)) {
+          await secretStore.write('$_remoteTokenPrefix$deviceId', token);
+        }
+      });
 
   List<Map<String, dynamic>> _deviceList() =>
       (_metadata['devices'] as List? ?? const [])

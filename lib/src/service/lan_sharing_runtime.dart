@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -32,6 +33,7 @@ import '../setting/eh_setting.dart';
 import '../setting/image_translation_setting.dart';
 import '../setting/keyboard_shortcut_setting.dart';
 import '../setting/mouse_setting.dart';
+import '../setting/network_setting.dart';
 import '../setting/performance_setting.dart';
 import '../setting/preference_setting.dart';
 import '../setting/read_setting.dart';
@@ -42,20 +44,22 @@ import '../utils/proxy_util.dart';
 import '../utils/image_cache_util.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
-import 'image_inpainting_service.dart';
 import 'image_translation_service.dart';
 import 'inference_service.dart';
 import 'jh_service.dart';
+import 'lan_android_host.dart';
 import 'lan_compute_executors.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_device_trust_service.dart';
 import 'lan_protocol_v2.dart';
+import 'lan_secure_pairing.dart';
 import 'lan_send_scheduler.dart';
 import 'lan_trust_repository.dart' show LanEndpoint;
 import 'lan_unified_state_service.dart';
 import 'log.dart';
 import 'path_service.dart';
+import 'smart_cache_service.dart';
 import '../database/database.dart';
 import 'engine/engine_contract.dart';
 import 'inference/onnx_model_store.dart';
@@ -189,6 +193,13 @@ class LanTransportOptions {
   final Duration maintenanceInterval;
   final Duration networkChangeDebounce;
   final Duration sessionProbeTimeout;
+
+  /// Per address. A reachable LAN host answers in milliseconds, so a stale
+  /// address must not hold up the next candidate for long.
+  final Duration connectTimeout;
+
+  /// A peer that vanished is noticed after one to two intervals.
+  final Duration pingInterval;
   final int? imageConcurrency;
 
   /// Lets tests corrupt an outgoing binary image chunk's metadata.
@@ -203,9 +214,47 @@ class LanTransportOptions {
     this.connectStagger = const Duration(milliseconds: 250),
     this.maintenanceInterval = const Duration(seconds: 15),
     this.networkChangeDebounce = const Duration(milliseconds: 500),
-    this.sessionProbeTimeout = const Duration(seconds: 8),
+    this.sessionProbeTimeout = const Duration(seconds: 3),
+    this.connectTimeout = const Duration(seconds: 4),
+    this.pingInterval = const Duration(seconds: 10),
     this.imageConcurrency,
   });
+}
+
+class _LanHttpStatusException extends HttpException {
+  final int statusCode;
+
+  _LanHttpStatusException(this.statusCode, Uri uri)
+    : super('LAN request failed with $statusCode', uri: uri);
+}
+
+/// Responder state of one secure pairing, from `start` to `confirm`.
+class _LanPairingHandshake {
+  final String pairingId;
+  final Map<String, dynamic> start;
+  final SimpleKeyPair ephemeral;
+  final LanPairingParty responder;
+  final Completer<String?> remoteToken = Completer<String?>();
+  LanScheduledTask? expiry;
+  bool revealed = false;
+  LanSecureSession? session;
+  Future<LanPairingAcceptance?>? approval;
+
+  _LanPairingHandshake({
+    required this.pairingId,
+    required this.start,
+    required this.ephemeral,
+    required this.responder,
+  });
+
+  void dispose() {
+    expiry?.cancel();
+    if (!remoteToken.isCompleted) {
+      remoteToken.complete(null);
+    }
+    session?.close();
+    ephemeral.destroy();
+  }
 }
 
 /// Calls [onResume] when the app returns from the background.
@@ -243,6 +292,91 @@ class LanSharingRuntime
   final InternetAddress bindAddress;
   final Random _secureRandom;
   final LanTimerScheduler _timerScheduler;
+  final Map<
+    String,
+    ({
+      String filePath,
+      String deviceId,
+      LanSharePermission requiredPermission,
+      String? peerIp,
+      int size,
+      String contentType,
+      Uint8List key,
+      Uint8List nonce,
+      DateTime expiresAt,
+    })
+  >
+  _streamTokens =
+      <
+        String,
+        ({
+          String filePath,
+          String deviceId,
+          LanSharePermission requiredPermission,
+          String? peerIp,
+          int size,
+          String contentType,
+          Uint8List key,
+          Uint8List nonce,
+          DateTime expiresAt,
+        })
+      >{};
+  static const Duration _streamTokenTtl = Duration(minutes: 5);
+  static const int _maxStreamTokens = 512;
+  static const Duration _httpStreamIdleTimeout = Duration(seconds: 15);
+  HttpClient? _lanFastHttpClient;
+  HttpClient? _lanPrefetchHttpClient;
+  final LanTaskQueue _heavyRemoteTasks = LanTaskQueue(maxConcurrent: 2);
+  final LanTaskQueue _ttsRemoteTasks = LanTaskQueue(maxConcurrent: 1);
+  Timer? _manifestDebounceTimer;
+  int _tempFileSeq = 0;
+
+  HttpClient _buildStreamHttpClient(int maxConnectionsPerHost) =>
+      createLanHttpClient(connectionTimeout: const Duration(seconds: 4))
+        ..idleTimeout = const Duration(seconds: 90)
+        ..autoUncompress = false
+        ..maxConnectionsPerHost = maxConnectionsPerHost;
+
+  HttpClient _httpClientForPriority(LanImageRequestPriority priority) {
+    if (priority == LanImageRequestPriority.prefetch) {
+      return _lanPrefetchHttpClient ??= _buildStreamHttpClient(3);
+    }
+    return _lanFastHttpClient ??= _buildStreamHttpClient(4);
+  }
+
+  static String? _normalizeIp(String? ip) {
+    if (ip == null) {
+      return null;
+    }
+    final String trimmed = ip.trim();
+    if (trimmed.isEmpty) {
+      return null;
+    }
+    if (trimmed.toLowerCase().startsWith('::ffff:')) {
+      return trimmed.substring(7);
+    }
+    return trimmed;
+  }
+
+  bool _hasAnyPermission(String deviceId, Set<LanSharePermission> allowed) {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null) {
+      return false;
+    }
+    return allowed.any(device.permissions.contains);
+  }
+
+  Future<void> _sendPermissionDenied(
+    _LanV2SocketChannel channel,
+    String requestId,
+    String operation,
+  ) => channel.send(<String, dynamic>{
+    'type': 'response',
+    'id': requestId,
+    'op': operation,
+    'ok': false,
+    'error': 'permission_denied',
+  });
   final List<LanComputeExecutor> _computeExecutors;
   final bool _registerDefaultComputeExecutors;
   final LanComputeArtifactStore _computeArtifacts;
@@ -268,13 +402,19 @@ class LanSharingRuntime
   remoteInpaintEmbedHandler;
   bool? _mobileZeroStorageOverride;
   bool lastRemoteOcrTimedOut = false;
+  bool lastRemoteTranslationTimedOut = false;
 
   bool get isMobilePlatform => Platform.isIOS || Platform.isAndroid;
 
-  /// True when this mobile client is connected to a LAN host so all images,
-  /// downloads, translation caches, TTS WAV caches, and AI models live on the
-  /// host rather than mobile flash storage.
-  bool get isMobileZeroStorageActive {
+  /// True when the user asked for it and a host is connected: new images,
+  /// translation results and voice files then stay off this phone's storage.
+  bool get isMobileZeroStorageActive =>
+      _mobileZeroStorageOverride ??
+      (advancedSetting.lanZeroStorage.value && isMobileOffloadActive);
+
+  /// True when this phone is connected to a LAN host that can fetch images and
+  /// run downloads for it.
+  bool get isMobileOffloadActive {
     final bool? override = _mobileZeroStorageOverride;
     if (override != null) {
       return override;
@@ -297,39 +437,74 @@ class LanSharingRuntime
     _mobileZeroStorageOverride = value;
   }
 
-  /// Purges local image, reader SR, translation, inpainting, and TTS caches on
-  /// mobile once connected to a LAN host.
-  Future<void> purgeMobileLocalImageAndAiCaches() async {
-    if (!isMobilePlatform && _mobileZeroStorageOverride != true) {
-      return;
-    }
-    final List<Directory> dirs = <Directory>[
-      Directory(path.join(pathService.tempDir.path, PathService.smartCacheFolderName)),
-      _transientReaderDirectory,
-      Directory(path.join(pathService.tempDir.path, 'reader-super-resolution')),
-      Directory(path.join(pathService.tempDir.path, 'fish_audio_cache')),
-      Directory(path.join(pathService.jhOcrModelDir.path, 'cache')),
-    ];
-    for (final Directory dir in dirs) {
-      try {
-        if (await dir.exists()) {
-          await for (final FileSystemEntity entity in dir.list()) {
-            try {
-              await entity.delete(recursive: true);
-            } on Object {
-              // Best-effort cleanup of individual cache files.
-            }
-          }
-        }
-      } on Object {
-        // Ignore uninitialized directories in tests.
+  final Set<String> _cancelledRemoteSrKeys = <String>{};
+  final Set<String> _cancelledRemoteTtsKeys = <String>{};
+  final Map<String, Set<String>> _pendingRemoteSrKeysByDevice =
+      <String, Set<String>>{};
+  final Map<String, Set<String>> _pendingRemoteTtsKeysByDevice =
+      <String, Set<String>>{};
+
+  /// Resolves a local image file on the host for zero-upload remote SR,
+  /// enforcing the peer's downloads / imageCache permissions.
+  Future<File?> resolveLocalImageFileForRemoteSr({
+    required String deviceId,
+    String? galleryUrl,
+    int? pageIndex,
+    String? imagePageHref,
+  }) async {
+    if (galleryUrl != null &&
+        galleryUrl.isNotEmpty &&
+        pageIndex != null &&
+        pageIndex >= 0 &&
+        _hasAnyPermission(deviceId, const {LanSharePermission.downloads})) {
+      final ({File file, Map<String, dynamic> image})? resolved =
+          await _resolveLocalDownloadFile(galleryUrl, pageIndex);
+      if (resolved != null && await resolved.file.exists()) {
+        return resolved.file;
       }
     }
-    try {
-      await imageInpaintingService.clearCache();
-    } on Object {
-      // Ignore uninitialized service in tests.
+    if (imagePageHref != null &&
+        imagePageHref.isNotEmpty &&
+        _hasAnyPermission(deviceId, const {LanSharePermission.imageCache})) {
+      final ({File file, Map<String, dynamic> image})? resolved =
+          await _resolveLocalImageCacheFile(imagePageHref);
+      if (resolved != null && await resolved.file.exists()) {
+        return resolved.file;
+      }
     }
+    return null;
+  }
+
+  /// Immediately cancels a single host compute task across active runtimes.
+  bool cancelComputeTask(
+    String taskId, {
+    String reason = 'cancelled_by_host',
+  }) {
+    for (final LanComputeHostRuntime runtime in _activeComputeRuntimes) {
+      if (runtime.cancelTaskById(taskId, reason: reason)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Immediately cancels all active/queued compute tasks belonging to [deviceId].
+  int cancelComputeTasksForDevice(
+    String deviceId, {
+    String reason = 'peer_disconnected',
+  }) {
+    int count = 0;
+    for (final LanComputeHostRuntime runtime in _activeComputeRuntimes.toList()) {
+      if (runtime.remoteDeviceId != deviceId) {
+        continue;
+      }
+      for (final LanComputeHostTaskSnapshot snap in runtime.taskSnapshots) {
+        if (runtime.cancelTaskById(snap.taskId, reason: reason)) {
+          count++;
+        }
+      }
+    }
+    return count;
   }
 
   /// Snapshot of all currently running or queued compute tasks served across
@@ -379,7 +554,13 @@ class LanSharingRuntime
   final LanTransportOptions transportOptions;
   final Future<List<String>> Function()? _networkAddressesOverride;
   late final _LanLifecycleObserver _lifecycleObserver = _LanLifecycleObserver(
-    () => unawaited(notifyNetworkChanged()),
+    () {
+      // A foreground service may only be started from the foreground.
+      if (_started) {
+        unawaited(androidHost.start());
+      }
+      unawaited(notifyNetworkChanged());
+    },
   );
   Set<String>? _networkAddresses;
   LanScheduledTask? _refreshDebounce;
@@ -387,6 +568,9 @@ class LanSharingRuntime
   bool _refreshRunning = false;
   bool _refreshAgain = false;
   bool _discoveryFailed = false;
+
+  final Map<String, _LanPairingHandshake> _pairingHandshakes = {};
+  final LanAndroidHost androidHost = LanAndroidHost();
 
   /// Accepted peer sockets. Closing the HTTP server does not close upgraded
   /// connections, so `stop` closes them explicitly.
@@ -482,6 +666,10 @@ class LanSharingRuntime
     trustService.attachConnector(this);
     trustService.attachPairer(this);
     trustService.attachBroadcaster(this);
+    androidHost.onStopRequested = () async {
+      await advancedSetting.saveEnableLanSharing(false);
+      await setEnabled(false);
+    };
     if (_imageCacheResolverOverride == null && _persistImagePageManifest) {
       await _loadImagePageManifest();
       try {
@@ -600,6 +788,7 @@ class LanSharingRuntime
   executeRemoteOcr({
     required List<int> imageBytes,
     required String sourceHash,
+    Map<String, dynamic>? configuration,
     Duration timeout = const Duration(seconds: 60),
     EngineCancellationToken? cancellationToken,
   }) async {
@@ -661,6 +850,7 @@ class LanSharingRuntime
             generation: 1,
             gateId: taskId,
           ),
+          configuration: configuration,
         );
         cancelSub = cancellationToken?.onCancel.listen(task.cancel);
         final LanComputeDataRef outputRef = await task.future.timeout(
@@ -717,9 +907,11 @@ class LanSharingRuntime
 
   Future<TranslationResult?> executeRemoteTranslation({
     required TranslationEngineRequest request,
-    Duration timeout = const Duration(seconds: 60),
+    // Covers the host's queue and a cold model load.
+    Duration timeout = const Duration(minutes: 2),
     EngineCancellationToken? cancellationToken,
   }) async {
+    lastRemoteTranslationTimedOut = false;
     if (!_started || !trustService.isEnabled) {
       return null;
     }
@@ -831,6 +1023,11 @@ class LanSharingRuntime
         if (cancellationToken?.isCancelled ?? false) {
           return null;
         }
+        if (error is TimeoutException ||
+            (error is EngineException &&
+                error.code == LanComputeErrorCode.deadlineExceeded.wireName)) {
+          lastRemoteTranslationTimedOut = true;
+        }
         log.warning(
           'LAN remote translation failed on ${candidate.deviceId}: $error',
         );
@@ -854,8 +1051,7 @@ class LanSharingRuntime
     );
   }
 
-  int _transientImageSequence = 0;
-
+  /// Written by earlier versions; only cleaned up now.
   Directory get _transientReaderDirectory =>
       Directory(path.join(pathService.tempDir.path, 'lan-reader'));
 
@@ -870,6 +1066,18 @@ class LanSharingRuntime
     if (!_started || !trustService.isEnabled) {
       return null;
     }
+    final streamResult = await _fetchImageStreamBytes(
+      imagePageHref,
+      galleryUrl: galleryUrl,
+      pageIndex: pageIndex,
+      sourceDeviceId: sourceDeviceId,
+    );
+    if (streamResult != null) {
+      return streamResult;
+    }
+    if (LanRequestOptions.current.cancellation?.isCancelled ?? false) {
+      return null;
+    }
     final LanSharedImage? shared = await trustService.requestImageCache(
       imagePageHref,
       galleryUrl: galleryUrl,
@@ -882,15 +1090,398 @@ class LanSharingRuntime
     return (image: GalleryImage.fromJson(shared.image), bytes: shared.bytes);
   }
 
+  Uri _streamUriFor(String host, int port, String rawPath) => Uri(
+    scheme: 'http',
+    host: host,
+    port: port,
+    path: rawPath.split('?').first,
+  );
+
+  String? _extractStreamToken(String rawPath) {
+    final int q = rawPath.indexOf('?');
+    if (q < 0) {
+      return null;
+    }
+    return Uri.splitQueryString(rawPath.substring(q + 1))['token'];
+  }
+
+  Future<void> _readStreamWithTimeout({
+    required HttpClientResponse res,
+    required LanRequestCancellation? cancellation,
+    required void Function(List<int> chunk) onChunk,
+  }) async {
+    final Completer<void> done = Completer<void>();
+    Timer? idleTimer;
+    StreamSubscription<List<int>>? sub;
+
+    void resetIdleTimer() {
+      idleTimer?.cancel();
+      idleTimer = Timer(_httpStreamIdleTimeout, () {
+        if (!done.isCompleted) {
+          done.completeError(
+            TimeoutException(
+              'LAN HTTP stream stalled for ${_httpStreamIdleTimeout.inSeconds}s',
+            ),
+          );
+        }
+        unawaited(sub?.cancel());
+      });
+    }
+
+    final void Function()? detach = cancellation?.addListener(() {
+      if (!done.isCompleted) {
+        done.complete();
+      }
+      unawaited(sub?.cancel());
+    });
+
+    try {
+      if (cancellation?.isCancelled ?? false) {
+        return;
+      }
+      resetIdleTimer();
+      sub = res.listen(
+        (List<int> chunk) {
+          if (cancellation?.isCancelled ?? false) {
+            if (!done.isCompleted) {
+              done.complete();
+            }
+            unawaited(sub?.cancel());
+            return;
+          }
+          resetIdleTimer();
+          try {
+            onChunk(chunk);
+          } on Object catch (error, stack) {
+            if (!done.isCompleted) {
+              done.completeError(error, stack);
+            }
+            unawaited(sub?.cancel());
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          if (!done.isCompleted) {
+            done.completeError(error, stack);
+          }
+        },
+        onDone: () {
+          if (!done.isCompleted) {
+            done.complete();
+          }
+        },
+        cancelOnError: true,
+      );
+      await done.future;
+    } finally {
+      idleTimer?.cancel();
+      detach?.call();
+      await sub?.cancel();
+    }
+  }
+
+  Future<({GalleryImage image, List<int> bytes})?> _fetchImageStreamBytes(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+    String? sourceDeviceId,
+  }) async {
+    final descriptor = await trustService.requestImageStreamUrl(
+      imagePageHref,
+      galleryUrl: galleryUrl,
+      pageIndex: pageIndex,
+      sourceDeviceId: sourceDeviceId,
+    );
+    if (descriptor == null) {
+      return null;
+    }
+    if (descriptor.size > LanProtocolV2.maxImageBytes) {
+      log.warning(
+        'LAN HTTP stream (mem) rejected oversized image: ${descriptor.size} bytes',
+      );
+      return null;
+    }
+    final Uint8List? streamKey = _decodeStreamBytes(descriptor.streamKey, 32);
+    final Uint8List? streamNonce = _decodeStreamBytes(
+      descriptor.streamNonce,
+      12,
+    );
+    if (streamKey == null || streamNonce == null) {
+      log.warning(
+        'LAN HTTP stream (mem) missing encryption material, falling back to WS',
+      );
+      return null;
+    }
+    final LanRequestOptions options = LanRequestOptions.current;
+    final LanRequestCancellation? cancellation = options.cancellation;
+    if (cancellation?.isCancelled ?? false) {
+      return null;
+    }
+    final Stopwatch sw = Stopwatch()..start();
+    HttpClientRequest? req;
+    void cancelRequest() {
+      req?.abort();
+    }
+    final void Function()? detach = cancellation?.addListener(cancelRequest);
+    try {
+      final Uri uri = _streamUriFor(
+        descriptor.host,
+        descriptor.port,
+        descriptor.path,
+      );
+      final String? token = _extractStreamToken(descriptor.path);
+      req = await _httpClientForPriority(
+        options.priority,
+      ).getUrl(uri).timeout(_httpStreamIdleTimeout);
+      if (token != null && token.isNotEmpty) {
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      }
+      if (cancellation?.isCancelled ?? false) {
+        req.abort();
+        return null;
+      }
+      final HttpClientResponse res = await req.close().timeout(
+        _httpStreamIdleTimeout,
+      );
+      if (res.statusCode != HttpStatus.ok) {
+        await res.drain<void>();
+        log.warning(
+          'LAN HTTP stream returned ${res.statusCode} for ${galleryUrl ?? imagePageHref} #$pageIndex',
+        );
+        return null;
+      }
+      final BytesBuilder cipherBuilder = BytesBuilder(copy: false);
+      int cipherTotal = 0;
+      await _readStreamWithTimeout(
+        res: res,
+        cancellation: cancellation,
+        onChunk: (List<int> chunk) {
+          cipherTotal += chunk.length;
+          if (cipherTotal > LanProtocolV2.maxImageBytes + 1024 * 1024) {
+            throw const FormatException('LAN HTTP stream exceeded maxImageBytes');
+          }
+          cipherBuilder.add(chunk);
+        },
+      );
+      if (cancellation?.isCancelled ?? false) {
+        return null;
+      }
+      final Uint8List bytes = await _LanStreamCipher.decrypt(
+        cipherBuilder.takeBytes(),
+        key: streamKey,
+        baseNonce: streamNonce,
+      );
+      if (bytes.isEmpty ||
+          (descriptor.size > 0 && bytes.length != descriptor.size)) {
+        log.warning(
+          'LAN HTTP stream (mem) truncated/mismatched: got=${bytes.length} expected=${descriptor.size}',
+        );
+        return null;
+      }
+      log.debug(
+        'LAN HTTP stream received (mem, encrypted, ${options.priority.name}): ${bytes.length} bytes in ${sw.elapsedMilliseconds}ms',
+      );
+      return (image: GalleryImage.fromJson(descriptor.image), bytes: bytes);
+    } on Object catch (error) {
+      if (cancellation?.isCancelled ?? false) {
+        return null;
+      }
+      log.warning('LAN HTTP stream (mem) failed, falling back to WS: $error');
+      return null;
+    } finally {
+      detach?.call();
+    }
+  }
+
+  Future<GalleryImage?> _fetchImageStreamToFile(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+    String? sourceDeviceId,
+    required bool returnLocalPath,
+  }) async {
+    final descriptor = await trustService.requestImageStreamUrl(
+      imagePageHref,
+      galleryUrl: galleryUrl,
+      pageIndex: pageIndex,
+      sourceDeviceId: sourceDeviceId,
+    );
+    if (descriptor == null) {
+      return null;
+    }
+    if (descriptor.size > LanProtocolV2.maxImageBytes) {
+      log.warning(
+        'LAN HTTP stream (file) rejected oversized image: ${descriptor.size} bytes',
+      );
+      return null;
+    }
+    final Uint8List? streamKey = _decodeStreamBytes(descriptor.streamKey, 32);
+    final Uint8List? streamNonce = _decodeStreamBytes(
+      descriptor.streamNonce,
+      12,
+    );
+    if (streamKey == null || streamNonce == null) {
+      log.warning(
+        'LAN HTTP stream (file) missing encryption material, falling back to WS',
+      );
+      return null;
+    }
+    final GalleryImage image = GalleryImage.fromJson(descriptor.image);
+    final String cacheKey = normalizedImageCacheKey(
+      image.url.isEmpty
+          ? 'lan:$imagePageHref|$galleryUrl|$pageIndex'
+          : effectiveEHImageUrl(image.url),
+    );
+    final File target;
+    if (advancedSetting.lanServerMode.value) {
+      target = File(path.join(pathService.tempDir.path, 'lan_$cacheKey'));
+    } else {
+      final String? cacheDirectory =
+          _imageCacheDirectoryOverride ??
+          extendedImageDiskCacheDirectory ??
+          (returnLocalPath ? await getExtendedImageDiskCacheDirectory() : null);
+      if (cacheDirectory == null) {
+        return null;
+      }
+      target = File(path.join(cacheDirectory, cacheKey));
+    }
+    final LanRequestOptions options = LanRequestOptions.current;
+    final LanRequestCancellation? cancellation = options.cancellation;
+    if (cancellation?.isCancelled ?? false) {
+      return null;
+    }
+    if (await target.exists() && await target.length() > 0) {
+      if (!advancedSetting.lanServerMode.value &&
+          imagePageHref.isNotEmpty &&
+          image.url.isNotEmpty) {
+        unawaited(
+          recordImagePage(imagePageHref, image).catchError((Object _) {}),
+        );
+      }
+      return returnLocalPath || advancedSetting.lanServerMode.value
+          ? image.copyWith(path: target.path)
+          : image;
+    }
+    final Stopwatch sw = Stopwatch()..start();
+    HttpClientRequest? req;
+    void cancelRequest() {
+      req?.abort();
+    }
+    final void Function()? detach = cancellation?.addListener(cancelRequest);
+    try {
+      final Uri uri = _streamUriFor(
+        descriptor.host,
+        descriptor.port,
+        descriptor.path,
+      );
+      final String? token = _extractStreamToken(descriptor.path);
+      req = await _httpClientForPriority(
+        options.priority,
+      ).getUrl(uri).timeout(_httpStreamIdleTimeout);
+      if (token != null && token.isNotEmpty) {
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      }
+      if (cancellation?.isCancelled ?? false) {
+        req.abort();
+        return null;
+      }
+      final HttpClientResponse res = await req.close().timeout(
+        _httpStreamIdleTimeout,
+      );
+      if (res.statusCode != HttpStatus.ok) {
+        await res.drain<void>();
+        log.warning(
+          'LAN HTTP stream returned ${res.statusCode} for ${galleryUrl ?? imagePageHref} #$pageIndex',
+        );
+        return null;
+      }
+      await target.parent.create(recursive: true);
+      final File temporary = File(
+        '${target.path}.lan-${DateTime.now().microsecondsSinceEpoch}-${++_tempFileSeq}',
+      );
+      try {
+        final BytesBuilder cipherBuilder = BytesBuilder(copy: false);
+        int cipherTotal = 0;
+        await _readStreamWithTimeout(
+          res: res,
+          cancellation: cancellation,
+          onChunk: (List<int> chunk) {
+            cipherTotal += chunk.length;
+            if (cipherTotal > LanProtocolV2.maxImageBytes + 1024 * 1024) {
+              throw const FormatException(
+                'LAN HTTP stream exceeded maxImageBytes',
+              );
+            }
+            cipherBuilder.add(chunk);
+          },
+        );
+        if (cancellation?.isCancelled ?? false) {
+          return null;
+        }
+        final Uint8List plainBytes = await _LanStreamCipher.decrypt(
+          cipherBuilder.takeBytes(),
+          key: streamKey,
+          baseNonce: streamNonce,
+        );
+        final int totalBytes = plainBytes.length;
+        if (totalBytes == 0 ||
+            (descriptor.size > 0 && totalBytes != descriptor.size)) {
+          log.warning(
+            'LAN HTTP stream (file) truncated/mismatched: got=$totalBytes expected=${descriptor.size}',
+          );
+          return null;
+        }
+        await temporary.writeAsBytes(plainBytes, flush: true);
+        await temporary.rename(target.path);
+        log.debug(
+          'LAN HTTP stream received (file, ${options.priority.name}): $totalBytes bytes in ${sw.elapsedMilliseconds}ms',
+        );
+      } finally {
+        if (await temporary.exists()) {
+          await temporary.delete();
+        }
+      }
+      if (!advancedSetting.lanServerMode.value &&
+          imagePageHref.isNotEmpty &&
+          image.url.isNotEmpty) {
+        unawaited(
+          recordImagePage(imagePageHref, image).catchError((Object _) {}),
+        );
+      }
+      return returnLocalPath || advancedSetting.lanServerMode.value
+          ? image.copyWith(path: target.path)
+          : image;
+    } on Object catch (error) {
+      if (cancellation?.isCancelled ?? false) {
+        return null;
+      }
+      log.warning('LAN HTTP stream (file) failed, falling back to WS: $error');
+      return null;
+    } finally {
+      detach?.call();
+    }
+  }
+
   Future<GalleryImage?> fetchCachedImage(
     String imagePageHref, {
     String? galleryUrl,
     int? pageIndex,
     String? sourceDeviceId,
     bool returnLocalPath = false,
-    bool transient = false,
   }) async {
     if (!_started || !trustService.isEnabled) {
+      return null;
+    }
+    final GalleryImage? streamed = await _fetchImageStreamToFile(
+      imagePageHref,
+      galleryUrl: galleryUrl,
+      pageIndex: pageIndex,
+      sourceDeviceId: sourceDeviceId,
+      returnLocalPath: returnLocalPath,
+    );
+    if (streamed != null) {
+      return streamed;
+    }
+    if (LanRequestOptions.current.cancellation?.isCancelled ?? false) {
       return null;
     }
     final LanSharedImage? shared = await trustService.requestImageCache(
@@ -903,49 +1494,26 @@ class LanSharingRuntime
       return null;
     }
     final GalleryImage image = GalleryImage.fromJson(shared.image);
-    if (transient) {
-      final directory = _transientReaderDirectory;
-      await directory.create(recursive: true);
-      final extension = path.extension(Uri.tryParse(image.url)?.path ?? '');
-      final suffix =
-          const {
-                '.jpg',
-                '.jpeg',
-                '.png',
-                '.gif',
-                '.webp',
-                '.avif',
-              }.contains(extension.toLowerCase())
-              ? extension.toLowerCase()
-              : '';
-      final File file = File(
-        path.join(
-          directory.path,
-          'lan-reader-${_transientImageSequence++}$suffix',
-        ),
-      );
-      try {
-        await file.writeAsBytes(shared.bytes, flush: true);
-        return image.copyWith(path: file.path);
-      } on Object {
-        if (await file.exists()) {
-          await file.delete();
-        }
-        rethrow;
-      }
-    }
     if (advancedSetting.lanServerMode.value) {
       // Server mode: the host holds the image, so keep THIS device's persistent
       // cache minimal — materialize the LAN bytes to a transient temp file and
       // let the reader load from it instead of bloating the disk cache.
-      final String fileName =
-          'lan_${normalizedImageCacheKey(effectiveEHImageUrl(image.url))}';
-      final File tempFile = File(path.join(pathService.tempDir.path, fileName));
+      final String serverCacheKey = normalizedImageCacheKey(
+        image.url.isEmpty
+            ? 'lan:$imagePageHref|$galleryUrl|$pageIndex'
+            : effectiveEHImageUrl(image.url),
+      );
+      final File tempFile = File(
+        path.join(pathService.tempDir.path, 'lan_$serverCacheKey'),
+      );
       await tempFile.writeAsBytes(shared.bytes, flush: true);
       return image.copyWith(path: tempFile.path);
     }
+    // Without a URL every such image would share one cache entry.
     final String cacheKey = normalizedImageCacheKey(
-      effectiveEHImageUrl(image.url),
+      image.url.isEmpty
+          ? 'lan:$imagePageHref|$galleryUrl|$pageIndex'
+          : effectiveEHImageUrl(image.url),
     );
     final String? cacheDirectory =
         _imageCacheDirectoryOverride ??
@@ -969,15 +1537,19 @@ class LanSharingRuntime
         }
       }
     }
-    if (imagePageHref.isNotEmpty) {
+    if (imagePageHref.isNotEmpty && image.url.isNotEmpty) {
       await recordImagePage(imagePageHref, image);
     }
     return returnLocalPath ? image.copyWith(path: target.path) : image;
   }
 
   /// Looks up an image previously received via LAN `upload_cache` or recorded
-  /// in the local page manifest and still present on disk.
-  Future<GalleryImage?> lookupLocalCachedImage(String imagePageHref) async {
+  /// in the local page manifest and still present on disk. Without
+  /// [includePath] the image is loaded by URL like any online image.
+  Future<GalleryImage?> lookupLocalCachedImage(
+    String imagePageHref, {
+    bool includePath = true,
+  }) async {
     final String canonical = _canonicalImagePageKey(imagePageHref);
     if (canonical.isEmpty) {
       return null;
@@ -998,7 +1570,10 @@ class LanSharingRuntime
     if (file == null || !await file.exists()) {
       return null;
     }
-    return entry.copyWith(path: file.path);
+    if (_imageCacheDirectoryOverride == null) {
+      smartCacheService.recordImageAccess(path.basename(file.path));
+    }
+    return includePath ? entry.copyWith(path: file.path) : entry;
   }
 
   Future<void> recordImagePage(
@@ -1013,11 +1588,24 @@ class LanSharingRuntime
     if (!_persistImagePageManifest) {
       return;
     }
-    final write = _manifestWrite.then((_) => _saveImagePageManifest());
-    _manifestWrite = write.catchError((Object error) {
-      log.warning('Save LAN image cache manifest failed: $error');
+    if (requirePersistence) {
+      _manifestDebounceTimer?.cancel();
+      _manifestDebounceTimer = null;
+      final write = _manifestWrite.then((_) => _saveImagePageManifest());
+      _manifestWrite = write.catchError((Object error) {
+        log.warning('Save LAN image cache manifest failed: $error');
+      });
+      await write;
+      return;
+    }
+    _manifestDebounceTimer?.cancel();
+    _manifestDebounceTimer = Timer(const Duration(seconds: 1), () {
+      _manifestDebounceTimer = null;
+      final write = _manifestWrite.then((_) => _saveImagePageManifest());
+      _manifestWrite = write.catchError((Object error) {
+        log.warning('Save LAN image cache manifest failed: $error');
+      });
     });
-    await (requirePersistence ? write : _manifestWrite);
   }
 
   /// Uploads only cache files that have enough metadata to be served by page
@@ -1186,6 +1774,36 @@ class LanSharingRuntime
     // therefore needs a small inbound transport endpoint, including mobile
     // clients. `lanServerMode` only controls the desktop content/compute role;
     // it must not disable the transport required to approve a phone pairing.
+    await _openServer();
+    _started = true;
+    _registerComputeSettingsListeners();
+    _reconnectKeepaliveTimer?.cancel();
+    _reconnectKeepaliveTimer = Timer.periodic(
+      transportOptions.maintenanceInterval,
+      (_) => _runMaintenance(),
+    );
+    // Cached endpoints of trusted devices do not need to wait for mDNS.
+    _reconnectInBackground();
+    if (useServiceDiscovery) {
+      try {
+        await _startServiceDiscovery();
+      } on Object catch (error) {
+        // Paired devices stay reachable without mDNS; maintenance retries it.
+        _discoveryFailed = true;
+        _logV2HandlerFailure(error);
+      }
+    }
+    try {
+      WidgetsBinding.instance.addObserver(_lifecycleObserver);
+    } on Object {
+      // No widget binding (plain Dart tests).
+    }
+    unawaited(androidHost.start());
+    _networkAddresses = null;
+    unawaited(checkNetworkAddresses());
+  });
+
+  Future<void> _openServer() async {
     final HttpServer server = await _bindServer();
     _server = server;
     server.listen(
@@ -1195,30 +1813,36 @@ class LanSharingRuntime
         log.trace(stack);
       },
     );
-    _started = true;
-    _registerComputeSettingsListeners();
-    _reconnectKeepaliveTimer?.cancel();
-    _reconnectKeepaliveTimer = Timer.periodic(
-      transportOptions.maintenanceInterval,
-      (_) => _runMaintenance(),
-    );
-    try {
-      if (useServiceDiscovery) {
-        await _startServiceDiscovery();
+  }
+
+  /// iOS may reclaim the listening socket of a suspended app without telling
+  /// it; every peer that dials this device would then fail until a restart.
+  Future<void> _reviveServer() => _runLifecycleSerialized(() async {
+    if (!_started) {
+      return;
+    }
+    final HttpServer? server = _server;
+    if (server != null) {
+      try {
+        final Socket socket = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          server.port,
+          timeout: const Duration(seconds: 1),
+        );
+        socket.destroy();
+        return;
+      } on Object {
+        // Not listening any more.
       }
-    } on Object {
-      await _stopInternal();
-      rethrow;
+      // Upgraded peer sockets are detached from the server and stay open.
+      _server = null;
+      try {
+        await server.close(force: true).timeout(const Duration(seconds: 1));
+      } on Object {
+        // Already gone.
+      }
     }
-    try {
-      WidgetsBinding.instance.addObserver(_lifecycleObserver);
-    } on Object {
-      // No widget binding (plain Dart tests).
-    }
-    _networkAddresses = null;
-    unawaited(checkNetworkAddresses());
-    // Cached endpoints of trusted devices do not need to wait for mDNS.
-    _reconnectInBackground();
+    await _openServer();
   });
 
   /// Prefers the previous port so peers can reach us at a cached endpoint.
@@ -1313,10 +1937,20 @@ class LanSharingRuntime
           break;
         }
         connectionRefreshCount++;
-        await _restartServiceDiscovery();
-        await trustService.refreshConnections(
-          probeTimeout: transportOptions.sessionProbeTimeout,
-        );
+        // Known addresses first: restarting mDNS can take seconds.
+        final Future<void> peers = trustService
+            .refreshConnections(
+              probeTimeout: transportOptions.sessionProbeTimeout,
+            )
+            .catchError(_logV2HandlerFailure);
+        try {
+          if (Platform.isIOS) {
+            await _reviveServer();
+          }
+          await _restartServiceDiscovery();
+        } finally {
+          await peers;
+        }
       } while (_refreshAgain);
     } on Object catch (error) {
       _logV2HandlerFailure(error);
@@ -1324,6 +1958,21 @@ class LanSharingRuntime
       _refreshRunning = false;
       _completeRefresh();
     }
+  }
+
+  /// Connects one paired device now, at the user's request. Returns whether it
+  /// is connected.
+  Future<bool> reconnect(String deviceId) async {
+    if (!_started || !trustService.isEnabled) {
+      return false;
+    }
+    if (await trustService.reconnect(deviceId)) {
+      return true;
+    }
+    // The address may have changed: look for the device again.
+    await refreshConnections();
+    return trustService.connectionFor(deviceId).state ==
+        LanPeerConnectionState.connected;
   }
 
   void _completeRefresh() {
@@ -1355,12 +2004,22 @@ class LanSharingRuntime
     final BonsoirDiscovery? discovery = _discovery;
     _discovery = null;
     if (discovery != null && !discovery.isStopped) {
-      await discovery.stop();
+      await _stopQuietly(discovery.stop);
     }
     final BonsoirBroadcast? broadcast = _broadcast;
     _broadcast = null;
     if (broadcast != null && !broadcast.isStopped) {
-      await broadcast.stop();
+      await _stopQuietly(broadcast.stop);
+    }
+  }
+
+  /// A platform call that never returns must not block every later start, stop
+  /// and refresh.
+  Future<void> _stopQuietly(Future<void> Function() stop) async {
+    try {
+      await stop().timeout(const Duration(seconds: 5));
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
     }
   }
 
@@ -1374,6 +2033,20 @@ class LanSharingRuntime
     _activeComputeAdvertisers.clear();
     _activeComputeRuntimes.clear();
     _computeArtifacts.clear();
+    _streamTokens.clear();
+    if (_manifestDebounceTimer != null) {
+      _manifestDebounceTimer?.cancel();
+      _manifestDebounceTimer = null;
+      if (_persistImagePageManifest) {
+        await _manifestWrite
+            .then((_) => _saveImagePageManifest())
+            .catchError((Object _) {});
+      }
+    }
+    _lanFastHttpClient?.close(force: true);
+    _lanFastHttpClient = null;
+    _lanPrefetchHttpClient?.close(force: true);
+    _lanPrefetchHttpClient = null;
     _refreshDebounce?.cancel();
     _refreshDebounce = null;
     if (!_refreshRunning) {
@@ -1385,6 +2058,12 @@ class LanSharingRuntime
       // No widget binding (plain Dart tests).
     }
     trustService.cancelRetries();
+    for (final _LanPairingHandshake handshake
+        in _pairingHandshakes.values.toList()) {
+      handshake.dispose();
+    }
+    _pairingHandshakes.clear();
+    await androidHost.stop();
     await _stopServiceDiscovery();
     await _server?.close(force: true);
     _server = null;
@@ -1427,7 +2106,15 @@ class LanSharingRuntime
         'name': trustService.localDisplayName,
         'pk': trustService.localIdentityPublicKey,
         'fp': trustService.localIdentityFingerprint,
-        'caps': _sessionCapabilities.join(','),
+        // Kept short: Android rejects TXT entries of 255 bytes or more, and
+        // the session capabilities are negotiated in `hello` anyway.
+        'caps': <String>[
+          if (_securePairingEnabled) LanSecurePairing.capability,
+          if (_sessionCapabilities.contains(
+            LanProtocolV2.tokenRotationCapability,
+          ))
+            LanProtocolV2.tokenRotationCapability,
+        ].join(','),
       },
     );
     final BonsoirBroadcast broadcast = BonsoirBroadcast(
@@ -1456,6 +2143,11 @@ class LanSharingRuntime
       if (!transportOptions.disabledCapabilities.contains(capability))
         capability,
   ];
+
+  bool get _securePairingEnabled =>
+      !transportOptions.disabledCapabilities.contains(
+        LanSecurePairing.capability,
+      );
 
   Future<void> _startServiceDiscovery() async {
     await _startBroadcast();
@@ -1567,6 +2259,11 @@ class LanSharingRuntime
       identityPublicKey: publicKey,
       identityFingerprint: fingerprint,
       protocolVersion: version,
+      capabilities:
+          (service.attributes['caps'] ?? '')
+              .split(',')
+              .where((String capability) => capability.isNotEmpty)
+              .toSet(),
     );
   }
 
@@ -1616,6 +2313,223 @@ class LanSharingRuntime
 
   @override
   Future<LanPairingExchange> requestPairing({
+    required LanDiscoveredPeer peer,
+    required String localDeviceId,
+    required String localIdentityPublicKey,
+    required String localIdentityFingerprint,
+  }) async {
+    if (_server == null && trustService.isEnabled) {
+      await _reviveServer();
+    }
+    Future<LanPairingExchange> legacy() => _requestLegacyPairing(
+      peer: peer,
+      localDeviceId: localDeviceId,
+      localIdentityPublicKey: localIdentityPublicKey,
+      localIdentityFingerprint: localIdentityFingerprint,
+    );
+    try {
+      if (!_securePairingEnabled) {
+        return await legacy();
+      }
+      final LanPairingExchange? secure = await _requestSecurePairing(
+        peer: peer,
+        localDeviceId: localDeviceId,
+        localIdentityPublicKey: localIdentityPublicKey,
+      );
+      if (secure != null) {
+        return secure;
+      }
+      // The peer has no secure endpoint. Only a genuinely old peer may use the
+      // plaintext path, and only after an explicit warning.
+      if (trustService.peerSupportsSecurePairing(peer)) {
+        throw const LanPairingDowngradeException();
+      }
+      if (!await trustService.confirmOutgoingPairing(
+        peer: peer,
+        verificationCode: null,
+        legacy: true,
+      )) {
+        throw const LanPairingRejectedException();
+      }
+      return await legacy();
+    } on FormatException catch (error) {
+      // A decoder error quotes its input, which can contain a token.
+      if (error.source == null) {
+        rethrow;
+      }
+      throw const FormatException('Invalid LAN pairing message');
+    }
+  }
+
+  /// Null when the peer does not serve secure pairing.
+  Future<LanPairingExchange?> _requestSecurePairing({
+    required LanDiscoveredPeer peer,
+    required String localDeviceId,
+    required String localIdentityPublicKey,
+  }) async {
+    final SimpleKeyPair ephemeral = await X25519().newKeyPair();
+    LanSecureSession? session;
+    try {
+      final String ephemeralPublic = _encodeBytes(
+        (await ephemeral.extractPublicKey()).bytes,
+      );
+      final LanPairingParty initiator = LanPairingParty(
+        deviceId: localDeviceId,
+        displayName: trustService.localDisplayName,
+        identityPublicKey: localIdentityPublicKey,
+        port: _server?.port ?? 0,
+        protocolVersion: protocolVersion,
+        capabilities: const <String>[LanSecurePairing.capability],
+        ephemeralPublicKey: ephemeralPublic,
+        nonce: _randomBase64Url(32),
+      );
+      final String commitment = LanSecurePairing.commitment(
+        identityPublicKey: initiator.identityPublicKey,
+        ephemeralPublicKey: initiator.ephemeralPublicKey,
+        nonce: initiator.nonce,
+      );
+      final Map<String, dynamic> hello;
+      try {
+        hello = await _postJson(peer, LanSecurePairing.startPath, {
+          'v': LanSecurePairing.version,
+          'deviceId': initiator.deviceId,
+          'displayName': initiator.displayName,
+          'identityPublicKey': initiator.identityPublicKey,
+          'identityFingerprint': trustService.localIdentityFingerprint,
+          'port': initiator.port,
+          'protocolVersion': initiator.protocolVersion,
+          'capabilities': initiator.capabilities,
+          'commitment': commitment,
+        }, timeout: const Duration(seconds: 10));
+      } on _LanHttpStatusException catch (error) {
+        if (error.statusCode == HttpStatus.notFound) {
+          return null;
+        }
+        rethrow;
+      }
+      if (hello['deviceId'] != peer.deviceId ||
+          hello['identityPublicKey'] != peer.identityPublicKey ||
+          hello['identityFingerprint'] != peer.identityFingerprint) {
+        throw const FormatException('LAN pairing identity changed');
+      }
+      final String pairingId = _requireString(hello, 'pairingId');
+      final LanPairingParty responder = LanPairingParty(
+        deviceId: peer.deviceId,
+        displayName: _requireString(hello, 'displayName'),
+        identityPublicKey: peer.identityPublicKey,
+        protocolVersion: hello['protocolVersion'] as int? ?? 0,
+        capabilities: _pairingCapabilities(hello),
+        ephemeralPublicKey: _require32Bytes(hello, 'ephemeralPublicKey'),
+        nonce: _require32Bytes(hello, 'nonce'),
+      );
+      final List<int> transcript = LanSecurePairing.transcript(
+        pairingId: pairingId,
+        commitment: commitment,
+        initiator: initiator,
+        responder: responder,
+      );
+      final Map<String, dynamic> revealed = await _postJson(
+        peer,
+        LanSecurePairing.revealPath,
+        {
+          'pairingId': pairingId,
+          'ephemeralPublicKey': initiator.ephemeralPublicKey,
+          'nonce': initiator.nonce,
+          'signature': _encodeBytes(
+            await trustService.signChallenge(
+              LanSecurePairing.signedMessage(
+                transcript,
+                LanSecurePairing.initiatorRole,
+              ),
+            ),
+          ),
+        },
+        timeout: const Duration(seconds: 10),
+      );
+      if (!await LanSecurePairing.verify(
+        identityPublicKey: peer.identityPublicKey,
+        message: LanSecurePairing.signedMessage(
+          transcript,
+          LanSecurePairing.responderRole,
+        ),
+        signature: revealed['signature'] as String? ?? '',
+      )) {
+        throw const FormatException('Invalid LAN pairing response signature');
+      }
+      session = await LanSecurePairing.deriveSession(
+        localEphemeralKeyPair: ephemeral,
+        initiator: initiator,
+        responder: responder,
+        transcript: transcript,
+        isInitiator: true,
+      );
+      final bool confirmed = await trustService.confirmOutgoingPairing(
+        peer: peer,
+        verificationCode: LanSecurePairing.verificationCode(transcript),
+        legacy: false,
+      );
+      final String localToken = _randomBase64Url(32);
+      final Future<Map<String, dynamic>> sent = _postJson(
+        peer,
+        LanSecurePairing.confirmPath,
+        {
+          'pairingId': pairingId,
+          'record': await session.encrypt(<String, dynamic>{
+            'type': confirmed ? 'pair_token' : 'pair_cancel',
+            if (confirmed) 'accessToken': localToken,
+          }),
+        },
+        timeout: const Duration(minutes: 2, seconds: 10),
+      );
+      if (!confirmed) {
+        // Telling the peer to drop its prompt is best effort.
+        await sent.then<void>((_) {}, onError: (Object _) {});
+        throw const LanPairingRejectedException();
+      }
+      final Map<String, dynamic> response = await sent;
+      final Map<String, dynamic>? accepted = await session.decrypt(
+        Map<String, dynamic>.from(response['record'] as Map? ?? const {}),
+      );
+      if (accepted == null || accepted['type'] != 'pair_accept') {
+        throw const FormatException('Invalid LAN pairing response');
+      }
+      return LanPairingExchange(
+        remoteAccessToken: _requireString(accepted, 'accessToken'),
+        localInboundAccessToken: localToken,
+        secure: true,
+      );
+    } finally {
+      session?.close();
+      ephemeral.destroy();
+    }
+  }
+
+  String _requireString(Map<String, dynamic> body, String key) {
+    final Object? value = body[key];
+    if (value is! String || value.isEmpty || value.length > 512) {
+      throw const FormatException('Invalid LAN pairing message');
+    }
+    return value;
+  }
+
+  String _require32Bytes(Map<String, dynamic> body, String key) {
+    final String value = _requireString(body, key);
+    if (_decodeBytes(value).length != 32) {
+      throw const FormatException('Invalid LAN pairing message');
+    }
+    return value;
+  }
+
+  List<String> _pairingCapabilities(Map<String, dynamic> body) {
+    final List<String> capabilities =
+        (body['capabilities'] as List? ?? const []).whereType<String>().toList();
+    if (!capabilities.contains(LanSecurePairing.capability)) {
+      throw const FormatException('LAN pairing capability missing');
+    }
+    return capabilities;
+  }
+
+  Future<LanPairingExchange> _requestLegacyPairing({
     required LanDiscoveredPeer peer,
     required String localDeviceId,
     required String localIdentityPublicKey,
@@ -1780,6 +2694,8 @@ class LanSharingRuntime
     final Future<WebSocket> connectFuture = WebSocket.connect(
       uri.toString(),
       customClient: httpClient,
+      // Records are encrypted, so deflate only costs CPU time.
+      compression: CompressionOptions.compressionOff,
     );
     unawaited(
       connectFuture.then(
@@ -1794,7 +2710,7 @@ class LanSharingRuntime
     final WebSocket socket;
     try {
       socket = await connectFuture.timeout(
-        const Duration(seconds: 10),
+        transportOptions.connectTimeout,
         onTimeout: () {
           timedOut = true;
           httpClient.close(force: true);
@@ -1806,7 +2722,7 @@ class LanSharingRuntime
         httpClient.close();
       }
     }
-    socket.pingInterval = const Duration(seconds: 20);
+    socket.pingInterval = transportOptions.pingInterval;
     final StreamIterator<dynamic> iterator = StreamIterator(socket);
     race.onAbort(attempt, () => unawaited(socket.close()));
     final SimpleKeyPair ephemeral = await X25519().newKeyPair();
@@ -1913,11 +2829,63 @@ class LanSharingRuntime
         secureSession: secureSession,
         capabilities: negotiatedCaps,
         timerScheduler: _timerScheduler,
+        remoteHost: _normalizeIp(host),
+        onSent:
+            (int bytes) =>
+                trustService.recordTrafficSent(bytes, deviceId: peer.deviceId),
+        onReceived:
+            (int bytes) =>
+                trustService.recordTrafficReceived(bytes, deviceId: peer.deviceId),
       );
       race.settle(success: true);
       final _LanComputeSessionArtifacts peerArtifacts =
           _LanComputeSessionArtifacts();
-      return _WebSocketLanPeerSession(
+      LanComputeHostRuntime? outboundComputeRuntime;
+      Future<void> Function()? outboundComputeAdvertiser;
+      if (supportsBidirectional &&
+          negotiatedCaps.contains(LanComputeRuntime.sessionCapability)) {
+        final LanComputeExecutorIdentity hostIdentity =
+            LanComputeExecutorIdentity(
+              deviceId: trustService.localDeviceId,
+              executorId: _computeExecutorId,
+              platform: _computePlatform,
+            );
+        outboundComputeRuntime = LanComputeHostRuntime(
+          executorIdentity: hostIdentity,
+          remoteDeviceId: peer.deviceId,
+          isAuthorized: (LanComputeCapability capability) {
+            final TrustedLanDevice? current = trustService.deviceById(
+              peer.deviceId,
+            );
+            final LanSharePermission permission = switch (capability) {
+              LanComputeCapability.ocr => LanSharePermission.ocrCompute,
+              LanComputeCapability.translation =>
+                LanSharePermission.translationCompute,
+            };
+            return current?.permissions.contains(permission) ?? false;
+          },
+          executors: _effectiveComputeExecutors(hostIdentity),
+          timerScheduler: _LanComputeTimerSchedulerAdapter(_timerScheduler),
+        );
+        Future<void> sendComputeMessage(LanComputeMessage message) async {
+          if (message is LanComputeTerminalResult) {
+            peerArtifacts.recordReadable(
+              message.output.hash,
+              message.output.kind,
+              message.output.sizeBytes,
+              uploadedByPeer: false,
+            );
+          }
+          await channel.send(LanComputeRuntime.envelope(message));
+        }
+        Future<void> advertiseNow() =>
+            outboundComputeRuntime!.advertise(sendComputeMessage);
+        outboundComputeAdvertiser = advertiseNow;
+        _activeComputeAdvertisers.add(advertiseNow);
+        _activeComputeRuntimes.add(outboundComputeRuntime);
+        unawaited(advertiseNow().catchError(_logV2HandlerFailure));
+      }
+      final _WebSocketLanPeerSession session = _WebSocketLanPeerSession(
         socket,
         iterator,
         onBytesReceived: (int bytes) =>
@@ -1943,15 +2911,54 @@ class LanSharingRuntime
                   sessionArtifacts: peerArtifacts,
                 )
                 : null,
+        onIncomingComputeEnvelope:
+            outboundComputeRuntime == null
+                ? null
+                : (Map<String, dynamic> message, _LanV2SocketChannel ch) async {
+                  await outboundComputeRuntime!.handleEnvelope(
+                    message,
+                    (LanComputeMessage response) async {
+                      if (response is LanComputeTerminalResult) {
+                        peerArtifacts.recordReadable(
+                          response.output.hash,
+                          response.output.kind,
+                          response.output.sizeBytes,
+                          uploadedByPeer: false,
+                        );
+                      }
+                      await ch.send(LanComputeRuntime.envelope(response));
+                    },
+                  );
+                },
       );
+      if (outboundComputeRuntime != null) {
+        final LanComputeHostRuntime runtimeToClose = outboundComputeRuntime;
+        final Future<void> Function()? advertiserToRemove =
+            outboundComputeAdvertiser;
+        unawaited(
+          session.closed.whenComplete(() {
+            if (advertiserToRemove != null) {
+              _activeComputeAdvertisers.remove(advertiserToRemove);
+            }
+            _activeComputeRuntimes.remove(runtimeToClose);
+          }),
+        );
+      }
+      return session;
     } on Object {
       if (claimed) {
         race.settle(success: false);
       }
       ephemeral.destroy();
+      final bool rejected =
+          socket.closeCode == WebSocketStatus.policyViolation &&
+          socket.closeReason == 'auth_failed';
       // Do not hold up the next candidate on the closing handshake.
       unawaited(iterator.cancel());
       unawaited(socket.close());
+      if (rejected) {
+        throw const FormatException(LanConnectionSnapshot.authFailedError);
+      }
       rethrow;
     }
   }
@@ -1966,11 +2973,28 @@ class LanSharingRuntime
         return;
       }
       if (request.method == 'GET' && request.uri.path == '/v1/status') {
+        if (!trustService.isEnabled) {
+          await _sendJson(request.response, HttpStatus.serviceUnavailable, {
+            'error': 'lan_disabled',
+          });
+          return;
+        }
         await _sendJson(request.response, HttpStatus.ok, _localIdentityJson());
+        return;
+      }
+      if ((request.method == 'GET' || request.method == 'HEAD') &&
+          request.uri.path == '/v2/image') {
+        await _handleV2ImageStreamRequest(request);
         return;
       }
       if (request.method == 'POST' && request.uri.path == '/v1/pair') {
         await _handlePairRequest(request);
+        return;
+      }
+      if (request.method == 'POST' &&
+          _securePairingEnabled &&
+          request.uri.path.startsWith('/v1/pair/secure/')) {
+        await _handleSecurePairing(request);
         return;
       }
       if (request.uri.path == '/v1/session' &&
@@ -1982,14 +3006,22 @@ class LanSharingRuntime
         'error': 'not_found',
       });
     } on Object catch (error, stack) {
-      log.warning('LAN request failed: $error');
+      // Pairing errors can quote request bodies; log only their type.
+      log.warning(
+        'LAN request failed: '
+        '${request.uri.path.startsWith('/v1/pair') ? error.runtimeType : error}',
+      );
       log.trace(stack);
       try {
         await _sendJson(request.response, HttpStatus.badRequest, {
           'error': 'invalid_request',
         });
       } on Object {
-        await request.response.close();
+        try {
+          await request.response.close();
+        } on Object {
+          // Response already closed or headers already sent.
+        }
       }
     }
   }
@@ -2031,10 +3063,17 @@ class LanSharingRuntime
       identityFingerprint: fingerprint,
       protocolVersion: body['protocolVersion'] as int? ?? 0,
     );
+    if (_securePairingEnabled && trustService.peerSupportsSecurePairing(peer)) {
+      await _sendJson(request.response, HttpStatus.forbidden, {
+        'error': 'secure_pairing_required',
+      });
+      return;
+    }
     final LanPairingAcceptance? acceptance = await trustService
         .requestIncomingPairingApproval(
           peer: peer,
           remoteAccessToken: body['accessTokenForRemote'] as String? ?? '',
+          legacy: _securePairingEnabled,
         );
     if (acceptance == null) {
       await _sendJson(request.response, HttpStatus.forbidden, {
@@ -2059,10 +3098,221 @@ class LanSharingRuntime
     });
   }
 
+  Future<void> _handleSecurePairing(HttpRequest request) async {
+    if (!trustService.isEnabled) {
+      await _sendJson(request.response, HttpStatus.serviceUnavailable, {
+        'error': 'lan_disabled',
+      });
+      return;
+    }
+    final Map<String, dynamic> body = await _readJson(request);
+    switch (request.uri.path) {
+      case LanSecurePairing.startPath:
+        await _handlePairingStart(request, body);
+      case LanSecurePairing.revealPath:
+        await _handlePairingReveal(request, body);
+      case LanSecurePairing.confirmPath:
+        await _handlePairingConfirm(request, body);
+      default:
+        await _sendJson(request.response, HttpStatus.notFound, {
+          'error': 'not_found',
+        });
+    }
+  }
+
+  Future<void> _handlePairingStart(
+    HttpRequest request,
+    Map<String, dynamic> body,
+  ) async {
+    final String deviceId = _requireString(body, 'deviceId');
+    final String publicKey = _require32Bytes(body, 'identityPublicKey');
+    _require32Bytes(body, 'commitment');
+    _requireString(body, 'displayName');
+    _pairingCapabilities(body);
+    if (body['v'] != LanSecurePairing.version ||
+        TrustedLanDevice.fingerprintForPublicKey(publicKey) !=
+            body['identityFingerprint']) {
+      throw const FormatException('Invalid LAN pairing request');
+    }
+    // Both sides dialing at once: the smaller id keeps its own attempt.
+    if (trustService.isPairingWith(deviceId) &&
+        trustService.localDeviceId.compareTo(deviceId) < 0) {
+      await _sendJson(request.response, HttpStatus.conflict, {
+        'error': 'pairing_busy',
+      });
+      return;
+    }
+    final SimpleKeyPair ephemeral = await X25519().newKeyPair();
+    final LanPairingParty responder = LanPairingParty(
+      deviceId: trustService.localDeviceId,
+      displayName: trustService.localDisplayName,
+      identityPublicKey: trustService.localIdentityPublicKey,
+      protocolVersion: protocolVersion,
+      capabilities: const <String>[LanSecurePairing.capability],
+      ephemeralPublicKey: _encodeBytes(
+        (await ephemeral.extractPublicKey()).bytes,
+      ),
+      nonce: _randomBase64Url(32),
+    );
+    final _LanPairingHandshake handshake = _LanPairingHandshake(
+      pairingId: _randomBase64Url(18),
+      start: body,
+      ephemeral: ephemeral,
+      responder: responder,
+    );
+    while (_pairingHandshakes.length >= 16) {
+      _pairingHandshakes.remove(_pairingHandshakes.keys.first)!.dispose();
+    }
+    _pairingHandshakes[handshake.pairingId] = handshake;
+    handshake.expiry = _timerScheduler.schedule(
+      const Duration(minutes: 5),
+      () => _pairingHandshakes.remove(handshake.pairingId)?.dispose(),
+    );
+    await _sendJson(request.response, HttpStatus.ok, {
+      'pairingId': handshake.pairingId,
+      'deviceId': responder.deviceId,
+      'displayName': responder.displayName,
+      'identityPublicKey': responder.identityPublicKey,
+      'identityFingerprint': trustService.localIdentityFingerprint,
+      'protocolVersion': responder.protocolVersion,
+      'capabilities': responder.capabilities,
+      'ephemeralPublicKey': responder.ephemeralPublicKey,
+      'nonce': responder.nonce,
+    });
+  }
+
+  Future<void> _handlePairingReveal(
+    HttpRequest request,
+    Map<String, dynamic> body,
+  ) async {
+    final _LanPairingHandshake? handshake =
+        _pairingHandshakes[body['pairingId']];
+    if (handshake == null || handshake.revealed) {
+      throw const FormatException('Unknown LAN pairing');
+    }
+    handshake.revealed = true;
+    try {
+      final Map<String, dynamic> start = handshake.start;
+      final LanPairingParty initiator = LanPairingParty(
+        deviceId: start['deviceId'] as String,
+        displayName: start['displayName'] as String,
+        identityPublicKey: start['identityPublicKey'] as String,
+        port: start['port'] as int? ?? 0,
+        protocolVersion: start['protocolVersion'] as int? ?? 0,
+        capabilities: _pairingCapabilities(start),
+        ephemeralPublicKey: _require32Bytes(body, 'ephemeralPublicKey'),
+        nonce: _require32Bytes(body, 'nonce'),
+      );
+      final String commitment = start['commitment'] as String;
+      if (LanSecurePairing.commitment(
+            identityPublicKey: initiator.identityPublicKey,
+            ephemeralPublicKey: initiator.ephemeralPublicKey,
+            nonce: initiator.nonce,
+          ) !=
+          commitment) {
+        throw const FormatException('LAN pairing commitment mismatch');
+      }
+      final List<int> transcript = LanSecurePairing.transcript(
+        pairingId: handshake.pairingId,
+        commitment: commitment,
+        initiator: initiator,
+        responder: handshake.responder,
+      );
+      if (!await LanSecurePairing.verify(
+        identityPublicKey: initiator.identityPublicKey,
+        message: LanSecurePairing.signedMessage(
+          transcript,
+          LanSecurePairing.initiatorRole,
+        ),
+        signature: body['signature'] as String? ?? '',
+      )) {
+        throw const FormatException('Invalid LAN pairing signature');
+      }
+      handshake.session = await LanSecurePairing.deriveSession(
+        localEphemeralKeyPair: handshake.ephemeral,
+        initiator: initiator,
+        responder: handshake.responder,
+        transcript: transcript,
+        isInitiator: false,
+      );
+      final List<int> signature = await trustService.signChallenge(
+        LanSecurePairing.signedMessage(
+          transcript,
+          LanSecurePairing.responderRole,
+        ),
+      );
+      handshake.approval = trustService.requestIncomingPairingApproval(
+        peer: LanDiscoveredPeer(
+          deviceId: initiator.deviceId,
+          displayName: initiator.displayName,
+          host: request.connectionInfo!.remoteAddress.address,
+          port: initiator.port,
+          identityPublicKey: initiator.identityPublicKey,
+          identityFingerprint: TrustedLanDevice.fingerprintForPublicKey(
+            initiator.identityPublicKey,
+          ),
+          protocolVersion: initiator.protocolVersion,
+          capabilities: initiator.capabilities.toSet(),
+        ),
+        deferredRemoteAccessToken: handshake.remoteToken.future,
+        verificationCode: LanSecurePairing.verificationCode(transcript),
+      );
+      // Awaited in `confirm`.
+      handshake.approval!.ignore();
+      await _sendJson(request.response, HttpStatus.ok, {
+        'signature': _encodeBytes(signature),
+      });
+    } on Object {
+      _pairingHandshakes.remove(handshake.pairingId)?.dispose();
+      rethrow;
+    }
+  }
+
+  Future<void> _handlePairingConfirm(
+    HttpRequest request,
+    Map<String, dynamic> body,
+  ) async {
+    final _LanPairingHandshake? handshake =
+        _pairingHandshakes[body['pairingId']];
+    final LanSecureSession? session = handshake?.session;
+    final Future<LanPairingAcceptance?>? approval = handshake?.approval;
+    if (handshake == null || session == null || approval == null) {
+      throw const FormatException('Unknown LAN pairing');
+    }
+    _pairingHandshakes.remove(handshake.pairingId);
+    try {
+      final Map<String, dynamic>? message = await session.decrypt(
+        Map<String, dynamic>.from(body['record'] as Map? ?? const {}),
+      );
+      final Object? token = message?['accessToken'];
+      handshake.remoteToken.complete(
+        message?['type'] == 'pair_token' && token is String ? token : null,
+      );
+      final LanPairingAcceptance? acceptance = await approval;
+      if (acceptance == null) {
+        await _sendJson(request.response, HttpStatus.forbidden, {
+          'error': 'pairing_declined',
+        });
+        return;
+      }
+      await _sendJson(request.response, HttpStatus.ok, {
+        'record': await session.encrypt(<String, dynamic>{
+          'type': 'pair_accept',
+          'accessToken': acceptance.accessTokenForRemote,
+        }),
+      });
+    } finally {
+      handshake.dispose();
+    }
+  }
+
   Future<void> _handleSessionRequest(HttpRequest request) async {
     final String? remoteHost = request.connectionInfo?.remoteAddress.address;
-    final WebSocket socket = await WebSocketTransformer.upgrade(request);
-    socket.pingInterval = const Duration(seconds: 20);
+    final WebSocket socket = await WebSocketTransformer.upgrade(
+      request,
+      compression: CompressionOptions.compressionOff,
+    );
+    socket.pingInterval = transportOptions.pingInterval;
     final StreamIterator<dynamic> iterator = StreamIterator(socket);
     _acceptedSockets.add(socket);
     try {
@@ -2118,6 +3368,15 @@ class LanSharingRuntime
           signature: _decodeBytes(clientHello['signature'] as String? ?? ''),
         );
     if (!identityValid) {
+      await socket.close(WebSocketStatus.policyViolation, 'auth_failed');
+      return;
+    }
+    // Tracked before authentication so revocation also ends a handshake.
+    final void Function()? untrack = trustService.trackPeerSocket(
+      deviceId,
+      () => socket.close(WebSocketStatus.normalClosure),
+    );
+    if (untrack == null) {
       await socket.close(WebSocketStatus.policyViolation, 'auth_failed');
       return;
     }
@@ -2201,6 +3460,13 @@ class LanSharingRuntime
         secureSession: secureSession,
         capabilities: negotiatedCaps,
         timerScheduler: _timerScheduler,
+        remoteHost: _normalizeIp(remoteHost),
+        onSent:
+            (int bytes) =>
+                trustService.recordTrafficSent(bytes, deviceId: deviceId),
+        onReceived:
+            (int bytes) =>
+                trustService.recordTrafficReceived(bytes, deviceId: deviceId),
       );
       openChannel = channel;
       await channel.send(<String, dynamic>{
@@ -2289,6 +3555,10 @@ class LanSharingRuntime
           secureSession: secureSession,
           secureChannel: channel,
           requestOverallTimeout: transportOptions.requestOverallTimeout,
+          remoteEndpoint:
+              (remoteHost != null && listenPort > 0 && listenPort <= 65535)
+                  ? LanEndpoint(host: remoteHost, port: listenPort)
+                  : null,
           onIncomingRequest: (
             Map<String, dynamic> message,
             Uint8List? binaryPayload,
@@ -2370,8 +3640,22 @@ class LanSharingRuntime
       log.info('LAN server session closed: $deviceId');
       secureSession.close();
     } finally {
+      untrack();
       openChannel?.close();
       if (inboundRegistered) {
+        final Set<String>? queuedSr = _pendingRemoteSrKeysByDevice.remove(
+          deviceId,
+        );
+        if (queuedSr != null) {
+          _cancelledRemoteSrKeys.addAll(queuedSr);
+        }
+        final Set<String>? queuedTts = _pendingRemoteTtsKeysByDevice.remove(
+          deviceId,
+        );
+        if (queuedTts != null) {
+          _cancelledRemoteTtsKeys.addAll(queuedTts);
+        }
+        cancelComputeTasksForDevice(deviceId);
         onPeerSessionClosed?.call(deviceId);
         trustService.unregisterInboundSession(deviceId);
       }
@@ -2418,6 +3702,29 @@ class LanSharingRuntime
         if (target is String) {
           channel.cancelHostRequest(target);
         }
+      } else if ((operation == 'rotate_token' ||
+              operation == 'commit_token') &&
+          channel.capabilities.contains(
+            LanProtocolV2.tokenRotationCapability,
+          )) {
+        String? token;
+        bool ok = false;
+        if (operation == 'rotate_token') {
+          token = await trustService.issueRotatedToken(deviceId);
+          ok = token != null;
+        } else {
+          final Object? hash = (message['params'] as Map?)?['tokenHash'];
+          ok =
+              hash is String &&
+              await trustService.commitRotatedToken(deviceId, hash);
+        }
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': ok,
+          if (token != null) 'token': token,
+        });
       } else if (operation == 'list_galleries') {
         await _handleV2ListGalleries(channel, deviceId, requestId, message);
       } else if (operation == 'gallery_manifest') {
@@ -2432,6 +3739,8 @@ class LanSharingRuntime
               _handleV2Image(channel, deviceId, message, job),
           () => <String, dynamic>{'type': 'image_miss', 'id': requestId},
         );
+      } else if (operation == 'image_stream_url') {
+        await _handleV2ImageStreamUrl(channel, deviceId, requestId, message);
       } else if (operation == 'login_state') {
         await _handleV2LoginState(channel, deviceId, requestId);
       } else if (operation == 'application_history') {
@@ -2444,6 +3753,8 @@ class LanSharingRuntime
         await _handleV2UploadCache(channel, deviceId, requestId, message);
       } else if (operation == 'push_history') {
         await _handleV2PushHistory(channel, deviceId, requestId, message);
+      } else if (operation == 'upload_logs') {
+        await _handleV2UploadLogs(channel, deviceId, requestId, message);
       } else if (operation == 'push_login_state') {
         await _handleV2PushLoginState(channel, deviceId, requestId, message);
       } else if (operation == 'translation_result') {
@@ -2477,64 +3788,55 @@ class LanSharingRuntime
           },
         );
       } else if (operation == 'inpaint_and_embed') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.translationCompute,
+          LanSharePermission.ocrCompute,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
         );
         if (binaryPayload != null && binaryPayload.isNotEmpty) {
           params['imageBytes'] = binaryPayload;
-          trustService.recordTrafficReceived(
-            binaryPayload.length,
-            deviceId: deviceId,
-          );
-        } else {
-          final String incomingEncoded = params['imageData']?.toString() ?? '';
-          if (incomingEncoded.isNotEmpty) {
-            trustService.recordTrafficReceived(
-              incomingEncoded.length,
-              deviceId: deviceId,
-            );
-          }
         }
         unawaited(
-          (() async {
-            final ({List<int> bytes, bool embedded})? result =
-                remoteInpaintEmbedHandler != null
-                    ? await remoteInpaintEmbedHandler!(params)
-                    : null;
-            final bool ok = result != null && result.bytes.isNotEmpty;
-            if (ok) {
-              trustService.recordTrafficSent(
-                result.bytes.length,
-                deviceId: deviceId,
-              );
-            }
-            if (ok && channel.supportsBinaryFrames) {
-              await channel.sendBinary(
-                <String, dynamic>{
-                  'type': 'response',
-                  'id': requestId,
-                  'op': operation,
-                  'ok': true,
-                  'data': <String, dynamic>{'embedded': result.embedded},
-                },
-                result.bytes,
-              );
-            } else {
-              await channel.send(<String, dynamic>{
-                'type': 'response',
-                'id': requestId,
-                'op': operation,
-                'ok': ok,
-                if (ok)
-                  'data': <String, dynamic>{
-                    'imageData': base64UrlEncode(
-                      result.bytes,
-                    ).replaceAll('=', ''),
-                    'embedded': result.embedded,
-                  },
-              });
-            }
-          })().catchError(_logV2HandlerFailure),
+          _heavyRemoteTasks
+              .run<void>(() async {
+                final ({List<int> bytes, bool embedded})? result =
+                    remoteInpaintEmbedHandler != null
+                        ? await remoteInpaintEmbedHandler!(params)
+                        : null;
+                final bool ok = result != null && result.bytes.isNotEmpty;
+                if (ok && channel.supportsBinaryFrames) {
+                  await channel.sendBinary(
+                    <String, dynamic>{
+                      'type': 'response',
+                      'id': requestId,
+                      'op': operation,
+                      'ok': true,
+                      'data': <String, dynamic>{'embedded': result.embedded},
+                    },
+                    result.bytes,
+                  );
+                } else {
+                  await channel.send(<String, dynamic>{
+                    'type': 'response',
+                    'id': requestId,
+                    'op': operation,
+                    'ok': ok,
+                    if (ok)
+                      'data': <String, dynamic>{
+                        'imageData': base64UrlEncode(
+                          result.bytes,
+                        ).replaceAll('=', ''),
+                        'embedded': result.embedded,
+                      },
+                  });
+                }
+              })
+              .catchError(_logV2HandlerFailure),
         );
       } else if (operation == 'compute_put_artifact') {
         await _handleV2ComputePutArtifact(
@@ -2554,6 +3856,14 @@ class LanSharingRuntime
           sessionArtifacts,
         );
       } else if (operation == 'list_ai_models') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+          LanSharePermission.applicationSettings,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final List<Map<String, dynamic>> models =
             remoteModelListHandler != null
                 ? await remoteModelListHandler!()
@@ -2566,6 +3876,14 @@ class LanSharingRuntime
           'data': <String, dynamic>{'models': models},
         });
       } else if (operation == 'download_ai_model') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+          LanSharePermission.applicationSettings,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
         );
@@ -2583,6 +3901,14 @@ class LanSharingRuntime
           'ok': ok,
         });
       } else if (operation == 'delete_ai_model') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+          LanSharePermission.applicationSettings,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
         );
@@ -2599,6 +3925,14 @@ class LanSharingRuntime
           'ok': ok,
         });
       } else if (operation == 'select_ai_model') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+          LanSharePermission.applicationSettings,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
         );
@@ -2616,57 +3950,83 @@ class LanSharingRuntime
           'ok': ok,
         });
       } else if (operation == 'tts_synthesize') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.translationCompute,
+          LanSharePermission.ocrCompute,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
+        )
+          ..['_deviceId'] = deviceId
+          ..['_requestId'] = requestId;
+        final String ttsCancelKey = '$deviceId|$requestId';
+        (_pendingRemoteTtsKeysByDevice[deviceId] ??= <String>{}).add(
+          ttsCancelKey,
         );
-        final int reqBytes = utf8.encode(jsonEncode(params)).length;
-        if (reqBytes > 0) {
-          trustService.recordTrafficReceived(reqBytes, deviceId: deviceId);
-        }
         unawaited(
-          (() async {
-            final List<int>? audioBytes =
-                remoteTtsSynthesizeHandler != null
-                    ? await remoteTtsSynthesizeHandler!(params)
-                    : null;
-            final bool ok = audioBytes != null && audioBytes.isNotEmpty;
-            if (ok) {
-              trustService.recordTrafficSent(
-                audioBytes.length,
-                deviceId: deviceId,
-              );
-            }
-            if (ok && channel.supportsBinaryFrames) {
-              await channel.sendBinary(
-                <String, dynamic>{
-                  'type': 'response',
-                  'id': requestId,
-                  'op': operation,
-                  'ok': true,
-                  'data': <String, dynamic>{},
-                },
-                audioBytes,
-              );
-            } else {
-              await channel.send(<String, dynamic>{
-                'type': 'response',
-                'id': requestId,
-                'op': operation,
-                'ok': ok,
-                if (ok)
-                  'data': <String, dynamic>{
-                    'audio': base64UrlEncode(audioBytes).replaceAll('=', ''),
-                  },
-              });
-            }
-          })().catchError(_logV2HandlerFailure),
+          _ttsRemoteTasks
+              .run<void>(() async {
+                _pendingRemoteTtsKeysByDevice[deviceId]?.remove(ttsCancelKey);
+                if (_cancelledRemoteTtsKeys.remove(ttsCancelKey)) {
+                  log.debug(
+                    'LAN remote TTS skipped (cancelled in queue): $ttsCancelKey',
+                  );
+                  return;
+                }
+                final List<int>? audioBytes =
+                    remoteTtsSynthesizeHandler != null
+                        ? await remoteTtsSynthesizeHandler!(params)
+                        : null;
+                _cancelledRemoteTtsKeys.remove(ttsCancelKey);
+                final bool ok = audioBytes != null && audioBytes.isNotEmpty;
+                if (ok && channel.supportsBinaryFrames) {
+                  await channel.sendBinary(
+                    <String, dynamic>{
+                      'type': 'response',
+                      'id': requestId,
+                      'op': operation,
+                      'ok': true,
+                      'data': <String, dynamic>{},
+                    },
+                    audioBytes,
+                  );
+                } else {
+                  await channel.send(<String, dynamic>{
+                    'type': 'response',
+                    'id': requestId,
+                    'op': operation,
+                    'ok': ok,
+                    if (ok)
+                      'data': <String, dynamic>{
+                        'audio': base64UrlEncode(audioBytes).replaceAll('=', ''),
+                      },
+                  });
+                }
+              })
+              .catchError(_logV2HandlerFailure),
         );
       } else if (operation == 'cancel_super_resolve') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.imageCache,
+          LanSharePermission.downloads,
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
         );
         final String targetRequestId = params['requestId']?.toString() ?? '';
         if (targetRequestId.isNotEmpty) {
+          if (_cancelledRemoteSrKeys.length >= 256) {
+            _cancelledRemoteSrKeys.remove(_cancelledRemoteSrKeys.first);
+          }
+          _cancelledRemoteSrKeys.add('$deviceId|$targetRequestId');
           remoteSuperResolveCancelHandler?.call(deviceId, targetRequestId);
         }
         await channel.send(<String, dynamic>{
@@ -2676,6 +4036,15 @@ class LanSharingRuntime
           'ok': true,
         });
       } else if (operation == 'super_resolve_image') {
+        if (!_hasAnyPermission(deviceId, const {
+          LanSharePermission.imageCache,
+          LanSharePermission.downloads,
+          LanSharePermission.ocrCompute,
+          LanSharePermission.translationCompute,
+        })) {
+          await _sendPermissionDenied(channel, requestId, operation);
+          return;
+        }
         final Map<String, dynamic> params = Map<String, dynamic>.from(
           message['params'] as Map? ?? const {},
         )
@@ -2683,58 +4052,52 @@ class LanSharingRuntime
           ..['_requestId'] = requestId;
         if (binaryPayload != null && binaryPayload.isNotEmpty) {
           params['imageBytes'] = binaryPayload;
-          trustService.recordTrafficReceived(
-            binaryPayload.length,
-            deviceId: deviceId,
-          );
-        } else {
-          final String incomingEncoded = params['imageData']?.toString() ?? '';
-          if (incomingEncoded.isNotEmpty) {
-            trustService.recordTrafficReceived(
-              incomingEncoded.length,
-              deviceId: deviceId,
-            );
-          }
         }
+        final String srCancelKey = '$deviceId|$requestId';
+        (_pendingRemoteSrKeysByDevice[deviceId] ??= <String>{}).add(
+          srCancelKey,
+        );
         unawaited(
-          (() async {
-            final List<int>? imageBytes =
-                remoteSuperResolveHandler != null
-                    ? await remoteSuperResolveHandler!(params)
-                    : null;
-            final bool ok = imageBytes != null && imageBytes.isNotEmpty;
-            if (ok) {
-              trustService.recordTrafficSent(
-                imageBytes.length,
-                deviceId: deviceId,
-              );
-            }
-            if (ok && channel.supportsBinaryFrames) {
-              await channel.sendBinary(
-                <String, dynamic>{
-                  'type': 'response',
-                  'id': requestId,
-                  'op': operation,
-                  'ok': true,
-                  'data': <String, dynamic>{},
-                },
-                imageBytes,
-              );
-            } else {
-              await channel.send(<String, dynamic>{
-                'type': 'response',
-                'id': requestId,
-                'op': operation,
-                'ok': ok,
-                if (ok)
-                  'data': <String, dynamic>{
-                    'imageData': base64UrlEncode(
-                      imageBytes,
-                    ).replaceAll('=', ''),
-                  },
-              });
-            }
-          })().catchError(_logV2HandlerFailure),
+          _heavyRemoteTasks
+              .run<void>(() async {
+                _pendingRemoteSrKeysByDevice[deviceId]?.remove(srCancelKey);
+                if (_cancelledRemoteSrKeys.remove(srCancelKey)) {
+                  log.debug('LAN remote SR skipped (cancelled in queue): $srCancelKey');
+                  return;
+                }
+                final List<int>? imageBytes =
+                    remoteSuperResolveHandler != null
+                        ? await remoteSuperResolveHandler!(params)
+                        : null;
+                _cancelledRemoteSrKeys.remove(srCancelKey);
+                final bool ok = imageBytes != null && imageBytes.isNotEmpty;
+                if (ok && channel.supportsBinaryFrames) {
+                  await channel.sendBinary(
+                    <String, dynamic>{
+                      'type': 'response',
+                      'id': requestId,
+                      'op': operation,
+                      'ok': true,
+                      'data': <String, dynamic>{},
+                    },
+                    imageBytes,
+                  );
+                } else {
+                  await channel.send(<String, dynamic>{
+                    'type': 'response',
+                    'id': requestId,
+                    'op': operation,
+                    'ok': ok,
+                    if (ok)
+                      'data': <String, dynamic>{
+                        'imageData': base64UrlEncode(
+                          imageBytes,
+                        ).replaceAll('=', ''),
+                      },
+                  });
+                }
+              })
+              .catchError(_logV2HandlerFailure),
         );
       } else {
         log.debug(
@@ -2894,12 +4257,22 @@ class LanSharingRuntime
     }
     final List<LanSharedGallerySummary> summaries =
         _galleryListOverride?.call() ?? _localGallerySummaries();
-    final String revision = summaries
-        .map(
-          (LanSharedGallerySummary gallery) =>
-              '${gallery.gid}:${gallery.pageCount}',
-        )
-        .join('|');
+    // Opaque to the peer and repeated on every page, so keep it short.
+    final String revision =
+        summaries.isEmpty
+            ? ''
+            : sha1
+                .convert(
+                  utf8.encode(
+                    summaries
+                        .map(
+                          (LanSharedGallerySummary gallery) =>
+                              '${gallery.gid}:${gallery.pageCount}',
+                        )
+                        .join('|'),
+                  ),
+                )
+                .toString();
     final Map<String, dynamic> params = Map<String, dynamic>.from(
       request['params'] as Map? ?? const <String, dynamic>{},
     );
@@ -3104,6 +4477,165 @@ class LanSharingRuntime
 
   /// Imports an application-history payload a peer pushed back after pulling,
   /// so both devices end up with both sides' histories.
+  Future<int> uploadRecentLogsToHost({
+    String? deviceId,
+    int maxFiles = 10,
+    int maxBytesPerFile = 256 * 1024,
+  }) async {
+    if (!_started || !trustService.isEnabled) {
+      return 0;
+    }
+    final List<Map<String, String>> files = await log.collectRecentLogs(
+      maxFiles: maxFiles,
+      maxBytesPerFile: maxBytesPerFile,
+    );
+    return trustService.uploadLogsToPeer(deviceId: deviceId, files: files);
+  }
+
+  Future<void> _handleV2UploadLogs(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> message,
+  ) async {
+    if (trustService.deviceById(deviceId) == null) {
+      await _sendPermissionDenied(channel, requestId, 'upload_logs');
+      return;
+    }
+    const int maxUploadedFiles = 10;
+    const int maxUploadedBytesPerFile = 256 * 1024;
+    const int maxTotalFilesPerDevice = 20;
+    const int maxTotalBytesPerDevice = 5 * 1024 * 1024;
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      message['params'] as Map? ?? const {},
+    );
+    final String rawDeviceName =
+        (params['deviceName'] is String ? params['deviceName'] as String : '')
+            .replaceAll(RegExp(r'[\r\n\x00-\x1F\x7F]'), ' ')
+            .trim();
+    final String deviceName =
+        rawDeviceName.isEmpty ? deviceId : rawDeviceName;
+    final List<dynamic> rawFiles = params['files'] as List? ?? const [];
+    final String sanitizedDeviceId = deviceId.replaceAll(
+      RegExp(r'[^A-Za-z0-9._-]'),
+      '_',
+    );
+    final String safeDeviceId =
+        sanitizedDeviceId.isEmpty ||
+                sanitizedDeviceId == '.' ||
+                sanitizedDeviceId == '..'
+            ? 'unknown_device'
+            : sanitizedDeviceId;
+    int written = 0;
+    try {
+      final Directory remoteDir = Directory(
+        path.join(pathService.tempDir.path, 'logs', 'remote', safeDeviceId),
+      );
+      await remoteDir.create(recursive: true);
+      final DateTime cutoff = DateTime.now().subtract(
+        LogService.maxLogRetention,
+      );
+      await for (final FileSystemEntity entity in remoteDir.list()) {
+        if (entity is File) {
+          try {
+            if ((await entity.stat()).modified.isBefore(cutoff)) {
+              await entity.delete();
+            }
+          } on Object {
+            // Best-effort pruning.
+          }
+        }
+      }
+      for (final dynamic item in rawFiles.take(maxUploadedFiles)) {
+        if (item is! Map) {
+          continue;
+        }
+        final Object? rawNameObj = item['name'];
+        final Object? rawContentObj = item['content'];
+        if (rawNameObj is! String || rawContentObj is! String) {
+          continue;
+        }
+        final String rawName = rawNameObj.trim();
+        final String content = rawContentObj;
+        if (rawName.isEmpty || content.isEmpty) {
+          continue;
+        }
+        final List<int> contentBytes = utf8.encode(content);
+        if (contentBytes.length > maxUploadedBytesPerFile) {
+          continue;
+        }
+        final String safeName = path
+            .basename(rawName)
+            .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+        if (safeName.isEmpty ||
+            safeName == '.' ||
+            safeName == '..' ||
+            !safeName.endsWith('.log')) {
+          continue;
+        }
+        final File target = File(path.join(remoteDir.path, safeName));
+        await target.writeAsBytes(contentBytes, flush: true);
+        written++;
+      }
+      // Enforce per-device total file count & byte quota.
+      final List<({File file, DateTime modified, int size})> existingLogs =
+          <({File file, DateTime modified, int size})>[];
+      int totalBytes = 0;
+      await for (final FileSystemEntity entity in remoteDir.list()) {
+        if (entity is File && entity.path.endsWith('.log')) {
+          try {
+            final FileStat st = await entity.stat();
+            existingLogs.add((
+              file: entity,
+              modified: st.modified,
+              size: st.size,
+            ));
+            totalBytes += st.size;
+          } on Object {
+            // Skip unreadable entries.
+          }
+        }
+      }
+      existingLogs.sort((a, b) => a.modified.compareTo(b.modified));
+      int remainingFiles = existingLogs.length;
+      for (final entry in existingLogs) {
+        if (remainingFiles <= maxTotalFilesPerDevice &&
+            totalBytes <= maxTotalBytesPerDevice) {
+          break;
+        }
+        try {
+          await entry.file.delete();
+          remainingFiles--;
+          totalBytes -= entry.size;
+        } on Object {
+          // Best-effort pruning.
+        }
+      }
+      log.info(
+        'LAN received uploaded logs from $safeDeviceId ($deviceName): '
+        '$written file(s)',
+      );
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_logs',
+        'ok': true,
+        'data': <String, dynamic>{
+          'count': written,
+        },
+      });
+    } on Object catch (error, stackTrace) {
+      log.error('LAN upload_logs failed from $safeDeviceId', error, stackTrace);
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_logs',
+        'ok': false,
+        'error': 'upload_logs_failed',
+      });
+    }
+  }
+
   Future<void> _handleV2PushHistory(
     _LanV2SocketChannel channel,
     String deviceId,
@@ -3324,10 +4856,6 @@ class LanSharingRuntime
         targetLanguage: targetLanguage,
         result: parsed,
       );
-      trustService.recordTrafficReceived(
-        utf8.encode(jsonEncode(rawResult)).length,
-        deviceId: deviceId,
-      );
       await channel.send(<String, dynamic>{
         'type': 'response',
         'id': requestId,
@@ -3386,6 +4914,18 @@ class LanSharingRuntime
       return;
     }
     final String effectiveUrl = effectiveEHImageUrl(rawUrl.trim());
+    final Uri? parsedUri = Uri.tryParse(effectiveUrl);
+    if (parsedUri == null ||
+        !await _isSafeRemoteImageUri(parsedUri, resolveDns: false)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'fetch_url_image',
+        'ok': false,
+        'error': 'invalid_url',
+      });
+      return;
+    }
     try {
       List<int>? bytes;
       if (!forceRefresh) {
@@ -3395,9 +4935,22 @@ class LanSharingRuntime
         );
         if (existing != null && await existing.length() > 0) {
           bytes = await existing.readAsBytes();
+          if (_imageCacheDirectoryOverride == null) {
+            smartCacheService.recordImageAccess(path.basename(existing.path));
+          }
         }
       }
       if (bytes == null || bytes.isEmpty) {
+        if (!await _isSafeRemoteImageUri(parsedUri, resolveDns: true)) {
+          await channel.send(<String, dynamic>{
+            'type': 'response',
+            'id': requestId,
+            'op': 'fetch_url_image',
+            'ok': false,
+            'error': 'invalid_url',
+          });
+          return;
+        }
         bytes = await _downloadImageBytes(effectiveUrl);
         if (bytes != null && bytes.isNotEmpty) {
           final String cacheKey = normalizedImageCacheKey(effectiveUrl);
@@ -3442,7 +4995,6 @@ class LanSharingRuntime
       if (job.cancelled) {
         return;
       }
-      trustService.recordTrafficSent(bytes.length, deviceId: deviceId);
       if (channel.supportsBinaryFrames) {
         await channel.sendBinary(
           <String, dynamic>{
@@ -3569,7 +5121,6 @@ class LanSharingRuntime
         bytes.length,
         uploadedByPeer: true,
       );
-      trustService.recordTrafficReceived(bytes.length, deviceId: deviceId);
     }
     await channel.send(<String, dynamic>{
       'type': 'response',
@@ -3658,7 +5209,6 @@ class LanSharingRuntime
         },
       });
     }
-    trustService.recordTrafficSent(bytes.length, deviceId: deviceId);
   }
 
   /// Commands this device to download a gallery on behalf of a trusted peer —
@@ -3790,11 +5340,35 @@ class LanSharingRuntime
         _imageCacheDirectoryOverride ??
         extendedImageDiskCacheDirectory ??
         await getExtendedImageDiskCacheDirectory();
-    if (key.isEmpty ||
-        key.contains('/') ||
-        key.contains('..') ||
-        bytes.isEmpty ||
-        cacheDirectory == null) {
+    if (cacheDirectory == null || cacheDirectory.isEmpty) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_cache',
+        'ok': false,
+        'error': 'invalid_cache',
+      });
+      return;
+    }
+    final String normalizedCache = path.normalize(cacheDirectory);
+    final String safeKey = key.trim();
+    if (!RegExp(r'^[A-Za-z0-9._-]{1,128}$').hasMatch(safeKey) ||
+        safeKey == '.' ||
+        safeKey == '..' ||
+        bytes.isEmpty) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'upload_cache',
+        'ok': false,
+        'error': 'invalid_cache',
+      });
+      return;
+    }
+    final String targetPath = path.normalize(
+      path.join(normalizedCache, safeKey),
+    );
+    if (!path.isWithin(normalizedCache, targetPath)) {
       await channel.send(<String, dynamic>{
         'type': 'response',
         'id': requestId,
@@ -3832,8 +5406,11 @@ class LanSharingRuntime
         return;
       }
     }
+    final String targetFilePath = path.normalize(
+      path.join(path.normalize(cacheDirectory), key.trim()),
+    );
     try {
-      final File target = File(path.join(cacheDirectory, key));
+      final File target = File(targetFilePath);
       await target.parent.create(recursive: true);
       final File temporary = File(
         '${target.path}.lan-${DateTime.now().microsecondsSinceEpoch}',
@@ -3872,6 +5449,418 @@ class LanSharingRuntime
     }
   }
 
+  void _pruneStreamTokens() {
+    final DateTime now = DateTime.now();
+    _streamTokens.removeWhere((_, entry) => now.isAfter(entry.expiresAt));
+    while (_streamTokens.length >= _maxStreamTokens) {
+      _streamTokens.remove(_streamTokens.keys.first);
+    }
+  }
+
+  static bool _isPrivateOrReservedAddress(InternetAddress addr) {
+    if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) {
+      return true;
+    }
+    final Uint8List raw = addr.rawAddress;
+    if (raw.length == 4) {
+      final int b0 = raw[0];
+      final int b1 = raw[1];
+      if (b0 == 0 || b0 == 10 || b0 == 127) {
+        return true;
+      }
+      if (b0 == 169 && b1 == 254) {
+        return true;
+      }
+      if (b0 == 172 && b1 >= 16 && b1 <= 31) {
+        return true;
+      }
+      if (b0 == 192 && b1 == 168) {
+        return true;
+      }
+      if (b0 == 100 && b1 >= 64 && b1 <= 127) {
+        return true;
+      }
+    } else if (raw.length == 16) {
+      final bool isUnspecified = raw.every((int b) => b == 0);
+      if (isUnspecified) {
+        return true;
+      }
+      // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+      final bool isV4Mapped =
+          raw.sublist(0, 10).every((int b) => b == 0) &&
+          raw[10] == 0xff &&
+          raw[11] == 0xff;
+      if (isV4Mapped) {
+        return _isPrivateOrReservedAddress(
+          InternetAddress.fromRawAddress(Uint8List.sublistView(raw, 12, 16)),
+        );
+      }
+      // Unique local (fc00::/7)
+      if ((raw[0] & 0xfe) == 0xfc) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _isSafeRemoteImageUri(Uri uri, {bool resolveDns = true}) async {
+    if (uri.scheme != 'https' && uri.scheme != 'http') {
+      return false;
+    }
+    final String host = uri.host.toLowerCase();
+    if (host.isEmpty || host == 'localhost' || host.endsWith('.local')) {
+      return false;
+    }
+    final InternetAddress? literal = InternetAddress.tryParse(host);
+    if (literal != null) {
+      return !_isPrivateOrReservedAddress(literal);
+    }
+    final bool isAllowedDomain =
+        host == 'e-hentai.org' ||
+        host.endsWith('.e-hentai.org') ||
+        host == 'exhentai.org' ||
+        host.endsWith('.exhentai.org') ||
+        host == 'ehgt.org' ||
+        host.endsWith('.ehgt.org') ||
+        host == 'hath.network' ||
+        host.endsWith('.hath.network');
+    if (!isAllowedDomain) {
+      return false;
+    }
+    if (!resolveDns) {
+      return true;
+    }
+    if (networkSetting.proxyType.value != JProxyType.direct) {
+      return true;
+    }
+    try {
+      final List<InternetAddress> resolved = await InternetAddress.lookup(
+        host,
+      ).timeout(const Duration(seconds: 3));
+      if (resolved.isEmpty) {
+        return false;
+      }
+      return resolved.every(
+        (InternetAddress addr) => !_isPrivateOrReservedAddress(addr),
+      );
+    } on Object {
+      return false;
+    }
+  }
+
+  static Uint8List? _decodeStreamBytes(String? encoded, int expectedLength) {
+    if (encoded == null || encoded.isEmpty) {
+      return null;
+    }
+    try {
+      final Uint8List bytes = base64Url.decode(base64Url.normalize(encoded));
+      return bytes.length == expectedLength ? bytes : null;
+    } on Object {
+      return null;
+    }
+  }
+
+  ({String token, String streamKey, String streamNonce}) _issueStreamToken({
+    required String filePath,
+    required String deviceId,
+    required LanSharePermission requiredPermission,
+    required String? peerIp,
+    required int size,
+    required String contentType,
+  }) {
+    _pruneStreamTokens();
+    final Uint8List raw = Uint8List(24);
+    final Uint8List key = Uint8List(32);
+    final Uint8List nonce = Uint8List(12);
+    for (int i = 0; i < raw.length; i++) {
+      raw[i] = _secureRandom.nextInt(256);
+    }
+    for (int i = 0; i < key.length; i++) {
+      key[i] = _secureRandom.nextInt(256);
+    }
+    for (int i = 0; i < nonce.length; i++) {
+      nonce[i] = _secureRandom.nextInt(256);
+    }
+    final String token = base64Url.encode(raw).replaceAll('=', '');
+    _streamTokens[token] = (
+      filePath: filePath,
+      deviceId: deviceId,
+      requiredPermission: requiredPermission,
+      peerIp: _normalizeIp(peerIp),
+      size: size,
+      contentType: contentType,
+      key: key,
+      nonce: nonce,
+      expiresAt: DateTime.now().add(_streamTokenTtl),
+    );
+    return (
+      token: token,
+      streamKey: base64UrlEncode(key).replaceAll('=', ''),
+      streamNonce: base64UrlEncode(nonce).replaceAll('=', ''),
+    );
+  }
+
+  static String _guessImageContentType(String filePath) {
+    final String ext = path.extension(filePath).toLowerCase();
+    return switch (ext) {
+      '.jpg' || '.jpeg' => 'image/jpeg',
+      '.png' => 'image/png',
+      '.webp' => 'image/webp',
+      '.gif' => 'image/gif',
+      '.avif' => 'image/avif',
+      _ => 'application/octet-stream',
+    };
+  }
+
+  Future<void> _handleV2ImageStreamRequest(HttpRequest request) async {
+    if (!trustService.isEnabled) {
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      await request.response.close();
+      return;
+    }
+    _pruneStreamTokens();
+    final String? authHeader = request.headers.value(
+      HttpHeaders.authorizationHeader,
+    );
+    final String token =
+        (authHeader != null && authHeader.startsWith('Bearer '))
+            ? authHeader.substring(7).trim()
+            : '';
+    if (token.isEmpty) {
+      request.response.statusCode = HttpStatus.unauthorized;
+      await request.response.close();
+      return;
+    }
+    final entry = _streamTokens[token];
+    if (entry == null) {
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+    final TrustedLanDevice? device = trustService.deviceById(entry.deviceId);
+    if (device == null ||
+        !device.permissions.contains(entry.requiredPermission)) {
+      _streamTokens.remove(token);
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+    final String? remoteIp = _normalizeIp(
+      request.connectionInfo?.remoteAddress.address,
+    );
+    if (entry.peerIp != null && remoteIp != null && entry.peerIp != remoteIp) {
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+    final File file = File(entry.filePath);
+    if (!await file.exists()) {
+      _streamTokens.remove(token);
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+    final HttpResponse response = request.response;
+    response.statusCode = HttpStatus.ok;
+    response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'application/octet-stream',
+    );
+    response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    if (request.method == 'HEAD') {
+      await response.close();
+      return;
+    }
+    _streamTokens.remove(token);
+    try {
+      final int plainBytes = await _LanStreamCipher.encryptFileToSink(
+        file: file,
+        sink: response,
+        key: entry.key,
+        baseNonce: entry.nonce,
+      );
+      await response.close();
+      log.debug(
+        'LAN HTTP stream served (encrypted) to ${entry.deviceId}: $plainBytes bytes',
+      );
+    } on SocketException {
+      // Client aborted/disconnected mid-stream.
+    } on HttpException {
+      // Client aborted/disconnected mid-stream.
+    }
+  }
+
+  Future<({File file, Map<String, dynamic> image})?> _resolveLocalDownloadFile(
+    String galleryUrl,
+    int pageIndex,
+  ) async {
+    final GalleryDownloadedData? gallery = _findDownloadedGallery(galleryUrl);
+    if (gallery == null) {
+      return null;
+    }
+    final GalleryDownloadInfo? info =
+        galleryDownloadService.galleryDownloadInfos[gallery.gid];
+    if (info == null || pageIndex < 0 || pageIndex >= info.pageCount) {
+      return null;
+    }
+    final GalleryImage? image = await info.imageAt(pageIndex);
+    if (image == null ||
+        image.downloadStatus != DownloadStatus.downloaded ||
+        image.path == null ||
+        image.path!.isEmpty) {
+      return null;
+    }
+    final File file = File(
+      DownloadPathResolver.computeImageDownloadAbsolutePathFromRelativePath(
+        image.path!,
+      ),
+    );
+    if (!await file.exists()) {
+      log.debug('LAN download miss: $galleryUrl #$pageIndex');
+      return null;
+    }
+    log.debug('LAN download hit (stream): $galleryUrl #$pageIndex');
+    return (
+      file: file,
+      image:
+          image.copyWith(downloadStatus: DownloadStatus.none).toJson()
+            ..['path'] = null,
+    );
+  }
+
+  Future<({File file, Map<String, dynamic> image})?>
+  _resolveLocalImageCacheFile(String href) async {
+    GalleryImage? image = _imagePageManifest[_canonicalImagePageKey(href)];
+    if (image == null) {
+      return null;
+    }
+    final String? cacheDirectory =
+        _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory;
+    if (cacheDirectory == null) {
+      return null;
+    }
+    final File? file = await findCompatibleImageCacheFile(
+      directory: cacheDirectory,
+      url: effectiveEHImageUrl(image.url),
+    );
+    if (file == null) {
+      return null;
+    }
+    if (_imageCacheDirectoryOverride == null) {
+      smartCacheService.recordImageAccess(path.basename(file.path));
+    }
+    return (file: file, image: image.toJson()..['path'] = null);
+  }
+
+  Future<void> _handleV2ImageStreamUrl(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'image_stream_url',
+        'ok': false,
+        'error': 'unauthorized',
+      });
+      return;
+    }
+    final bool allowCache = device.permissions.contains(
+      LanSharePermission.imageCache,
+    );
+    final bool allowDownloads = device.permissions.contains(
+      LanSharePermission.downloads,
+    );
+    if (!allowCache && !allowDownloads) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'image_stream_url',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final String href = params['href'] as String? ?? '';
+    final String galleryUrl = params['galleryUrl'] as String? ?? '';
+    final int? pageIndex = (params['pageIndex'] as num?)?.toInt();
+
+    ({File file, Map<String, dynamic> image})? resolved;
+    LanSharePermission requiredPermission = LanSharePermission.downloads;
+    if (allowDownloads && galleryUrl.isNotEmpty && pageIndex != null) {
+      try {
+        resolved = await _resolveLocalDownloadFile(galleryUrl, pageIndex);
+        if (resolved != null) {
+          requiredPermission = LanSharePermission.downloads;
+        }
+      } on Object catch (error) {
+        _logV2HandlerFailure(error);
+      }
+    }
+    if (resolved == null && allowCache && href.isNotEmpty) {
+      try {
+        resolved = await _resolveLocalImageCacheFile(href);
+        if (resolved != null) {
+          requiredPermission = LanSharePermission.imageCache;
+        }
+      } on Object catch (error) {
+        _logV2HandlerFailure(error);
+      }
+    }
+    if (resolved == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'image_stream_url',
+        'ok': false,
+        'error': 'not_found',
+      });
+      return;
+    }
+    final int size = await resolved.file.length();
+    if (size <= 0 || size > LanProtocolV2.maxImageBytes) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'image_stream_url',
+        'ok': false,
+        'error': 'invalid_size',
+      });
+      return;
+    }
+    final String contentType = _guessImageContentType(resolved.file.path);
+    final issued = _issueStreamToken(
+      filePath: resolved.file.path,
+      deviceId: deviceId,
+      requiredPermission: requiredPermission,
+      peerIp: channel.remoteHost,
+      size: size,
+      contentType: contentType,
+    );
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'image_stream_url',
+      'ok': true,
+      'data': <String, dynamic>{
+        'token': issued.token,
+        'path': '/v2/image?token=${issued.token}',
+        'size': size,
+        'contentType': contentType,
+        'streamKey': issued.streamKey,
+        'streamNonce': issued.streamNonce,
+        'image': resolved.image,
+      },
+    });
+  }
+
   Future<void> _handleV2Image(
     _LanV2SocketChannel channel,
     String deviceId,
@@ -3907,7 +5896,19 @@ class LanSharingRuntime
     final String galleryUrl = params['galleryUrl'] as String? ?? '';
     final int? pageIndex = (params['pageIndex'] as num?)?.toInt();
     LanSharedImage? shared;
-    if (allowCache) {
+    // Check downloaded galleries before online image cache so a host in
+    // server mode never tries to fetch a page over the network when it is
+    // already stored locally on disk.
+    if (allowDownloads && galleryUrl.isNotEmpty && pageIndex != null) {
+      try {
+        shared =
+            await (_downloadResolverOverride?.call(galleryUrl, pageIndex) ??
+                _resolveLocalDownload(galleryUrl, pageIndex));
+      } on Object catch (error) {
+        _logV2HandlerFailure(error);
+      }
+    }
+    if ((shared == null || shared.bytes.isEmpty) && allowCache) {
       try {
         shared =
             await (_imageCacheResolverOverride?.call(href) ??
@@ -3915,14 +5916,6 @@ class LanSharingRuntime
       } on Object catch (error) {
         _logV2HandlerFailure(error);
       }
-    }
-    if ((shared == null || shared.bytes.isEmpty) &&
-        allowDownloads &&
-        galleryUrl.isNotEmpty &&
-        pageIndex != null) {
-      shared =
-          await (_downloadResolverOverride?.call(galleryUrl, pageIndex) ??
-              _resolveLocalDownload(galleryUrl, pageIndex));
     }
     if (job.cancelled) {
       return;
@@ -3995,7 +5988,6 @@ class LanSharingRuntime
         }, bulk: true, priority: job.priority);
       }
     }
-    trustService.recordTrafficSent(shared.bytes.length, deviceId: deviceId);
     log.debug(
       'LAN image served to $deviceId: $href ${shared.bytes.length} bytes',
     );
@@ -4088,6 +6080,9 @@ class LanSharingRuntime
     );
     if (file != null) {
       log.debug('LAN image cache hit: ${_canonicalImagePageKey(href)}');
+      if (_imageCacheDirectoryOverride == null) {
+        smartCacheService.recordImageAccess(path.basename(file.path));
+      }
       return LanSharedImage(
         image: image.toJson(),
         bytes: await file.readAsBytes(),
@@ -4244,12 +6239,22 @@ class LanSharingRuntime
   Future<void> _saveImagePageManifest() async {
     final File file = _imagePageManifestFile;
     await file.parent.create(recursive: true);
-    await file.writeAsString(
-      jsonEncode(
-        _imagePageManifest.map((key, value) => MapEntry(key, value.toJson())),
-      ),
-      flush: true,
+    final File temp = File(
+      '${file.path}.tmp-${DateTime.now().microsecondsSinceEpoch}-${++_tempFileSeq}',
     );
+    try {
+      await temp.writeAsString(
+        jsonEncode(
+          _imagePageManifest.map((key, value) => MapEntry(key, value.toJson())),
+        ),
+        flush: true,
+      );
+      await temp.rename(file.path);
+    } finally {
+      if (await temp.exists()) {
+        await temp.delete();
+      }
+    }
   }
 
   Future<Map<String, dynamic>> _postJson(
@@ -4281,12 +6286,12 @@ class LanSharingRuntime
         final HttpClientResponse response = await request.close().timeout(
           timeout,
         );
+        if (response.statusCode != HttpStatus.ok) {
+          throw _LanHttpStatusException(response.statusCode, uri);
+        }
         final dynamic decoded = await _readClientJson(response);
-        if (response.statusCode != HttpStatus.ok || decoded is! Map) {
-          throw HttpException(
-            'LAN request failed with ${response.statusCode}',
-            uri: uri,
-          );
+        if (decoded is! Map) {
+          throw _LanHttpStatusException(response.statusCode, uri);
         }
         return Map<String, dynamic>.from(decoded);
       } on Object catch (error, stack) {
@@ -4507,9 +6512,14 @@ class _LanV2SocketChannel {
   final StreamIterator<dynamic> iterator;
   final LanSecureSession secureSession;
   final Set<String> capabilities;
+  final String? remoteHost;
   final Map<String, _LanHostRequest> hostRequests = {};
   late final LanSendScheduler scheduler;
   int _unacknowledgedBytes = 0;
+
+  /// Traffic is counted here, per wire frame, so that every operation is
+  /// covered in both directions and rates follow the real transfer.
+  final void Function(int bytes) onReceived;
 
   _LanV2SocketChannel({
     required this.socket,
@@ -4517,10 +6527,16 @@ class _LanV2SocketChannel {
     required this.secureSession,
     required this.capabilities,
     required LanTimerScheduler timerScheduler,
+    required void Function(int bytes) onSent,
+    required this.onReceived,
+    this.remoteHost,
   }) {
     scheduler = LanSendScheduler(
       session: secureSession,
-      write: socket.add,
+      write: (Object frame) {
+        socket.add(frame);
+        onSent(frame is List<int> ? frame.length : (frame as String).length);
+      },
       onFatal: (Object error) => unawaited(socket.close()),
       timerScheduler: timerScheduler,
       flowControl: _flowControl,
@@ -4592,6 +6608,7 @@ class _LanV2SocketChannel {
 
   /// Call after decrypting a wire frame of [wireBytes].
   void noteReceived(int wireBytes) {
+    onReceived(wireBytes);
     if (!_flowControl) {
       return;
     }
@@ -4692,7 +6709,8 @@ class _WebSocketLanPeerSession
         LanComputeSession,
         LanModelManagementSession,
         LanEndpointSession,
-        LanProbeableSession {
+        LanProbeableSession,
+        LanTokenRotationSession {
   @override
   final LanEndpoint? remoteEndpoint;
   final LanTimerScheduler _timerScheduler;
@@ -4709,6 +6727,7 @@ class _WebSocketLanPeerSession
   final void Function(int bytes) _onBytesReceived;
   final Completer<void> _closed = Completer<void>();
   final LanPendingRequestRegistry<LanSharedImage?> _pending;
+  final LanPendingRequestRegistry<Map<String, dynamic>?> _pendingStreamUrls;
   final LanPendingRequestRegistry<List<LanSharedGallerySummary>>
   _pendingListGalleries;
   final LanPendingRequestRegistry<LanSharedGalleryPage> _pendingGalleryPages;
@@ -4728,6 +6747,11 @@ class _WebSocketLanPeerSession
   final LanPendingRequestRegistry<({List<int> bytes, bool embedded})?>
       _pendingRemoteInpaint;
   final LanPendingRequestRegistry<bool> _pendingDownloads;
+  late final LanPendingRequestRegistry<Map<String, dynamic>?>
+  _pendingRotations = LanPendingRequestRegistry<Map<String, dynamic>?>(
+    timerScheduler: _timerScheduler,
+    timeout: LanSharingRuntime.uploadRequestTimeout,
+  );
   final LanPendingRequestRegistry<bool> _pendingUploads;
   final LanSecureSession? _secureSession;
   final _LanV2SocketChannel? _secureChannel;
@@ -4786,15 +6810,19 @@ class _WebSocketLanPeerSession
        _pendingListGalleries =
            LanPendingRequestRegistry<List<LanSharedGallerySummary>>(
              timerScheduler: timerScheduler,
-             timeout: LanSharingRuntime.pendingRequestTimeout,
+             timeout: LanDeviceTrustService.metadataRequestTimeout,
            ),
        _pendingGalleryPages = LanPendingRequestRegistry<LanSharedGalleryPage>(
          timerScheduler: timerScheduler,
-         timeout: LanSharingRuntime.pendingRequestTimeout,
+         timeout: LanDeviceTrustService.metadataRequestTimeout,
        ),
        _pendingManifests = LanPendingRequestRegistry<LanGalleryManifest?>(
          timerScheduler: timerScheduler,
-         timeout: LanSharingRuntime.pendingRequestTimeout,
+         timeout: LanDeviceTrustService.metadataRequestTimeout,
+       ),
+       _pendingStreamUrls = LanPendingRequestRegistry<Map<String, dynamic>?>(
+         timerScheduler: timerScheduler,
+         timeout: const Duration(seconds: 6),
        ),
        _pendingUnifiedState =
            LanPendingRequestRegistry<LanUnifiedStatePayload?>(
@@ -4951,6 +6979,13 @@ class _WebSocketLanPeerSession
       _logWarningSafe('LAN client session read ended with error: $error');
       unawaited(log.trace(stack).catchError((Object _) {}));
     } finally {
+      // Complete `closed` before the pending requests below answer null: the
+      // trust service retires the session on `closed` and a request that was
+      // cut off half way must then see the session vanish instead of a quiet
+      // null that reads as "the peer has no such image".
+      if (!_closed.isCompleted) {
+        _closed.complete();
+      }
       _secureChannel?.close();
       await _iterator.cancel();
       for (final LanScheduledTask timer in _progressLimits.values) {
@@ -4968,6 +7003,7 @@ class _WebSocketLanPeerSession
         ),
       );
       _pendingManifests.completeAll(null);
+      _pendingStreamUrls.completeAll(null);
       _pendingUnifiedState.completeAll(null);
       _pendingApplicationSettings.completeAll(null);
       _pendingTranslationResults.completeAll(null);
@@ -4978,6 +7014,7 @@ class _WebSocketLanPeerSession
       _pendingUrlImages.completeAll(null);
       _pendingRemoteInpaint.completeAll(null);
       _pendingDownloads.completeAll(false);
+      _pendingRotations.completeAll(null);
       _pendingUploads.completeAll(false);
       await _computeRuntime.close();
       _secureSession?.close();
@@ -4986,9 +7023,6 @@ class _WebSocketLanPeerSession
             ? 'LAN client session read loop ended'
             : 'LAN client session closed after error: $failure',
       );
-      if (!_closed.isCompleted) {
-        _closed.complete();
-      }
     }
   }
 
@@ -5061,6 +7095,98 @@ class _WebSocketLanPeerSession
     }
     return future;
   }
+
+  /// Operations that neither change host state nor depend on earlier requests.
+  /// They must not wait behind a slow one: the peer's deadline is running, and
+  /// a `cancel_request` may only arrive after the request it refers to.
+  @override
+  Future<({
+    String host,
+    int port,
+    String path,
+    int size,
+    Map<String, dynamic> image,
+    String? contentType,
+    String? streamKey,
+    String? streamNonce,
+  })?> requestImageStreamUrl(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+  }) async {
+    final LanEndpoint? endpoint = remoteEndpoint;
+    if (_secureSession == null || endpoint == null || endpoint.port <= 0) {
+      return null;
+    }
+    final LanRequestOptions options = LanRequestOptions.current;
+    if (options.cancellation?.isCancelled ?? false) {
+      return null;
+    }
+    final String id = '${++_nextRequestId}';
+    final Future<Map<String, dynamic>?> future = _pendingStreamUrls.register(
+      id,
+      timeoutValue: null,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'image_stream_url',
+        'params': <String, dynamic>{
+          'href': imagePageHref,
+          if (galleryUrl != null) 'galleryUrl': galleryUrl,
+          if (pageIndex != null) 'pageIndex': pageIndex,
+          'priority': options.priority.index,
+        },
+      },
+      priority: options.priority.index,
+      onError: () => _pendingStreamUrls.complete(id, null),
+    );
+    final Map<String, dynamic>? data = await future;
+    if (data == null) {
+      return null;
+    }
+    final String? streamPath = data['path'] as String?;
+    final int? size = (data['size'] as num?)?.toInt();
+    final Map<String, dynamic>? image =
+        data['image'] is Map
+            ? Map<String, dynamic>.from(data['image'] as Map)
+            : null;
+    if (streamPath == null ||
+        streamPath.isEmpty ||
+        size == null ||
+        size <= 0 ||
+        image == null) {
+      return null;
+    }
+    return (
+      host: endpoint.host,
+      port: endpoint.port,
+      path: streamPath,
+      size: size,
+      image: image,
+      contentType: data['contentType'] as String?,
+      streamKey: data['streamKey'] as String?,
+      streamNonce: data['streamNonce'] as String?,
+    );
+  }
+
+  static const Set<String> _independentOperations = <String>{
+    'ping',
+    'cancel_request',
+    'cache_image',
+    'image_stream_url',
+    'fetch_url_image',
+    'list_galleries',
+    'gallery_manifest',
+    'translation_result',
+    'tts_synthesize',
+    'super_resolve_image',
+    'cancel_super_resolve',
+    'inpaint_and_embed',
+    'list_ai_models',
+    'upload_logs',
+  };
 
   bool get _supportsProgress =>
       _capabilities.contains(LanProtocolV2.requestProgressCapability);
@@ -5370,11 +7496,28 @@ class _WebSocketLanPeerSession
     if (_secureSession == null) {
       return null;
     }
+    final LanRequestOptions options = LanRequestOptions.current;
+    final LanRequestCancellation? cancellation = options.cancellation;
+    if (cancellation?.isCancelled ?? false) {
+      return null;
+    }
     final String reqId = 'sr${++_nextRequestId}';
     final Future<List<int>?> future = _pendingRemoteSuperResolve.register(
       reqId,
       timeoutValue: null,
       onTimeout: () => _sendCancelSuperResolve(reqId),
+    );
+    void onCancel() {
+      if (_pendingRemoteSuperResolve.complete(reqId, null)) {
+        _sendCancelSuperResolve(reqId);
+      }
+    }
+    void Function()? detachCancel = cancellation?.addListener(onCancel);
+    unawaited(
+      future.whenComplete(() {
+        detachCancel?.call();
+        detachCancel = null;
+      }),
     );
     final bool useBinary = _capabilities.contains(
       LanProtocolV2.binaryFramesCapability,
@@ -5648,6 +7791,35 @@ class _WebSocketLanPeerSession
         'params': payload.toJson(),
       },
       onError: () => _pendingDownloads.complete(id, false),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> uploadLogs({
+    required List<Map<String, String>> files,
+    String? deviceName,
+  }) async {
+    if (_secureSession == null || files.isEmpty) {
+      return false;
+    }
+    final String id = 'lg${++_nextRequestId}';
+    final Future<bool> future = _pendingUploads.register(
+      id,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'upload_logs',
+        'params': <String, dynamic>{
+          if (deviceName != null && deviceName.isNotEmpty)
+            'deviceName': deviceName,
+          'files': files,
+        },
+      },
+      onError: () => _pendingUploads.complete(id, false),
     );
     return future;
   }
@@ -5930,7 +8102,7 @@ class _WebSocketLanPeerSession
         Future<void> handle(Object? _) =>
             _onIncomingRequest(message, binaryPayload, channel);
         final Object? op = message['op'];
-        if (op == 'ping' || op == 'cancel_request') {
+        if (_independentOperations.contains(op)) {
           unawaited(handle(null).catchError((Object _) {}));
         } else {
           _dispatchTail = _dispatchTail.then(handle).catchError((Object error) {
@@ -5982,12 +8154,18 @@ class _WebSocketLanPeerSession
       return;
     }
     final String op = message['op'] as String? ?? '';
+    if (op == 'rotate_token' || op == 'commit_token') {
+      _pendingRotations.complete(id, message);
+      return;
+    }
     if (message['ok'] != true) {
       // An explicit error response (permission denied, unknown gallery) should
       // complete the pending request as a miss instead of leaving it to sit
       // until its timeout fires.
       if (op == 'gallery_manifest') {
         _pendingManifests.complete(id, null);
+      } else if (op == 'image_stream_url') {
+        _pendingStreamUrls.complete(id, null);
       } else if (op == 'login_state' || op == 'application_history') {
         _pendingUnifiedState.complete(id, null);
       } else if (op == 'application_settings') {
@@ -6008,7 +8186,8 @@ class _WebSocketLanPeerSession
         _pendingRemoteInpaint.complete(id, null);
       } else if (op == 'upload_cache' ||
           op == 'compute_put_artifact' ||
-          op == 'upload_translation_result') {
+          op == 'upload_translation_result' ||
+          op == 'upload_logs') {
         _pendingUploads.complete(id, false);
       } else if (op == 'download_gallery' ||
           op == 'push_history' ||
@@ -6031,6 +8210,13 @@ class _WebSocketLanPeerSession
         LanGalleryManifest.fromJson(
           Map<String, dynamic>.from(message['data'] as Map? ?? const {}),
         ),
+      );
+    } else if (op == 'image_stream_url') {
+      _pendingStreamUrls.complete(
+        id,
+        message['data'] is Map
+            ? Map<String, dynamic>.from(message['data'] as Map)
+            : null,
       );
     } else if (op == 'login_state' || op == 'application_history') {
       _pendingUnifiedState.complete(
@@ -6077,13 +8263,11 @@ class _WebSocketLanPeerSession
                     ? _decodeBytes(encoded)
                     : null;
               })();
-      if (bytes != null) {
-        _onBytesReceived(bytes.length);
-      }
       _pendingComputeArtifacts.complete(id, bytes);
     } else if (op == 'upload_cache' ||
         op == 'compute_put_artifact' ||
-        op == 'upload_translation_result') {
+        op == 'upload_translation_result' ||
+        op == 'upload_logs') {
       _pendingUploads.complete(id, true);
     } else if (op == 'list_ai_models') {
       final Map<String, dynamic> data = Map<String, dynamic>.from(
@@ -6109,9 +8293,6 @@ class _WebSocketLanPeerSession
                     ? _decodeBytes(encoded)
                     : null;
               })();
-      if (bytes != null) {
-        _onBytesReceived(bytes.length);
-      }
       _pendingRemoteTts.complete(id, bytes);
     } else if (op == 'super_resolve_image') {
       final Map<String, dynamic>? data =
@@ -6127,9 +8308,6 @@ class _WebSocketLanPeerSession
                     ? _decodeBytes(encoded)
                     : null;
               })();
-      if (bytes != null) {
-        _onBytesReceived(bytes.length);
-      }
       _pendingRemoteSuperResolve.complete(id, bytes);
     } else if (op == 'fetch_url_image') {
       final Map<String, dynamic>? data =
@@ -6145,9 +8323,6 @@ class _WebSocketLanPeerSession
                     ? _decodeBytes(encoded)
                     : null;
               })();
-      if (bytes != null) {
-        _onBytesReceived(bytes.length);
-      }
       _pendingUrlImages.complete(
         id,
         bytes != null && bytes.isNotEmpty
@@ -6168,9 +8343,6 @@ class _WebSocketLanPeerSession
                     ? _decodeBytes(encoded)
                     : null;
               })();
-      if (bytes != null) {
-        _onBytesReceived(bytes.length);
-      }
       _pendingRemoteInpaint.complete(
         id,
         bytes != null && bytes.isNotEmpty
@@ -6248,12 +8420,10 @@ class _WebSocketLanPeerSession
     assembly.nextIndex++;
     if (isFinal) {
       _pendingSecureImages.remove(id);
-      if (_pending.complete(
+      _pending.complete(
         id,
         LanSharedImage(image: assembly.image, bytes: assembly.bytes),
-      )) {
-        _onBytesReceived(assembly.bytes.length);
-      }
+      );
     }
   }
 
@@ -6263,6 +8433,51 @@ class _WebSocketLanPeerSession
     _pendingSecureImages.remove(id);
     _pending.complete(id, null);
     _abandonRequest(id);
+  }
+
+  @override
+  bool get supportsTokenRotation =>
+      _capabilities.contains(LanProtocolV2.tokenRotationCapability);
+
+  @override
+  Future<String?> requestTokenRotation() async {
+    final Map<String, dynamic>? response = await _rotationRequest(
+      'rotate_token',
+      const <String, dynamic>{},
+    );
+    return response?['ok'] == true ? response!['token'] as String? : null;
+  }
+
+  @override
+  Future<bool> commitTokenRotation(String token) async {
+    final Map<String, dynamic>? response = await _rotationRequest(
+      'commit_token',
+      <String, dynamic>{
+        'tokenHash': LanDeviceTrustService.accessTokenHash(token),
+      },
+    );
+    return response?['ok'] == true;
+  }
+
+  Future<Map<String, dynamic>?> _rotationRequest(
+    String op,
+    Map<String, dynamic> params,
+  ) {
+    if (_closed.isCompleted) {
+      return Future<Map<String, dynamic>?>.value();
+    }
+    final String id = 'rot${++_nextRequestId}';
+    final Future<Map<String, dynamic>?> future = _pendingRotations.register(
+      id,
+      timeoutValue: null,
+    );
+    _sendSecureRequest(<String, dynamic>{
+      'type': 'request',
+      'id': id,
+      'op': op,
+      'params': params,
+    }, onError: () => _pendingRotations.complete(id, null));
+    return future;
   }
 
   @override
@@ -6288,6 +8503,7 @@ class _WebSocketLanPeerSession
     required LanComputeDataRef input,
     required int deadlineEpochMs,
     required LanComputeCommitGate commitGate,
+    Map<String, dynamic>? configuration,
   }) => _computeRuntime.requestCompute(
     taskId: taskId,
     capability: capability,
@@ -6297,6 +8513,7 @@ class _WebSocketLanPeerSession
     input: input,
     deadlineEpochMs: deadlineEpochMs,
     commitGate: commitGate,
+    configuration: configuration,
   );
 
   List<int> _decodeBytes(String value) =>
@@ -6313,18 +8530,19 @@ class _LanImageAssembly {
 }
 
 class _LanComputeSessionArtifacts {
-  final Map<String, ({LanSharePermission permission, int sizeBytes})> _entries =
-      <String, ({LanSharePermission permission, int sizeBytes})>{};
+  final LinkedHashMap<
+    String,
+    ({LanSharePermission permission, int sizeBytes, bool uploadedByPeer})
+  >
+  _entries =
+      LinkedHashMap<
+        String,
+        ({LanSharePermission permission, int sizeBytes, bool uploadedByPeer})
+      >();
   int _uploadedBytes = 0;
 
-  bool canUpload(String hash, int sizeBytes) {
-    if (sizeBytes <= 0 || sizeBytes > LanComputeProtocol.maxArtifactBytes) {
-      return false;
-    }
-    final int existing = _entries[hash]?.sizeBytes ?? 0;
-    return _uploadedBytes - existing + sizeBytes <=
-        LanComputeProtocol.maxArtifactBytes;
-  }
+  bool canUpload(String hash, int sizeBytes) =>
+      sizeBytes > 0 && sizeBytes <= LanComputeProtocol.maxArtifactBytes;
 
   void recordReadable(
     String hash,
@@ -6341,13 +8559,171 @@ class _LanComputeSessionArtifacts {
                     kind == LanComputeArtifactKind.image
                 ? LanSharePermission.ocrCompute
                 : LanSharePermission.translationCompute);
-    final int previous = _entries[hash]?.sizeBytes ?? 0;
-    if (uploadedByPeer) {
-      _uploadedBytes += sizeBytes - previous;
+    final previous = _entries.remove(hash);
+    if (previous != null && previous.uploadedByPeer) {
+      _uploadedBytes -= previous.sizeBytes;
     }
-    _entries[hash] = (permission: permission, sizeBytes: sizeBytes);
+    if (uploadedByPeer) {
+      _uploadedBytes += sizeBytes;
+      while (_uploadedBytes > LanComputeProtocol.maxArtifactBytes &&
+          _entries.isNotEmpty) {
+        String? oldestUploadedKey;
+        for (final entry in _entries.entries) {
+          if (entry.value.uploadedByPeer) {
+            oldestUploadedKey = entry.key;
+            break;
+          }
+        }
+        if (oldestUploadedKey == null) {
+          break;
+        }
+        final removed = _entries.remove(oldestUploadedKey)!;
+        _uploadedBytes -= removed.sizeBytes;
+      }
+    }
+    _entries[hash] = (
+      permission: permission,
+      sizeBytes: sizeBytes,
+      uploadedByPeer: uploadedByPeer,
+    );
   }
 
   LanSharePermission? requiredPermissionFor(String hash) =>
       _entries[hash]?.permission;
+}
+
+/// Chunked AES-256-GCM framing for `/v2/image` HTTP streams.
+///
+/// Format:
+/// - Header: `JHTE\x01` (5 bytes)
+/// - Repeated chunks until EOF:
+///   - `plainLen` (uint32 big-endian, <= 256 KiB)
+///   - `cipherText` (`plainLen` bytes)
+///   - `mac` (16 bytes GCM authentication tag)
+///
+/// Each chunk derives a unique 12-byte nonce by XORing bytes 8..11 of
+/// `baseNonce` with the big-endian `chunkIndex`.
+class _LanStreamCipher {
+  _LanStreamCipher._();
+
+  static const int chunkSize = 256 * 1024;
+  static const int macLength = 16;
+  static const List<int> _magic = <int>[0x4a, 0x48, 0x54, 0x45, 0x01]; // JHTE\x01
+  static final AesGcm _aesGcm = AesGcm.with256bits();
+
+  static Uint8List _chunkNonce(Uint8List baseNonce, int chunkIndex) {
+    final Uint8List nonce = Uint8List.fromList(baseNonce);
+    nonce[8] ^= (chunkIndex >> 24) & 0xff;
+    nonce[9] ^= (chunkIndex >> 16) & 0xff;
+    nonce[10] ^= (chunkIndex >> 8) & 0xff;
+    nonce[11] ^= chunkIndex & 0xff;
+    return nonce;
+  }
+
+  static Future<int> encryptFileToSink({
+    required File file,
+    required IOSink sink,
+    required Uint8List key,
+    required Uint8List baseNonce,
+  }) async {
+    final SecretKey secretKey = SecretKey(key);
+    sink.add(_magic);
+    final BytesBuilder pending = BytesBuilder(copy: false);
+    int chunkIndex = 0;
+    int totalPlain = 0;
+
+    Future<void> flushChunk(Uint8List plain) async {
+      final SecretBox box = await _aesGcm.encrypt(
+        plain,
+        secretKey: secretKey,
+        nonce: _chunkNonce(baseNonce, chunkIndex++),
+      );
+      final Uint8List lenHeader = Uint8List(4);
+      ByteData.sublistView(lenHeader).setUint32(0, plain.length, Endian.big);
+      sink.add(lenHeader);
+      sink.add(box.cipherText);
+      sink.add(box.mac.bytes);
+      totalPlain += plain.length;
+    }
+
+    await for (final List<int> raw in file.openRead()) {
+      pending.add(raw);
+      while (pending.length >= chunkSize) {
+        final Uint8List all = pending.takeBytes();
+        final Uint8List head = Uint8List.sublistView(all, 0, chunkSize);
+        await flushChunk(head);
+        if (all.length > chunkSize) {
+          pending.add(Uint8List.sublistView(all, chunkSize));
+        }
+      }
+    }
+    if (pending.length > 0) {
+      await flushChunk(pending.takeBytes());
+    }
+    return totalPlain;
+  }
+
+  static Future<Uint8List> decrypt(
+    Uint8List framed, {
+    required Uint8List key,
+    required Uint8List baseNonce,
+  }) async {
+    if (framed.length < _magic.length) {
+      throw const FormatException('LAN encrypted stream truncated (header)');
+    }
+    for (int i = 0; i < _magic.length; i++) {
+      if (framed[i] != _magic[i]) {
+        throw const FormatException('LAN encrypted stream invalid magic header');
+      }
+    }
+    final SecretKey secretKey = SecretKey(key);
+    final BytesBuilder plainOut = BytesBuilder(copy: false);
+    int offset = _magic.length;
+    int chunkIndex = 0;
+    while (offset < framed.length) {
+      if (offset + 4 > framed.length) {
+        throw const FormatException(
+          'LAN encrypted stream truncated (chunk length)',
+        );
+      }
+      final int plainLen = ByteData.sublistView(
+        framed,
+        offset,
+        offset + 4,
+      ).getUint32(0, Endian.big);
+      offset += 4;
+      if (plainLen == 0 || plainLen > chunkSize) {
+        throw FormatException(
+          'LAN encrypted stream invalid chunk length: $plainLen',
+        );
+      }
+      if (offset + plainLen + macLength > framed.length) {
+        throw const FormatException(
+          'LAN encrypted stream truncated (chunk payload)',
+        );
+      }
+      final Uint8List cipherText = Uint8List.sublistView(
+        framed,
+        offset,
+        offset + plainLen,
+      );
+      offset += plainLen;
+      final Uint8List macBytes = Uint8List.sublistView(
+        framed,
+        offset,
+        offset + macLength,
+      );
+      offset += macLength;
+      final List<int> clear = await _aesGcm.decrypt(
+        SecretBox(
+          cipherText,
+          nonce: _chunkNonce(baseNonce, chunkIndex++),
+          mac: Mac(macBytes),
+        ),
+        secretKey: secretKey,
+      );
+      plainOut.add(clear);
+    }
+    return plainOut.takeBytes();
+  }
 }

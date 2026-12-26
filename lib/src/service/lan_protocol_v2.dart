@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 
+import 'lan_crypto_worker.dart';
+
 /// Public LAN v2 wire contract.  The construction deliberately delegates all
 /// cryptographic operations to package:cryptography; this file only composes
 /// the documented X25519, HKDF-SHA-256 and XChaCha20-Poly1305 APIs.
@@ -40,6 +42,9 @@ class LanProtocolV2 {
   /// The receiver sends a `flow_ack` after receiving this many bytes.
   static const int flowAckEveryBytes = 256 * 1024;
 
+  /// The peer answers `rotate_token` / `commit_token` requests.
+  static const String tokenRotationCapability = 'tokenRotationV1';
+
   static const String cipherSuite = 'X25519-HKDF-SHA256-XChaCha20-Poly1305';
 
   static const List<String> capabilities = <String>[
@@ -59,6 +64,7 @@ class LanProtocolV2 {
     binaryImageCapability,
     flowAckCapability,
     requestProgressCapability,
+    tokenRotationCapability,
   ];
 
   static String encodeBytes(List<int> bytes) =>
@@ -226,10 +232,9 @@ class LanSecureSession {
   static const int _binaryMagic1 = 0x48; // 'H'
   static const int _binaryFlagSingle = 0x01;
   static const int _binaryFlagChunked = 0x02;
-  static final Xchacha20 _aead = Xchacha20.poly1305Aead();
 
-  final SecretKey _sendKey;
-  final SecretKey _receiveKey;
+  final Uint8List _sendKey;
+  final Uint8List _receiveKey;
   final List<int> _sendNoncePrefix;
   final List<int> _receiveNoncePrefix;
   int _nextSendSequence = 0;
@@ -248,8 +253,8 @@ class LanSecureSession {
   int _expectedBinaryFragmentIndex = 0;
 
   LanSecureSession._({
-    required SecretKey sendKey,
-    required SecretKey receiveKey,
+    required Uint8List sendKey,
+    required Uint8List receiveKey,
     required List<int> sendNoncePrefix,
     required List<int> receiveNoncePrefix,
   }) : _sendKey = sendKey,
@@ -283,15 +288,11 @@ class LanSecureSession {
         );
     final List<int> material = List<int>.from(await derived.extractBytes());
     sharedSecret.destroy();
-    final SecretKey clientWriteKey = SecretKeyData(
+    final Uint8List clientWriteKey = Uint8List.fromList(
       material.sublist(0, 32),
-      overwriteWhenDestroyed: true,
-      debugLabel: 'jhentai-lan-v2-client-write',
     );
-    final SecretKey serverWriteKey = SecretKeyData(
+    final Uint8List serverWriteKey = Uint8List.fromList(
       material.sublist(32, 64),
-      overwriteWhenDestroyed: true,
-      debugLabel: 'jhentai-lan-v2-server-write',
     );
     final List<int> clientNoncePrefix = material.sublist(64, 80);
     final List<int> serverNoncePrefix = material.sublist(80, 96);
@@ -400,20 +401,18 @@ class LanSecureSession {
       if (fragmentIndex != null) 'fragIndex': fragmentIndex,
       if (fragmentTotal != null) 'fragTotal': fragmentTotal,
     };
-    final SecretBox box = await _aead.encrypt(
-      clearText,
-      secretKey: _sendKey,
+    final Uint8List sealed = await LanCryptoWorker.instance.seal(
+      key: _sendKey,
       nonce: _nonce(_sendNoncePrefix, sequence),
       aad: utf8.encode(LanProtocolV2.canonicalJson(header)),
+      clearText: clearText,
     );
+    _ensureOpen();
     _nextSendSequence++;
     return <String, dynamic>{
       ...header,
       'cipherSuite': LanProtocolV2.cipherSuite,
-      'ciphertext': base64UrlEncode(<int>[
-        ...box.cipherText,
-        ...box.mac.bytes,
-      ]).replaceAll('=', ''),
+      'ciphertext': LanProtocolV2.encodeBytes(sealed),
     };
   }
 
@@ -442,7 +441,7 @@ class LanSecureSession {
       throw const LanProtocolException('LAN v2 fragment markers are invalid');
     }
     final String encoded = record['ciphertext'] as String? ?? '';
-    final List<int> concatenated;
+    final Uint8List concatenated;
     try {
       concatenated = base64Url.decode(base64Url.normalize(encoded));
     } on FormatException {
@@ -451,17 +450,12 @@ class LanSecureSession {
     if (concatenated.length < 16) {
       throw const LanProtocolException('LAN v2 ciphertext is truncated');
     }
-    final int split = concatenated.length - 16;
-    final SecretBox box = SecretBox(
-      concatenated.sublist(0, split),
-      nonce: _nonce(_receiveNoncePrefix, sequence),
-      mac: Mac(concatenated.sublist(split)),
-    );
-    final List<int> clearText;
+    final Uint8List clearText;
     try {
-      clearText = await _aead.decrypt(
-        box,
-        secretKey: _receiveKey,
+      clearText = await LanCryptoWorker.instance.open(
+        key: _receiveKey,
+        nonce: _nonce(_receiveNoncePrefix, sequence),
+        sealed: concatenated,
         aad: utf8.encode(
           LanProtocolV2.canonicalJson(<String, dynamic>{
             'v': LanProtocolV2.version,
@@ -634,28 +628,17 @@ class LanSecureSession {
     hd.setUint64(4, sequence);
     hd.setUint16(12, index);
     hd.setUint16(14, total);
-    final SecretBox box = await _aead.encrypt(
-      clearText,
-      secretKey: _sendKey,
+    final Uint8List sealed = await LanCryptoWorker.instance.seal(
+      key: _sendKey,
       nonce: _nonce(_sendNoncePrefix, sequence),
       aad: header,
+      clearText: clearText,
     );
+    _ensureOpen();
     _nextSendSequence++;
-    final Uint8List frame = Uint8List(
-      _binaryHeaderLength + box.cipherText.length + box.mac.bytes.length,
-    );
-    frame.setRange(0, _binaryHeaderLength, header);
-    frame.setRange(
-      _binaryHeaderLength,
-      _binaryHeaderLength + box.cipherText.length,
-      box.cipherText,
-    );
-    frame.setRange(
-      _binaryHeaderLength + box.cipherText.length,
-      frame.length,
-      box.mac.bytes,
-    );
-    return frame;
+    return Uint8List(_binaryHeaderLength + sealed.length)
+      ..setRange(0, _binaryHeaderLength, header)
+      ..setAll(_binaryHeaderLength, sealed);
   }
 
   /// Decrypts one WebSocket binary wire frame. Returns `null` for intermediate
@@ -695,18 +678,13 @@ class LanSecureSession {
         'LAN v2 single binary frame has invalid fragment indices',
       );
     }
-    final int cipherEnd = wireFrame.length - 16;
-    final SecretBox box = SecretBox(
-      Uint8List.sublistView(wireFrame, _binaryHeaderLength, cipherEnd),
-      nonce: _nonce(_receiveNoncePrefix, sequence),
-      mac: Mac(Uint8List.sublistView(wireFrame, cipherEnd)),
-    );
-    final List<int> clearText;
+    final Uint8List clearText;
     try {
-      clearText = await _aead.decrypt(
-        box,
-        secretKey: _receiveKey,
+      clearText = await LanCryptoWorker.instance.open(
+        key: _receiveKey,
+        nonce: _nonce(_receiveNoncePrefix, sequence),
         aad: header,
+        sealed: Uint8List.sublistView(wireFrame, _binaryHeaderLength),
       );
     } on SecretBoxAuthenticationError {
       throw const LanProtocolException(
@@ -716,7 +694,7 @@ class LanSecureSession {
     _nextReceiveSequence++;
 
     if (flags == _binaryFlagSingle) {
-      return _decodeBinaryEnvelope(Uint8List.fromList(clearText));
+      return _decodeBinaryEnvelope(clearText);
     }
     if (fragTotal == 0 ||
         fragTotal > maxFragmentCount ||
@@ -799,8 +777,8 @@ class LanSecureSession {
       return;
     }
     _closed = true;
-    _sendKey.destroy();
-    _receiveKey.destroy();
+    _sendKey.fillRange(0, _sendKey.length, 0);
+    _receiveKey.fillRange(0, _receiveKey.length, 0);
   }
 
   void _ensureOpen() {

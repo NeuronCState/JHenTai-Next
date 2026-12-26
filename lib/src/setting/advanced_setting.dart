@@ -42,6 +42,10 @@ class AdvancedSetting
   /// user to trust it manually. The peer still decides whether to accept.
   RxBool lanActiveBroadcast = false.obs;
 
+  /// Phones only: while a LAN host is connected, keep new images and AI
+  /// results in memory and on the host instead of on this device.
+  RxBool lanZeroStorage = false.obs;
+
   /// Empty means no fixed server was selected. A non-empty value is the only
   /// peer eligible for automatic LAN gallery/image requests.
   RxString lanPreferredServerDeviceId = ''.obs;
@@ -73,6 +77,7 @@ class AdvancedSetting
         lanPreferredServerDeviceId.value;
     lanActiveBroadcast.value =
         map['lanActiveBroadcast'] ?? lanActiveBroadcast.value;
+    lanZeroStorage.value = map['lanZeroStorage'] ?? lanZeroStorage.value;
   }
 
   @override
@@ -90,6 +95,7 @@ class AdvancedSetting
       'lanActAsServer': lanActAsServer.value,
       'lanPreferredServerDeviceId': lanPreferredServerDeviceId.value,
       'lanActiveBroadcast': lanActiveBroadcast.value,
+      'lanZeroStorage': lanZeroStorage.value,
     });
   }
 
@@ -157,6 +163,12 @@ class AdvancedSetting
   Future<void> saveLanActiveBroadcast(bool value) async {
     log.debug('saveLanActiveBroadcast:$value');
     lanActiveBroadcast.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveLanZeroStorage(bool value) async {
+    log.debug('saveLanZeroStorage:$value');
+    lanZeroStorage.value = value;
     await saveBeanConfig();
   }
 

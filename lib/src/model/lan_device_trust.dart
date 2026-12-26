@@ -43,6 +43,14 @@ class TrustedLanDevice {
   final DateTime? lastConnectedAt;
   final int protocolVersion;
 
+  /// The peer has advertised `securePairingV1`; plaintext pairing with it is
+  /// refused from then on.
+  final bool securePairing;
+
+  /// The token this device presents to the peer never crossed the network in
+  /// plaintext (secure pairing or a completed rotation).
+  final bool tokenProtected;
+
   const TrustedLanDevice({
     required this.deviceId,
     required this.displayName,
@@ -55,6 +63,8 @@ class TrustedLanDevice {
     required this.lastSeenAt,
     this.lastConnectedAt,
     this.protocolVersion = 1,
+    this.securePairing = false,
+    this.tokenProtected = false,
   });
 
   TrustedLanDevice copyWith({
@@ -67,6 +77,8 @@ class TrustedLanDevice {
     DateTime? lastSeenAt,
     DateTime? lastConnectedAt,
     int? protocolVersion,
+    bool? securePairing,
+    bool? tokenProtected,
   }) {
     return TrustedLanDevice(
       deviceId: deviceId,
@@ -81,6 +93,8 @@ class TrustedLanDevice {
       lastSeenAt: lastSeenAt ?? this.lastSeenAt,
       lastConnectedAt: lastConnectedAt ?? this.lastConnectedAt,
       protocolVersion: protocolVersion ?? this.protocolVersion,
+      securePairing: securePairing ?? this.securePairing,
+      tokenProtected: tokenProtected ?? this.tokenProtected,
     );
   }
 
@@ -98,6 +112,8 @@ class TrustedLanDevice {
     if (lastConnectedAt != null)
       'lastConnectedAt': lastConnectedAt!.toUtc().toIso8601String(),
     'protocolVersion': protocolVersion,
+    if (securePairing) 'securePairing': true,
+    if (tokenProtected) 'tokenProtected': true,
   };
 
   factory TrustedLanDevice.fromJson(Map<String, dynamic> json) {
@@ -141,6 +157,8 @@ class TrustedLanDevice {
               ? null
               : DateTime.parse(json['lastConnectedAt'] as String).toUtc(),
       protocolVersion: json['protocolVersion'] as int? ?? 1,
+      securePairing: json['securePairing'] == true,
+      tokenProtected: json['tokenProtected'] == true,
     );
   }
 
@@ -168,6 +186,10 @@ class LanDiscoveredPeer {
   final String identityFingerprint;
   final int protocolVersion;
 
+  /// Capabilities the peer advertises over mDNS. Unauthenticated: it may only
+  /// make this device stricter.
+  final Set<String> capabilities;
+
   const LanDiscoveredPeer({
     required this.deviceId,
     required this.displayName,
@@ -177,14 +199,76 @@ class LanDiscoveredPeer {
     required this.identityPublicKey,
     required this.identityFingerprint,
     this.protocolVersion = 2,
+    this.capabilities = const <String>{},
   });
 }
 
+/// Why a trusted device is not connected, in terms a user can act on. The name
+/// is part of the native bridge contract.
+enum LanConnectionIssue {
+  /// Nothing answers: the host is off, asleep or on another network.
+  hostUnreachable,
+
+  /// A working connection dropped; it is being re-established.
+  connectionLost,
+
+  /// The device behind this address is not the one that was paired.
+  identityChanged,
+
+  /// The host no longer accepts this pairing.
+  pairingRejected,
+
+  /// The two apps speak different protocol versions.
+  upgradeRequired,
+
+  unknown,
+}
+
 class LanConnectionSnapshot {
+  static const String sessionClosedError = 'LAN_SESSION_CLOSED';
+  static const String identityMismatchError = 'LAN_IDENTITY_MISMATCH';
+  static const String authFailedError = 'LAN_AUTH_FAILED';
+  static const String upgradeRequiredError = 'LAN_PROTOCOL_UPGRADE_REQUIRED';
+  static const String hostNotFoundError = 'LAN_HOST_NOT_FOUND';
+
   final LanPeerConnectionState state;
+
+  /// Raw diagnostic text. Show [issue] to users instead.
   final String? errorMessage;
 
   const LanConnectionSnapshot(this.state, {this.errorMessage});
+
+  LanConnectionIssue? get issue {
+    if (state == LanPeerConnectionState.identityMismatch) {
+      return LanConnectionIssue.identityChanged;
+    }
+    if (state != LanPeerConnectionState.failed) {
+      return null;
+    }
+    final String message = errorMessage ?? '';
+    if (message.contains(sessionClosedError)) {
+      return LanConnectionIssue.connectionLost;
+    }
+    if (message.contains(authFailedError) ||
+        message.contains('LAN credentials are unavailable')) {
+      return LanConnectionIssue.pairingRejected;
+    }
+    if (message.contains(upgradeRequiredError)) {
+      return LanConnectionIssue.upgradeRequired;
+    }
+    if (message.contains('server identity or version mismatch') ||
+        message.contains('server hello signature invalid')) {
+      return LanConnectionIssue.identityChanged;
+    }
+    if (message.contains(hostNotFoundError) ||
+        message.contains('SocketException') ||
+        message.contains('TimeoutException') ||
+        message.contains('WebSocketException') ||
+        message.contains('HttpException')) {
+      return LanConnectionIssue.hostUnreachable;
+    }
+    return LanConnectionIssue.unknown;
+  }
 }
 
 class LanGalleryManifestPage {

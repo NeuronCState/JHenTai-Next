@@ -78,6 +78,9 @@ class SmartCacheService
   @override
   Future<void> doAfterBeanReady() async {}
 
+  /// Records a cache read that did not go through ExtendedImage.
+  void recordImageAccess(String key) => _recordImageHit(key);
+
   void _recordImageHit(String key) {
     _imageHitCounts.update(key, (count) => count + 1, ifAbsent: () => 1);
     _scheduleFlush();
@@ -133,7 +136,7 @@ class SmartCacheService
       // flush; only the snapshot that was written is drained.
       _imageHitCounts.removeWhere((key, _) => hits.containsKey(key));
       _imageWrittenCounts.removeWhere((key, _) => writtens.containsKey(key));
-    } on Exception catch (e) {
+    } on Object catch (e) {
       log.error('Flush smart cache stats failed', e);
     }
   }

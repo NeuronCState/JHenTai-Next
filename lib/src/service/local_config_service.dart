@@ -47,9 +47,19 @@ class LocalConfigService with JHLifeCircleBeanErrorCatch implements JHLifeCircle
   @override
   Future<void> doAfterBeanReady() async {}
 
-  Future<int> write({required ConfigEnum configKey, String subConfigKey = defaultSubConfigKey, required String value}) {
+  Future<int> write({
+    required ConfigEnum configKey,
+    String subConfigKey = defaultSubConfigKey,
+    required String value,
+    String? utime,
+  }) {
     return appDb.managers.localConfig.create(
-      (l) => l(configKey: configKey.key, subConfigKey: subConfigKey, value: value, utime: DateTime.now().toString()),
+      (l) => l(
+        configKey: configKey.key,
+        subConfigKey: subConfigKey,
+        value: value,
+        utime: utime ?? DateTime.now().toString(),
+      ),
       mode: InsertMode.insertOrReplace,
     );
   }

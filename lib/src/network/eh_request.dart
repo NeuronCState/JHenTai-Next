@@ -23,6 +23,7 @@ import 'package:jhentai/src/network/eh_timeout_translator.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
 import 'package:jhentai/src/service/isolate_service.dart';
 import 'package:jhentai/src/service/path_service.dart';
+import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
@@ -75,6 +76,52 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       (options.extra ??= <String, dynamic>{})['alreadyProbed'] = true;
     }
     return options;
+  }
+
+  static String _sanitizeLogUri(Uri uri) {
+    final bool redactHistory =
+        !kDebugMode && !advancedSetting.enableVerboseLogging.value;
+    String sanitizedPath = uri.path;
+    if (redactHistory) {
+      if (sanitizedPath.startsWith('/g/')) {
+        sanitizedPath = '/g/***';
+      } else if (sanitizedPath.startsWith('/s/')) {
+        sanitizedPath = '/s/***';
+      }
+    }
+    if (!uri.hasQuery) {
+      return uri.replace(path: sanitizedPath).toString();
+    }
+    final Map<String, List<String>> masked = <String, List<String>>{};
+    uri.queryParametersAll.forEach((String k, List<String> values) {
+      final String lower = k.toLowerCase();
+      final bool isSecret =
+          lower.contains('key') ||
+          lower.contains('token') ||
+          lower.contains('pass') ||
+          lower.contains('auth') ||
+          lower.contains('cookie') ||
+          lower.contains('secret') ||
+          lower.contains('sig') ||
+          lower.contains('session') ||
+          lower == 'sk' ||
+          lower == 'igneous' ||
+          lower.startsWith('ipb_') ||
+          lower == 'showkey';
+      final bool isHistory =
+          redactHistory &&
+          (lower == 'f_search' ||
+              lower == 'f_shash' ||
+              lower == 'prev' ||
+              lower == 'next' ||
+              lower == 'sn');
+      if (isSecret || isHistory) {
+        masked[k] = const <String>['***'];
+      } else {
+        masked[k] = values;
+      }
+    });
+    return uri.replace(path: sanitizedPath, queryParameters: masked).toString();
   }
 
   static const String domainFrontingExtraKey = 'JHDF';
@@ -183,6 +230,44 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   }
 
   void _initDomainFronting() {
+    _dio.interceptors.add(InterceptorsWrapper(
+      onRequest: (RequestOptions options, RequestInterceptorHandler handler) {
+        options.extra['_logStartMs'] = DateTime.now().millisecondsSinceEpoch;
+        log.debug('[HTTP] -> ${options.method} ${_sanitizeLogUri(options.uri)}');
+        handler.next(options);
+      },
+      onResponse: (Response<dynamic> response, ResponseInterceptorHandler handler) {
+        final int? startMs = response.requestOptions.extra['_logStartMs'] as int?;
+        final String elapsed = startMs == null
+            ? ''
+            : ' (${DateTime.now().millisecondsSinceEpoch - startMs}ms)';
+        final int status = response.statusCode ?? 0;
+        final String msg =
+            '[HTTP] <- $status ${response.requestOptions.method} ${_sanitizeLogUri(response.requestOptions.uri)}$elapsed';
+        if (status >= 400) {
+          log.warning(msg);
+        } else {
+          log.debug(msg);
+        }
+        handler.next(response);
+      },
+      onError: (DioException e, ErrorInterceptorHandler handler) {
+        final int? startMs = e.requestOptions.extra['_logStartMs'] as int?;
+        final String elapsed = startMs == null
+            ? ''
+            : ' (${DateTime.now().millisecondsSinceEpoch - startMs}ms)';
+        final int? status = e.response?.statusCode;
+        final String msg =
+            '[HTTP] !! ${status ?? e.type.name} ${e.requestOptions.method} ${_sanitizeLogUri(e.requestOptions.uri)}$elapsed';
+        if (e.type == DioExceptionType.cancel) {
+          log.debug(msg);
+        } else {
+          log.warning(msg);
+        }
+        handler.next(e);
+      },
+    ));
+
     /// domain fronting interceptor
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (RequestOptions options, RequestInterceptorHandler handler) {
@@ -640,8 +725,6 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
       case RanklistType.allTime:
         tl = 11;
         break;
-      default:
-        tl = 15;
     }
 
     Response response = await _getWithErrorHandler('${EHConsts.ERanklist}?tl=$tl&p=$pageNo');

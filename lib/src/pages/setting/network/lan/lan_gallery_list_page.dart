@@ -24,7 +24,10 @@ import 'package:jhentai/src/widget/eh_app_bar.dart';
 /// Tapping a gallery opens it online; each page's image bytes then come from
 /// the host's downloaded copy over LAN instead of the internet.
 class LanGalleryListPage extends StatefulWidget {
-  const LanGalleryListPage({super.key});
+  const LanGalleryListPage({super.key, this.title});
+
+  /// Set when opened on its own; the downloads tab shows its tab selector.
+  final String? title;
 
   @override
   State<LanGalleryListPage> createState() => _LanGalleryListPageState();
@@ -131,9 +134,12 @@ class _LanGalleryListPageState extends State<LanGalleryListPage> {
       appBar: EHAppBar(
         centerTitle: true,
         titleSpacing: 0,
-        title: const DownloadPageSegmentControl(
-          galleryType: DownloadPageGalleryType.local,
-        ),
+        title:
+            widget.title != null
+                ? Text(widget.title!)
+                : const DownloadPageSegmentControl(
+                  galleryType: DownloadPageGalleryType.local,
+                ),
         actions: [
           EHAppleIconButton(
             icon: const Icon(Icons.refresh),

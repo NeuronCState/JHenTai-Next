@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
+import 'package:jhentai/src/service/lan_device_trust_service.dart'
+    show LanIncomingPairingRequest, LanOutgoingPairingConfirmation;
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 
@@ -12,17 +14,24 @@ class LanTrustDecision {
   final Set<LanSharePermission> permissions;
   final bool autoConnect;
 
+  /// The user accepted the legacy plaintext pairing warning.
+  final bool acceptInsecureLegacy;
+
   const LanTrustDecision({
     required this.trust,
     this.permissions = const {},
     this.autoConnect = true,
+    this.acceptInsecureLegacy = false,
   });
 }
 
 /// Shows the trust/pair dialog for a discovered LAN peer on the global GetX
 /// navigator, so a newly broadcast device can be reviewed from anywhere in the
 /// app (not just the LAN sharing page). Returns null when dismissed.
-Future<LanTrustDecision?> showLanTrustDialog(LanDiscoveredPeer peer) async {
+Future<LanTrustDecision?> showLanTrustDialog(
+  LanDiscoveredPeer peer, {
+  LanIncomingPairingRequest? request,
+}) async {
   try {
     // Get.context resolves the navigator; it can throw before the widgets
     // binding is ready (e.g. during early startup or in headless tests).
@@ -31,7 +40,7 @@ Future<LanTrustDecision?> showLanTrustDialog(LanDiscoveredPeer peer) async {
       return null;
     }
     return await Get.dialog<LanTrustDecision>(
-      LanTrustDialog(peer: peer),
+      LanTrustDialog(peer: peer, request: request),
       barrierDismissible: true,
     );
   } on Object {
@@ -44,7 +53,10 @@ Future<LanTrustDecision?> showLanTrustDialog(LanDiscoveredPeer peer) async {
 class LanTrustDialog extends StatefulWidget {
   final LanDiscoveredPeer peer;
 
-  const LanTrustDialog({super.key, required this.peer});
+  /// Set when reviewing the peer's pairing request.
+  final LanIncomingPairingRequest? request;
+
+  const LanTrustDialog({super.key, required this.peer, this.request});
 
   @override
   State<LanTrustDialog> createState() => _LanTrustDialogState();
@@ -55,14 +67,15 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
     LanSharePermission.downloads,
     LanSharePermission.imageCache,
     LanSharePermission.translationResults,
-    LanSharePermission.loginState,
     LanSharePermission.applicationHistory,
-    LanSharePermission.applicationSettings,
   };
   bool _autoConnect = true;
+  bool _acceptLegacy = false;
 
   @override
   Widget build(BuildContext context) {
+    final String? code = widget.request?.verificationCode;
+    final bool legacy = widget.request?.legacy ?? false;
     return AlertDialog(
       title: Text(
         'lanTrustDeviceQuestion'.trParams({'name': widget.peer.displayName}),
@@ -74,6 +87,20 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
           children: [
             Text('lanTrustDeviceWarning'.tr),
             const SizedBox(height: 12),
+            if (code != null) LanVerificationCode(code: code),
+            if (legacy)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  'lanLegacyPairingWarning'.tr,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
+                value: _acceptLegacy,
+                onChanged:
+                    (value) => setState(() => _acceptLegacy = value == true),
+              ),
             SelectableText(
               formatLanFingerprint(widget.peer.identityFingerprint),
               style: Theme.of(context).textTheme.bodySmall,
@@ -118,7 +145,7 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
         ),
         EHAppleFilledButton(
           onPressed:
-              _permissions.isEmpty
+              _permissions.isEmpty || (legacy && !_acceptLegacy)
                   ? null
                   : () => Navigator.pop(
                     context,
@@ -126,12 +153,90 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
                       trust: true,
                       permissions: Set.unmodifiable(_permissions),
                       autoConnect: _autoConnect,
+                      acceptInsecureLegacy: legacy && _acceptLegacy,
                     ),
                   ),
           child: Text('lanTrustAndPair'.tr),
         ),
       ],
     );
+  }
+}
+
+/// The 6-digit code both devices show while pairing.
+class LanVerificationCode extends StatelessWidget {
+  final String code;
+
+  const LanVerificationCode({super.key, required this.code});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('lanPairingCodeHint'.tr),
+        const SizedBox(height: 8),
+        Text(
+          '${code.substring(0, 3)} ${code.substring(3)}',
+          key: const Key('lanPairingCode'),
+          style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+            fontFeatures: const [FontFeature.tabularFigures()],
+            letterSpacing: 2,
+          ),
+        ),
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+}
+
+/// Asks the initiating user to compare the code, or to accept the legacy
+/// warning, before the access token is sent. Null when no dialog was answered.
+Future<bool?> showLanPairingCodeDialog(
+  LanOutgoingPairingConfirmation confirmation,
+) async {
+  try {
+    final BuildContext? context = Get.context;
+    if (context == null) {
+      return null;
+    }
+    final String? code = confirmation.verificationCode;
+    return await Get.dialog<bool>(
+      Builder(
+        builder:
+            (BuildContext context) => AlertDialog(
+              title: Text(confirmation.peer.displayName),
+              content: SingleChildScrollView(
+                child:
+                    code != null
+                        ? LanVerificationCode(code: code)
+                        : Text(
+                          'lanLegacyPairingWarning'.tr,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+              ),
+              actions: [
+                EHAppleTextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: Text('cancel'.tr),
+                ),
+                EHAppleFilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: Text(
+                    code != null
+                        ? 'lanPairingCodeMatches'.tr
+                        : 'lanLegacyPairingContinue'.tr,
+                  ),
+                ),
+              ],
+            ),
+      ),
+      barrierDismissible: false,
+    );
+  } on Object {
+    return null;
   }
 }
 

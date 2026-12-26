@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -18,7 +19,10 @@ import '../utils/byte_util.dart';
 LogService log = LogService();
 
 class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
+  static const Duration maxLogRetention = Duration(days: 7);
+
   String? logDirPath;
+  bool _prunedOldLogs = false;
 
   Logger? _consoleLogger;
   Logger? _verboseFileLogger;
@@ -37,13 +41,7 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     printTime: true,
     levelEmojis: {Level.trace: '✔ '},
   );
-  LogPrinter prodPrinterWithoutBox = PrettyPrinter(
-    stackTraceBeginIndex: 0,
-    methodCount: 6,
-    colors: false,
-    noBoxingByDefault: true,
-    levelEmojis: {Level.trace: '✔ '},
-  );
+  LogPrinter prodPrinterWithoutBox = _TimestampedSimplePrinter();
 
   @override
   List<JHLifeCircleBean> get initDependencies => [pathService];
@@ -174,18 +172,109 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     }
   }
 
-  Future<void> _initLogDir() async {
-    logDirPath ??= path.join(pathService.tempDir.path, 'logs');
+  Future<bool> _initLogDir() async {
+    if (logDirPath == null) {
+      try {
+        logDirPath = path.join(pathService.tempDir.path, 'logs');
+      } on Error {
+        // PathService.tempDir is not initialized yet (e.g. unit tests or very early startup).
+        return false;
+      }
+    }
     final Directory logDirectory = Directory(logDirPath!);
     if (!await logDirectory.exists()) {
       await logDirectory.create(recursive: true);
     }
+    if (!_prunedOldLogs) {
+      _prunedOldLogs = true;
+      unawaited(_pruneOldLogs(logDirectory));
+    }
+    return true;
+  }
+
+  Future<void> _pruneOldLogs(Directory logDirectory) async {
+    try {
+      final DateTime cutoff = DateTime.now().subtract(maxLogRetention);
+      await for (final FileSystemEntity entity in logDirectory.list(
+        recursive: true,
+      )) {
+        if (entity is! File) {
+          continue;
+        }
+        try {
+          final FileStat stat = await entity.stat();
+          if (stat.modified.isBefore(cutoff)) {
+            await entity.delete();
+          }
+        } on Object {
+          // Best-effort pruning; ignore locked or concurrently deleted files.
+        }
+      }
+    } on Object {
+      // Best-effort pruning.
+    }
+  }
+
+  /// Collects recent local log files (newest first) for LAN upload so desktop
+  /// agents can inspect mobile logs directly.
+  Future<List<Map<String, String>>> collectRecentLogs({
+    int maxFiles = 10,
+    int maxBytesPerFile = 256 * 1024,
+  }) async {
+    if (!await _initLogDir()) {
+      return const <Map<String, String>>[];
+    }
+    final Directory logDirectory = Directory(logDirPath!);
+    final List<({File file, DateTime modified})> entries =
+        <({File file, DateTime modified})>[];
+    await for (final FileSystemEntity entity in logDirectory.list()) {
+      if (entity is! File || !entity.path.endsWith('.log')) {
+        continue;
+      }
+      try {
+        final FileStat stat = await entity.stat();
+        if (stat.size > 0) {
+          entries.add((file: entity, modified: stat.modified));
+        }
+      } on Object {
+        // Skip unreadable entries.
+      }
+    }
+    entries.sort((a, b) => b.modified.compareTo(a.modified));
+    final List<Map<String, String>> result = <Map<String, String>>[];
+    for (final entry in entries.take(maxFiles)) {
+      try {
+        final RandomAccessFile raf = await entry.file.open();
+        try {
+          final int totalLen = await raf.length();
+          final int readLen =
+              totalLen > maxBytesPerFile ? maxBytesPerFile : totalLen;
+          if (totalLen > maxBytesPerFile) {
+            await raf.setPosition(totalLen - readLen);
+          }
+          final List<int> slice = await raf.read(readLen);
+          result.add(<String, String>{
+            'name': path.basename(entry.file.path),
+            'content': utf8.decode(slice, allowMalformed: true),
+            'modifiedAt': entry.modified.toIso8601String(),
+          });
+        } finally {
+          await raf.close();
+        }
+      } on Object {
+        // Skip files that cannot be read.
+      }
+    }
+    return result;
   }
 
   Future<void> _initLogger() async {
     _consoleLogger ??= Logger(printer: devPrinter);
 
-    await _initLogDir();
+    if (!await _initLogDir()) {
+      await _consoleLogger!.init;
+      return;
+    }
     String fileName = DateFormat('yyyy-MM-dd_HH-mm-ss').format(DateTime.now());
 
     _verboseFileLogger ??= Logger(
@@ -198,15 +287,15 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       filter: EHLogFilter(),
       output: FileOutput(file: File(path.join(logDirPath!, '$fileName.log'))),
     );
+    _warningFileLogger ??= Logger(
+      level: Level.warning,
+      printer: prodPrinterWithBox,
+      filter: ProductionFilter(),
+      output: FileOutput(
+        file: File(path.join(logDirPath!, '${fileName}_error.log')),
+      ),
+    );
     if (advancedSetting.enableVerboseLogging.isTrue) {
-      _warningFileLogger ??= Logger(
-        level: Level.warning,
-        printer: prodPrinterWithBox,
-        filter: ProductionFilter(),
-        output: FileOutput(
-          file: File(path.join(logDirPath!, '${fileName}_error.log')),
-        ),
-      );
       _downloadFileLogger ??= Logger(
         printer: prodPrinterWithoutBox,
         filter: ProductionFilter(),
@@ -222,6 +311,33 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       if (_warningFileLogger != null) _warningFileLogger!.init,
       if (_downloadFileLogger != null) _downloadFileLogger!.init,
     ]);
+  }
+}
+
+class _TimestampedSimplePrinter extends LogPrinter {
+  static String _labelFor(Level level) => switch (level) {
+    Level.trace => 'TRACE',
+    Level.debug => 'DEBUG',
+    Level.info => 'INFO',
+    Level.warning => 'WARN',
+    Level.error => 'ERROR',
+    Level.fatal => 'FATAL',
+    _ => level.name.toUpperCase(),
+  };
+
+  @override
+  List<String> log(LogEvent event) {
+    final String ts = DateFormat('HH:mm:ss.SSS').format(event.time);
+    final String level = _labelFor(event.level);
+    final List<String> lines = <String>['$ts [$level] ${event.message}'];
+    if (event.error != null) {
+      lines.add('$ts [$level] error: ${event.error}');
+    }
+    final StackTrace? stack = event.stackTrace;
+    if (stack != null && stack != StackTrace.empty) {
+      lines.add(stack.toString());
+    }
+    return lines;
   }
 }
 

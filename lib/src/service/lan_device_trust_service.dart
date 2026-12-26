@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:get/get.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
@@ -15,15 +17,23 @@ import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 
 import 'jh_service.dart';
 import 'lan_compute_protocol.dart';
+import 'lan_transfer_rate.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_device_identity_resolver.dart';
 import 'lan_protocol_v2.dart' show LanRequestOptions;
+import 'lan_secure_pairing.dart';
 import 'lan_trust_repository.dart';
 import 'lan_unified_state_service.dart';
 import 'log.dart';
 import 'path_service.dart';
 
 LanDeviceTrustService lanDeviceTrustService = LanDeviceTrustService();
+
+/// The message key shown for a failed pairing.
+String lanPairingErrorKey(Object error) =>
+    error is LanPairingDowngradeException
+        ? 'lanPairingDowngradeRefused'
+        : 'lanPairingFailed';
 
 abstract interface class LanPeerSession {
   Future<void> get closed;
@@ -36,6 +46,24 @@ abstract interface class LanPeerSession {
     String? galleryUrl,
     int? pageIndex,
   });
+
+  /// Requests a short-lived HTTP streaming URL for an image file so the client
+  /// can download it directly over TCP keep-alive without WebSocket chunking
+  /// or pure-Dart encryption overhead. Returns null when unsupported or missed.
+  Future<({
+    String host,
+    int port,
+    String path,
+    int size,
+    Map<String, dynamic> image,
+    String? contentType,
+    String? streamKey,
+    String? streamNonce,
+  })?> requestImageStreamUrl(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+  }) async => null;
 
   /// Lists the downloaded galleries the peer shares (needs the `downloads`
   /// permission on the host side).
@@ -71,6 +99,11 @@ abstract interface class LanPeerSession {
   /// ends up with both sides' histories after a pull. Returns whether the host
   /// imported it.
   Future<bool> pushHistory(LanUnifiedStatePayload payload) async => false;
+
+  Future<bool> uploadLogs({
+    required List<Map<String, String>> files,
+    String? deviceName,
+  }) async => false;
 
   /// Sends this device's login state to the peer so an unlogged device adopts
   /// the account even when THIS device initiated the connection. Returns
@@ -176,6 +209,17 @@ abstract interface class LanProbeableSession {
   Future<bool> probe(Duration timeout);
 }
 
+/// A session over which access tokens can be rotated (`tokenRotationV1`).
+abstract interface class LanTokenRotationSession {
+  bool get supportsTokenRotation;
+
+  /// Asks the peer for a new token. It keeps accepting the old one until
+  /// [commitTokenRotation] or the first use of the new one.
+  Future<String?> requestTokenRotation();
+
+  Future<bool> commitTokenRotation(String token);
+}
+
 abstract interface class LanPeerBroadcaster {
   Future<void> refreshBroadcast();
 }
@@ -234,9 +278,13 @@ class LanPairingExchange {
   final String remoteAccessToken;
   final String localInboundAccessToken;
 
+  /// The tokens were exchanged encrypted and both identities were signed.
+  final bool secure;
+
   const LanPairingExchange({
     required this.remoteAccessToken,
     required this.localInboundAccessToken,
+    this.secure = false,
   });
 }
 
@@ -245,19 +293,48 @@ class LanIncomingPairingRequest {
   final LanDiscoveredPeer peer;
   final DateTime requestedAt;
 
+  /// Short authentication code; null for legacy plaintext pairing.
+  final String? verificationCode;
+
+  /// The peer uses the plaintext pairing path; approval needs a warning.
+  final bool legacy;
+
   const LanIncomingPairingRequest({
     required this.requestId,
     required this.peer,
     required this.requestedAt,
+    this.verificationCode,
+    this.legacy = false,
+  });
+}
+
+/// A pairing this device started and whose user has to confirm it before the
+/// access token is sent.
+class LanOutgoingPairingConfirmation {
+  final String requestId;
+  final LanDiscoveredPeer peer;
+
+  /// Null for legacy plaintext pairing.
+  final String? verificationCode;
+  final bool legacy;
+
+  const LanOutgoingPairingConfirmation({
+    required this.requestId,
+    required this.peer,
+    required this.verificationCode,
+    required this.legacy,
   });
 }
 
 class _PendingIncomingPairing {
   final LanIncomingPairingRequest request;
-  final String remoteAccessToken;
-  final Completer<LanPairingAcceptance?> completer;
 
-  const _PendingIncomingPairing({
+  /// Arrives after the initiator's user confirmed; null when it gave up.
+  final Future<String?> remoteAccessToken;
+  final Completer<LanPairingAcceptance?> completer;
+  bool accepting = false;
+
+  _PendingIncomingPairing({
     required this.request,
     required this.remoteAccessToken,
     required this.completer,
@@ -271,6 +348,9 @@ class LanDeviceTrustService extends GetxController
   static const String discoveredDevicesChangedId = 'lanDiscoveredDevices';
   static const String incomingPairingsChangedId = 'lanIncomingPairings';
   static const String identityChangedId = 'lanLocalIdentity';
+
+  /// Any device's connection state changed.
+  static const String connectionsChangedId = 'lanConnections';
   static const String trafficChangedId = 'lanTraffic';
   static const String connectionIdPrefix = 'lanConnection';
   static const Duration retryCooldown = Duration(seconds: 3);
@@ -289,6 +369,18 @@ class LanDeviceTrustService extends GetxController
   static const Duration maxSlowRetryDelay = Duration(minutes: 5);
   static const int maxEndpointsPerDevice = 5;
 
+  /// Listing galleries or reading a manifest may hit a busy host.
+  static const Duration metadataRequestTimeout = Duration(seconds: 10);
+
+  /// How long a request waits for a connection that just dropped.
+  static const Duration requestReconnectWait = Duration(seconds: 5);
+
+  /// A device counts as "just dropped" for this long after its last session.
+  static const Duration recentSessionWindow = Duration(minutes: 10);
+
+  /// Right after a drop the device is dialled repeatedly while waiting.
+  static const Duration freshDropWindow = Duration(seconds: 15);
+
   /// Optional callback invoked whenever a peer transitions to connected.
   void Function(String deviceId)? onPeerConnected;
   static const Duration incomingPairingTimeout = Duration(minutes: 2);
@@ -306,6 +398,10 @@ class LanDeviceTrustService extends GetxController
   final Map<String, LanScheduledTask> _retryTimers = {};
   final Map<String, int> _retryAttempts = {};
   final Map<String, LanConnectionSnapshot> _connectionStates = {};
+
+  /// When each device last had a session, and last refused one, in this run.
+  final Map<String, DateTime> _lastSessionAt = {};
+  final Map<String, DateTime> _lastConnectFailureAt = {};
   final Map<String, LanDiscoveredPeer> _discoveredPeers = {};
   final Map<String, DateTime> _discoveredAt = {};
   final Set<String> _lostPeerIds = <String>{};
@@ -332,8 +428,24 @@ class LanDeviceTrustService extends GetxController
   final Duration _maxRetryDelay;
   final Duration _incomingPairingDelay;
   final Set<String> _disconnectRequested = {};
-  final Future<LanTrustDecision?> Function(LanDiscoveredPeer peer)
+  final Future<LanTrustDecision?> Function(LanDiscoveredPeer peer)?
   _trustDialogPresenter;
+  final Future<bool?> Function(LanOutgoingPairingConfirmation confirmation)?
+  _pairingConfirmationPresenter;
+  final Map<String, ({LanOutgoingPairingConfirmation confirmation, Completer<bool> completer})>
+  _outgoingConfirmations = {};
+
+  /// Fingerprints that advertised secure pairing during this run.
+  final Set<String> _securePairingFingerprints = <String>{};
+
+  /// Every live session per device, including ones that lost a simultaneous
+  /// dial; [_sessions] holds only the one requests are sent on.
+  final Map<String, Set<LanPeerSession>> _deviceSessions = {};
+
+  /// Raw accepted sockets per device.
+  final Map<String, Set<Future<void> Function()>> _peerSockets = {};
+  final Set<String> _revoking = <String>{};
+  final Set<String> _rotatingTokens = <String>{};
   final Future<LanDeviceIdentityInfo> Function() _deviceIdentityResolver;
   bool _globalDialogReady = false;
 
@@ -350,7 +462,17 @@ class LanDeviceTrustService extends GetxController
   final Map<String, int> _sentBytesByDevice = <String, int>{};
   final Map<String, int> _receivedBytesByDevice = <String, int>{};
 
+  final Map<String, LanTransferRate> _sendRates = <String, LanTransferRate>{};
+  final Map<String, LanTransferRate> _receiveRates =
+      <String, LanTransferRate>{};
+
   int get totalTransferredBytes => sentBytes + receivedBytes;
+
+  int sendRateFor(String deviceId) =>
+      _sendRates[deviceId]?.bytesPerSecond ?? 0;
+
+  int receiveRateFor(String deviceId) =>
+      _receiveRates[deviceId]?.bytesPerSecond ?? 0;
 
   int sentBytesFor(String deviceId) => _sentBytesByDevice[deviceId] ?? 0;
 
@@ -373,6 +495,8 @@ class LanDeviceTrustService extends GetxController
     Duration incomingPairingDelay = incomingPairingTimeout,
     Future<LanTrustDecision?> Function(LanDiscoveredPeer peer)?
     trustDialogPresenter,
+    Future<bool?> Function(LanOutgoingPairingConfirmation confirmation)?
+    pairingConfirmationPresenter,
     Future<LanDeviceIdentityInfo> Function()? deviceIdentityResolver,
     bool registerWithGet = true,
   }) : _repositoryOverride = repository,
@@ -386,7 +510,8 @@ class LanDeviceTrustService extends GetxController
        _retryDelay = retryDelay,
        _maxRetryDelay = maxRetryDelay,
        _incomingPairingDelay = incomingPairingDelay,
-       _trustDialogPresenter = trustDialogPresenter ?? showLanTrustDialog,
+       _trustDialogPresenter = trustDialogPresenter,
+       _pairingConfirmationPresenter = pairingConfirmationPresenter,
        _deviceIdentityResolver =
            deviceIdentityResolver ?? resolveLanDeviceIdentity;
 
@@ -469,16 +594,34 @@ class LanDeviceTrustService extends GetxController
   /// requests and stream binary frames back over the **single** socket.
   void registerBidirectionalSession(String deviceId, LanPeerSession session) {
     final TrustedLanDevice? device = deviceById(deviceId);
-    if (device == null) {
+    if (device == null || _revoking.contains(deviceId)) {
+      unawaited(session.close().catchError((Object _) {}));
       return;
     }
-    if (_sessions.containsKey(deviceId)) {
+    final bool primary = !_sessions.containsKey(deviceId);
+    _trackSession(
+      deviceId,
+      session,
+      onLost: () {
+        if ((_inboundSessionCounts[deviceId] ?? 0) == 0 &&
+            !_connecting.containsKey(deviceId)) {
+          _setConnection(
+            deviceId,
+            const LanConnectionSnapshot(
+              LanPeerConnectionState.failed,
+              errorMessage: 'LAN_SESSION_CLOSED',
+            ),
+          );
+          _scheduleRetry(deviceId);
+        }
+      },
+    );
+    if (!primary) {
       log.debug(
         'LAN bidirectional session already active for $deviceId; keeping existing',
       );
       return;
     }
-    _sessions[deviceId] = session;
     _retryTimers.remove(deviceId)?.cancel();
     _retryAttempts.remove(deviceId);
     final DateTime connectedAt = _now;
@@ -494,24 +637,88 @@ class LanDeviceTrustService extends GetxController
     update([devicesChangedId, connectionId(deviceId)]);
     unawaited(_repository.updateDevice(connected));
     unawaited(_syncUnifiedStateFrom(deviceId));
+    unawaited(rotateTokenIfNeeded(deviceId, session));
+  }
+
+  /// Remembers [session] so disconnect and revocation close it. It becomes the
+  /// primary session when the device has none.
+  void _trackSession(
+    String deviceId,
+    LanPeerSession session, {
+    required void Function() onLost,
+    bool outbound = false,
+  }) {
+    (_deviceSessions[deviceId] ??= <LanPeerSession>{}).add(session);
+    // A dialed session is preferred: only the dialing side receives the
+    // peer's compute advertisements.
+    if (outbound) {
+      _sessions[deviceId] = session;
+    } else {
+      _sessions.putIfAbsent(deviceId, () => session);
+    }
     unawaited(
       session.closed.whenComplete(() {
-        if (identical(_sessions[deviceId], session)) {
-          _sessions.remove(deviceId);
-          if ((_inboundSessionCounts[deviceId] ?? 0) == 0 &&
-              !_connecting.containsKey(deviceId)) {
-            _setConnection(
-              deviceId,
-              const LanConnectionSnapshot(
-                LanPeerConnectionState.failed,
-                errorMessage: 'LAN_SESSION_CLOSED',
-              ),
-            );
-            _scheduleRetry(deviceId);
-          }
+        final Set<LanPeerSession>? tracked = _deviceSessions[deviceId];
+        tracked?.remove(session);
+        if (tracked != null && tracked.isEmpty) {
+          _deviceSessions.remove(deviceId);
         }
+        if (!identical(_sessions[deviceId], session)) {
+          return;
+        }
+        _sessions.remove(deviceId);
+        _lastSessionAt[deviceId] = _now;
+        if (tracked != null && tracked.isNotEmpty) {
+          _sessions[deviceId] = tracked.first;
+          update([devicesChangedId, connectionId(deviceId)]);
+          return;
+        }
+        onLost();
       }),
     );
+  }
+
+  /// Tracks an authenticated peer's accepted socket. Returns the function that
+  /// forgets it, or null when the socket must be closed right away.
+  void Function()? trackPeerSocket(
+    String deviceId,
+    Future<void> Function() close,
+  ) {
+    if (deviceById(deviceId) == null || _revoking.contains(deviceId)) {
+      return null;
+    }
+    (_peerSockets[deviceId] ??= <Future<void> Function()>{}).add(close);
+    return () {
+      final Set<Future<void> Function()>? sockets = _peerSockets[deviceId];
+      sockets?.remove(close);
+      if (sockets != null && sockets.isEmpty) {
+        _peerSockets.remove(deviceId);
+      }
+    };
+  }
+
+  @visibleForTesting
+  int trackedConnectionCount(String deviceId) =>
+      (_deviceSessions[deviceId]?.length ?? 0) +
+      (_peerSockets[deviceId]?.length ?? 0);
+
+  Future<void> _closeConnections(String deviceId) async {
+    final LanPeerSession? primary = _sessions.remove(deviceId);
+    final Set<LanPeerSession> sessions = <LanPeerSession>{
+      if (primary != null) primary,
+      ...?_deviceSessions.remove(deviceId),
+    };
+    final List<Future<void> Function()> sockets =
+        _peerSockets.remove(deviceId)?.toList() ?? const [];
+    // Raw sockets first: closing starts at once and an unresponsive peer must
+    // not delay it.
+    for (final Future<void> Function() close in sockets) {
+      unawaited(close().catchError((Object _) {}));
+    }
+    await Future.wait(<Future<void>>[
+      for (final LanPeerSession session in sessions)
+        session.close().catchError((Object _) {}),
+    ]).timeout(const Duration(seconds: 5), onTimeout: () => <void>[]);
   }
 
   Future<void> ensureOutboundSessionForInboundPeer({
@@ -752,6 +959,7 @@ class LanDeviceTrustService extends GetxController
             : advancedSetting.lanPreferredServerDeviceId.value.trim();
     if (_sessions.isEmpty ||
         (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await _waitForRecentSession(preferred);
       await reconnectTrustedDiscoveredPeers();
     }
     final List<MapEntry<String, LanPeerSession>> entries =
@@ -797,6 +1005,7 @@ class LanDeviceTrustService extends GetxController
             : advancedSetting.lanPreferredServerDeviceId.value.trim();
     if (_sessions.isEmpty ||
         (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await _waitForRecentSession(preferred);
       await reconnectTrustedDiscoveredPeers();
     }
     final List<MapEntry<String, LanPeerSession>> entries =
@@ -868,6 +1077,78 @@ class LanDeviceTrustService extends GetxController
     return null;
   }
 
+  List<MapEntry<String, LanPeerSession>> _orderedSessionEntries({
+    String? explicitDeviceId,
+    String? preferredDeviceId,
+  }) {
+    final String? explicit = explicitDeviceId?.trim();
+    if (explicit != null && explicit.isNotEmpty) {
+      return _sessions.entries
+          .where((MapEntry<String, LanPeerSession> entry) =>
+              entry.key == explicit)
+          .toList();
+    }
+    final String? preferred = preferredDeviceId?.trim();
+    if (preferred == null || preferred.isEmpty) {
+      return _sessions.entries.toList();
+    }
+    final List<MapEntry<String, LanPeerSession>> ordered =
+        <MapEntry<String, LanPeerSession>>[];
+    for (final MapEntry<String, LanPeerSession> entry in _sessions.entries) {
+      if (entry.key == preferred) {
+        ordered.add(entry);
+      }
+    }
+    for (final MapEntry<String, LanPeerSession> entry in _sessions.entries) {
+      if (entry.key != preferred) {
+        ordered.add(entry);
+      }
+    }
+    return ordered;
+  }
+
+  Future<({
+    String host,
+    int port,
+    String path,
+    int size,
+    Map<String, dynamic> image,
+    String? contentType,
+    String? streamKey,
+    String? streamNonce,
+  })?> requestImageStreamUrl(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+    String? sourceDeviceId,
+  }) async {
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _orderedSessionEntries(
+          explicitDeviceId: sourceDeviceId,
+          preferredDeviceId: advancedSetting.lanPreferredServerDeviceId.value,
+        );
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      if (!allowsSync(entry.key, LanSharePermission.imageCache) &&
+          !(galleryUrl?.isNotEmpty == true &&
+              allowsSync(entry.key, LanSharePermission.downloads))) {
+        continue;
+      }
+      try {
+        final result = await entry.value.requestImageStreamUrl(
+          imagePageHref,
+          galleryUrl: galleryUrl,
+          pageIndex: pageIndex,
+        );
+        if (result != null) {
+          return result;
+        }
+      } on Object catch (error) {
+        log.warning('LAN image stream URL request failed: $error');
+      }
+    }
+    return null;
+  }
+
   Future<LanSharedImage?> requestImageCache(
     String imagePageHref, {
     String? galleryUrl,
@@ -876,34 +1157,57 @@ class LanDeviceTrustService extends GetxController
   }) async {
     final String? preferred =
         sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
-    final Iterable<MapEntry<String, LanPeerSession>> entries =
-        preferred == null || preferred.isEmpty
-            ? _sessions.entries
-            : _sessions.entries.where((entry) => entry.key == preferred);
-    for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
-      if (!allowsSync(entry.key, LanSharePermission.imageCache) &&
-          !(galleryUrl?.isNotEmpty == true &&
-              allowsSync(entry.key, LanSharePermission.downloads))) {
-        continue;
+    // A dropping session answers its pending requests with a quiet null. Such
+    // a request is repeated on the session that replaces it; a null the peer
+    // sent is final. Both sessions of a pair can drop one after the other and
+    // take a repeat each, so the repeats are bounded by the time since the
+    // first drop, not by their number.
+    final Stopwatch sinceDrop = Stopwatch()..start();
+    bool firstDrop = true;
+    bool dropped = true;
+    while (dropped) {
+      final Duration left = firstDrop
+          ? requestReconnectWait
+          : requestReconnectWait - sinceDrop.elapsed;
+      if (left <= Duration.zero) {
+        break;
       }
-      try {
-        // No fixed outer deadline here: a chunked image transfer can legitimately
-        // take far longer than peerRequestTimeout, and the session keeps the
-        // request alive while chunks keep arriving (see LanPendingRequestRegistry
-        // touch + the session's per-chunk extension).
-        final LanSharedImage? image = await entry.value.requestImageCache(
-          imagePageHref,
-          galleryUrl: galleryUrl,
-          pageIndex: pageIndex,
-        );
-        if (image != null) {
-          return image;
+      await _waitForRecentSession(preferred, budget: left);
+      dropped = false;
+      final List<MapEntry<String, LanPeerSession>> entries =
+          _orderedSessionEntries(
+            explicitDeviceId: sourceDeviceId,
+            preferredDeviceId: advancedSetting.lanPreferredServerDeviceId.value,
+          );
+      for (final MapEntry<String, LanPeerSession> entry in entries) {
+        if (!allowsSync(entry.key, LanSharePermission.imageCache) &&
+            !(galleryUrl?.isNotEmpty == true &&
+                allowsSync(entry.key, LanSharePermission.downloads))) {
+          continue;
+        }
+        try {
+          // No fixed outer deadline here: a chunked image transfer can
+          // legitimately take long, and the session keeps the request alive
+          // while chunks or progress messages keep arriving.
+          final LanSharedImage? image = await entry.value.requestImageCache(
+            imagePageHref,
+            galleryUrl: galleryUrl,
+            pageIndex: pageIndex,
+          );
+          if (image != null) {
+            return image;
+          }
+        } on Object catch (error) {
+          log.warning('LAN image cache request failed: $error');
         }
         if (LanRequestOptions.current.cancellation?.isCancelled ?? false) {
           return null;
         }
-      } on Object catch (error) {
-        log.warning('LAN image cache request failed: $error');
+        dropped = dropped || !identical(_sessions[entry.key], entry.value);
+      }
+      if (dropped && firstDrop) {
+        firstDrop = false;
+        sinceDrop.reset();
       }
     }
     return null;
@@ -1009,6 +1313,7 @@ class LanDeviceTrustService extends GetxController
     final List<LanSharedGallerySummary> result = [];
     final String? preferred =
         sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
+    await _waitForRecentSession(preferred);
     final Iterable<MapEntry<String, LanPeerSession>> entries =
         preferred == null || preferred.isEmpty
             ? _sessions.entries
@@ -1024,9 +1329,10 @@ class LanDeviceTrustService extends GetxController
           final LanSharedGalleryPage page = await entry.value
               .listDownloadedGalleriesPage(
                 cursor: cursor,
+                limit: 100,
                 knownRevision: revision,
               )
-              .timeout(peerRequestTimeout);
+              .timeout(metadataRequestTimeout);
           revision = page.revision;
           result.addAll(
             page.galleries.map(
@@ -1048,6 +1354,7 @@ class LanDeviceTrustService extends GetxController
   }) async {
     final String? preferred =
         sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
+    await _waitForRecentSession(preferred);
     final Iterable<MapEntry<String, LanPeerSession>> entries =
         preferred == null || preferred.isEmpty
             ? _sessions.entries
@@ -1065,7 +1372,7 @@ class LanDeviceTrustService extends GetxController
       try {
         final LanGalleryManifest? manifest = await manifestSession
             .fetchGalleryManifest(galleryUrl)
-            .timeout(peerRequestTimeout);
+            .timeout(metadataRequestTimeout);
         if (manifest != null) {
           return manifest;
         }
@@ -1151,6 +1458,7 @@ class LanDeviceTrustService extends GetxController
             : advancedSetting.lanPreferredServerDeviceId.value.trim();
     if (_sessions.isEmpty ||
         (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await _waitForRecentSession(preferred);
       await reconnectTrustedDiscoveredPeers();
     }
     final List<MapEntry<String, LanPeerSession>> entries =
@@ -1181,6 +1489,52 @@ class LanDeviceTrustService extends GetxController
     return null;
   }
 
+  /// Uploads recent local log files to a connected trusted LAN peer (preferring
+  /// [deviceId] or the preferred LAN server) so desktop agents can inspect them.
+  Future<int> uploadLogsToPeer({
+    String? deviceId,
+    required List<Map<String, String>> files,
+  }) async {
+    if (files.isEmpty) {
+      return 0;
+    }
+    final String preferred =
+        deviceId?.trim().isNotEmpty == true
+            ? deviceId!.trim()
+            : advancedSetting.lanPreferredServerDeviceId.value.trim();
+    if (_sessions.isEmpty ||
+        (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await _waitForRecentSession(preferred);
+      await reconnectTrustedDiscoveredPeers();
+    }
+    final List<MapEntry<String, LanPeerSession>> entries =
+        _sessions.entries.toList();
+    if (preferred.isNotEmpty) {
+      entries.sort((a, b) {
+        if (a.key == preferred && b.key != preferred) return -1;
+        if (b.key == preferred && a.key != preferred) return 1;
+        return 0;
+      });
+    }
+    for (final MapEntry<String, LanPeerSession> entry in entries) {
+      try {
+        final bool ok = await entry.value.uploadLogs(
+          files: files,
+          deviceName: localDisplayName,
+        );
+        if (ok) {
+          log.info(
+            'LAN uploaded ${files.length} log file(s) to ${entry.key}',
+          );
+          return files.length;
+        }
+      } on Object catch (error) {
+        log.warning('LAN log upload failed for ${entry.key}: $error');
+      }
+    }
+    return 0;
+  }
+
   Future<List<int>?> requestRemoteSuperResolve({
     String? deviceId,
     required Map<String, dynamic> params,
@@ -1191,6 +1545,7 @@ class LanDeviceTrustService extends GetxController
             : advancedSetting.lanPreferredServerDeviceId.value.trim();
     if (_sessions.isEmpty ||
         (preferred.isNotEmpty && !_sessions.containsKey(preferred))) {
+      await _waitForRecentSession(preferred);
       await reconnectTrustedDiscoveredPeers();
     }
     final List<MapEntry<String, LanPeerSession>> entries =
@@ -1394,7 +1749,17 @@ class LanDeviceTrustService extends GetxController
     }
     _retryTimers.clear();
     _retryAttempts.clear();
-    await Future.wait(_sessions.keys.toList().map(disconnect));
+    await Future.wait(<String>{
+      ..._sessions.keys,
+      ..._deviceSessions.keys,
+      ..._peerSockets.keys,
+    }.map(disconnect));
+    for (final ({LanOutgoingPairingConfirmation confirmation, Completer<bool> completer}) entry
+        in _outgoingConfirmations.values.toList()) {
+      if (!entry.completer.isCompleted) {
+        entry.completer.complete(false);
+      }
+    }
     _discoveredPeers.clear();
     _discoveredAt.clear();
     _lostPeerIds.clear();
@@ -1423,6 +1788,8 @@ class LanDeviceTrustService extends GetxController
       receivedBytes = 0;
       _sentBytesByDevice.clear();
       _receivedBytesByDevice.clear();
+      _sendRates.clear();
+      _receiveRates.clear();
       isEnabled = true;
     } else {
       isEnabled = false;
@@ -1449,6 +1816,7 @@ class LanDeviceTrustService extends GetxController
     sentBytes += bytes;
     if (deviceId != null && deviceId.isNotEmpty) {
       _sentBytesByDevice[deviceId] = (_sentBytesByDevice[deviceId] ?? 0) + bytes;
+      (_sendRates[deviceId] ??= LanTransferRate()).add(bytes);
     }
     _scheduleTrafficUpdate();
   }
@@ -1461,6 +1829,7 @@ class LanDeviceTrustService extends GetxController
     if (deviceId != null && deviceId.isNotEmpty) {
       _receivedBytesByDevice[deviceId] =
           (_receivedBytesByDevice[deviceId] ?? 0) + bytes;
+      (_receiveRates[deviceId] ??= LanTransferRate()).add(bytes);
     }
     _scheduleTrafficUpdate();
   }
@@ -1493,6 +1862,7 @@ class LanDeviceTrustService extends GetxController
     bool autoConnect = true,
     bool syncSelectionReviewed = false,
     String? localInboundAccessToken,
+    bool secure = false,
   }) async {
     if (!isEnabled) {
       throw StateError('LAN sharing is disabled');
@@ -1516,6 +1886,8 @@ class LanDeviceTrustService extends GetxController
       pairedAt: now,
       lastSeenAt: now,
       protocolVersion: peer.protocolVersion,
+      securePairing: secure || peerSupportsSecurePairing(peer),
+      tokenProtected: secure,
     );
     await _repository.saveDevice(
       device,
@@ -1556,6 +1928,7 @@ class LanDeviceTrustService extends GetxController
     if (!_pairingDeviceIds.add(deviceId)) {
       throw StateError('LAN pairing is already in progress');
     }
+    _declinedAutoPairDeviceIds.remove(deviceId);
     update([discoveredDevicesChangedId]);
     try {
       await _loadOrCreateLocalIdentity();
@@ -1572,6 +1945,7 @@ class LanDeviceTrustService extends GetxController
         autoConnect: autoConnect,
         syncSelectionReviewed: syncSelectionReviewed,
         localInboundAccessToken: exchange.localInboundAccessToken,
+        secure: exchange.secure,
       );
       _discoveredPeers.remove(deviceId);
       _discoveredAt.remove(deviceId);
@@ -1585,31 +1959,41 @@ class LanDeviceTrustService extends GetxController
     }
   }
 
+  /// Whether [peer] is known to support secure pairing, which forbids the
+  /// plaintext path for it.
+  bool peerSupportsSecurePairing(LanDiscoveredPeer peer) =>
+      peer.capabilities.contains(LanSecurePairing.capability) ||
+      (_discoveredPeers[peer.deviceId]?.capabilities.contains(
+            LanSecurePairing.capability,
+          ) ??
+          false) ||
+      _securePairingFingerprints.contains(peer.identityFingerprint) ||
+      (deviceById(peer.deviceId)?.securePairing ?? false) ||
+      trustedDevices.any(
+        (TrustedLanDevice device) =>
+            device.securePairing &&
+            device.identityFingerprint == peer.identityFingerprint,
+      );
+
+  LanIncomingPairingRequest? incomingPairingFor(String deviceId) =>
+      _incomingPairings[deviceId]?.request;
+
+  /// Queues an incoming pairing for the user's decision. Nothing is ever
+  /// approved automatically, not even in active-broadcast mode.
   Future<LanPairingAcceptance?> requestIncomingPairingApproval({
     required LanDiscoveredPeer peer,
-    required String remoteAccessToken,
+    String? remoteAccessToken,
+    Future<String?>? deferredRemoteAccessToken,
+    String? verificationCode,
+    bool legacy = false,
   }) async {
     if (!isEnabled) {
       return null;
     }
     _validatePeer(peer);
-    if (!_isValidAccessToken(remoteAccessToken)) {
+    if (deferredRemoteAccessToken == null &&
+        !_isValidAccessToken(remoteAccessToken ?? '')) {
       throw const FormatException('Invalid LAN access token');
-    }
-    // Active broadcast: a one-sided trust on the initiator should also
-    // establish trust here, so the pairing completes without a manual accept
-    // on this device (the user already opted into auto-pairing).
-    if (advancedSetting.lanActiveBroadcast.value) {
-      log.info(
-        'LAN active broadcast auto-accepting pairing from ${peer.deviceId} '
-        '(${peer.displayName})',
-      );
-      return completePairing(
-        peer: peer,
-        remoteAccessToken: remoteAccessToken,
-        permissions: _defaultPairPermissions,
-        autoConnect: true,
-      );
     }
     final String requestId = _randomBase64Url(18);
     final Completer<LanPairingAcceptance?> completer = Completer();
@@ -1617,6 +2001,8 @@ class LanDeviceTrustService extends GetxController
       requestId: requestId,
       peer: peer,
       requestedAt: _now,
+      verificationCode: verificationCode,
+      legacy: legacy,
     );
     final _PendingIncomingPairing? previous = _incomingPairings.remove(
       peer.deviceId,
@@ -1637,7 +2023,8 @@ class LanDeviceTrustService extends GetxController
     }
     _incomingPairings[peer.deviceId] = _PendingIncomingPairing(
       request: request,
-      remoteAccessToken: remoteAccessToken,
+      remoteAccessToken:
+          deferredRemoteAccessToken ?? Future<String?>.value(remoteAccessToken),
       completer: completer,
     );
     _incomingPairingTimers[peer.deviceId]?.cancel();
@@ -1656,52 +2043,234 @@ class LanDeviceTrustService extends GetxController
     });
     update([incomingPairingsChangedId]);
     _scheduleIncomingPairingPrompt(request);
+    // The initiator gave up: drop the request.
+    unawaited(
+      deferredRemoteAccessToken?.then((String? token) {
+        if (token == null && !completer.isCompleted) {
+          completer.complete(null);
+        }
+      }),
+    );
     try {
       return await completer.future;
     } finally {
-      _incomingPairingTimers.remove(peer.deviceId)?.cancel();
+      // A replaced request must not cancel its successor's timer.
       if (identical(_incomingPairings[peer.deviceId]?.completer, completer)) {
+        _incomingPairingTimers.remove(peer.deviceId)?.cancel();
         _incomingPairings.remove(peer.deviceId);
         update([incomingPairingsChangedId]);
       }
     }
   }
 
+  /// Approves the pending request. [requestId] binds the approval to the code
+  /// the user actually saw; a legacy peer additionally needs
+  /// [acceptInsecureLegacy].
   Future<void> acceptIncomingPairing({
     required String deviceId,
     required Set<LanSharePermission> permissions,
     bool autoConnect = true,
     bool syncSelectionReviewed = false,
+    String? requestId,
+    bool acceptInsecureLegacy = false,
   }) async {
     final _PendingIncomingPairing? pending = _incomingPairings[deviceId];
-    if (pending == null || pending.completer.isCompleted) {
+    if (pending == null || pending.completer.isCompleted || pending.accepting) {
       return;
     }
+    if (requestId != null && pending.request.requestId != requestId) {
+      throw StateError('LAN pairing request was replaced');
+    }
+    if (pending.request.legacy && !acceptInsecureLegacy) {
+      throw StateError('LAN legacy pairing needs explicit confirmation');
+    }
+    pending.accepting = true;
     try {
+      final String? token = await Future.any<String?>(<Future<String?>>[
+        pending.remoteAccessToken,
+        pending.completer.future.then((_) => null),
+      ]);
+      if (token == null || pending.completer.isCompleted) {
+        throw const LanPairingRejectedException();
+      }
       final LanPairingAcceptance acceptance = await completePairing(
         peer: pending.request.peer,
-        remoteAccessToken: pending.remoteAccessToken,
+        remoteAccessToken: token,
         permissions: permissions,
         autoConnect: autoConnect,
         syncSelectionReviewed: syncSelectionReviewed,
+        secure: !pending.request.legacy &&
+            pending.request.verificationCode != null,
       );
       pending.completer.complete(acceptance);
       if (autoConnect && _connector != null) {
         unawaited(handlePeerDiscovered(pending.request.peer));
       }
     } on Object catch (error, stack) {
-      pending.completer.completeError(error, stack);
+      if (!pending.completer.isCompleted) {
+        pending.completer.complete(null);
+      }
       Error.throwWithStackTrace(error, stack);
     }
   }
 
-  void declineIncomingPairing(String deviceId) {
+  void declineIncomingPairing(String deviceId, {String? requestId}) {
+    if (requestId != null &&
+        _incomingPairings[deviceId]?.request.requestId != requestId) {
+      return;
+    }
     final _PendingIncomingPairing? pending = _incomingPairings.remove(deviceId);
     _incomingPairingTimers.remove(deviceId)?.cancel();
     if (pending != null && !pending.completer.isCompleted) {
       pending.completer.complete(null);
     }
     update([incomingPairingsChangedId]);
+  }
+
+  bool hasOutgoingConfirmationFor(String deviceId) => _outgoingConfirmations
+      .values
+      .any((entry) => entry.confirmation.peer.deviceId == deviceId);
+
+  List<LanOutgoingPairingConfirmation> get outgoingPairingConfirmations =>
+      List<LanOutgoingPairingConfirmation>.unmodifiable(
+        _outgoingConfirmations.values.map((entry) => entry.confirmation),
+      );
+
+  /// Blocks until this device's user confirms the code (or the legacy warning),
+  /// through the dialog or [respondOutgoingPairing].
+  Future<bool> confirmOutgoingPairing({
+    required LanDiscoveredPeer peer,
+    required String? verificationCode,
+    required bool legacy,
+  }) async {
+    if (!isEnabled) {
+      return false;
+    }
+    final LanOutgoingPairingConfirmation confirmation =
+        LanOutgoingPairingConfirmation(
+          requestId: _randomBase64Url(18),
+          peer: peer,
+          verificationCode: verificationCode,
+          legacy: legacy,
+        );
+    final Completer<bool> completer = Completer<bool>();
+    _outgoingConfirmations[confirmation.requestId] = (
+      confirmation: confirmation,
+      completer: completer,
+    );
+    final LanScheduledTask timeout = _timerScheduler.schedule(
+      _incomingPairingDelay,
+      () => respondOutgoingPairing(confirmation.requestId, false),
+    );
+    update([incomingPairingsChangedId]);
+    unawaited(
+      Future<bool?>.sync(
+        () => (_pairingConfirmationPresenter ?? showLanPairingCodeDialog)(
+          confirmation,
+        ),
+      ).then<void>(
+        (bool? confirmed) {
+          // Null means no dialog answer; the request stays open for the bridge.
+          if (confirmed != null) {
+            respondOutgoingPairing(confirmation.requestId, confirmed);
+          }
+        },
+        onError: (Object _) {},
+      ),
+    );
+    try {
+      return await completer.future;
+    } finally {
+      timeout.cancel();
+      _outgoingConfirmations.remove(confirmation.requestId);
+      update([incomingPairingsChangedId]);
+    }
+  }
+
+  /// Returns false when [requestId] is not an open outgoing confirmation.
+  bool respondOutgoingPairing(String requestId, bool confirmed) {
+    final Completer<bool>? completer =
+        _outgoingConfirmations[requestId]?.completer;
+    if (completer == null || completer.isCompleted) {
+      return false;
+    }
+    completer.complete(confirmed);
+    return true;
+  }
+
+  /// Answers a peer's `rotate_token`: the old token stays valid until commit.
+  Future<String?> issueRotatedToken(String deviceId) async {
+    final LanTrustRepository repository = _repository;
+    if (repository is! LanTokenRotationRepository ||
+        deviceById(deviceId) == null) {
+      return null;
+    }
+    return (repository as LanTokenRotationRepository).beginInboundRotation(
+      deviceId,
+      _generateAccessToken,
+    );
+  }
+
+  Future<bool> commitRotatedToken(String deviceId, String tokenHash) async {
+    final LanTrustRepository repository = _repository;
+    if (repository is! LanTokenRotationRepository) {
+      return false;
+    }
+    final LanTokenRotationRepository rotation =
+        repository as LanTokenRotationRepository;
+    final String? pending = await rotation.pendingInboundToken(deviceId);
+    if (pending == null ||
+        !_constantTimeEquals(accessTokenHash(pending), tokenHash)) {
+      return false;
+    }
+    return rotation.promoteInboundToken(deviceId, pending);
+  }
+
+  static String accessTokenHash(String token) =>
+      sha256.convert(utf8.encode(token)).toString();
+
+  /// Replaces a token that once crossed the network in plaintext. Safe to run
+  /// again after any interruption.
+  Future<void> rotateTokenIfNeeded(
+    String deviceId,
+    LanPeerSession session,
+  ) async {
+    final LanTrustRepository repository = _repository;
+    if (repository is! LanTokenRotationRepository ||
+        session is! LanTokenRotationSession ||
+        !(session as LanTokenRotationSession).supportsTokenRotation ||
+        (deviceById(deviceId)?.tokenProtected ?? true) ||
+        !_rotatingTokens.add(deviceId)) {
+      return;
+    }
+    try {
+      final LanTokenRotationSession rotation =
+          session as LanTokenRotationSession;
+      final String? token = await rotation.requestTokenRotation();
+      if (token == null || !_isValidAccessToken(token)) {
+        return;
+      }
+      await (repository as LanTokenRotationRepository).storeRemoteToken(
+        deviceId,
+        token,
+      );
+      if (!await rotation.commitTokenRotation(token)) {
+        return;
+      }
+      final TrustedLanDevice? current = deviceById(deviceId);
+      if (current == null) {
+        return;
+      }
+      final TrustedLanDevice updated = current.copyWith(tokenProtected: true);
+      await _repository.updateDevice(updated);
+      _replaceDevice(updated, notify: false);
+      _logSyncInfo('LAN access token rotated for $deviceId');
+    } on Object catch (error) {
+      // Only the type: the message could quote secret material.
+      _logSyncWarning('LAN token rotation failed: ${error.runtimeType}');
+    } finally {
+      _rotatingTokens.remove(deviceId);
+    }
   }
 
   void ignoreDiscoveredDevice(String deviceId) {
@@ -1778,9 +2347,16 @@ class LanDeviceTrustService extends GetxController
   }
 
   Future<void> revokeTrust(String deviceId) async {
-    await disconnect(deviceId);
-    await _repository.revokeDevice(deviceId);
-    trustedDevices.removeWhere((device) => device.deviceId == deviceId);
+    // Refuse new sockets while the old ones close and credentials are erased.
+    _revoking.add(deviceId);
+    try {
+      await disconnect(deviceId);
+      await _repository.revokeDevice(deviceId);
+      trustedDevices.removeWhere((device) => device.deviceId == deviceId);
+      await _closeConnections(deviceId);
+    } finally {
+      _revoking.remove(deviceId);
+    }
     _endpoints.remove(deviceId);
     _discoveredPeers.remove(deviceId);
     _discoveredAt.remove(deviceId);
@@ -1789,6 +2365,13 @@ class LanDeviceTrustService extends GetxController
     _connectionStates.remove(deviceId);
     _retryTimers.remove(deviceId)?.cancel();
     _retryAttempts.remove(deviceId);
+    try {
+      if (advancedSetting.lanPreferredServerDeviceId.value == deviceId) {
+        await advancedSetting.saveLanPreferredServerDeviceId('');
+      }
+    } on Object {
+      // Settings storage may be uninitialized in isolated unit tests.
+    }
     update([devicesChangedId, connectionId(deviceId)]);
   }
 
@@ -1810,13 +2393,26 @@ class LanDeviceTrustService extends GetxController
     final LanDeviceCredentials? credentials = await _repository.credentialsFor(
       deviceId,
     );
-    return credentials != null &&
-        _constantTimeEquals(credentials.inboundAccessToken, presentedToken) &&
-        await verifyPeerChallenge(
+    if (credentials == null ||
+        !await verifyPeerChallenge(
           deviceId: deviceId,
           challenge: challenge,
           signature: challengeSignature,
-        );
+        )) {
+      return false;
+    }
+    final LanTrustRepository repository = _repository;
+    if (repository is LanTokenRotationRepository) {
+      final LanTokenRotationRepository rotation =
+          repository as LanTokenRotationRepository;
+      final String? pending = await rotation.pendingInboundToken(deviceId);
+      if (pending != null && _constantTimeEquals(pending, presentedToken)) {
+        // Using the new token proves the peer stored it.
+        await rotation.promoteInboundToken(deviceId, pending);
+        return true;
+      }
+    }
+    return _constantTimeEquals(credentials.inboundAccessToken, presentedToken);
   }
 
   Future<List<int>> signChallenge(List<int> challenge) async {
@@ -1879,6 +2475,9 @@ class LanDeviceTrustService extends GetxController
         previousPeer != null &&
         (previousPeer.host != peer.host || previousPeer.port != peer.port);
     _rememberDiscoveredPeer(peer);
+    if (peer.capabilities.contains(LanSecurePairing.capability)) {
+      _securePairingFingerprints.add(peer.identityFingerprint);
+    }
     // A device that comes back does not wait out its slow backoff.
     final bool reappeared =
         _lostPeerIds.remove(peer.deviceId) ||
@@ -1925,10 +2524,14 @@ class LanDeviceTrustService extends GetxController
               : peer.displayName.trim(),
       lastSeenAt: now,
       protocolVersion: peer.protocolVersion,
+      securePairing:
+          device.securePairing ||
+          peer.capabilities.contains(LanSecurePairing.capability),
     );
     final bool metadataChanged =
         seen.displayName != device.displayName ||
-        seen.protocolVersion != device.protocolVersion;
+        seen.protocolVersion != device.protocolVersion ||
+        seen.securePairing != device.securePairing;
     // A routine heartbeat only bumps lastSeenAt — update the list silently so
     // the page does not rebuild the whole trusted-devices section on every
     // broadcast; the connection-tile refresh below re-reads the list. A change
@@ -1984,6 +2587,115 @@ class LanDeviceTrustService extends GetxController
             !_retryTimers.containsKey(device.deviceId))
           _connectKnown(device.deviceId),
     ]);
+  }
+
+  /// Connects [deviceId] now because the user asked for it: ignores the
+  /// backoff and the auto-connect switch. Returns whether it is connected.
+  Future<bool> reconnect(String deviceId) async {
+    final TrustedLanDevice? device = deviceById(deviceId);
+    if (!isEnabled || _connector == null || device == null) {
+      return false;
+    }
+    if (_sessions.containsKey(deviceId)) {
+      return true;
+    }
+    _retryTimers.remove(deviceId)?.cancel();
+    _retryAttempts.remove(deviceId);
+    final List<LanDiscoveredPeer> candidates = _candidatesFor(
+      device,
+      live: _discoveredPeers[deviceId],
+    );
+    if (candidates.isEmpty) {
+      _setConnection(
+        deviceId,
+        const LanConnectionSnapshot(
+          LanPeerConnectionState.failed,
+          errorMessage: LanConnectionSnapshot.hostNotFoundError,
+        ),
+      );
+      return false;
+    }
+    await _connecting.putIfAbsent(
+      deviceId,
+      () => _connectTrustedPeer(candidates, device),
+    );
+    return _sessions.containsKey(deviceId);
+  }
+
+  /// Gives a connection that just dropped a short chance to come back, so a
+  /// Wi-Fi blip or a host restart delays a request instead of failing it. A
+  /// device that stays away costs one quick attempt per [retryCooldown], and
+  /// one that was not connected recently costs nothing. Waits at most
+  /// [budget].
+  Future<void> _waitForRecentSession(
+    String? preferred, {
+    Duration budget = requestReconnectWait,
+  }) async {
+    final String target = preferred?.trim() ?? '';
+    bool ready() =>
+        target.isEmpty ? _sessions.isNotEmpty : _sessions.containsKey(target);
+    final Stopwatch waited = Stopwatch()..start();
+    while (isEnabled && _connector != null && !ready()) {
+      final DateTime now = _now;
+      final List<Future<void>> attempts = <Future<void>>[];
+      bool justDropped = false;
+      for (final TrustedLanDevice device in trustedDevices.toList()) {
+        final String id = device.deviceId;
+        final DateTime? lastSession = _lastSessionAt[id];
+        if ((target.isNotEmpty && id != target) ||
+            !device.autoConnect ||
+            lastSession == null ||
+            now.difference(lastSession) > recentSessionWindow) {
+          continue;
+        }
+        final bool fresh = now.difference(lastSession) < freshDropWindow;
+        justDropped = justDropped || fresh;
+        final Future<void>? running = _connecting[id];
+        if (running != null) {
+          attempts.add(running);
+          continue;
+        }
+        final DateTime? lastFailure = _lastConnectFailureAt[id];
+        if (!fresh &&
+            lastFailure != null &&
+            now.difference(lastFailure) < retryCooldown) {
+          continue;
+        }
+        // These extra attempts must not stretch the background backoff.
+        _retryTimers.remove(id)?.cancel();
+        _retryAttempts.remove(id);
+        attempts.add(_connectKnown(id));
+      }
+      final Duration left = budget - waited.elapsed;
+      if (attempts.isEmpty || left <= Duration.zero) {
+        return;
+      }
+      await _firstUseful(attempts, ready).timeout(left, onTimeout: () {});
+      if (ready() || !justDropped) {
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+  }
+
+  /// Completes when [ready] holds after an attempt, or all attempts ended.
+  static Future<void> _firstUseful(
+    List<Future<void>> attempts,
+    bool Function() ready,
+  ) {
+    final Completer<void> done = Completer<void>();
+    int remaining = attempts.length;
+    void finished() {
+      remaining--;
+      if (!done.isCompleted && (remaining == 0 || ready())) {
+        done.complete();
+      }
+    }
+
+    for (final Future<void> attempt in attempts) {
+      unawaited(attempt.then((_) => finished(), onError: (_) => finished()));
+    }
+    return done.future;
   }
 
   Future<void> _connectKnown(String deviceId) async {
@@ -2099,7 +2811,7 @@ class LanDeviceTrustService extends GetxController
   /// After a network change or app resume: drop sessions that no longer answer,
   /// forget the backoff and reconnect at once.
   Future<void> refreshConnections({
-    Duration probeTimeout = const Duration(seconds: 8),
+    Duration probeTimeout = const Duration(seconds: 3),
   }) async {
     if (!isEnabled) {
       return;
@@ -2125,6 +2837,7 @@ class LanDeviceTrustService extends GetxController
       return;
     }
     _sessions.remove(deviceId);
+    _lastSessionAt[deviceId] = _now;
     // Closing a dead socket can take long; reconnect without waiting.
     unawaited(session.close().catchError((Object _) {}));
     _setConnection(
@@ -2137,6 +2850,7 @@ class LanDeviceTrustService extends GetxController
   /// Cooldown (per device) for the active-broadcast auto-pairing, so repeated
   /// heartbeats from a peer that declined do not spam pairing requests.
   final Map<String, DateTime> _autoPairCooldown = {};
+  final Set<String> _declinedAutoPairDeviceIds = {};
 
   static const Set<LanSharePermission> _defaultPairPermissions = {
     LanSharePermission.downloads,
@@ -2151,9 +2865,18 @@ class LanDeviceTrustService extends GetxController
   /// a newly broadcast device is surfaced everywhere instead of only in the
   /// LAN sharing page. One prompt per session per device; ignoring a device
   /// lets a later broadcast prompt again.
+  Future<LanTrustDecision?> _presentTrustDialog(LanDiscoveredPeer peer) {
+    final presenter = _trustDialogPresenter;
+    if (presenter != null) {
+      return presenter(peer);
+    }
+    return showLanTrustDialog(peer, request: incomingPairingFor(peer.deviceId));
+  }
+
   Future<void> _promptTrust(LanDiscoveredPeer peer) async {
-    final LanTrustDecision? decision = await _trustDialogPresenter(peer);
-    if (decision == null) {
+    final LanTrustDecision? decision = await _presentTrustDialog(peer);
+    // The peer's own request arrived meanwhile and has its own prompt.
+    if (decision == null || incomingPairingFor(peer.deviceId) != null) {
       return;
     }
     if (!decision.trust) {
@@ -2167,8 +2890,8 @@ class LanDeviceTrustService extends GetxController
         autoConnect: decision.autoConnect,
       );
       toast('lanTrustGranted'.tr);
-    } on Object {
-      toast('lanPairingFailed'.tr);
+    } on Object catch (error) {
+      toast(lanPairingErrorKey(error).tr);
     }
   }
 
@@ -2184,7 +2907,7 @@ class LanDeviceTrustService extends GetxController
       _,
     ) async {
       try {
-        final LanTrustDecision? decision = await _trustDialogPresenter(
+        final LanTrustDecision? decision = await _presentTrustDialog(
           request.peer,
         );
         final _PendingIncomingPairing? pending =
@@ -2195,7 +2918,10 @@ class LanDeviceTrustService extends GetxController
           return;
         }
         if (!decision.trust) {
-          declineIncomingPairing(request.peer.deviceId);
+          declineIncomingPairing(
+            request.peer.deviceId,
+            requestId: request.requestId,
+          );
           return;
         }
         try {
@@ -2203,6 +2929,8 @@ class LanDeviceTrustService extends GetxController
             deviceId: request.peer.deviceId,
             permissions: decision.permissions,
             autoConnect: decision.autoConnect,
+            requestId: request.requestId,
+            acceptInsecureLegacy: decision.acceptInsecureLegacy,
           );
           toast('lanTrustGranted'.tr);
         } on Object catch (error, stack) {
@@ -2233,6 +2961,11 @@ class LanDeviceTrustService extends GetxController
   /// newly-discovered, untrusted device. The peer still decides whether to
   /// accept; a declined or failed attempt is retried after a cooldown.
   Future<void> _autoPairDiscovered(LanDiscoveredPeer peer) async {
+    // It already asked us; the user answers that request instead.
+    if (incomingPairingFor(peer.deviceId) != null ||
+        _declinedAutoPairDeviceIds.contains(peer.deviceId)) {
+      return;
+    }
     final DateTime now = _now;
     final DateTime? last = _autoPairCooldown[peer.deviceId];
     if (last != null && now.difference(last) < const Duration(minutes: 1)) {
@@ -2250,6 +2983,12 @@ class LanDeviceTrustService extends GetxController
         autoConnect: true,
       );
     } on Object catch (error) {
+      final String msg = error.toString().toLowerCase();
+      if (msg.contains('declined') ||
+          msg.contains('rejected') ||
+          msg.contains('denied')) {
+        _declinedAutoPairDeviceIds.add(peer.deviceId);
+      }
       log.warning(
         'LAN active broadcast pairing failed for ${peer.deviceId}: $error',
       );
@@ -2264,9 +3003,10 @@ class LanDeviceTrustService extends GetxController
     } else {
       _disconnectRequested.remove(deviceId);
     }
-    final LanPeerSession? session = _sessions.remove(deviceId);
+    // A deliberate disconnect must not be undone by the next request.
+    _lastSessionAt.remove(deviceId);
     log.info('LAN disconnect requested: $deviceId');
-    await session?.close();
+    await _closeConnections(deviceId);
     _setConnection(
       deviceId,
       const LanConnectionSnapshot(LanPeerConnectionState.offline),
@@ -2289,6 +3029,7 @@ class LanDeviceTrustService extends GetxController
         throw StateError('LAN credentials are unavailable');
       }
       LanPeerSession? connectedSession;
+      FormatException? rejection;
       for (int index = 0; connectedSession == null; index++) {
         peer = candidates[index];
         try {
@@ -2298,10 +3039,18 @@ class LanDeviceTrustService extends GetxController
             expectedIdentityPublicKey: device.identityPublicKey,
             expectedIdentityFingerprint: device.identityFingerprint,
           );
-        } on Object {
+        } on Object catch (error) {
+          // A device that answered and refused says more than an address that
+          // did not answer.
+          if (error is FormatException) {
+            rejection ??= error;
+          }
           if (index == candidates.length - 1 ||
               _disconnectRequested.contains(peer.deviceId) ||
               !isEnabled) {
+            if (rejection != null) {
+              throw rejection;
+            }
             rethrow;
           }
         }
@@ -2323,11 +3072,30 @@ class LanDeviceTrustService extends GetxController
                 : null) ??
             LanEndpoint(host: peer.host, port: peer.port),
       );
-      _sessions[peer.deviceId] = session;
+      _trackSession(
+        peer.deviceId,
+        session,
+        outbound: true,
+        onLost: () {
+          _setConnection(
+            peer.deviceId,
+            const LanConnectionSnapshot(
+              LanPeerConnectionState.failed,
+              errorMessage: 'LAN_SESSION_CLOSED',
+            ),
+          );
+          log.warning(
+            'LAN session to peer closed: ${peer.deviceId} '
+            '(LAN_SESSION_CLOSED)',
+          );
+          _scheduleRetry(peer.deviceId);
+        },
+      );
       _retryTimers.remove(peer.deviceId)?.cancel();
       _retryAttempts.remove(peer.deviceId);
       final DateTime connectedAt = _now;
-      final TrustedLanDevice connected = device.copyWith(
+      final TrustedLanDevice connected = (deviceById(peer.deviceId) ?? device)
+          .copyWith(
         lastSeenAt: connectedAt,
         lastConnectedAt: connectedAt,
       );
@@ -2346,25 +3114,7 @@ class LanDeviceTrustService extends GetxController
       // merge reading records. Fire-and-forget: connection setup must not
       // block on the sync, and each capability is imported independently.
       unawaited(_syncUnifiedStateFrom(peer.deviceId));
-      unawaited(
-        session.closed.whenComplete(() {
-          if (identical(_sessions[peer.deviceId], session)) {
-            _sessions.remove(peer.deviceId);
-            _setConnection(
-              peer.deviceId,
-              const LanConnectionSnapshot(
-                LanPeerConnectionState.failed,
-                errorMessage: 'LAN_SESSION_CLOSED',
-              ),
-            );
-            log.warning(
-              'LAN session to peer closed: ${peer.deviceId} '
-              '(LAN_SESSION_CLOSED)',
-            );
-            _scheduleRetry(peer.deviceId);
-          }
-        }),
-      );
+      unawaited(rotateTokenIfNeeded(peer.deviceId, session));
     } on Object catch (error, stack) {
       final bool cancelled =
           _disconnectRequested.remove(peer.deviceId) || !isEnabled;
@@ -2377,8 +3127,17 @@ class LanDeviceTrustService extends GetxController
               errorMessage: error.toString(),
             ),
       );
-      if (!cancelled) {
+      final String errorText = error.toString();
+      final bool isPermanentError =
+          errorText.contains(LanConnectionSnapshot.authFailedError) ||
+          errorText.contains('LAN_IDENTITY_MISMATCH') ||
+          errorText.contains('LAN_PROTOCOL_UPGRADE_REQUIRED');
+      if (!cancelled && !isPermanentError) {
+        _lastConnectFailureAt[peer.deviceId] = _now;
         _scheduleRetry(peer.deviceId);
+      } else if (isPermanentError) {
+        _retryTimers.remove(peer.deviceId)?.cancel();
+        _retryAttempts.remove(peer.deviceId);
       }
       log.warning(
         'LAN auto-connect to trusted peer failed: ${peer.deviceId}: $error',
@@ -2500,6 +3259,22 @@ class LanDeviceTrustService extends GetxController
 
   /// Exports this device's current (merged) application history and sends it
   /// to [deviceId] so the host imports both sides' records.
+  Future<bool> pushHistoryToPeer(
+    String deviceId,
+    LanUnifiedStatePayload payload,
+  ) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session == null) {
+      return false;
+    }
+    try {
+      return await session.pushHistory(payload);
+    } on Object catch (error) {
+      _logSyncWarning('LAN history push failed: $error');
+      return false;
+    }
+  }
+
   Future<bool> _pushHistoryBack(
     String deviceId,
     LanUnifiedStateService unifiedState,
@@ -2630,6 +3405,7 @@ class LanDeviceTrustService extends GetxController
     }
     update([
       connectionId(deviceId),
+      connectionsChangedId,
       if (wasConnected != isConnected) devicesChangedId,
     ]);
   }
@@ -2829,10 +3605,16 @@ class LanDeviceTrustService extends GetxController
     }
     _incomingPairingTimers.clear();
     _promptingIncomingPairingDeviceIds.clear();
-    for (final LanPeerSession session in _sessions.values) {
+    final Set<LanPeerSession> allSessions = <LanPeerSession>{
+      ..._sessions.values,
+      for (final Set<LanPeerSession> list in _deviceSessions.values) ...list,
+    };
+    for (final LanPeerSession session in allSessions) {
       unawaited(session.close());
     }
     _sessions.clear();
+    _deviceSessions.clear();
+    _peerSockets.clear();
     _disconnectRequested.clear();
     _localIdentityKeyPair?.destroy();
     super.onClose();

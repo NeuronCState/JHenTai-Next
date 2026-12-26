@@ -12,6 +12,7 @@ import 'package:path/path.dart' as path;
 
 import 'engine/engine_contract.dart';
 import 'engine/engine_registry.dart';
+import 'engine/llama_cpp_ffi_engine.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_compute_scheduler.dart';
@@ -111,24 +112,82 @@ class LanOcrComputeExecutor implements LanComputeExecutor {
   final LanComputeExecutorIdentity executorIdentity;
   final LanComputeArtifactStore artifactStore;
   final OcrEngine Function() _engineResolver;
+  final OcrEngine? Function(String id)? _engineByIdResolver;
   final Directory Function()? _tempDirResolver;
 
   LanOcrComputeExecutor({
     required this.executorIdentity,
     required this.artifactStore,
     OcrEngine Function()? engineResolver,
+    OcrEngine? Function(String id)? engineByIdResolver,
     Directory Function()? tempDirResolver,
   }) : _engineResolver = engineResolver ?? (() => engineRegistry.selectedOcr),
+       _engineByIdResolver = engineByIdResolver,
        _tempDirResolver = tempDirResolver;
+
+  OcrEngine? _findEngineById(String id) {
+    if (_engineByIdResolver != null) {
+      return _engineByIdResolver(id);
+    }
+    return engineRegistry.findOcr(id);
+  }
+
+  OcrEngine _resolveEngineForConfiguration(
+    Map<String, dynamic>? configuration,
+  ) {
+    if (configuration != null) {
+      final String? engineId = (configuration['engineId'] as String?)?.trim();
+      if (engineId != null && engineId.isNotEmpty) {
+        final OcrEngine? match = _findEngineById(engineId);
+        if (match != null && match.isReady) {
+          return match;
+        }
+      }
+      final String? ocrEngineName =
+          (configuration['ocrEngine'] as String?)?.trim();
+      if (ocrEngineName != null && ocrEngineName.isNotEmpty) {
+        final String? mappedId = switch (ocrEngineName) {
+          'appleLiveText' => 'apple-live-text-ocr',
+          'onnx' => 'onnx-ocr',
+          'mangaOcr' => 'manga-ocr',
+          _ => null,
+        };
+        if (mappedId != null) {
+          final OcrEngine? match = _findEngineById(mappedId);
+          if (match != null && match.isReady) {
+            return match;
+          }
+        }
+      }
+    }
+    return _engineResolver();
+  }
+
+  OcrEngine? _readyDescriptorEngine() {
+    final OcrEngine primary = _engineResolver();
+    if (primary.isReady) {
+      return primary;
+    }
+    for (final String id in const <String>[
+      'onnx-ocr',
+      'apple-live-text-ocr',
+      'manga-ocr',
+    ]) {
+      final OcrEngine? candidate = _findEngineById(id);
+      if (candidate != null && candidate.isReady) {
+        return candidate;
+      }
+    }
+    return null;
+  }
 
   @override
   String? get expectedPromptHash => null;
 
   @override
   LanComputeCapabilityDescriptor get descriptor {
-    final OcrEngine engine = _engineResolver();
-    final bool ready = engine.isReady;
-    if (!ready) {
+    final OcrEngine? engine = _readyDescriptorEngine();
+    if (engine == null) {
       return LanComputeCapabilityDescriptor(
         ready: false,
         capability: LanComputeCapability.ocr,
@@ -203,12 +262,27 @@ class LanOcrComputeExecutor implements LanComputeExecutor {
         await tempFile.writeAsBytes(inputBytes, flush: true);
         context.cancellation.throwIfCancelled();
         try {
-          final OcrEngine engine = _engineResolver();
+          final Stopwatch sw = Stopwatch()..start();
+          final Map<String, dynamic>? reqConfig = request.configuration;
+          final OcrEngine engine = _resolveEngineForConfiguration(reqConfig);
+          final String language =
+              (reqConfig?['language'] as String?)?.trim().isNotEmpty == true
+                  ? (reqConfig!['language'] as String).trim()
+                  : imageTranslationSetting.appleLiveTextLanguage.value;
+          final String? onnxModelId =
+              (reqConfig?['onnxModelId'] as String?)?.trim();
+          log.info(
+            'LAN host OCR start: task=${request.taskId} engine=${engine.descriptor.id} '
+            'requestedEngine=${reqConfig?['engineId'] ?? reqConfig?['ocrEngine'] ?? 'default'} '
+            'model=${onnxModelId ?? 'default'} lang=$language bytes=${inputBytes.length}',
+          );
           final EngineTask<OcrResult> task = engine.recognize(
             OcrEngineRequest(
               imagePath: tempFile.path,
               configuration: <String, dynamic>{
-                'language': imageTranslationSetting.appleLiveTextLanguage.value,
+                'language': language,
+                if (onnxModelId != null && onnxModelId.isNotEmpty)
+                  'onnxModelId': onnxModelId,
               },
             ),
           );
@@ -224,15 +298,34 @@ class LanOcrComputeExecutor implements LanComputeExecutor {
           OcrResult ocr;
           try {
             ocr = await task.future;
-          } on EngineException catch (error) {
+            log.info(
+              'LAN host OCR done: task=${request.taskId} engine=${engine.descriptor.id} '
+              'blocks=${ocr.blocks.length} size=${ocr.imageWidth}x${ocr.imageHeight} '
+              'elapsed=${sw.elapsedMilliseconds}ms',
+            );
+          } on EngineException catch (error, stackTrace) {
             if (error.code == 'no_text') {
               ocr = const OcrResult(blocks: <RecognizedTextBlock>[]);
+              log.info(
+                'LAN host OCR done (no_text): task=${request.taskId} engine=${engine.descriptor.id} '
+                'elapsed=${sw.elapsedMilliseconds}ms',
+              );
             } else {
-              log.warning('LAN host OCR compute failed: $error');
+              log.error(
+                'LAN host OCR compute failed: task=${request.taskId} engine=${engine.descriptor.id} '
+                'elapsed=${sw.elapsedMilliseconds}ms',
+                error,
+                stackTrace,
+              );
               rethrow;
             }
-          } on Object catch (error) {
-            log.warning('LAN host OCR compute failed: $error');
+          } on Object catch (error, stackTrace) {
+            log.error(
+              'LAN host OCR compute failed: task=${request.taskId} engine=${engine.descriptor.id} '
+              'elapsed=${sw.elapsedMilliseconds}ms',
+              error,
+              stackTrace,
+            );
             rethrow;
           } finally {
             await progressSub.cancel();
@@ -276,17 +369,97 @@ class LanOcrComputeExecutor implements LanComputeExecutor {
   }
 }
 
-class LanTranslationComputeExecutor implements LanComputeExecutor {
+class LanTranslationComputeExecutor implements LanComputePreparable {
   final LanComputeExecutorIdentity executorIdentity;
   final LanComputeArtifactStore artifactStore;
   final TranslationEngine Function() _engineResolver;
+  final TranslationEngine? Function(String id)? _engineByIdResolver;
+  final bool _hasCustomEngineResolver;
 
   LanTranslationComputeExecutor({
     required this.executorIdentity,
     required this.artifactStore,
     TranslationEngine Function()? engineResolver,
-  }) : _engineResolver =
-           engineResolver ?? (() => engineRegistry.selectedTranslation);
+    TranslationEngine? Function(String id)? engineByIdResolver,
+  }) : _hasCustomEngineResolver = engineResolver != null,
+       _engineResolver =
+           engineResolver ?? (() => engineRegistry.selectedTranslation),
+       _engineByIdResolver = engineByIdResolver;
+
+  TranslationEngine? _findEngineById(String id) {
+    if (_engineByIdResolver != null) {
+      return _engineByIdResolver(id);
+    }
+    if (_hasCustomEngineResolver) {
+      final TranslationEngine primary = _engineResolver();
+      return primary.descriptor.id == id ? primary : null;
+    }
+    return engineRegistry.findTranslation(id);
+  }
+
+  bool _isEngineReadyForConfiguration(
+    TranslationEngine match,
+    Map<String, dynamic> configuration,
+  ) {
+    final String? requestedModel =
+        (configuration['model'] as String?)?.trim();
+    if (match is LlamaCppFfiTranslationEngine) {
+      if (requestedModel != null && requestedModel.isNotEmpty) {
+        return match.isModelReady(requestedModel);
+      }
+      return match.isReady;
+    }
+    return match.isReady;
+  }
+
+  ({TranslationEngine engine, bool matchedClientRequest})
+  _resolveEngineForConfiguration(Map<String, dynamic> configuration) {
+    final String? engineId =
+        (configuration['engineId'] as String?)?.trim();
+    if (engineId != null && engineId.isNotEmpty) {
+      final TranslationEngine? match = _findEngineById(engineId);
+      if (match != null &&
+          _isEngineReadyForConfiguration(match, configuration)) {
+        return (engine: match, matchedClientRequest: true);
+      }
+    }
+    final String? translatorEngineName =
+        (configuration['translatorEngine'] as String?)?.trim();
+    if (translatorEngineName != null && translatorEngineName.isNotEmpty) {
+      final String? mappedId = switch (translatorEngineName) {
+        'appleOnDevice' => 'apple-translation',
+        'api' => 'api-translation',
+        'localGguf' => 'llama-ffi-translation',
+        _ => null,
+      };
+      if (mappedId != null) {
+        final TranslationEngine? match = _findEngineById(mappedId);
+        if (match != null &&
+            _isEngineReadyForConfiguration(match, configuration)) {
+          return (engine: match, matchedClientRequest: true);
+        }
+      }
+    }
+    return (engine: _engineResolver(), matchedClientRequest: false);
+  }
+
+  TranslationEngine? _readyDescriptorEngine() {
+    final TranslationEngine primary = _engineResolver();
+    if (primary.isReady) {
+      return primary;
+    }
+    for (final String id in const <String>[
+      'llama-ffi-translation',
+      'apple-translation',
+      'api-translation',
+    ]) {
+      final TranslationEngine? candidate = _findEngineById(id);
+      if (candidate != null && candidate.isReady) {
+        return candidate;
+      }
+    }
+    return null;
+  }
 
   /// Normalizes display language names (e.g. from settings) into BCP-47
   /// tags required by Apple's Translation framework.
@@ -318,13 +491,18 @@ class LanTranslationComputeExecutor implements LanComputeExecutor {
     }
   }
 
+  /// Loads the native runtime of a local model. Until then the engine reports
+  /// not ready even though its model is installed.
+  @override
+  Future<bool> prepare() => _engineResolver().ensureReady();
+
   @override
   String? get expectedPromptHash => null;
 
   @override
   LanComputeCapabilityDescriptor get descriptor {
-    final TranslationEngine engine = _engineResolver();
-    if (!engine.isReady) {
+    final TranslationEngine? engine = _readyDescriptorEngine();
+    if (engine == null) {
       return LanComputeCapabilityDescriptor(
         ready: false,
         capability: LanComputeCapability.translation,
@@ -425,9 +603,35 @@ class LanTranslationComputeExecutor implements LanComputeExecutor {
             (payload['promptVersion'] as num?)?.toInt() ?? 4;
         final Map<String, dynamic> configuration = Map<String, dynamic>.from(
           payload['configuration'] as Map? ?? const <String, dynamic>{},
+        )
+          // Never allow a remote peer to steer host HTTP endpoints or inject
+          // credentials (SSRF / key-confusion defense).
+          ..remove('endpoint')
+          ..remove('apiKey');
+        final Stopwatch sw = Stopwatch()..start();
+        final resolved = _resolveEngineForConfiguration(configuration);
+        final TranslationEngine engine = resolved.engine;
+        final Map<String, dynamic> effectiveConfiguration =
+            Map<String, dynamic>.from(configuration);
+        if (!resolved.matchedClientRequest) {
+          effectiveConfiguration
+            ..remove('model')
+            ..remove('provider');
+        }
+        log.info(
+          'LAN host translation start: task=${request.taskId} engine=${engine.descriptor.id} '
+          'requestedEngine=${configuration['engineId'] ?? configuration['translatorEngine'] ?? 'default'} '
+          'matched=${resolved.matchedClientRequest} '
+          'model=${effectiveConfiguration['model'] ?? 'default'} target=$targetLanguage '
+          'source=${sourceLanguage ?? 'auto'} blocks=${blocks.length} bytes=${inputBytes.length}',
         );
-        final TranslationEngine engine = _engineResolver();
-        await engine.ensureReady();
+        final bool hasExplicitModelConfig =
+            resolved.matchedClientRequest &&
+            effectiveConfiguration['model'] is String &&
+            (effectiveConfiguration['model'] as String).trim().isNotEmpty;
+        if (!hasExplicitModelConfig) {
+          await engine.ensureReady();
+        }
         context.cancellation.throwIfCancelled();
         final String effectiveTargetLanguage =
             engine.descriptor.id == 'apple-translation'
@@ -441,7 +645,7 @@ class LanTranslationComputeExecutor implements LanComputeExecutor {
             mergeTextBlocks: mergeTextBlocks,
             containers: containers,
             promptVersion: promptVersion,
-            configuration: configuration,
+            configuration: effectiveConfiguration,
           ),
         );
         final StreamSubscription<String> cancelSub =
@@ -456,8 +660,18 @@ class LanTranslationComputeExecutor implements LanComputeExecutor {
         final TranslationResult translation;
         try {
           translation = await task.future;
-        } on Object catch (error) {
-          log.warning('LAN host translation compute failed: $error');
+          log.info(
+            'LAN host translation done: task=${request.taskId} engine=${engine.descriptor.id} '
+            'lines=${translation.lines.length} groups=${translation.groupTranslations.length} '
+            'elapsed=${sw.elapsedMilliseconds}ms',
+          );
+        } on Object catch (error, stackTrace) {
+          log.error(
+            'LAN host translation compute failed: task=${request.taskId} '
+            'engine=${engine.descriptor.id} elapsed=${sw.elapsedMilliseconds}ms',
+            error,
+            stackTrace,
+          );
           rethrow;
         } finally {
           await progressSub.cancel();

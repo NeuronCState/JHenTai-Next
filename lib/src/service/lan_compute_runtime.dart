@@ -194,6 +194,11 @@ abstract interface class LanComputeExecutor {
   EngineTask<LanComputeDataRef> execute(LanComputeTaskRequest request);
 }
 
+/// An executor whose engine only knows after a probe whether it can run.
+abstract interface class LanComputePreparable implements LanComputeExecutor {
+  Future<bool> prepare();
+}
+
 typedef LanComputeEngineTaskFactory =
     EngineTask<LanComputeDataRef> Function(LanComputeTaskRequest request);
 
@@ -323,8 +328,47 @@ class LanComputeHostRuntime {
 
   Future<void> advertise(LanComputeMessageSender send) async {
     if (_closed) return;
+    final Set<LanComputeCapability> alreadyReady = <LanComputeCapability>{};
     for (final LanComputeCapabilityDescriptor descriptor in descriptors) {
+      if (descriptor.ready) {
+        alreadyReady.add(descriptor.capability);
+      }
       await send(descriptor);
+    }
+    // Not awaited: a slow native probe must not hold up the session.
+    unawaited(_prepareExecutors(send, alreadyReady: alreadyReady));
+  }
+
+  /// Probes engines that are not ready yet and announces those that become so.
+  Future<void> _prepareExecutors(
+    LanComputeMessageSender send, {
+    required Set<LanComputeCapability> alreadyReady,
+  }) async {
+    for (final MapEntry<LanComputeCapability, LanComputeExecutor> entry
+        in _executors.entries) {
+      if (alreadyReady.contains(entry.key)) {
+        continue;
+      }
+      final LanComputeExecutor executor = entry.value;
+      if (executor is! LanComputePreparable) {
+        continue;
+      }
+      try {
+        if (!executor.descriptor.ready && !await executor.prepare()) {
+          continue;
+        }
+        if (_closed) {
+          return;
+        }
+        final LanComputeCapabilityDescriptor descriptor = _descriptorFor(
+          entry.key,
+        );
+        if (descriptor.ready) {
+          await send(descriptor);
+        }
+      } on Object {
+        // The capability stays announced as not ready.
+      }
     }
   }
 
@@ -822,6 +866,28 @@ class LanComputeHostRuntime {
     );
   }
 
+  /// Immediately cancels one active or queued host compute task by ID.
+  bool cancelTaskById(
+    String taskId, {
+    String reason = 'cancelled_by_host',
+  }) {
+    final _LanComputeHostTask? entry = _active[taskId];
+    if (entry == null || entry.cancelRequested) {
+      return false;
+    }
+    entry.cancelRequested = true;
+    entry.deadlineTimer?.cancel();
+    entry.execution.cancel(reason);
+    _audit(
+      taskId: taskId,
+      capability: entry.request.capability.wireName,
+      status: 'cancelled_by_host',
+      hash: entry.request.input.hash,
+      errorCode: reason,
+    );
+    return true;
+  }
+
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
@@ -941,6 +1007,7 @@ abstract interface class LanComputeSession {
     required LanComputeDataRef input,
     required int deadlineEpochMs,
     required LanComputeCommitGate commitGate,
+    Map<String, dynamic>? configuration,
   });
 }
 
@@ -1047,6 +1114,7 @@ class LanComputeClientRuntime implements LanComputeSession {
     required LanComputeDataRef input,
     required int deadlineEpochMs,
     required LanComputeCommitGate commitGate,
+    Map<String, dynamic>? configuration,
   }) => EngineTask<LanComputeDataRef>.start(
     id: taskId,
     operation:
@@ -1060,6 +1128,7 @@ class LanComputeClientRuntime implements LanComputeSession {
           input: input,
           deadlineEpochMs: deadlineEpochMs,
           commitGate: commitGate,
+          configuration: configuration,
         ),
   );
 
@@ -1073,6 +1142,7 @@ class LanComputeClientRuntime implements LanComputeSession {
     required LanComputeDataRef input,
     required int deadlineEpochMs,
     required LanComputeCommitGate commitGate,
+    Map<String, dynamic>? configuration,
   }) async {
     context.cancellation.throwIfCancelled();
     if (_closed) {
@@ -1104,6 +1174,7 @@ class LanComputeClientRuntime implements LanComputeSession {
       executor: descriptor.executor,
       commitGate: commitGate,
       schemaHash: LanComputeProtocol.schemaHash,
+      configuration: configuration,
     );
     if (deadlineEpochMs <= clock().millisecondsSinceEpoch) {
       throw _clientError(
@@ -1297,10 +1368,13 @@ class LanComputeClientRuntime implements LanComputeSession {
               ? LanComputeCancelReason.deadline
               : LanComputeCancelReason.user,
           sendCancel: false,
-          primaryError: _clientError(
-            error.code.wireName,
-            'remote compute ended before fallback',
-          ),
+          primaryError:
+              error.code == LanComputeErrorCode.cancelled
+                  ? EngineTaskCancelledException('cancelled')
+                  : _clientError(
+                    error.code.wireName,
+                    'remote compute ended before fallback',
+                  ),
         ),
       );
       return;
@@ -1401,11 +1475,20 @@ class LanComputeClientRuntime implements LanComputeSession {
       errorCode: reason.wireName,
     );
 
+    if (fallback == null) {
+      pending.completer.completeError(primaryError);
+      _audit(
+        taskId: pending.request.taskId,
+        capability: pending.request.capability.wireName,
+        status: 'fallback_unavailable',
+        errorCode: _errorCode(primaryError),
+      );
+      return;
+    }
+
     final EngineTask<LanComputeDataRef> fallbackTask;
     try {
-      fallbackTask =
-          fallback?.call(pending.request, reason) ??
-          _unavailableFallback(pending.request, reason);
+      fallbackTask = fallback!(pending.request, reason);
     } on Object catch (error, stack) {
       pending.completer.completeError(error, stack);
       _audit(
@@ -1454,23 +1537,6 @@ class LanComputeClientRuntime implements LanComputeSession {
       );
     }
   }
-
-  EngineTask<LanComputeDataRef> _unavailableFallback(
-    LanComputeTaskRequest request,
-    LanComputeCancelReason reason,
-  ) => EngineTask<LanComputeDataRef>.start(
-    id: '${request.taskId}-fallback',
-    operation: (EngineTaskContext context) async {
-      context.cancellation.throwIfCancelled();
-      throw EngineException(
-        code: 'fallbackUnavailable',
-        message:
-            'local ${request.capability.wireName} fallback is unavailable; '
-            'no verified adapter is registered after ${reason.wireName}',
-        engineId: 'lan-compute-fallback',
-      );
-    },
-  );
 
   bool _isCommitGateCurrent(LanComputeCommitGate gate) =>
       isCommitGateCurrent?.call(gate) ?? true;

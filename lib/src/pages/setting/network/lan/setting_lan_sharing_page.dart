@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -6,9 +8,13 @@ import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
+import 'package:jhentai/src/pages/setting/network/lan/lan_gallery_list_page.dart';
+import 'package:jhentai/src/pages/setting/network/lan/lan_sharing_card_state.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
+import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/lan_unified_state_service.dart';
+import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/utils/byte_util.dart';
 import 'package:jhentai/src/utils/route_util.dart';
@@ -20,6 +26,9 @@ import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import 'package:jhentai/src/widget/eh_app_bar.dart';
+
+part 'lan_sharing_phone_view.dart';
+
 Future<bool?> showLanRevokeTrustConfirmationDialog(
   BuildContext context, {
   required String deviceName,
@@ -223,7 +232,10 @@ class _AppleDialogAction extends StatelessWidget {
 }
 
 class SettingLanSharingPage extends StatelessWidget {
-  const SettingLanSharingPage({super.key});
+  const SettingLanSharingPage({super.key, this.phoneLayout});
+
+  /// Overrides the platform check, for tests.
+  final bool? phoneLayout;
 
   @override
   Widget build(BuildContext context) {
@@ -232,6 +244,27 @@ class SettingLanSharingPage extends StatelessWidget {
       body: GetBuilder<LanDeviceTrustService>(
         id: LanDeviceTrustService.identityChangedId,
         builder: (service) {
+          final bool phone = phoneLayout ?? GetPlatform.isMobile;
+          if (phone) {
+            if (service.isEnabled) {
+              return const _LanSharingPhoneView();
+            }
+            return EHAppleSettingsListView(
+              groups: [
+                EHAppleSettingsGroup(
+                  children: [
+                    _LanStatusCard(
+                      state: LanStatusCardState.resolve(
+                        enabled: false,
+                        devices: const [],
+                        connectionOf: service.connectionFor,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          }
           if (!service.isEnabled) {
             return EHAppleSettingsListView(
               groups: [
@@ -271,33 +304,11 @@ class SettingLanSharingPage extends StatelessWidget {
                       ),
                     EHAppleSettingsGroup(
                       title: 'lanLocalDevice'.tr,
-                      children: [
-                        ListTile(
-                          title: Text(service.localDisplayName),
-                          subtitle: Text(
-                            '${'lanDeviceId'.tr}: ${_shortId(service.localDeviceId)}',
-                          ),
-                          leading: const Icon(Icons.devices),
-                          trailing: const Icon(Icons.edit_outlined, size: 18),
-                          onTap: () => _editLocalDeviceName(context, service),
-                        ),
-                        ListTile(
-                          title: Text('lanTrustReady'.tr),
-                          subtitle: Text('lanTrustReadyHint'.tr),
-                          leading: const Icon(Icons.verified_user_outlined),
-                        ),
-                      ],
+                      children: _localDeviceTiles(context, service),
                     ),
                     EHAppleSettingsGroup(
                       children: [
-                        Obx(
-                          () => EHAppleSwitchListTile(
-                            title: Text('lanLocalTabAsLan'.tr),
-                            subtitle: Text('lanLocalTabAsLanHint'.tr),
-                            value: advancedSetting.lanLocalTabAsLan.value,
-                            onChanged: advancedSetting.saveLanLocalTabAsLan,
-                          ),
-                        ),
+                        _localTabSwitch(),
                         if (GetPlatform.isDesktop)
                           Obx(
                             () => EHAppleSwitchListTile(
@@ -321,33 +332,8 @@ class SettingLanSharingPage extends StatelessWidget {
                                   )
                                 : const SizedBox.shrink(),
                           ),
-                        Obx(
-                          () => EHAppleSwitchListTile(
-                            title: Text('lanActiveBroadcast'.tr),
-                            subtitle: Text('lanActiveBroadcastHint'.tr),
-                            value: advancedSetting.lanActiveBroadcast.value,
-                            onChanged: advancedSetting.saveLanActiveBroadcast,
-                          ),
-                        ),
-                        Obx(
-                          () => advancedSetting.lanServerMode.value
-                              ? const SizedBox.shrink()
-                              : GetBuilder<LanDeviceTrustService>(
-                                  id: LanDeviceTrustService.devicesChangedId,
-                                  builder: (service) => ListTile(
-                                    leading: const Icon(Icons.dns_outlined),
-                                    title: Text('lanPreferredServer'.tr),
-                                    subtitle: Text(
-                                      _preferredServerLabel(service),
-                                    ),
-                                    trailing: const Icon(Icons.chevron_right),
-                                    onTap: () => _selectPreferredServer(
-                                      context,
-                                      service,
-                                    ),
-                                  ),
-                                ),
-                        ),
+                        _activeBroadcastSwitch(),
+                        _preferredServerTile(),
                         if (GetPlatform.isDesktop)
                           Obx(
                             () => EHAppleSwitchListTile(
@@ -361,82 +347,11 @@ class SettingLanSharingPage extends StatelessWidget {
                     ),
                     EHAppleSettingsGroup(
                       title: 'lanTrafficStats'.tr,
-                      children: [
-                        GetBuilder<LanDeviceTrustService>(
-                          id: LanDeviceTrustService.trafficChangedId,
-                          builder:
-                              (service) => ListTile(
-                                leading: const Icon(
-                                  Icons.swap_vert_circle_outlined,
-                                ),
-                                title: Text(
-                                  '${'lanTrafficTotal'.tr}: ${byte2String(service.totalTransferredBytes.toDouble())}',
-                                ),
-                                subtitle: Text(
-                                  '${'lanTrafficSent'.tr}: ${byte2String(service.sentBytes.toDouble())}  ·  '
-                                  '${'lanTrafficReceived'.tr}: ${byte2String(service.receivedBytes.toDouble())}\n'
-                                  '${'lanTrafficCurrentRunHint'.tr}',
-                                ),
-                              ),
-                        ),
-                      ],
+                      children: [_trafficTile()],
                     ),
                     EHAppleSettingsGroup(
                       title: 'lanUnifiedState'.tr,
-                      children: [
-                        GetBuilder<LanUnifiedStateService>(
-                          id: LanUnifiedStateService.statusChangedId,
-                          builder: (sync) {
-                            LanUnifiedSyncStatus? login;
-                            LanUnifiedSyncStatus? history;
-                            LanUnifiedSyncStatus? settings;
-                            for (final LanUnifiedSyncStatus status
-                                in sync.statuses) {
-                              if (status.type == 'loginState' && login == null) {
-                                login = status;
-                              }
-                              if (status.type == 'applicationHistory' &&
-                                  history == null) {
-                                history = status;
-                              }
-                              if (status.type == 'applicationSettings' &&
-                                  settings == null) {
-                                settings = status;
-                              }
-                            }
-                            if (login == null &&
-                                history == null &&
-                                settings == null) {
-                              return ListTile(
-                                title: Text('lanUnifiedStateEmpty'.tr),
-                                subtitle: Text('lanUnifiedStateHint'.tr),
-                              );
-                            }
-                            return Column(
-                              children: [
-                                _buildUnifiedStateRow(
-                                  context,
-                                  login,
-                                  'lanUnifiedStateLogin'.tr,
-                                  countIsRecords: false,
-                                ),
-                                _buildUnifiedStateRow(
-                                  context,
-                                  history,
-                                  'lanUnifiedStateHistory'.tr,
-                                  countIsRecords: true,
-                                ),
-                                _buildUnifiedStateRow(
-                                  context,
-                                  settings,
-                                  'lanUnifiedStateSettings'.tr,
-                                  countIsRecords: false,
-                                ),
-                              ],
-                            );
-                          },
-                        ),
-                      ],
+                      children: [_unifiedStateTile()],
                     ),
                     EHAppleSettingsGroup(
                       title: 'lanNearbyDevices'.tr,
@@ -528,6 +443,143 @@ class SettingLanSharingPage extends StatelessWidget {
     );
   }
 
+  static List<Widget> _localDeviceTiles(
+    BuildContext context,
+    LanDeviceTrustService service,
+  ) => [
+    ListTile(
+      title: Text(service.localDisplayName),
+      subtitle: Text(
+        '${'lanDeviceId'.tr}: ${_shortId(service.localDeviceId)}',
+      ),
+      leading: const Icon(Icons.devices),
+      trailing: const Icon(Icons.edit_outlined, size: 18),
+      onTap: () => _editLocalDeviceName(context, service),
+    ),
+    ListTile(
+      title: Text('lanTrustReady'.tr),
+      subtitle: Text('lanTrustReadyHint'.tr),
+      leading: const Icon(Icons.verified_user_outlined),
+    ),
+  ];
+
+  static Widget _localTabSwitch() => Obx(
+    () => EHAppleSwitchListTile(
+      title: Text('lanLocalTabAsLan'.tr),
+      subtitle: Text('lanLocalTabAsLanHint'.tr),
+      value: advancedSetting.lanLocalTabAsLan.value,
+      onChanged: advancedSetting.saveLanLocalTabAsLan,
+    ),
+  );
+
+  static Widget _zeroStorageSwitch() => Obx(
+    () => EHAppleSwitchListTile(
+      title: Text('lanZeroStorage'.tr),
+      subtitle: Text('lanZeroStorageHint'.tr),
+      value: advancedSetting.lanZeroStorage.value,
+      onChanged: advancedSetting.saveLanZeroStorage,
+    ),
+  );
+
+  static Widget _activeBroadcastSwitch() => Obx(
+    () => EHAppleSwitchListTile(
+      title: Text('lanActiveBroadcast'.tr),
+      subtitle: Text('lanActiveBroadcastHint'.tr),
+      value: advancedSetting.lanActiveBroadcast.value,
+      onChanged: advancedSetting.saveLanActiveBroadcast,
+    ),
+  );
+
+  static Widget _preferredServerTile() => Obx(() {
+    if (advancedSetting.lanServerMode.value) {
+      return const SizedBox.shrink();
+    }
+    // Read here so that Obx rebuilds when the selection changes.
+    final String preferred = advancedSetting.lanPreferredServerDeviceId.value;
+    return GetBuilder<LanDeviceTrustService>(
+      key: ValueKey(preferred),
+      id: LanDeviceTrustService.devicesChangedId,
+      builder:
+          (service) => Builder(
+            builder:
+                (context) => ListTile(
+                  leading: const Icon(Icons.dns_outlined),
+                  title: Text('lanPreferredServer'.tr),
+                  subtitle: Text(_preferredServerLabel(service)),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _selectPreferredServer(context, service),
+                ),
+          ),
+    );
+  });
+
+  static Widget _trafficTile() => GetBuilder<LanDeviceTrustService>(
+    id: LanDeviceTrustService.trafficChangedId,
+    builder:
+        (service) => ListTile(
+          leading: const Icon(Icons.swap_vert_circle_outlined),
+          title: Text(
+            '${'lanTrafficTotal'.tr}: ${byte2String(service.totalTransferredBytes.toDouble())}',
+          ),
+          subtitle: Text(
+            '${'lanTrafficSent'.tr}: ${byte2String(service.sentBytes.toDouble())}  ·  '
+            '${'lanTrafficReceived'.tr}: ${byte2String(service.receivedBytes.toDouble())}\n'
+            '${'lanTrafficCurrentRunHint'.tr}',
+          ),
+        ),
+  );
+
+  static Widget _unifiedStateTile() => GetBuilder<LanUnifiedStateService>(
+    id: LanUnifiedStateService.statusChangedId,
+    builder: (sync) {
+      LanUnifiedSyncStatus? login;
+      LanUnifiedSyncStatus? history;
+      LanUnifiedSyncStatus? settings;
+      for (final LanUnifiedSyncStatus status in sync.statuses) {
+        if (status.type == 'loginState' && login == null) {
+          login = status;
+        }
+        if (status.type == 'applicationHistory' && history == null) {
+          history = status;
+        }
+        if (status.type == 'applicationSettings' && settings == null) {
+          settings = status;
+        }
+      }
+      if (login == null && history == null && settings == null) {
+        return ListTile(
+          title: Text('lanUnifiedStateEmpty'.tr),
+          subtitle: Text('lanUnifiedStateHint'.tr),
+        );
+      }
+      return Builder(
+        builder:
+            (context) => Column(
+              children: [
+                _buildUnifiedStateRow(
+                  context,
+                  login,
+                  'lanUnifiedStateLogin'.tr,
+                  countIsRecords: false,
+                ),
+                _buildUnifiedStateRow(
+                  context,
+                  history,
+                  'lanUnifiedStateHistory'.tr,
+                  countIsRecords: true,
+                ),
+                _buildUnifiedStateRow(
+                  context,
+                  settings,
+                  'lanUnifiedStateSettings'.tr,
+                  countIsRecords: false,
+                ),
+              ],
+            ),
+      );
+    },
+  );
+
   static String _shortId(String value) {
     if (value.length <= 14) {
       return value;
@@ -576,7 +628,7 @@ class SettingLanSharingPage extends StatelessWidget {
         : device.displayName;
   }
 
-  Future<void> _selectPreferredServer(
+  static Future<void> _selectPreferredServer(
     BuildContext context,
     LanDeviceTrustService service,
   ) async {
@@ -606,7 +658,7 @@ class SettingLanSharingPage extends StatelessWidget {
   }
 
   /// Lets the user rename this device (persisted via the trust service).
-  Future<void> _editLocalDeviceName(
+  static Future<void> _editLocalDeviceName(
     BuildContext context,
     LanDeviceTrustService service,
   ) async {
@@ -672,12 +724,18 @@ class _IncomingPairingTile extends StatelessWidget {
   }
 
   Future<void> _review(BuildContext context) async {
-    final LanTrustDecision? decision = await showLanTrustDialog(request.peer);
+    final LanTrustDecision? decision = await showLanTrustDialog(
+      request.peer,
+      request: request,
+    );
     if (decision == null) {
       return;
     }
     if (!decision.trust) {
-      lanDeviceTrustService.declineIncomingPairing(request.peer.deviceId);
+      lanDeviceTrustService.declineIncomingPairing(
+        request.peer.deviceId,
+        requestId: request.requestId,
+      );
       return;
     }
     try {
@@ -685,6 +743,8 @@ class _IncomingPairingTile extends StatelessWidget {
         deviceId: request.peer.deviceId,
         permissions: decision.permissions,
         autoConnect: decision.autoConnect,
+        requestId: request.requestId,
+        acceptInsecureLegacy: decision.acceptInsecureLegacy,
       );
       toast('lanTrustGranted'.tr);
     } on Object {
@@ -730,8 +790,8 @@ class _DiscoveredDeviceTile extends StatelessWidget {
         autoConnect: decision.autoConnect,
       );
       toast('lanTrustGranted'.tr);
-    } on Object {
-      toast('lanPairingFailed'.tr);
+    } on Object catch (error) {
+      toast(lanPairingErrorKey(error).tr);
     }
   }
 }
@@ -739,7 +799,14 @@ class _DiscoveredDeviceTile extends StatelessWidget {
 class _TrustedDeviceTile extends StatelessWidget {
   final TrustedLanDevice device;
 
-  const _TrustedDeviceTile({super.key, required this.device});
+  /// Phone rows use the status card's three status words.
+  final bool phone;
+
+  const _TrustedDeviceTile({
+    super.key,
+    required this.device,
+    this.phone = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -753,21 +820,17 @@ class _TrustedDeviceTile extends StatelessWidget {
         return ExpansionTile(
           leading: Icon(_statusIcon(connection.state)),
           title: Text(device.displayName),
-          subtitle: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(_statusLabel(connection.state)),
-              if (errorMessage != null && errorMessage.isNotEmpty)
-                Text(
-                  errorMessage,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-            ],
-          ),
+          subtitle:
+              phone
+                  ? _phoneStatus(context, connection.state)
+                  : Text(_statusLabel(connection.state)),
           childrenPadding: const EdgeInsets.only(left: 16, right: 8, bottom: 8),
           children: [
+            if (errorMessage != null && errorMessage.isNotEmpty)
+              ListTile(
+                title: Text('lanConnectionDetails'.tr),
+                subtitle: SelectableText(errorMessage),
+              ),
             EHAppleSwitchListTile(
               title: Text('lanAutoConnect'.tr),
               subtitle: Text('lanAutoConnectHint'.tr),
@@ -808,10 +871,16 @@ class _TrustedDeviceTile extends StatelessWidget {
                         .toList(),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                'lanPermissionRevokeHint'.tr,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
             ...LanSharePermission.values.map(
               (permission) => EHAppleSwitchListTile(
                 title: Text('lanPermission_${permission.name}'.tr),
-                subtitle: Text('lanPermissionRevokeHint'.tr),
                 value: device.permissions.contains(permission),
                 onChanged: (value) {
                   final Set<LanSharePermission> updated =
@@ -853,6 +922,24 @@ class _TrustedDeviceTile extends StatelessWidget {
     if (confirmed == true) {
       await lanDeviceTrustService.revokeTrust(device.deviceId);
     }
+  }
+
+  Widget _phoneStatus(BuildContext context, LanPeerConnectionState state) {
+    final (String key, Color color) = switch (state) {
+      LanPeerConnectionState.connected => ('lanStatusConnected', Colors.green),
+      LanPeerConnectionState.connecting => (
+        'lanStatusConnecting',
+        Colors.orange,
+      ),
+      _ => ('lanStatusNotConnected', Theme.of(context).colorScheme.error),
+    };
+    return Row(
+      children: [
+        Icon(Icons.circle, size: 10, color: color),
+        const SizedBox(width: 6),
+        Flexible(child: Text(key.tr)),
+      ],
+    );
   }
 
   IconData _statusIcon(LanPeerConnectionState state) {

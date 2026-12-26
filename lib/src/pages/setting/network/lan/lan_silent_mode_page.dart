@@ -336,8 +336,12 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
                       : connectedDevices.map((Map<String, dynamic> device) {
                           final String name =
                               device['name']?.toString() ?? 'Device';
-                          final int devTotal =
-                              (device['transferredBytes'] as num?)?.toInt() ??
+                          final int sendRate =
+                              (device['sendBytesPerSecond'] as num?)?.toInt() ??
+                              0;
+                          final int receiveRate =
+                              (device['receiveBytesPerSecond'] as num?)
+                                  ?.toInt() ??
                               0;
                           final int devSent =
                               (device['sentBytes'] as num?)?.toInt() ?? 0;
@@ -354,13 +358,12 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
                             ),
                             title: Text(name),
                             subtitle: Text(
+                              '${'lanSendRate'.tr}: ${byte2String(sendRate.toDouble())}/s  ·  '
+                              '${'lanReceiveRate'.tr}: ${byte2String(receiveRate.toDouble())}/s\n'
                               '${'lanTrafficSent'.tr}: ${byte2String(devSent.toDouble())}  ·  '
                               '${'lanTrafficReceived'.tr}: ${byte2String(devRecv.toDouble())}',
                             ),
-                            trailing: Text(
-                              byte2String(devTotal.toDouble()),
-                              style: Theme.of(context).textTheme.titleSmall,
-                            ),
+                            isThreeLine: true,
                           );
                         }).toList(),
                 ),

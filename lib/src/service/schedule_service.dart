@@ -13,6 +13,7 @@ import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/consts/jh_consts.dart';
 import 'package:jhentai/src/database/dao/archive_dao.dart';
 import 'package:jhentai/src/database/dao/gallery_dao.dart';
+import 'package:jhentai/src/database/dao/smart_cache_stat_dao.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
@@ -282,6 +283,21 @@ class ScheduleService
       return;
     }
 
+    // Phones mount storage without access times, so a file's own timestamp only
+    // says when it was written. Prefer the recorded reads.
+    final Map<String, int> lastReads = <String, int>{};
+    try {
+      for (final SmartCacheStatData stat in await SmartCacheStatDao.selectAll()) {
+        if (stat.kind == 'image') {
+          lastReads[stat.cacheKey] = stat.lastAccessAt.millisecondsSinceEpoch;
+        }
+      }
+    } on Exception catch (e) {
+      // Deleting without knowing the reads would drop images still in use.
+      log.error('Read image cache usage failed, skip cleanup', e);
+      return;
+    }
+
     final int count = await Isolate.run(() {
       final Directory cacheImageDirectory = Directory(dirPath);
       if (!cacheImageDirectory.existsSync()) {
@@ -291,8 +307,16 @@ class ScheduleService
       final DateTime now = DateTime.now();
       int removed = 0;
       for (final FileSystemEntity entity in cacheImageDirectory.listSync()) {
-        if (entity is File &&
-            now.difference(entity.lastAccessedSync()) > expireDuration) {
+        if (entity is! File) {
+          continue;
+        }
+        DateTime lastUsed = entity.lastAccessedSync();
+        final int? read = lastReads[basename(entity.path)];
+        if (read != null) {
+          final DateTime recorded = DateTime.fromMillisecondsSinceEpoch(read);
+          lastUsed = recorded.isAfter(lastUsed) ? recorded : lastUsed;
+        }
+        if (now.difference(lastUsed) > expireDuration) {
           entity.deleteSync();
           removed++;
         }

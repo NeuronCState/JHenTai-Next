@@ -48,6 +48,23 @@ class HistoryService extends GetxController with JHLifeCircleBeanErrorCatch impl
         .toList();
   }
 
+  Future<List<({GalleryHistoryModel model, DateTime lastReadTime})>> getEntriesByPageIndex(int pageIndex) async {
+    List<GalleryHistoryV2Data> historys = await GalleryHistoryDao.selectByPageIndex(pageIndex, pageSize);
+    if (historys.isEmpty) {
+      return [];
+    }
+
+    final List<dynamic> decoded = await isolateService
+        .jsonDecodeAsync('[${historys.map((h) => h.jsonBody).join(',')}]');
+    return List.generate(decoded.length, (i) {
+      final GalleryHistoryModel model = GalleryHistoryModel.fromJson(decoded[i] as Map<String, dynamic>);
+      final DateTime time =
+          DateTime.tryParse(historys[i].lastReadTime)?.toLocal() ??
+          DateTime.fromMillisecondsSinceEpoch(0);
+      return (model: model, lastReadTime: time);
+    });
+  }
+
   Future<List<GalleryHistoryV2Data>> getLatest10000RawHistory() async {
     return appDb.managers.galleryHistoryV2.orderBy((o) => o.lastReadTime.desc() & o.gid.desc()).limit(10000).get();
   }

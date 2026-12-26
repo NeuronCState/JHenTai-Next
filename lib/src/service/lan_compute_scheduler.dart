@@ -485,6 +485,7 @@ class LanComputeTaskCacheKey {
   final String modelHash;
   final String configHash;
   final String? promptHash;
+  final String? requestConfigHash;
   final String schemaHash;
   final LanComputeExecutorIdentity executor;
 
@@ -494,6 +495,7 @@ class LanComputeTaskCacheKey {
     required this.modelHash,
     required this.configHash,
     required this.promptHash,
+    this.requestConfigHash,
     required this.schemaHash,
     required this.executor,
   }) {
@@ -502,6 +504,9 @@ class LanComputeTaskCacheKey {
     _assertHash(configHash, 'configHash');
     if (promptHash != null) {
       _assertHash(promptHash!, 'promptHash');
+    }
+    if (requestConfigHash != null) {
+      _assertHash(requestConfigHash!, 'requestConfigHash');
     }
     if (schemaHash != LanComputeProtocol.schemaHash) {
       throw ArgumentError.value(schemaHash, 'schemaHash');
@@ -515,6 +520,10 @@ class LanComputeTaskCacheKey {
         modelHash: request.modelHash,
         configHash: request.configHash,
         promptHash: request.promptHash,
+        requestConfigHash:
+            request.configuration == null || request.configuration!.isEmpty
+                ? null
+                : LanComputeProtocol.hashCanonical(request.configuration!),
         schemaHash: request.schemaHash,
         executor: request.executor,
       );
@@ -525,6 +534,7 @@ class LanComputeTaskCacheKey {
     'modelHash': modelHash,
     'configHash': configHash,
     'promptHash': promptHash,
+    if (requestConfigHash != null) 'requestConfigHash': requestConfigHash,
     'schemaHash': schemaHash,
     'executor': executor.toJson(),
   };
