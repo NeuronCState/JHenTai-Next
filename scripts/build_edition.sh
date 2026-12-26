@@ -66,9 +66,8 @@ if [[ "$EDITION" == "lite" ]]; then
   done
   trap restore_pubspec EXIT
 
-  echo "==> [edition:lite] patching pubspec.yaml to use zero-native AI stubs & strip Whisper assets"
+  echo "==> [edition:lite] patching pubspec.yaml to use zero-native AI stubs"
   python3 - "$ROOT_DIR/pubspec.yaml" <<'PY'
-import re
 import sys
 
 path = sys.argv[1]
@@ -89,22 +88,6 @@ if "lib_llama_cpp:\n    path: third_party/lite_stubs/lib_llama_cpp_stub" not in 
     if anchor not in text:
         raise SystemExit("ERROR: Could not find dependency_overrides in pubspec.yaml")
     text = text.replace(anchor, anchor + stub_llama, 1)
-
-# 3. Strip bundled 40 MB Whisper-Tiny INT8 assets (and empty assets: block if it was the only entry).
-sole_assets_pattern = re.compile(
-    r"(?m)^  assets:\n    - assets/models/whisper-tiny-int8/(?:\n|$)(?!    - )"
-)
-bullet_pattern = re.compile(
-    r"(?m)^    - assets/models/whisper-tiny-int8/(?:\n|$)"
-)
-if sole_assets_pattern.search(text):
-    text = sole_assets_pattern.sub("", text, count=1)
-elif bullet_pattern.search(text):
-    text = bullet_pattern.sub("", text, count=1)
-else:
-    raise SystemExit("ERROR: Could not find assets/models/whisper-tiny-int8/ in pubspec.yaml")
-if "whisper-tiny-int8" in text:
-    raise SystemExit("ERROR: whisper-tiny-int8 reference still present in Lite pubspec.yaml")
 
 with open(path, "w", encoding="utf-8") as f:
     f.write(text)
@@ -136,7 +119,7 @@ case "$PLATFORM" in
     else
       MAX_MB=70
     fi
-    flutter build apk --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE" "${EXTRA_ARGS[@]}"
+    flutter build apk --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
     if [[ -f "build/app/outputs/flutter-apk/app-release.apk" ]]; then
       "$ROOT_DIR/scripts/check_bundle_size.sh" "build/app/outputs/flutter-apk/app-release.apk" "$MAX_MB"
     fi

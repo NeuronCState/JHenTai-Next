@@ -215,6 +215,30 @@ jobs:
           pod update
           cd ..
           bash dmg.sh
+      # Optional ffmpeg bundling: needs repository variables holding the URL of a
+      # static ffmpeg executable and its SHA-256.
+      - name: Fetch ffmpeg (Windows, Linux)
+        if: matrix.target == 'Windows' || startsWith(matrix.target, 'Linux')
+        shell: bash
+        env:
+          FFMPEG_URL: ${{ matrix.target == 'Windows' && vars.FFMPEG_WINDOWS_X64_URL || matrix.target == 'Linux-arm64-deb' && vars.FFMPEG_LINUX_ARM64_URL || vars.FFMPEG_LINUX_X64_URL }}
+          FFMPEG_SHA256: ${{ matrix.target == 'Windows' && vars.FFMPEG_WINDOWS_X64_SHA256 || matrix.target == 'Linux-arm64-deb' && vars.FFMPEG_LINUX_ARM64_SHA256 || vars.FFMPEG_LINUX_X64_SHA256 }}
+        run: |
+          if [ -z "$FFMPEG_URL" ] || [ -z "$FFMPEG_SHA256" ]; then
+            echo "::warning::ffmpeg URL/SHA-256 repository variables are not set for ${{ matrix.target }}; building without bundled ffmpeg."
+            exit 0
+          fi
+          name=ffmpeg
+          if [ "$RUNNER_OS" = "Windows" ]; then name=ffmpeg.exe; fi
+          dir="$(mktemp -d)"
+          curl --fail --location --retry 3 --output "$dir/$name" "$FFMPEG_URL"
+          expected=$(printf '%s' "$FFMPEG_SHA256" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+          actual=$(sha256sum "$dir/$name" | cut -d ' ' -f 1 | tr -d '\\')
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::ffmpeg checksum mismatch"
+            exit 1
+          fi
+          echo "FFMPEG_BINARY=$dir/$name" >> "$GITHUB_ENV"
       # Build Windows .zip
       - name: Build Windows
         if: matrix.target == 'Windows'
@@ -225,6 +249,10 @@ jobs:
           New-Item -Path $DestDir -ItemType Directory
           Copy-Item $SrcDir\* -Recurse $DestDir
           Copy-Item -Filter *.dll -Path windows\* -Destination $DestDir -Force
+          if ($env:FFMPEG_BINARY) {
+            & "$env:ProgramFiles\Git\bin\bash.exe" scripts/bundle_ffmpeg.sh "$env:FFMPEG_BINARY" ($DestDir -replace '\\', '/')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows.zip
       # Build Linux .deb
       - name: Build Linux deb
@@ -236,6 +264,10 @@ jobs:
           
           # Compile
           flutter build linux --release -t lib/src/main.dart
+
+          if [ -n "${FFMPEG_BINARY:-}" ]; then
+            bash scripts/bundle_ffmpeg.sh "$FFMPEG_BINARY" build/linux/${{ steps.get_version.outputs.arch }}/release/bundle
+          fi
 
           # Build debian package
           mkdir -p build/linux/JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-${{ steps.get_version.outputs.arch }}

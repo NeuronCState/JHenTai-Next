@@ -41,13 +41,17 @@ run_fast() {
       lib/src/bridge/native_bridge_v3_handlers.dart \
       lib/src/bridge/native_reader_session_manager.dart \
       lib/src/utils/image_text_grouping.dart \
-      integration_test/
+      integration_test/ &&
+      # The rest of the app and its tests: compile errors only.
+      dart analyze --no-fatal-warnings lib/ test/
   ) >"$tmpdir/analyze.log" 2>&1 &
   local pid_analyze=$!
 
   (
     flutter test --no-pub --concurrency=6 -r compact \
       test/onnx_whisper_asr_test.dart \
+      test/image_translation_setting_test.dart \
+      test/lite_edition_pages_test.dart \
       test/image_text_grouping_test.dart \
       test/onnx_super_resolution_tiling_test.dart \
       test/batch_fixes_verification_test.dart \
@@ -61,6 +65,17 @@ run_fast() {
       test/lan_tls_stream_test.dart \
       test/model_store_download_test.dart \
       test/download_setting_test.dart \
+      test/lan_bidirectional_and_sr_e2e_test.dart \
+      test/lan_binary_and_bidirectional_test.dart \
+      test/lan_device_trust_test.dart \
+      test/lan_device_identity_test.dart \
+      test/native_bridge_test.dart \
+      test/fish_audio_speech_service_test.dart \
+      test/reader_voice_config_sheet_test.dart \
+      test/reader_continuous_translation_test.dart \
+      test/context_batch_reader_flow_test.dart \
+      test/image_translation_config_sheet_test.dart \
+      test/wave1_apple_dialog_test.dart \
       test/review_fixes_regression_test.dart
   ) >"$tmpdir/dart_test.log" 2>&1 &
   local pid_test=$!

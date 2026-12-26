@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-JHenTai is a Flutter app for browsing E-Hentai / EXHentai, targeting Android, iOS, Windows, macOS, and Linux. Version `8.0.14+328` (from pubspec.yaml).
+JHenTai is a Flutter app for browsing E-Hentai / EXHentai, targeting Android, iOS, Windows, macOS, and Linux. The app version is defined in `pubspec.yaml`.
 
 ## Build & dev commands
 
@@ -129,7 +129,7 @@ Three layout modes, selected in `home_page.dart` primarily from the user's `styl
 
 ### i18n (`lib/src/l18n/`)
 
-Custom translation system via `LocaleText` (GetX `Translations`). One `.dart` file per language (`en_US`, `zh_CN`, `zh_TW`, `ko_KR`, `pt_BR`, `ru_RU`) with key-value pairs. Adding a new language requires: the locale file in `l18n/`, an entry in `locale_text.dart`, an entry in `localeCode2Description` in `lib/src/consts/locale_consts.dart` (the language-picker dropdown looks it up with a null-assert, so the two files must stay in sync), **and** an entry in `supportedLocales` in `lib/src/main.dart`. (`ru_RU` currently demonstrates what happens when the last step is skipped — it is registered but missing from `supportedLocales`.)
+Custom translation system via `LocaleText` (GetX `Translations`). One `.dart` file per language (`en_US`, `zh_CN`, `zh_TW`, `ko_KR`, `pt_BR`, `ru_RU`) with key-value pairs. Adding a new language requires: the locale file in `l18n/`, an entry in `locale_text.dart`, an entry in `localeCode2Description` in `lib/src/consts/locale_consts.dart` (the language-picker dropdown looks it up with a null-assert, so the two files must stay in sync), **and** an entry in `supportedLocales` in `lib/src/main.dart`.
 
 ### Widget library (`lib/src/widget/`)
 
