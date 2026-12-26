@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/service/engine/download/dart_download_engine.dart';
 import 'package:jhentai/src/service/engine/gguf_model_store.dart';
 import 'package:jhentai/src/service/engine/model_catalog.dart';
 import 'package:path/path.dart' as p;
@@ -175,10 +176,13 @@ void main() {
     final List<String> requestedRanges = <String>[];
     final HttpServer server = await _bindRangeServer(payload, requestedRanges);
     final ModelDescriptor model = _buildModel(payload, sha256Hex, server.port);
+    // The exact requests below are the Dart engine's segmentation. Without
+    // this, a machine with aria2c installed also records aria2's traffic.
     final GgufModelStore store = GgufModelStore(
       catalog: _SingleModelCatalog(model),
       rootDirectory: root,
       diskSpaceProbe: (String _) async => 1 << 30,
+      engine: DartDownloadEngine(),
     );
     try {
       await store.download(model.id);
@@ -196,6 +200,46 @@ void main() {
       if (await root.exists()) {
         await root.delete(recursive: true);
       }
+    }
+  });
+
+  test('an installed model is hashed again only after it changed', () async {
+    final Directory root = await Directory.systemTemp.createTemp(
+      'jhentai-gguf-verified-',
+    );
+    final List<int> payload = List<int>.generate(4096, (int i) => i & 0xff);
+    final HttpServer server = await _bindRangeServer(payload, <String>[]);
+    final ModelDescriptor model = _buildModel(
+      payload,
+      sha256.convert(payload).toString(),
+      server.port,
+    );
+    final GgufModelStore store = GgufModelStore(
+      catalog: _SingleModelCatalog(model),
+      rootDirectory: root,
+      diskSpaceProbe: (String _) async => 1 << 30,
+      engine: DartDownloadEngine(),
+    );
+    try {
+      await store.download(model.id);
+      final File file = File(store.artifactPath(model.id, model.id));
+      final DateTime installed = (await file.stat()).modified;
+
+      // Same size and time: trusted without reading the file.
+      await file.writeAsBytes(List<int>.filled(payload.length, 1));
+      await file.setLastModified(installed);
+      if ((await file.stat()).modified == installed) {
+        await store.validateInstalled(model.id);
+      }
+
+      await file.setLastModified(installed.add(const Duration(minutes: 1)));
+      await expectLater(
+        store.validateInstalled(model.id),
+        throwsA(isA<StateError>()),
+      );
+    } finally {
+      await server.close(force: true);
+      await root.delete(recursive: true);
     }
   });
 

@@ -25,12 +25,13 @@ class _InMemoryLocalConfigService extends LocalConfigService {
     required ConfigEnum configKey,
     String subConfigKey = LocalConfigService.defaultSubConfigKey,
     required String value,
+    String? utime,
   }) async {
     _store[_key(configKey, subConfigKey)] = LocalConfig(
       configKey: configKey,
       subConfigKey: subConfigKey,
       value: value,
-      utime: DateTime.now().toUtc().toIso8601String(),
+      utime: utime ?? DateTime.now().toUtc().toIso8601String(),
     );
     return 1;
   }

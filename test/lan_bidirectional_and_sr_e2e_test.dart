@@ -115,11 +115,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(101),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService mobileTrust = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(202),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await hostTrust.doInitBean();
       await mobileTrust.doInitBean();

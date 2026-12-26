@@ -201,7 +201,7 @@ void main() {
     );
 
     test(
-      'online reader uses host first, bounds transient files and falls back',
+      'online reader uses host first, keeps its pages and skips a slow host',
       () async {
         final runtime = _OffloadReaderRuntime(trust, cache);
         final directCache = Directory(p.join(cache.path, 'direct'));
@@ -209,6 +209,7 @@ void main() {
         final manager = NativeReaderSessionManager(
           lanRuntime: runtime,
           lanImageTimeout: const Duration(milliseconds: 100),
+          lanSlowBackoff: const Duration(milliseconds: 300),
           bookmarkLoader: (_) async => [],
           onlineImagePageLoader: (href, _) async {
             directPages.add(href);
@@ -262,13 +263,10 @@ void main() {
         for (var index = 1; index <= 32; index++) {
           await getPage(index);
         }
-        expect(first.existsSync(), isFalse);
-        expect(runtime.existingFiles.length, 32);
-        final reloaded = File((await getPage(0))['filePath'] as String);
-        expect(reloaded.path, isNot(first.path));
-        expect(reloaded.readAsBytesSync(), [1, 2, 3]);
-        expect(runtime.requests.last, 0);
-        expect(runtime.existingFiles.length, 32);
+        // Reading on must not throw away pages the host already delivered.
+        expect(first.existsSync(), isTrue);
+        expect((await getPage(0))['filePath'], first.path);
+        expect(runtime.requests, hasLength(33));
         expect(directPages, isEmpty);
 
         runtime.miss = 33;
@@ -276,17 +274,13 @@ void main() {
         runtime.delay = Completer<void>();
         final timeout = await getPage(34);
         expect(timeout['filePath'], startsWith(directCache.path));
-        final retainedPaths =
-            runtime.existingFiles.map((file) => file.path).toSet();
-        final timedOutFileIndex = runtime.files.length;
-        runtime.delay!.complete();
-        await Future<void>.delayed(Duration.zero);
-        expect(runtime.files[timedOutFileIndex].existsSync(), isFalse);
-        expect(
-          runtime.existingFiles.map((file) => file.path).toSet(),
-          retainedPaths,
-        );
         expect(directPages, hasLength(2));
+        // The host was too slow, so the next page does not wait for it.
+        final asked = runtime.requests.length;
+        expect((await getPage(36))['filePath'], startsWith(directCache.path));
+        expect(runtime.requests, hasLength(asked));
+        runtime.delay!.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 350));
 
         runtime.delay = Completer<void>();
         final latePage = getPage(35);
@@ -309,10 +303,9 @@ void main() {
           ),
           {'closed': true},
         );
-        expect(runtime.existingFiles, isEmpty);
         runtime.delay!.complete();
         await closed;
-        expect(runtime.existingFiles, isEmpty);
+        expect(first.existsSync(), isTrue);
       },
     );
   });
@@ -2978,6 +2971,7 @@ class _NoopLocalConfigService extends LocalConfigService {
     required ConfigEnum configKey,
     String subConfigKey = LocalConfigService.defaultSubConfigKey,
     required String value,
+    String? utime,
   }) async =>
       1;
 }
@@ -3047,8 +3041,6 @@ class _OffloadReaderRuntime extends LanSharingRuntime {
   int? miss;
   Completer<void>? delay;
 
-  Iterable<File> get existingFiles => files.where((file) => file.existsSync());
-
   @override
   Future<GalleryImage?> fetchCachedImage(
     String imagePageHref, {
@@ -3056,7 +3048,6 @@ class _OffloadReaderRuntime extends LanSharingRuntime {
     int? pageIndex,
     String? sourceDeviceId,
     bool returnLocalPath = false,
-    bool transient = false,
   }) async {
     expect(
       imagePageHref,
@@ -3064,7 +3055,7 @@ class _OffloadReaderRuntime extends LanSharingRuntime {
     );
     expect(galleryUrl, 'https://e-hentai.org/g/123/abcdefghij/');
     expect(sourceDeviceId, 'mac-123456789012');
-    expect(returnLocalPath && transient, isTrue);
+    expect(returnLocalPath, isTrue);
     requests.add(pageIndex);
     if (pageIndex == miss) {
       return null;

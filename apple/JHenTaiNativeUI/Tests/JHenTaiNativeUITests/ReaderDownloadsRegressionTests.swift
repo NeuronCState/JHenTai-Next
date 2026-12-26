@@ -96,7 +96,7 @@ struct ReaderDownloadsRegressionTests {
         let block = TranslatedTextBlockDTO(x: 0.75, y: 0.25, width: 0.5, height: 0.5, text: "Text")
         #expect(ZoomableReaderPageView.blockRect(block, in: rect) == CGRect(x: 250, y: 100, width: 50, height: 200))
         #expect(JHL10n.translationStatusKey("ENGINE_NOT_READY") == "translationNeedsModel")
-        for code in ["TRANSLATION_NOT_INSTALLED", "TRANSLATOR_NOT_CONFIGURED", "OCR_TIMEOUT", "INPAINT_FALLBACK"] {
+        for code in ["TRANSLATION_NOT_INSTALLED", "TRANSLATOR_NOT_CONFIGURED", "OCR_TIMEOUT", "INPAINT_FALLBACK", "HOST_TRANSLATION_FAILED", "HOST_TRANSLATION_NOT_READY"] {
             let key = JHL10n.translationStatusKey(code)
             for locale in ["zh_CN", "zh_TW", "en_US"] {
                 #expect(JHL10n(locale: locale).t(key) != key)
@@ -478,6 +478,17 @@ struct ReaderDownloadsRegressionTests {
                 totalPages: 10,
                 batchCount: 5
             ) == [9]
+        )
+
+        // Pages 1–5 (indices 0..4) already translated; triggering at page 4 (index 3)
+        // with batchCount=5 skips pages 4–5 and translates pages 6–8 (indices 5..7).
+        #expect(
+            ReaderVisiblePageResolver.translationTargets(
+                visiblePages: [3],
+                totalPages: 12,
+                batchCount: 5,
+                alreadyTranslated: [0, 1, 2, 3, 4]
+            ) == [5, 6, 7]
         )
     }
 

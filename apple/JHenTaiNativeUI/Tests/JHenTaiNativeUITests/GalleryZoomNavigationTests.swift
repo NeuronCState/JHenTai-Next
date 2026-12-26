@@ -90,7 +90,9 @@ struct GalleryZoomNavigationTests {
         #expect(modifier.contains("if let zoomNamespace"))
         #expect(modifier.contains(".matchedTransitionSource(id: id, in: zoomNamespace)"))
         #expect(!modifier.contains("#if os(iOS)"))
-        #expect(modifier.contains("matchedGeometryEffect(id: id, in: zoomNamespace)"))
+        // Matched geometry cannot cross a navigation push.
+        #expect(!modifier.contains("matchedGeometryEffect"))
+        #expect(modifier.contains("GalleryCoverEntrance"))
     }
 
     @Test("Repeated gallery IDs are filtered without reordering cards")

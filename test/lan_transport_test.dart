@@ -417,6 +417,7 @@ void main() {
         timerScheduler: scheduler,
         deviceIdentityResolver: () async => const LanDeviceIdentityInfo(),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await trust.doInitBean();
 
@@ -517,6 +518,102 @@ void main() {
       await client.runtime.refreshConnections();
 
       await _waitUntil(() => client.connectedTo(host));
+    });
+  });
+
+  group('dropped connection', () {
+    const Duration never = Duration(minutes: 10);
+
+    test('a request waits for the reconnect instead of failing', () async {
+      final _Node client = await _Node.start(retryDelay: never);
+      final _Node host = await _Node.start(retryDelay: never);
+      await _pair(client, host);
+      await host.stop();
+      await _waitUntil(() => !client.connectedTo(host));
+      await host.boot(autoReconnect: false);
+
+      expect((await client.fetch(host))?.bytes, host.image);
+      expect(client.connectedTo(host), isTrue);
+    });
+
+    test('a request cut off half way is repeated once', () async {
+      final _Node client = await _Node.start(retryDelay: never);
+      final _Node host = await _Node.start(
+        retryDelay: never,
+        delay: (_) => const Duration(milliseconds: 600),
+      );
+      // One session only, so the repeat has exactly one place to land.
+      await _pair(client, host, autoConnectBack: false);
+
+      final Future<LanSharedImage?> image = client.fetch(host);
+      await _waitUntil(() => host.resolved.isNotEmpty);
+      await host.stop();
+      await host.boot(autoReconnect: false);
+
+      expect((await image)?.bytes, host.image);
+      // Once before the drop and once on the session that replaced it.
+      expect(host.resolved.length, 2);
+    });
+
+    test('the repeat survives the second session dropping as well', () async {
+      final _Node client = await _Node.start(retryDelay: never);
+      final _Node host = await _Node.start(
+        retryDelay: never,
+        delay: (_) => const Duration(milliseconds: 600),
+      );
+      await _pair(client, host);
+
+      // A host that goes away closes both sessions of the pair, one after the
+      // other, and the repeat lands on the one closing next.
+      final Future<LanSharedImage?> image = client.fetch(host);
+      await _waitUntil(() => host.resolved.isNotEmpty);
+      await host.stop();
+      await host.boot(autoReconnect: false);
+
+      expect((await image)?.bytes, host.image);
+    });
+
+    test('a device the user disconnected is not dialled again', () async {
+      final _Node client = await _Node.start(retryDelay: never);
+      final _Node host = await _Node.start(retryDelay: never);
+      await _pair(client, host, autoConnectBack: false);
+      final int before = client.connectCount;
+      await client.trust.disconnect(host.id);
+
+      expect(await client.fetch(host), isNull);
+      expect(client.connectCount, before);
+    });
+
+    test('reconnect reports whether the host answered', () async {
+      final _Node client = await _Node.start(retryDelay: never);
+      final _Node host = await _Node.start(retryDelay: never);
+      await _pair(client, host);
+      await host.stop();
+      await _waitUntil(() => !client.connectedTo(host));
+
+      expect(await client.trust.reconnect(host.id), isFalse);
+      expect(
+        client.trust.connectionFor(host.id).issue,
+        LanConnectionIssue.hostUnreachable,
+      );
+
+      await host.boot(autoReconnect: false);
+      expect(await client.trust.reconnect(host.id), isTrue);
+      expect(client.trust.connectionFor(host.id).issue, isNull);
+    });
+
+    test('a host that revoked the pairing is reported as such', () async {
+      final _Node client = await _Node.start(retryDelay: never);
+      final _Node host = await _Node.start(retryDelay: never);
+      await _pair(client, host);
+      await host.trust.revokeTrust(client.id);
+      await _waitUntil(() => !client.connectedTo(host));
+
+      expect(await client.trust.reconnect(host.id), isFalse);
+      expect(
+        client.trust.connectionFor(host.id).issue,
+        LanConnectionIssue.pairingRejected,
+      );
     });
   });
 
@@ -1017,6 +1114,7 @@ class _Trust extends LanDeviceTrustService {
          timerScheduler: timerScheduler,
          deviceIdentityResolver: () async => const LanDeviceIdentityInfo(),
          registerWithGet: false,
+         pairingConfirmationPresenter: (_) async => true,
        );
 
   @override

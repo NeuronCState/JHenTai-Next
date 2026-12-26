@@ -87,7 +87,9 @@ void main() {
     // All section is collapsed by default, so Windows-only INT4 is hidden.
     expect(find.text('Fish Audio 3 (Drama 3) · INT4 (W4A16)'), findsNothing);
 
-    // Scroll to and tap the All section to expand it.
+    // Scroll to and tap the All section to expand it. ensureVisible first:
+    // scrollUntilVisible can stop with the header half below the viewport,
+    // where tap() would miss it.
     final Finder allSection = find.byKey(
       const ValueKey('fish-audio-all-section'),
     );
@@ -96,6 +98,8 @@ void main() {
       200,
       scrollable: find.byType(Scrollable).first,
     );
+    await tester.ensureVisible(allSection);
+    await tester.pumpAndSettle();
     await tester.tap(allSection);
     await tester.pumpAndSettle();
 
@@ -108,7 +112,7 @@ void main() {
       find.byType(ExpansionTile),
       findsNWidgets(2),
     );
-    expect(FishAudioModelCatalog.models.length, 8);
+    expect(FishAudioModelCatalog.models.length, 11);
   });
 
   testWidgets('mobile mode blocks local downloads when disconnected from host', (

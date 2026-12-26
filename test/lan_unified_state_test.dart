@@ -34,12 +34,13 @@ class _TestLocalConfigService extends LocalConfigService {
     required ConfigEnum configKey,
     String subConfigKey = LocalConfigService.defaultSubConfigKey,
     required String value,
+    String? utime,
   }) async {
     _rows[_id(configKey, subConfigKey)] = LocalConfig(
       configKey: configKey,
       subConfigKey: subConfigKey,
       value: value,
-      utime: _clock().toUtc().toIso8601String(),
+      utime: utime ?? _clock().toUtc().toIso8601String(),
     );
     return 1;
   }
@@ -452,6 +453,76 @@ void main() {
         ),
         isTrue,
       );
+    },
+  );
+
+  test(
+    'importing readProgress preserves original timestamp instead of sync time',
+    () async {
+      final DateTime day7 = DateTime.utc(2026, 12, 7, 10, 0);
+      final DateTime day8 = DateTime.utc(2026, 12, 8, 10, 0);
+      final DateTime syncTimeDay9 = DateTime.utc(2026, 12, 9, 10, 0);
+
+      final _TestLocalConfigService configA = _TestLocalConfigService(
+        clock: () => syncTimeDay9,
+      );
+      final _TestReadProgressService progressA = _TestReadProgressService();
+      final LanUnifiedStateService serviceA = LanUnifiedStateService(
+        historyService: _TestHistoryService(),
+        localConfigService: configA,
+        applicationSettingsService: LanApplicationSettingsService(
+          configService: configA,
+        ),
+        readProgressService: progressA,
+        readerBookmarkService: _TestReaderBookmarkService(),
+        bookmarkLoader: () async => const <ReaderBookmark>[],
+        bookmarkSaver: (_) async {},
+        clock: () => syncTimeDay9,
+      );
+
+      // Device A recorded gid=999 on day 7.
+      await configA.write(
+        configKey: ConfigEnum.readIndexRecord,
+        subConfigKey: '999',
+        value: '5',
+        utime: day7.toLocal().toString(),
+      );
+
+      // Device B recorded gid=999 on day 8.
+      await serviceA.importHistory(
+        LanUnifiedStatePayload(
+          capability: 'applicationHistoryV1',
+          sourceDeviceId: 'device-b',
+          generatedAt: syncTimeDay9,
+          records: <LanUnifiedRecord>[
+            LanUnifiedRecord(
+              type: LanUnifiedRecordType.readProgress,
+              key: '999',
+              updatedAt: day8,
+              tombstone: false,
+              value: const <String, dynamic>{'index': 20},
+              sourceDeviceId: 'device-b',
+            ),
+          ],
+        ),
+      );
+
+      // After syncing on day 9, the merged record on A must keep day 8 (not day 9).
+      final List<LocalConfig> rows = await configA.readWithAllSubKeys(
+        configKey: ConfigEnum.readIndexRecord,
+      );
+      expect(rows.single.value, '20');
+      expect(DateTime.parse(rows.single.utime).toUtc(), day8);
+
+      final LanUnifiedStatePayload reexported = await serviceA.exportHistory(
+        sourceDeviceId: 'device-a',
+      );
+      final LanUnifiedRecord exportedProgress = reexported.records.singleWhere(
+        (r) => r.type == LanUnifiedRecordType.readProgress && r.key == '999',
+      );
+      expect(exportedProgress.updatedAt.toUtc(), day8);
+      expect(exportedProgress.value['index'], 20);
+      expect(progressA.applied['999'], 20);
     },
   );
 }

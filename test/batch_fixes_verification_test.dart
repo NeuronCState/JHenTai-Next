@@ -50,15 +50,18 @@ void main() {
     });
 
     test('tileOutputElements returns exact geometry count for x2 and x4', () {
-      final int s = OnnxSuperResolutionInferenceEngine.tileInputSize;
+      final int s2 = OnnxSuperResolutionInferenceEngine.tileInputSizeForScale(2);
+      final int s4 = OnnxSuperResolutionInferenceEngine.tileInputSizeForScale(4);
       expect(
         OnnxSuperResolutionInferenceEngine.tileOutputElements(2),
-        (s * 2) * (s * 2) * 3,
+        (s2 * 2) * (s2 * 2) * 3,
       );
       expect(
         OnnxSuperResolutionInferenceEngine.tileOutputElements(4),
-        (s * 4) * (s * 4) * 3,
+        (s4 * 4) * (s4 * 4) * 3,
       );
+      expect(s2 == 544 || s2 == 224, isTrue);
+      expect(s4 == 320 || s4 == 224, isTrue);
     });
 
     test('encodeRgbaPngNative round-trips pixels identically via image.decodePng', () {
@@ -150,19 +153,30 @@ void main() {
 
     test('superResolution session config pins free dynamic dims and round-trips', () {
       final InferenceService service = InferenceService();
-      final InferenceSessionSafetyConfig srConfig = service.sessionConfigFor(
+      final InferenceSessionSafetyConfig srConfig2 = service.sessionConfigFor(
         InferenceDomain.superResolution,
-        'span-hash',
+        'span-hash-2x',
+        srScale: 2,
       );
-      final int s = OnnxSuperResolutionInferenceEngine.tileInputSize;
+      final int s2 = OnnxSuperResolutionInferenceEngine.tileInputSizeForScale(2);
       expect(
-        srConfig.freeDimensionOverrides,
-        <String, int>{'batch_size': 1, 'height': s, 'width': s},
+        srConfig2.freeDimensionOverrides,
+        <String, int>{'batch_size': 1, 'height': s2, 'width': s2},
+      );
+      final InferenceSessionSafetyConfig srConfig4 = service.sessionConfigFor(
+        InferenceDomain.superResolution,
+        'span-hash-4x',
+        srScale: 4,
+      );
+      final int s4 = OnnxSuperResolutionInferenceEngine.tileInputSizeForScale(4);
+      expect(
+        srConfig4.freeDimensionOverrides,
+        <String, int>{'batch_size': 1, 'height': s4, 'width': s4},
       );
       final InferenceSessionSafetyConfig restored =
-          InferenceSessionSafetyConfig.fromMap(srConfig.toMap());
-      expect(restored.freeDimensionOverrides, srConfig.freeDimensionOverrides);
-      expect(restored.stableId, srConfig.stableId);
+          InferenceSessionSafetyConfig.fromMap(srConfig2.toMap());
+      expect(restored.freeDimensionOverrides, srConfig2.freeDimensionOverrides);
+      expect(restored.stableId, srConfig2.stableId);
 
       final InferenceSessionSafetyConfig ocrConfig = service.sessionConfigFor(
         InferenceDomain.ocr,

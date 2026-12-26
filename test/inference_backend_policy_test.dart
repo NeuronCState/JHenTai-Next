@@ -404,15 +404,37 @@ void main() {
       final InferenceAcceleratorGate gate = InferenceAcceleratorGate(setting);
       final InferenceCanaryKey key = _key(InferenceDomain.detection);
       await setting.saveCanarySucceeded(key);
-      final Future<void> Function() remove = await gate.beginProbe(key);
+      final Future<void> Function({required bool completed})? remove =
+          await gate.beginProbe(key);
+      // The marker outlives the process and the probe is retried once, but
+      // probe markers never block real runs.
+      final _Setting crashed = setting.restart();
       expect(
-        InferenceAcceleratorGate(
-          setting.restart(),
-        ).blockReason(key, autoMode: true),
-        InferenceFallbackReason.crashed,
+        crashed.probeMarkers[key.stableId]?.status,
+        InferenceCanaryStatus.running,
+      );
+      expect(
+        InferenceAcceleratorGate(crashed).blockReason(key, autoMode: true),
+        isNull,
+      );
+      expect(InferenceAcceleratorGate(crashed).probeExhausted(key), isFalse);
+      // A probe whose process dies again without a success in between is
+      // exhausted: it must not run a third time.
+      await InferenceAcceleratorGate(crashed).beginProbe(key);
+      final _Setting crashedAgain = crashed.restart();
+      expect(
+        InferenceAcceleratorGate(crashedAgain).probeExhausted(key),
+        isTrue,
+      );
+      expect(
+        await InferenceAcceleratorGate(crashedAgain).beginProbe(key),
+        isNull,
       );
       expect(gate.blockReason(key, autoMode: true), isNull);
-      await remove();
+      // A phase that ends without killing the process removes the marker and
+      // leaves the canary record of real runs alone.
+      await remove?.call(completed: true);
+      expect(setting.restart().probeMarkers[key.stableId], isNull);
       expect(
         setting.restart().canaryFor(key)?.status,
         InferenceCanaryStatus.succeeded,

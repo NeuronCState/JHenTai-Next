@@ -224,11 +224,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(51),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService mobileTrust = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(62),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await hostTrust.doInitBean();
       await mobileTrust.doInitBean();
@@ -365,6 +367,34 @@ void main() {
           greaterThanOrEqualTo(
             bigOutput.length + fakeWav.length + coverBytes.length,
           ),
+        );
+        // What the phone sends is counted on the phone as well.
+        expect(
+          mobileTrust.sentBytesFor(hostTrust.localDeviceId),
+          greaterThanOrEqualTo(bigInput.length),
+        );
+
+        // Cached images pushed to the host used to be counted on neither side.
+        final List<int> pushed = List<int>.filled(200 * 1024, 5);
+        final int sentBefore = mobileTrust.sentBytesFor(
+          hostTrust.localDeviceId,
+        );
+        final int receivedBefore = hostTrust.receivedBytesFor(
+          mobileTrust.localDeviceId,
+        );
+        await mobileTrust.pushCacheFileToServer('traffic-test', pushed);
+        expect(
+          mobileTrust.sentBytesFor(hostTrust.localDeviceId) - sentBefore,
+          greaterThanOrEqualTo(pushed.length),
+        );
+        expect(
+          hostTrust.receivedBytesFor(mobileTrust.localDeviceId) -
+              receivedBefore,
+          greaterThanOrEqualTo(pushed.length),
+        );
+        expect(
+          hostTrust.receiveRateFor(mobileTrust.localDeviceId),
+          greaterThan(0),
         );
       } finally {
         await hostRuntime.stop();

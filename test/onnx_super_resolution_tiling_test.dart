@@ -260,7 +260,7 @@ void main() {
     }
 
     final int expectedSize = OnnxSuperResolutionInferenceEngine.tileInputSize;
-    expect(expectedSize == 432 || expectedSize == 224, isTrue);
+    expect(expectedSize == 544 || expectedSize == 224, isTrue);
 
     final image.Image mobileTile =
         OnnxSuperResolutionInferenceEngine.extractPaddedTile(

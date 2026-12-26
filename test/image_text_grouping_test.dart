@@ -33,6 +33,44 @@ void main() {
     ]);
   });
 
+  test('XY-Cut orders Japanese manga two-right + one-left-tall layout RTL', () {
+    // Classic manga page: left tall panel (index 0) spans y=100..700,
+    // right-top panel (index 1) y=100..300, right-bottom panel (index 2) y=450..650.
+    final groups = <RecognizedTextGroup>[
+      const RecognizedTextGroup(
+        blockIndices: <int>[0],
+        left: 60,
+        top: 100,
+        right: 320,
+        bottom: 700,
+      ),
+      const RecognizedTextGroup(
+        blockIndices: <int>[1],
+        left: 460,
+        top: 100,
+        right: 720,
+        bottom: 300,
+      ),
+      const RecognizedTextGroup(
+        blockIndices: <int>[2],
+        left: 460,
+        top: 450,
+        right: 720,
+        bottom: 650,
+      ),
+    ];
+    final rtl = sortRecognizedTextGroupsInReadingOrder(
+      groups,
+      rightToLeft: true,
+    );
+    expect(rtl.map((g) => g.blockIndices.single).toList(), <int>[1, 2, 0]);
+    final ltr = sortRecognizedTextGroupsInReadingOrder(
+      groups,
+      rightToLeft: false,
+    );
+    expect(ltr.map((g) => g.blockIndices.single).toList(), <int>[0, 1, 2]);
+  });
+
   group('groupRecognizedTextBlocks', () {
     test('merges stacked lines of one bubble into a single group', () {
       // Two lines in one bubble, tightly stacked and horizontally overlapping.
@@ -377,6 +415,30 @@ void main() {
         sourceLines: <String>['a', 'b'],
       );
       expect(result, equals(<String>['', '']));
+    });
+
+    test('handles single-character translation across multiple source lines without throwing', () {
+      final List<String> result = splitGroupTranslationIntoLines(
+        translation: '啊',
+        sourceLines: <String>['aa', 'bb'],
+      );
+      expect(result, equals(<String>['啊', '']));
+    });
+
+    test('strips translated Chinese group headers like 第一组 and 第2组', () {
+      final List<String> parsed = parseNumberedTranslations(
+        '第一组：\n早上好\n第2组：今天天气真好\n组3: 谢谢！',
+        3,
+      );
+      expect(parsed, equals(<String>['早上好', '今天天气真好', '谢谢！']));
+    });
+
+    test('preserves leading digits in dialogue without delimiters', () {
+      final List<String> parsed = parseNumberedTranslations(
+        '1个苹果\n2个人\n3秒后开始',
+        3,
+      );
+      expect(parsed, equals(<String>['1个苹果', '2个人', '3秒后开始']));
     });
   });
 }

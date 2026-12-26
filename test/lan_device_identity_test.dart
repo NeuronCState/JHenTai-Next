@@ -64,6 +64,26 @@ class _FakeSession implements LanPeerSession {
     String? galleryUrl,
     int? pageIndex,
   }) async => null;
+
+  @override
+  Future<({
+    String host,
+    int port,
+    String path,
+    int size,
+    Map<String, dynamic> image,
+    String? contentType,
+  })?> requestImageStreamUrl(
+    String imagePageHref, {
+    String? galleryUrl,
+    int? pageIndex,
+  }) async => null;
+
+  @override
+  Future<bool> uploadLogs({
+    required List<Map<String, String>> files,
+    String? deviceName,
+  }) async => false;
 }
 
 class _FakeConnector implements LanPeerConnector {

@@ -27,9 +27,15 @@ flutter analyze
 # Run tests (single file, or a single test by name)
 flutter test test/download_setting_test.dart
 flutter test --plain-name 'recent gallery groups can be disabled'
+
+# Tiered verification script (fast unit/Swift checks, real native smoke tests, Release deploy)
+./scripts/verify.sh --fast
+./scripts/verify.sh --smoke      # runs integration_test/ai_and_lan_smoke_test.dart on macOS
+./scripts/verify.sh --smoke-ios  # runs integration_test/ai_and_lan_smoke_test.dart on iPhone
+./scripts/verify.sh --deploy     # builds & deploys macOS + iOS Release
 ```
 
-`test/` currently contains one real test (`test/download_setting_test.dart`, covering `DownloadSetting`); add new tests there. Release artifacts are built by the platform scripts at the repo root (`apk.sh`, `ipa.sh`, `dmg.sh`, `pkg.sh`, `windows.sh`, `linux.sh`, `thin-payload.sh`) — each reads the version from `pubspec.yaml` and builds with `-t lib/src/main.dart`.
+`test/` contains unit and regression tests across download, inference, LAN pairing/protocol/transport, and reader services; add new unit tests there and real native plugin smoke tests under `integration_test/suites/`. Release artifacts are built by the platform scripts at the repo root (`apk.sh`, `ipa.sh`, `dmg.sh`, `pkg.sh`, `windows.sh`, `linux.sh`, `thin-payload.sh`) — each reads the version from `pubspec.yaml` and builds with `-t lib/src/main.dart`.
 
 ## Architecture
 
@@ -54,7 +60,7 @@ Service beans live in `lib/src/service/`; settings singletons live in `lib/src/s
 
 ### Logging
 
-Uses the `logger` package via the global `log` singleton (`lib/src/service/log.dart`). A console logger receives every tier. File loggers write into a single `logs/` directory under `pathService.getVisibleDir()`, one timestamped file set per session: a trace-level verbose file (`{timestamp}.log`) always, plus — only when the `enableVerboseLogging` Advanced setting is on (default in debug builds) — a warning file (`{timestamp}_error.log`) and a download file (`{timestamp}_download.log`). Call `log.trace/debug/info(msg, [withStack])`, `log.warning(msg, [error, withStack])`, `log.error(msg, [error, stackTrace])`, `log.download(msg)`. Errors in the `JHLifeCircleBeanErrorCatch` mixin and the global `FlutterError` / `PlatformDispatcher` handlers are logged automatically. Logs are not auto-rotated; `log.clear()` (from the Advanced settings page) wipes the directory.
+Uses the `logger` package via the global `log` singleton (`lib/src/service/log.dart`). A console logger receives every tier. File loggers write into `path.join(pathService.tempDir.path, 'logs')` (e.g. `~/Documents/JHTData/temp/logs/` on macOS, `Documents/JHTData/temp/logs/` in the iOS app container), one timestamped file set per session: `{timestamp}.log` always (records `DEBUG`/`INFO`/`WARN`/`ERROR`, plus `TRACE` when `enableVerboseLogging` is on), `{timestamp}_error.log` always (records `WARN` and above with stack/box formatting), and `{timestamp}_download.log` only when the `enableVerboseLogging` Advanced setting is on (`kDebugMode.obs`, so on by default in debug builds and off in release builds). Call `log.trace/debug/info(msg, [withStack])`, `log.warning(msg, [error, withStack])`, `log.error(msg, [error, stackTrace])`, `log.download(msg)`. Errors in the `JHLifeCircleBeanErrorCatch` mixin and the global `FlutterError` / `PlatformDispatcher` handlers are logged automatically. Logs are automatically pruned after `LogService.maxLogRetention` (7 days), including LAN-uploaded logs under `logs/remote/<deviceId>/` (`logs.uploadToLan` / `LogService.collectRecentLogs`). `log.clear()` (from the Advanced settings page) wipes the directory.
 
 ### Supporting directories
 

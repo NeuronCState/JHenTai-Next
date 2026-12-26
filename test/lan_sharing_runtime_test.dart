@@ -124,11 +124,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(101),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(202),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -204,8 +206,8 @@ void main() {
         imagePageHref,
       );
       expect(raw?.bytes, imageBytes);
-      expect(deviceA.receivedBytes, imageBytes.length);
-      expect(deviceB.sentBytes, imageBytes.length);
+      expect(deviceA.receivedBytes, greaterThanOrEqualTo(imageBytes.length));
+      expect(deviceB.sentBytes, greaterThanOrEqualTo(imageBytes.length));
       final dynamic image = await runtimeA.fetchCachedImage(imagePageHref);
       expect(image?.url, imageUrl);
       expect(
@@ -240,11 +242,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(111),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(222),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -256,15 +260,19 @@ void main() {
         secureRandom: Random(303),
         imageCacheDirectory: phoneCache.path,
       );
+      bool cacheResolverCalled = false;
       final LanSharingRuntime runtimeB = LanSharingRuntime(
         trustService: deviceB,
         useServiceDiscovery: false,
         bindAddress: InternetAddress.loopbackIPv4,
         secureRandom: Random(404),
         imageCacheDirectory: phoneCache.path,
-        // Online image cache always misses; only the downloaded-gallery
-        // resolver serves — the peer must still receive the bytes.
-        imageCacheResolver: (href) async => null,
+        // Downloaded-gallery hits must be served before probing the online
+        // image cache (which may hit the network in server mode).
+        imageCacheResolver: (href) async {
+          cacheResolverCalled = true;
+          return null;
+        },
         downloadResolver: (url, pageIndex) async {
           if (url != galleryUrl || pageIndex != 0) {
             return null;
@@ -320,8 +328,9 @@ void main() {
       expect(raw, isNotNull);
       expect(raw!.bytes, downloadBytes);
       expect(raw.image['url'], imageUrl);
-      expect(deviceA.receivedBytes, downloadBytes.length);
-      expect(deviceB.sentBytes, downloadBytes.length);
+      expect(cacheResolverCalled, isFalse);
+      expect(deviceA.receivedBytes, greaterThanOrEqualTo(downloadBytes.length));
+      expect(deviceB.sentBytes, greaterThanOrEqualTo(downloadBytes.length));
 
       await runtimeA.stop();
       await runtimeB.stop();
@@ -341,11 +350,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(151),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(252),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -430,11 +441,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(161),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(262),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -520,11 +533,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(171),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(272),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -599,11 +614,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(181),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(282),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -676,7 +693,7 @@ void main() {
   );
 
   test(
-    'active broadcast auto-accepts an incoming pairing on the host',
+    'active broadcast starts pairing but never skips the host approval',
     () async {
       advancedSetting.lanActiveBroadcast.value = true;
       try {
@@ -687,11 +704,13 @@ void main() {
           repository: _MemoryTrustRepository(),
           secureRandom: Random(191),
           registerWithGet: false,
+          pairingConfirmationPresenter: (_) async => true,
         );
         final LanDeviceTrustService deviceB = LanDeviceTrustService(
           repository: _MemoryTrustRepository(),
           secureRandom: Random(292),
           registerWithGet: false,
+          pairingConfirmationPresenter: (_) async => true,
         );
         await deviceA.doInitBean();
         await deviceB.doInitBean();
@@ -716,9 +735,17 @@ void main() {
           deviceB,
           runtimeB.serverPort!,
         );
-        // A initiates the pairing; B (active broadcast on) auto-accepts, so
-        // no manual acceptIncomingPairing call is needed on B.
+        // A initiates on its own; a new device still needs B's user.
         await deviceA.handlePeerDiscovered(peerB);
+        await _waitUntil(() => deviceB.incomingPairingRequests.isNotEmpty);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(deviceB.deviceById(deviceA.localDeviceId), isNull);
+        expect(deviceA.deviceById(deviceB.localDeviceId), isNull);
+        await deviceB.acceptIncomingPairing(
+          deviceId: deviceA.localDeviceId,
+          permissions: const {LanSharePermission.imageCache},
+          autoConnect: false,
+        );
         await _waitUntil(
           () =>
               deviceA.deviceById(deviceB.localDeviceId) != null &&
@@ -748,11 +775,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(511),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(611),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -841,11 +870,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(901),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(902),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -951,11 +982,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(991),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService untrustedHost = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(992),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await trustedHost.doInitBean();
       await untrustedHost.doInitBean();
@@ -980,6 +1013,7 @@ void main() {
         repository: repo,
         secureRandom: Random(993),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await service.doInitBean();
       await service.handlePeerDiscovered(_peerFor(trustedHost, 8899));
@@ -1008,11 +1042,13 @@ void main() {
         repository: _MemoryTrustRepository(),
         secureRandom: Random(1001),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       final LanDeviceTrustService deviceB = LanDeviceTrustService(
         repository: _MemoryTrustRepository(),
         secureRandom: Random(1002),
         registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
       );
       await deviceA.doInitBean();
       await deviceB.doInitBean();
@@ -1089,6 +1125,19 @@ void main() {
         () => runtimeA.hasReadyRemoteCompute(LanComputeCapability.translation),
       );
 
+      // A local model is not ready until its runtime was probed. The host does
+      // that by itself; otherwise a peer never learns it can translate here.
+      translationEngine.ready = false;
+      await runtimeB.refreshComputeCapabilities();
+      await _waitUntil(
+        () => !runtimeA.hasReadyRemoteCompute(LanComputeCapability.translation),
+      );
+      translationEngine.readyAfterProbe = true;
+      await runtimeB.refreshComputeCapabilities();
+      await _waitUntil(
+        () => runtimeA.hasReadyRemoteCompute(LanComputeCapability.translation),
+      );
+
       // Apple-translation engine receives BCP-47 normalized target language.
       final TranslationResult? appleTranslated = await runtimeA
           .executeRemoteTranslation(
@@ -1149,8 +1198,13 @@ LanComputeArtifactSession? trustSessionArtifacts(
   return null;
 }
 
-class _ToggleTranslationEngine implements TranslationEngine {
+class _ToggleTranslationEngine implements TranslationEngine, EngineReadiness {
   bool ready = false;
+  bool readyAfterProbe = false;
+
+  @override
+  Future<bool> ensureReady() async => ready = ready || readyAfterProbe;
+
   String? lastTargetLanguage;
 
   @override

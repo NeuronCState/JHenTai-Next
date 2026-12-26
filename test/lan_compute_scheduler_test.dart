@@ -553,7 +553,7 @@ void main() {
           );
       await _waitFor(() => unavailableClient.pendingTaskCount == 1);
       await unavailableClient.close();
-      expect(await _errorCode(unavailableTask.future), 'fallbackUnavailable');
+      expect(await _errorCode(unavailableTask.future), 'disconnected');
     },
   );
 
