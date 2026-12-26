@@ -98,14 +98,36 @@ case "$PLATFORM" in
     EXTRA_ARGS=()
     if [[ "$EDITION" == "full" ]]; then
       EXTRA_ARGS+=(--target-platform android-arm64)
+      MAX_MB=160
+    else
+      MAX_MB=70
     fi
     flutter build apk --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE" "${EXTRA_ARGS[@]}"
+    if [[ -f "build/app/outputs/flutter-apk/app-release.apk" ]]; then
+      "$ROOT_DIR/scripts/check_bundle_size.sh" "build/app/outputs/flutter-apk/app-release.apk" "$MAX_MB"
+    fi
     ;;
   macos)
+    MAX_MB=180
+    if [[ "$EDITION" == "lite" ]]; then
+      MAX_MB=60
+    fi
     flutter build macos --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE"
+    APP_PATH="build/macos/Build/Products/Release/JHenTai-Next.app"
+    if [[ -d "$APP_PATH" ]]; then
+      "$ROOT_DIR/scripts/check_bundle_size.sh" "$APP_PATH" "$MAX_MB"
+    fi
     ;;
   ios)
+    MAX_MB=180
+    if [[ "$EDITION" == "lite" ]]; then
+      MAX_MB=60
+    fi
     flutter build ios --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE"
+    APP_PATH="build/ios/iphoneos/Runner.app"
+    if [[ -d "$APP_PATH" ]]; then
+      "$ROOT_DIR/scripts/check_bundle_size.sh" "$APP_PATH" "$MAX_MB"
+    fi
     ;;
   windows)
     flutter build windows --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE"

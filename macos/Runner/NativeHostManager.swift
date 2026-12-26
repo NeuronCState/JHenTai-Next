@@ -5,6 +5,7 @@ import CoreGraphics
 import FlutterMacOS
 import ImageIO
 import JHenTaiNativeUI
+import Speech
 import SwiftUI
 import macos_window_utils
 
@@ -784,6 +785,17 @@ final class NativeHostManager {
       binaryMessenger: engine.binaryMessenger
     )
     channel.setMethodCallHandler { call, result in
+      if call.method == "transcribeSpeech" {
+        guard let args = call.arguments as? [String: Any],
+              let path = args["path"] as? String,
+              !path.isEmpty else {
+          result(FlutterError(code: "INVALID_ARGS", message: "Missing audio path", details: nil))
+          return
+        }
+        let localeId = args["locale"] as? String
+        Self.transcribeSpeechOnDevice(path: path, localeId: localeId, result: result)
+        return
+      }
       guard call.method == "decodePcm16k",
             let args = call.arguments as? [String: Any],
             let path = args["path"] as? String,
@@ -867,6 +879,76 @@ final class NativeHostManager {
       }
     }
     audioDecoderChannel = channel
+  }
+
+  private static func transcribeSpeechOnDevice(
+    path: String,
+    localeId: String?,
+    result: @escaping FlutterResult
+  ) {
+    let lock = NSLock()
+    var replied = false
+    let replyOnce: (Any?) -> Void = { payload in
+      lock.lock()
+      let shouldReply = !replied
+      replied = true
+      lock.unlock()
+      guard shouldReply else { return }
+      DispatchQueue.main.async {
+        result(payload)
+      }
+    }
+
+    let startRecognition: () -> Void = {
+      let locale = localeId.flatMap { $0.isEmpty ? nil : Locale(identifier: $0) } ?? Locale.current
+      guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer() else {
+        replyOnce(FlutterError(code: "SPEECH_UNAVAILABLE", message: "Speech recognizer unavailable for locale", details: nil))
+        return
+      }
+      guard recognizer.isAvailable else {
+        replyOnce(FlutterError(code: "SPEECH_UNAVAILABLE", message: "Speech recognizer is not currently available", details: nil))
+        return
+      }
+      guard recognizer.supportsOnDeviceRecognition else {
+        replyOnce(FlutterError(code: "ON_DEVICE_UNSUPPORTED", message: "On-device speech recognition is not supported for \(recognizer.locale.identifier)", details: nil))
+        return
+      }
+      let request = SFSpeechURLRecognitionRequest(url: URL(fileURLWithPath: path))
+      request.requiresOnDeviceRecognition = true
+      request.shouldReportPartialResults = false
+      var activeTask: SFSpeechRecognitionTask?
+      activeTask = recognizer.recognitionTask(with: request) { recognitionResult, error in
+        if let error {
+          replyOnce(FlutterError(code: "SPEECH_FAILED", message: error.localizedDescription, details: nil))
+          activeTask?.cancel()
+          activeTask = nil
+          return
+        }
+        guard let recognitionResult, recognitionResult.isFinal else { return }
+        let bestText = recognitionResult.bestTranscription.formattedString
+        replyOnce([
+          "text": bestText,
+          "language": recognizer.locale.identifier,
+        ])
+        activeTask = nil
+      }
+    }
+
+    let status = SFSpeechRecognizer.authorizationStatus()
+    switch status {
+    case .authorized:
+      startRecognition()
+    case .notDetermined:
+      SFSpeechRecognizer.requestAuthorization { newStatus in
+        if newStatus == .authorized {
+          DispatchQueue.main.async { startRecognition() }
+        } else {
+          replyOnce(FlutterError(code: "SPEECH_DENIED", message: "Speech recognition permission was denied", details: nil))
+        }
+      }
+    default:
+      replyOnce(FlutterError(code: "SPEECH_DENIED", message: "Speech recognition permission is not authorized", details: nil))
+    }
   }
 }
 

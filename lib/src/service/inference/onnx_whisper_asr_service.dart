@@ -6,7 +6,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show MethodChannel, rootBundle;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/service/inference/audio_pcm_decoder.dart';
@@ -362,6 +362,25 @@ class OnnxWhisperAsrService {
     bool autoDownload = true,
   }) => _queue.run(() async {
     if (!kEnableBundledAi) {
+      if ((Platform.isMacOS || Platform.isIOS) && kEnableAppleSystemAi) {
+        final Stopwatch sw = Stopwatch()..start();
+        const MethodChannel channel = MethodChannel(
+          'jhentai/native_audio_decoder',
+        );
+        final Map<dynamic, dynamic>? res = await channel
+            .invokeMethod<Map<dynamic, dynamic>>(
+              'transcribeSpeech',
+              <String, dynamic>{'path': audioPath},
+            );
+        sw.stop();
+        final String text = res?['text']?.toString() ?? '';
+        final String lang = res?['language']?.toString() ?? 'unknown';
+        log.info(
+          'Apple Speech on-device ASR done: lang=$lang chars=${text.length} '
+          'elapsed=${sw.elapsedMilliseconds}ms',
+        );
+        return (text: text, language: lang, elapsedMs: sw.elapsedMilliseconds);
+      }
       throw UnsupportedError('Lite edition does not bundle Whisper ASR');
     }
     final Stopwatch sw = Stopwatch()..start();

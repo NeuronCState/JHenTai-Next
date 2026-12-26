@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:jhentai/src/service/log.dart';
@@ -171,12 +173,17 @@ class OnnxRuntime {
       _log.warning('No requested ONNX provider is available: $providers');
       return null;
     }
+    final int? effectiveIntraOpThreads =
+        intraOpNumThreads ??
+        (Platform.isAndroid
+            ? math.min(4, math.max(2, Platform.numberOfProcessors ~/ 2))
+            : null);
     final String cacheKey = _cacheKey(
       modelPath,
       modelFingerprint,
       effectiveProviders,
       safetyConfig: safetyConfig,
-      intraOpNumThreads: intraOpNumThreads,
+      intraOpNumThreads: effectiveIntraOpThreads,
       interOpNumThreads: interOpNumThreads,
     );
     final _SessionEntry? cached = _sessions[cacheKey];
@@ -193,7 +200,7 @@ class OnnxRuntime {
         modelPath: modelPath,
         providers: effectiveProviders,
         safetyConfig: safetyConfig,
-        intraOpNumThreads: intraOpNumThreads,
+        intraOpNumThreads: effectiveIntraOpThreads,
         interOpNumThreads: interOpNumThreads,
       ),
     );
