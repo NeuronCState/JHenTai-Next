@@ -1,0 +1,7 @@
+name: lib_llama_cpp
+description: Pure-Dart zero-native-binary stub for JHenTai Lite edition.
+version: 0.7.3
+publish_to: none
+
+environment:
+  sdk: '>=3.7.0 <4.0.0'

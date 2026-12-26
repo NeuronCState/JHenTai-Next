@@ -1,0 +1,7 @@
+name: flutter_onnxruntime
+description: Pure-Dart zero-native-binary stub for JHenTai Lite edition.
+version: 1.8.3
+publish_to: none
+
+environment:
+  sdk: '>=3.7.0 <4.0.0'

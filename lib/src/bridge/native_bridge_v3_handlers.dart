@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
 import 'package:jhentai/src/bridge/native_bridge_models.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/database/dao/dio_cache_dao.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/enum/config_type_enum.dart';
@@ -3216,6 +3217,13 @@ class NativeBridgeV3Handlers {
         'models': remote ?? const <Map<String, dynamic>>[],
       };
     }
+    if (!kEnableBundledAi) {
+      return <String, dynamic>{
+        'models': const <Map<String, dynamic>>[],
+        'edition': kAppEdition,
+        'enableBundledAi': false,
+      };
+    }
     final List<Map<String, dynamic>> models = <Map<String, dynamic>>[];
 
     for (final OnnxModelManifest manifest in OnnxModelStore.manifests) {
@@ -3376,6 +3384,12 @@ class NativeBridgeV3Handlers {
       );
     }
     String remoteDeviceId = args['deviceId']?.toString().trim() ?? '';
+    if (remoteDeviceId.isEmpty && !kEnableBundledAi) {
+      throw PlatformException(
+        code: 'LITE_EDITION',
+        message: 'Lite edition does not bundle local AI models',
+      );
+    }
     final bool isVoiceModel =
         area == 'voice' || FishAudioModelCatalog.find(id) != null;
     if (remoteDeviceId.isEmpty &&

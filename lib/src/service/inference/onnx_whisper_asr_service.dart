@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/service/inference/audio_pcm_decoder.dart';
 import 'package:jhentai/src/service/inference/inference_safety.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
@@ -360,6 +361,9 @@ class OnnxWhisperAsrService {
     String audioPath, {
     bool autoDownload = true,
   }) => _queue.run(() async {
+    if (!kEnableBundledAi) {
+      throw UnsupportedError('Lite edition does not bundle Whisper ASR');
+    }
     final Stopwatch sw = Stopwatch()..start();
     const String id = OnnxModelStore.asrWhisperTinyManifestId;
     if (!OnnxModelStore.instance.isManifestDownloaded(id)) {

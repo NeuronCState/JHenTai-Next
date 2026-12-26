@@ -8,6 +8,7 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/widgets.dart'
     show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
+import '../config/edition_config.dart';
 import 'package:get/get.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
@@ -174,6 +175,11 @@ class InferenceService extends GetxController
   Future<void> doInitBean() async {
     Get.put(this, permanent: true);
     Get.put(OnnxModelStore.instance, permanent: true);
+
+    if (!kEnableBundledAi) {
+      runtimeReady.value = false;
+      return;
+    }
 
     runtimeReady.value = await OnnxRuntime.instance.initialize();
     _canaryEnvironment = await _readCanaryEnvironment();
@@ -549,7 +555,8 @@ class InferenceService extends GetxController
   /// Enqueues background ONNX/CoreML compilation for [manifestId] so first
   /// inference does not stall waiting for CoreML graph compilation.
   Future<void> enqueuePrecompile(String manifestId) async {
-    if (!runtimeReady.value ||
+    if (!kEnableBundledAi ||
+        !runtimeReady.value ||
         !OnnxModelStore.instance.isManifestDownloaded(manifestId) ||
         !_precompilingManifestIds.add(manifestId)) {
       return;

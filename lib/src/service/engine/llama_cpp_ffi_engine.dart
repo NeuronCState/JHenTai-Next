@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:lib_llama_cpp/lib_llama_cpp.dart';
 import 'package:lib_llama_cpp_platform_interface/lib_llama_cpp_platform_interface.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
@@ -152,6 +153,11 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
 
   @override
   Future<bool> ensureAvailable() async {
+    if (!kEnableBundledAi) {
+      _capabilities = const <LlamaCppLibraryCapability>{};
+      _available = false;
+      return false;
+    }
     try {
       final LlamaCppLibraryDescriptor descriptor =
           await (_platform ?? LibLlamaCppPlatform.instance).resolveLibrary();
