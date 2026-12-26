@@ -13,6 +13,7 @@
 #include <VersionHelpers.h>
 
 #include <flutter/method_channel.h>
+#include <flutter/method_result_functions.h>
 #include <flutter/plugin_registrar.h>
 #include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
@@ -30,8 +31,11 @@
 
 #include "include/flutter_onnxruntime/export.h"
 
-#if defined(FLUTTER_ONNXRUNTIME_DIRECTML) && __has_include(<dml_provider_factory.h>)
-#include <dml_provider_factory.h>
+#if defined(FLUTTER_ONNXRUNTIME_DIRECTML)
+// Declared here instead of including <dml_provider_factory.h>: that header adds
+// a global `Default` enumerator which clashes with other Windows headers.
+extern "C" ORT_API_STATUS(OrtSessionOptionsAppendExecutionProvider_DML, _In_ OrtSessionOptions *options,
+                          int device_id);
 #endif
 
 namespace flutter_onnxruntime {
@@ -701,11 +705,11 @@ void FlutterOnnxruntimePlugin::HandleCreateSession(
             // Append CUDA execution provider to session options
             session_options.AppendExecutionProvider_CUDA_V2(*cuda_options_ptr);
           } else if (provider == "DIRECT_ML") {
-#if defined(FLUTTER_ONNXRUNTIME_DIRECTML) && __has_include(<dml_provider_factory.h>)
+#if defined(FLUTTER_ONNXRUNTIME_DIRECTML)
             // DirectML requires sequential execution and disabled memory patterns.
             session_options.DisableMemPattern();
             session_options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-            OrtStatus *status = SessionOptionsAppendExecutionProvider_DML(session_options, device_id);
+            OrtStatus *status = OrtSessionOptionsAppendExecutionProvider_DML(session_options, device_id);
             if (status != nullptr) {
               std::string error_message = "Failed to append DirectML execution provider: ";
               error_message += Ort::GetApi().GetErrorMessage(status);
