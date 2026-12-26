@@ -194,8 +194,9 @@ String Function(Uri) findProxySettingFunc(
 /// [HttpClient] and would otherwise follow [HttpOverrides.global].
 HttpClient createLanHttpClient({
   Duration connectionTimeout = const Duration(seconds: 10),
+  SecurityContext? context,
 }) {
-  return HttpClient()
+  return HttpClient(context: context)
     ..connectionTimeout = connectionTimeout
     ..findProxy = ((_) => 'DIRECT')
     ..idleTimeout = const Duration(seconds: 15);

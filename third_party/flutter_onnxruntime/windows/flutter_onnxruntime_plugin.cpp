@@ -63,7 +63,11 @@ void FlutterOnnxruntimePlugin::RegisterWithRegistrar(flutter::PluginRegistrarWin
 
 FlutterOnnxruntimePlugin::FlutterOnnxruntimePlugin() : impl_(std::make_unique<FlutterOnnxruntimePluginImpl>()) {}
 
-FlutterOnnxruntimePlugin::~FlutterOnnxruntimePlugin() {}
+FlutterOnnxruntimePlugin::~FlutterOnnxruntimePlugin() {
+  std::unique_lock<std::mutex> lock(worker_mutex_);
+  shutting_down_ = true;
+  worker_cv_.wait(lock, [this]() { return active_workers_ == 0; });
+}
 
 void FlutterOnnxruntimePlugin::HandleMethodCall(
     const flutter::MethodCall<flutter::EncodableValue> &method_call,
@@ -100,10 +104,28 @@ void FlutterOnnxruntimePlugin::HandleMethodCall(
 
   // Session-related methods
   if (method_name == "createSession") {
+    {
+      std::lock_guard<std::mutex> lock(worker_mutex_);
+      if (shutting_down_) {
+        result->Error("PLUGIN_DETACHED", "ONNX plugin is shutting down");
+        return;
+      }
+      ++active_workers_;
+    }
     auto copied_args = std::make_unique<flutter::EncodableValue>(
         method_call.arguments() ? *method_call.arguments() : flutter::EncodableValue());
     auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(result.release());
     std::thread([this, method_name, args = std::move(copied_args), shared_result]() mutable {
+      struct WorkerGuard {
+        FlutterOnnxruntimePlugin *self;
+        ~WorkerGuard() {
+          std::lock_guard<std::mutex> lock(self->worker_mutex_);
+          --self->active_workers_;
+          if (self->active_workers_ == 0) {
+            self->worker_cv_.notify_all();
+          }
+        }
+      } guard{this};
       auto wrapper = std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
           [shared_result](const flutter::EncodableValue *value) {
             if (value) {
@@ -131,10 +153,28 @@ void FlutterOnnxruntimePlugin::HandleMethodCall(
     HandleGetRuntimeInfo(method_call, std::move(result));
     return;
   } else if (method_name == "runInference") {
+    {
+      std::lock_guard<std::mutex> lock(worker_mutex_);
+      if (shutting_down_) {
+        result->Error("PLUGIN_DETACHED", "ONNX plugin is shutting down");
+        return;
+      }
+      ++active_workers_;
+    }
     auto copied_args = std::make_unique<flutter::EncodableValue>(
         method_call.arguments() ? *method_call.arguments() : flutter::EncodableValue());
     auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(result.release());
     std::thread([this, method_name, args = std::move(copied_args), shared_result]() mutable {
+      struct WorkerGuard {
+        FlutterOnnxruntimePlugin *self;
+        ~WorkerGuard() {
+          std::lock_guard<std::mutex> lock(self->worker_mutex_);
+          --self->active_workers_;
+          if (self->active_workers_ == 0) {
+            self->worker_cv_.notify_all();
+          }
+        }
+      } guard{this};
       auto wrapper = std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
           [shared_result](const flutter::EncodableValue *value) {
             if (value) {

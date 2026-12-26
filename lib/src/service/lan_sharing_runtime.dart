@@ -363,7 +363,10 @@ class LanSharingRuntime
     required int maxConnectionsPerHost,
     required String certSha256,
   }) =>
-      createLanHttpClient(connectionTimeout: const Duration(seconds: 4))
+      createLanHttpClient(
+          connectionTimeout: const Duration(seconds: 4),
+          context: SecurityContext(withTrustedRoots: false),
+        )
         ..idleTimeout = const Duration(seconds: 90)
         ..autoUncompress = false
         ..maxConnectionsPerHost = maxConnectionsPerHost
@@ -1882,6 +1885,12 @@ class LanSharingRuntime
       _tlsStreamServer = tlsServer;
       tlsServer.listen(
         (HttpRequest request) {
+          final InternetAddress? remote = request.connectionInfo?.remoteAddress;
+          if (remote == null || !_isLocalNetworkAddress(remote)) {
+            request.response.statusCode = HttpStatus.forbidden;
+            unawaited(request.response.close());
+            return;
+          }
           if (request.uri.path == '/v2/image') {
             unawaited(_handleV2ImageStreamRequest(request));
           } else if (request.uri.path == '/v2/blob') {
@@ -1907,6 +1916,7 @@ class LanSharingRuntime
     if (!_started) {
       return;
     }
+    bool serverAlive = false;
     final HttpServer? server = _server;
     if (server != null) {
       try {
@@ -1916,19 +1926,61 @@ class LanSharingRuntime
           timeout: const Duration(seconds: 1),
         );
         socket.destroy();
-        return;
+        serverAlive = true;
       } on Object {
         // Not listening any more.
       }
-      // Upgraded peer sockets are detached from the server and stay open.
-      _server = null;
-      try {
-        await server.close(force: true).timeout(const Duration(seconds: 1));
-      } on Object {
-        // Already gone.
+      if (!serverAlive) {
+        // Upgraded peer sockets are detached from the server and stay open.
+        _server = null;
+        try {
+          await server.close(force: true).timeout(const Duration(seconds: 1));
+        } on Object {
+          // Already gone.
+        }
       }
     }
-    await _openServer();
+    if (!serverAlive) {
+      final HttpServer? oldTls = _tlsStreamServer;
+      if (oldTls != null) {
+        _tlsStreamServer = null;
+        try {
+          await oldTls.close(force: true).timeout(const Duration(seconds: 1));
+        } on Object {
+          // Already gone.
+        }
+      }
+      await _openServer();
+      return;
+    }
+    bool tlsAlive = false;
+    final HttpServer? tlsServer = _tlsStreamServer;
+    if (tlsServer != null) {
+      try {
+        final Socket socket = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          tlsServer.port,
+          timeout: const Duration(seconds: 1),
+        );
+        socket.destroy();
+        tlsAlive = true;
+      } on Object {
+        // TLS stream listener was reclaimed.
+      }
+      if (!tlsAlive) {
+        _tlsStreamServer = null;
+        try {
+          await tlsServer
+              .close(force: true)
+              .timeout(const Duration(seconds: 1));
+        } on Object {
+          // Already gone.
+        }
+      }
+    }
+    if (!tlsAlive) {
+      await _openTlsStreamServer();
+    }
   });
 
   /// Prefers the previous port so peers can reach us at a cached endpoint.
@@ -3077,11 +3129,6 @@ class LanSharingRuntime
           return;
         }
         await _sendJson(request.response, HttpStatus.ok, _localIdentityJson());
-        return;
-      }
-      if ((request.method == 'GET' || request.method == 'HEAD') &&
-          request.uri.path == '/v2/image') {
-        await _handleV2ImageStreamRequest(request);
         return;
       }
       if (request.method == 'POST' && request.uri.path == '/v1/pair') {
@@ -5722,6 +5769,11 @@ class LanSharingRuntime
   }
 
   Future<void> _handleV2TlsBlobRequest(HttpRequest request) async {
+    if (!trustService.isEnabled) {
+      request.response.statusCode = HttpStatus.serviceUnavailable;
+      await request.response.close();
+      return;
+    }
     _pruneTlsBlobs();
     final String? authHeader = request.headers.value(
       HttpHeaders.authorizationHeader,
@@ -5738,6 +5790,11 @@ class LanSharingRuntime
     final entry = _tlsBlobs.remove(token);
     if (entry == null) {
       request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+    if (trustService.deviceById(entry.deviceId) == null) {
+      request.response.statusCode = HttpStatus.forbidden;
       await request.response.close();
       return;
     }
@@ -8758,7 +8815,10 @@ class _WebSocketLanPeerSession
     final String blobPath = (data['blobPath'] as String?) ?? '/v2/blob';
     final int expectedSize = (data['blobSize'] as num?)?.toInt() ?? 0;
     final HttpClient client =
-        createLanHttpClient(connectionTimeout: const Duration(seconds: 4))
+        createLanHttpClient(
+            connectionTimeout: const Duration(seconds: 4),
+            context: SecurityContext(withTrustedRoots: false),
+          )
           ..autoUncompress = false
           ..badCertificateCallback =
               (X509Certificate cert, String host, int p) =>

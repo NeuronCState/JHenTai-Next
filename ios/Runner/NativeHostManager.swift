@@ -941,11 +941,17 @@ final class NativeHostManager {
       request.requiresOnDeviceRecognition = true
       request.shouldReportPartialResults = false
       var activeTask: SFSpeechRecognitionTask?
-      activeTask = recognizer.recognitionTask(with: request) { recognitionResult, error in
+      let cancelActiveTask: () -> Void = {
+        lock.lock()
+        let task = activeTask
+        activeTask = nil
+        lock.unlock()
+        task?.cancel()
+      }
+      let task = recognizer.recognitionTask(with: request) { recognitionResult, error in
         if let error {
           replyOnce(FlutterError(code: "SPEECH_FAILED", message: error.localizedDescription, details: nil))
-          activeTask?.cancel()
-          activeTask = nil
+          cancelActiveTask()
           return
         }
         guard let recognitionResult, recognitionResult.isFinal else { return }
@@ -954,7 +960,20 @@ final class NativeHostManager {
           "text": bestText,
           "language": recognizer.locale.identifier,
         ])
+        lock.lock()
         activeTask = nil
+        lock.unlock()
+      }
+      lock.lock()
+      activeTask = task
+      lock.unlock()
+      DispatchQueue.global().asyncAfter(deadline: .now() + 30.0) {
+        lock.lock()
+        let alreadyReplied = replied
+        lock.unlock()
+        guard !alreadyReplied else { return }
+        cancelActiveTask()
+        replyOnce(FlutterError(code: "SPEECH_TIMEOUT", message: "On-device speech recognition timed out", details: nil))
       }
     }
 

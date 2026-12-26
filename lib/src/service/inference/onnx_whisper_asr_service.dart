@@ -371,7 +371,8 @@ class OnnxWhisperAsrService {
             .invokeMethod<Map<dynamic, dynamic>>(
               'transcribeSpeech',
               <String, dynamic>{'path': audioPath},
-            );
+            )
+            .timeout(const Duration(seconds: 35));
         sw.stop();
         final String text = res?['text']?.toString() ?? '';
         final String lang = res?['language']?.toString() ?? 'unknown';

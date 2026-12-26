@@ -34,6 +34,16 @@ restore_pubspec() {
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
     cp "$BACKUP_DIR/pubspec.yaml" "$ROOT_DIR/pubspec.yaml"
     cp "$BACKUP_DIR/pubspec.lock" "$ROOT_DIR/pubspec.lock"
+    for rel in \
+      macos/Podfile.lock \
+      ios/Podfile.lock \
+      macos/Flutter/GeneratedPluginRegistrant.swift \
+      ios/Runner/GeneratedPluginRegistrant.m; do
+      if [[ -f "$BACKUP_DIR/$rel" ]]; then
+        mkdir -p "$(dirname "$ROOT_DIR/$rel")"
+        cp "$BACKUP_DIR/$rel" "$ROOT_DIR/$rel"
+      fi
+    done
     rm -rf "$BACKUP_DIR"
     BACKUP_DIR=""
     flutter pub get --offline >/dev/null 2>&1 || true
@@ -44,10 +54,21 @@ if [[ "$EDITION" == "lite" ]]; then
   BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jhentai_edition_XXXXXX")"
   cp "$ROOT_DIR/pubspec.yaml" "$BACKUP_DIR/pubspec.yaml"
   cp "$ROOT_DIR/pubspec.lock" "$BACKUP_DIR/pubspec.lock"
+  for rel in \
+    macos/Podfile.lock \
+    ios/Podfile.lock \
+    macos/Flutter/GeneratedPluginRegistrant.swift \
+    ios/Runner/GeneratedPluginRegistrant.m; do
+    if [[ -f "$ROOT_DIR/$rel" ]]; then
+      mkdir -p "$(dirname "$BACKUP_DIR/$rel")"
+      cp "$ROOT_DIR/$rel" "$BACKUP_DIR/$rel"
+    fi
+  done
   trap restore_pubspec EXIT
 
   echo "==> [edition:lite] patching pubspec.yaml to use zero-native AI stubs & strip Whisper assets"
   python3 - "$ROOT_DIR/pubspec.yaml" <<'PY'
+import re
 import sys
 
 path = sys.argv[1]
@@ -69,8 +90,21 @@ if "lib_llama_cpp:\n    path: third_party/lite_stubs/lib_llama_cpp_stub" not in 
         raise SystemExit("ERROR: Could not find dependency_overrides in pubspec.yaml")
     text = text.replace(anchor, anchor + stub_llama, 1)
 
-# 3. Strip bundled 40 MB Whisper-Tiny INT8 assets from Lite edition.
-text = text.replace("    - assets/models/whisper-tiny-int8/\n", "")
+# 3. Strip bundled 40 MB Whisper-Tiny INT8 assets (and empty assets: block if it was the only entry).
+sole_assets_pattern = re.compile(
+    r"(?m)^  assets:\n    - assets/models/whisper-tiny-int8/(?:\n|$)(?!    - )"
+)
+bullet_pattern = re.compile(
+    r"(?m)^    - assets/models/whisper-tiny-int8/(?:\n|$)"
+)
+if sole_assets_pattern.search(text):
+    text = sole_assets_pattern.sub("", text, count=1)
+elif bullet_pattern.search(text):
+    text = bullet_pattern.sub("", text, count=1)
+else:
+    raise SystemExit("ERROR: Could not find assets/models/whisper-tiny-int8/ in pubspec.yaml")
+if "whisper-tiny-int8" in text:
+    raise SystemExit("ERROR: whisper-tiny-int8 reference still present in Lite pubspec.yaml")
 
 with open(path, "w", encoding="utf-8") as f:
     f.write(text)

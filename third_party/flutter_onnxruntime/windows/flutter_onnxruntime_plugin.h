@@ -10,7 +10,9 @@
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_windows.h>
 
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 
 namespace flutter_onnxruntime {
 
@@ -74,6 +76,12 @@ private:
 
   // Private implementation
   std::unique_ptr<FlutterOnnxruntimePluginImpl> impl_;
+
+  // Tracks detached worker threads so destruction waits until they exit.
+  std::mutex worker_mutex_;
+  std::condition_variable worker_cv_;
+  int active_workers_ = 0;
+  bool shutting_down_ = false;
 };
 
 } // namespace flutter_onnxruntime

@@ -30,6 +30,8 @@ import java.nio.ShortBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import android.os.Handler
 import android.os.Looper
 
@@ -219,20 +221,17 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
     override fun onMethodCall(
         @NonNull call: MethodCall,
         @NonNull result: Result,
-    ): Unit =
-        synchronized(lock) {
-            when (call.method) {
-                "getPlatformVersion" -> {
-                    result.success("Android ${android.os.Build.VERSION.RELEASE}")
-                }
-                "createSession" -> {
+    ): Unit {
+        if (call.method == "createSession") {
+            try {
+                inferenceExecutor.execute {
                     try {
                         val modelPath = call.argument<String>("modelPath")
                         val sessionOptions = call.argument<Map<String, Any>>("sessionOptions") ?: emptyMap()
 
                         if (modelPath == null) {
-                            result.error("INVALID_ARGUMENT", "Model path cannot be null", null)
-                            return
+                            postError(result, "INVALID_ARGUMENT", "Model path cannot be null", null)
+                            return@execute
                         }
 
                         val ortSessionOptions = OrtSession.SessionOptions()
@@ -246,13 +245,13 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                                 val dimension = (it as? Number)?.toLong()
                                 dimension == null || dimension <= 0L
                             }) {
-                            result.error("INVALID_ARGUMENT", "inputShape must contain positive integers", null)
-                            return
+                            postError(result, "INVALID_ARGUMENT", "inputShape must contain positive integers", null)
+                            return@execute
                         }
                         val memoryBudgetBytes = (sessionOptions["memoryBudgetBytes"] as? Number)?.toLong()
                         if (memoryBudgetBytes != null && memoryBudgetBytes <= 0L) {
-                            result.error("INVALID_ARGUMENT", "memoryBudgetBytes must be positive", null)
-                            return
+                            postError(result, "INVALID_ARGUMENT", "memoryBudgetBytes must be positive", null)
+                            return@execute
                         }
 
                         val providerOptions = sessionOptions["providerOptions"] as? Map<*, *> ?: emptyMap<Any, Any>()
@@ -345,8 +344,8 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                                     ortSessionOptions.addXnnpack(mapOf())
                                 }
                                 else -> {
-                                    result.error("INVALID_PROVIDER", "Provider $provider is not supported", null)
-                                    return
+                                    postError(result, "INVALID_PROVIDER", "Provider $provider is not supported", null)
+                                    return@execute
                                 }
                             }
                         }
@@ -354,8 +353,8 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                         // Load model from file path
                         val modelFile = File(modelPath)
                         if (!modelFile.exists()) {
-                            result.error("FILE_NOT_FOUND", "Model file not found at path: $modelPath", null)
-                            return
+                            postError(result, "FILE_NOT_FOUND", "Model file not found at path: $modelPath", null)
+                            return@execute
                         }
 
                         val session = ortEnvironment.createSession(modelPath, ortSessionOptions)
@@ -366,7 +365,8 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                         val inputNames = session.inputNames.toList()
                         val outputNames = session.outputNames.toList()
 
-                        result.success(
+                        postSuccess(
+                            result,
                             mapOf(
                                 "sessionId" to sessionId,
                                 "inputNames" to inputNames,
@@ -374,45 +374,36 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                             ),
                         )
                     } catch (e: OrtException) {
-                        result.error("ORT_ERROR", e.message, e.stackTraceToString())
+                        postError(result, "ORT_ERROR", e.message, e.stackTraceToString())
                     } catch (e: Exception) {
-                        result.error("PLUGIN_ERROR", e.message, e.stackTraceToString())
+                        postError(result, "PLUGIN_ERROR", e.message, e.stackTraceToString())
                     }
                 }
-                "getAvailableProviders" -> {
-                    val providers = OrtEnvironment.getAvailableProviders()
-                    val providerList = providers.map { mapProviderNameToEnumName(it.toString()) }.toList()
-                    result.success(providerList)
-                }
-                "getRuntimeInfo" -> {
-                    val providers = OrtEnvironment.getAvailableProviders()
-                        .map { mapProviderNameToEnumName(it.toString()) }
-                        .toList()
-                    result.success(
-                        mapOf(
-                            "ortVersion" to ortEnvironment.getVersion(),
-                            "providers" to providers,
-                            "platform" to "android",
-                        ),
-                    )
-                }
-                "runInference" -> {
+            } catch (e: RejectedExecutionException) {
+                postError(result, "PLUGIN_DETACHED", "ONNX plugin is shutting down", null)
+            }
+            return
+        }
+
+        if (call.method == "runInference") {
+            try {
+                inferenceExecutor.execute {
                     try {
                         val sessionId = call.argument<String>("sessionId")
                         val inputs = call.argument<Map<String, Any>>("inputs")
                         val runOptions = call.argument<Map<String, Any>>("runOptions")
 
-                        if (sessionId == null || !sessions.containsKey(sessionId)) {
-                            result.error("INVALID_SESSION", "Session not found", null)
-                            return
+                        val session = if (sessionId != null) sessions[sessionId] else null
+                        if (session == null) {
+                            postError(result, "INVALID_SESSION", "Session not found", null)
+                            return@execute
                         }
 
                         if (inputs == null) {
-                            result.error("INVALID_ARGUMENT", "Inputs must be a non-null map", null)
-                            return
+                            postError(result, "INVALID_ARGUMENT", "Inputs must be a non-null map", null)
+                            return@execute
                         }
 
-                        val session = sessions[sessionId]!!
                         val ortInputs = HashMap<String, OnnxValue>()
 
                         try {
@@ -425,20 +416,22 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                                     if (existingTensor != null) {
                                         ortInputs[name] = existingTensor
                                     } else {
-                                        result.error(
+                                        postError(
+                                            result,
                                             "INVALID_ORT_VALUE",
                                             "OrtValue with ID $valueId not found",
                                             null,
                                         )
-                                        return
+                                        return@execute
                                     }
                                 } else {
-                                    result.error(
+                                    postError(
+                                        result,
                                         "INVALID_INPUT_FORMAT",
                                         "Input for '$name' must be an OrtValue reference with value ID",
                                         null,
                                     )
-                                    return
+                                    return@execute
                                 }
                             }
 
@@ -528,15 +521,43 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                             // Clean up run options if created
                             ortRunOptions?.close()
 
-                            result.success(outputs)
+                            postSuccess(result, outputs)
                         } catch (e: Exception) {
                             throw e
                         }
                     } catch (e: OrtException) {
-                        result.error("INFERENCE_ERROR", e.message, e.stackTraceToString())
+                        postError(result, "INFERENCE_ERROR", e.message, e.stackTraceToString())
                     } catch (e: Exception) {
-                        result.error("PLUGIN_ERROR", e.message, e.stackTraceToString())
+                        postError(result, "PLUGIN_ERROR", e.message, e.stackTraceToString())
                     }
+                }
+            } catch (e: RejectedExecutionException) {
+                postError(result, "PLUGIN_DETACHED", "ONNX plugin is shutting down", null)
+            }
+            return
+        }
+
+        synchronized(lock) {
+            when (call.method) {
+                "getPlatformVersion" -> {
+                    result.success("Android ${android.os.Build.VERSION.RELEASE}")
+                }
+                "getAvailableProviders" -> {
+                    val providers = OrtEnvironment.getAvailableProviders()
+                    val providerList = providers.map { mapProviderNameToEnumName(it.toString()) }.toList()
+                    result.success(providerList)
+                }
+                "getRuntimeInfo" -> {
+                    val providers = OrtEnvironment.getAvailableProviders()
+                        .map { mapProviderNameToEnumName(it.toString()) }
+                        .toList()
+                    result.success(
+                        mapOf(
+                            "ortVersion" to ortEnvironment.getVersion(),
+                            "providers" to providers,
+                            "platform" to "android",
+                        ),
+                    )
                 }
                 "closeSession" -> {
                     try {
@@ -1242,6 +1263,7 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                 }
             }
         }
+    }
 
     override fun onDetachedFromEngine(
         @NonNull binding: FlutterPlugin.FlutterPluginBinding,
@@ -1249,6 +1271,11 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
         // Stop accepting new calls and stop scheduling new inference work
         channel.setMethodCallHandler(null)
         inferenceExecutor.shutdown()
+        try {
+            inferenceExecutor.awaitTermination(5, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            // Proceeding with cleanup
+        }
 
         // Wait for any in-flight handler call to finish, then clean up
         synchronized(lock) {

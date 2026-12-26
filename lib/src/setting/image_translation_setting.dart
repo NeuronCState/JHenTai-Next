@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:get/get.dart';
 
+import '../config/edition_config.dart';
 import '../enum/config_enum.dart';
 import '../service/engine/context_translation_contract.dart';
 import '../service/engine/engine_contract.dart';
@@ -43,7 +44,11 @@ class ImageTranslationSetting
           isApplePlatform ?? (Platform.isIOS || Platform.isMacOS);
 
   final bool _isApplePlatform;
-  late final Rx<ImageOcrEngine> ocrEngine = ImageOcrEngine.onnx.obs;
+  late final Rx<ImageOcrEngine> ocrEngine =
+      (_isApplePlatform && !kEnableBundledAi && kEnableAppleSystemAi
+              ? ImageOcrEngine.appleLiveText
+              : ImageOcrEngine.onnx)
+          .obs;
 
   /// The active ONNX OCR model manifest id (e.g. PP-OCRv6 small vs tiny). The
   /// engine resolves model files lazily against this id.
@@ -241,6 +246,19 @@ class ImageTranslationSetting
     }
     autoTranslateGalleryText.value =
         config['autoTranslateGalleryText'] ?? autoTranslateGalleryText.value;
+    if (!kEnableBundledAi) {
+      if (_isApplePlatform &&
+          kEnableAppleSystemAi &&
+          ocrEngine.value != ImageOcrEngine.appleLiveText) {
+        ocrEngine.value = ImageOcrEngine.appleLiveText;
+      }
+      if (translatorEngine.value == ImageTranslationEngine.localGguf) {
+        translatorEngine.value =
+            (_isApplePlatform && kEnableAppleSystemAi)
+                ? ImageTranslationEngine.appleOnDevice
+                : ImageTranslationEngine.api;
+      }
+    }
   }
 
   @override
