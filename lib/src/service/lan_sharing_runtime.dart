@@ -55,6 +55,7 @@ import 'lan_device_trust_service.dart';
 import 'lan_protocol_v2.dart';
 import 'lan_secure_pairing.dart';
 import 'lan_send_scheduler.dart';
+import 'lan_tls_cert.dart';
 import 'lan_trust_repository.dart' show LanEndpoint;
 import 'lan_unified_state_service.dart';
 import 'log.dart';
@@ -301,8 +302,6 @@ class LanSharingRuntime
       String? peerIp,
       int size,
       String contentType,
-      Uint8List key,
-      Uint8List nonce,
       DateTime expiresAt,
     })
   >
@@ -316,14 +315,19 @@ class LanSharingRuntime
           String? peerIp,
           int size,
           String contentType,
-          Uint8List key,
-          Uint8List nonce,
           DateTime expiresAt,
         })
       >{};
   static const Duration _streamTokenTtl = Duration(minutes: 5);
   static const int _maxStreamTokens = 512;
   static const Duration _httpStreamIdleTimeout = Duration(seconds: 15);
+  static const int _maxPinnedHttpClients = 8;
+  HttpServer? _tlsStreamServer;
+  LanEphemeralTlsIdentity? _tlsIdentity;
+  final Map<String, HttpClient> _pinnedFastHttpClients =
+      <String, HttpClient>{};
+  final Map<String, HttpClient> _pinnedPrefetchHttpClients =
+      <String, HttpClient>{};
   HttpClient? _lanFastHttpClient;
   HttpClient? _lanPrefetchHttpClient;
   final LanTaskQueue _heavyRemoteTasks = LanTaskQueue(maxConcurrent: 2);
@@ -331,17 +335,42 @@ class LanSharingRuntime
   Timer? _manifestDebounceTimer;
   int _tempFileSeq = 0;
 
-  HttpClient _buildStreamHttpClient(int maxConnectionsPerHost) =>
+  HttpClient _buildPinnedStreamHttpClient({
+    required int maxConnectionsPerHost,
+    required String certSha256,
+  }) =>
       createLanHttpClient(connectionTimeout: const Duration(seconds: 4))
         ..idleTimeout = const Duration(seconds: 90)
         ..autoUncompress = false
-        ..maxConnectionsPerHost = maxConnectionsPerHost;
+        ..maxConnectionsPerHost = maxConnectionsPerHost
+        ..badCertificateCallback = (
+          X509Certificate cert,
+          String host,
+          int port,
+        ) => LanEphemeralTlsIdentity.verifyPinnedCertificate(cert, certSha256);
 
-  HttpClient _httpClientForPriority(LanImageRequestPriority priority) {
-    if (priority == LanImageRequestPriority.prefetch) {
-      return _lanPrefetchHttpClient ??= _buildStreamHttpClient(3);
+  HttpClient _pinnedHttpClientFor({
+    required String certSha256,
+    required LanImageRequestPriority priority,
+  }) {
+    final bool isPrefetch = priority == LanImageRequestPriority.prefetch;
+    final Map<String, HttpClient> pool =
+        isPrefetch ? _pinnedPrefetchHttpClients : _pinnedFastHttpClients;
+    final HttpClient? existing = pool.remove(certSha256);
+    if (existing != null) {
+      pool[certSha256] = existing;
+      return existing;
     }
-    return _lanFastHttpClient ??= _buildStreamHttpClient(4);
+    if (pool.length >= _maxPinnedHttpClients) {
+      final String oldestKey = pool.keys.first;
+      pool.remove(oldestKey)?.close(force: true);
+    }
+    final HttpClient client = _buildPinnedStreamHttpClient(
+      maxConnectionsPerHost: isPrefetch ? 3 : 4,
+      certSha256: certSha256,
+    );
+    pool[certSha256] = client;
+    return client;
   }
 
   static String? _normalizeIp(String? ip) {
@@ -1091,7 +1120,7 @@ class LanSharingRuntime
   }
 
   Uri _streamUriFor(String host, int port, String rawPath) => Uri(
-    scheme: 'http',
+    scheme: 'https',
     host: host,
     port: port,
     path: rawPath.split('?').first,
@@ -1200,14 +1229,17 @@ class LanSharingRuntime
       );
       return null;
     }
-    final Uint8List? streamKey = _decodeStreamBytes(descriptor.streamKey, 32);
-    final Uint8List? streamNonce = _decodeStreamBytes(
-      descriptor.streamNonce,
-      12,
-    );
-    if (streamKey == null || streamNonce == null) {
+    final String? token =
+        (descriptor.token != null && descriptor.token!.isNotEmpty)
+            ? descriptor.token
+            : _extractStreamToken(descriptor.path);
+    final String? certSha256 = descriptor.certSha256?.trim();
+    if (token == null ||
+        token.isEmpty ||
+        certSha256 == null ||
+        certSha256.length != 64) {
       log.warning(
-        'LAN HTTP stream (mem) missing encryption material, falling back to WS',
+        'LAN HTTPS stream (mem) missing token or certSha256, falling back to WS',
       );
       return null;
     }
@@ -1228,13 +1260,11 @@ class LanSharingRuntime
         descriptor.port,
         descriptor.path,
       );
-      final String? token = _extractStreamToken(descriptor.path);
-      req = await _httpClientForPriority(
-        options.priority,
+      req = await _pinnedHttpClientFor(
+        certSha256: certSha256,
+        priority: options.priority,
       ).getUrl(uri).timeout(_httpStreamIdleTimeout);
-      if (token != null && token.isNotEmpty) {
-        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      }
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
       if (cancellation?.isCancelled ?? false) {
         req.abort();
         return null;
@@ -1245,47 +1275,43 @@ class LanSharingRuntime
       if (res.statusCode != HttpStatus.ok) {
         await res.drain<void>();
         log.warning(
-          'LAN HTTP stream returned ${res.statusCode} for ${galleryUrl ?? imagePageHref} #$pageIndex',
+          'LAN HTTPS stream returned ${res.statusCode} for ${galleryUrl ?? imagePageHref} #$pageIndex',
         );
         return null;
       }
-      final BytesBuilder cipherBuilder = BytesBuilder(copy: false);
-      int cipherTotal = 0;
+      final BytesBuilder builder = BytesBuilder(copy: false);
+      int totalBytes = 0;
       await _readStreamWithTimeout(
         res: res,
         cancellation: cancellation,
         onChunk: (List<int> chunk) {
-          cipherTotal += chunk.length;
-          if (cipherTotal > LanProtocolV2.maxImageBytes + 1024 * 1024) {
-            throw const FormatException('LAN HTTP stream exceeded maxImageBytes');
+          totalBytes += chunk.length;
+          if (totalBytes > LanProtocolV2.maxImageBytes) {
+            throw const FormatException('LAN HTTPS stream exceeded maxImageBytes');
           }
-          cipherBuilder.add(chunk);
+          builder.add(chunk);
         },
       );
       if (cancellation?.isCancelled ?? false) {
         return null;
       }
-      final Uint8List bytes = await _LanStreamCipher.decrypt(
-        cipherBuilder.takeBytes(),
-        key: streamKey,
-        baseNonce: streamNonce,
-      );
+      final Uint8List bytes = builder.takeBytes();
       if (bytes.isEmpty ||
           (descriptor.size > 0 && bytes.length != descriptor.size)) {
         log.warning(
-          'LAN HTTP stream (mem) truncated/mismatched: got=${bytes.length} expected=${descriptor.size}',
+          'LAN HTTPS stream (mem) truncated/mismatched: got=${bytes.length} expected=${descriptor.size}',
         );
         return null;
       }
       log.debug(
-        'LAN HTTP stream received (mem, encrypted, ${options.priority.name}): ${bytes.length} bytes in ${sw.elapsedMilliseconds}ms',
+        'LAN HTTPS stream received (mem, TLS 1.3, ${options.priority.name}): ${bytes.length} bytes in ${sw.elapsedMilliseconds}ms',
       );
       return (image: GalleryImage.fromJson(descriptor.image), bytes: bytes);
     } on Object catch (error) {
       if (cancellation?.isCancelled ?? false) {
         return null;
       }
-      log.warning('LAN HTTP stream (mem) failed, falling back to WS: $error');
+      log.warning('LAN HTTPS stream (mem) failed, falling back to WS: $error');
       return null;
     } finally {
       detach?.call();
@@ -1314,14 +1340,17 @@ class LanSharingRuntime
       );
       return null;
     }
-    final Uint8List? streamKey = _decodeStreamBytes(descriptor.streamKey, 32);
-    final Uint8List? streamNonce = _decodeStreamBytes(
-      descriptor.streamNonce,
-      12,
-    );
-    if (streamKey == null || streamNonce == null) {
+    final String? streamToken =
+        (descriptor.token != null && descriptor.token!.isNotEmpty)
+            ? descriptor.token
+            : _extractStreamToken(descriptor.path);
+    final String? certSha256 = descriptor.certSha256?.trim();
+    if (streamToken == null ||
+        streamToken.isEmpty ||
+        certSha256 == null ||
+        certSha256.length != 64) {
       log.warning(
-        'LAN HTTP stream (file) missing encryption material, falling back to WS',
+        'LAN HTTPS stream (file) missing token or certSha256, falling back to WS',
       );
       return null;
     }
@@ -1373,13 +1402,11 @@ class LanSharingRuntime
         descriptor.port,
         descriptor.path,
       );
-      final String? token = _extractStreamToken(descriptor.path);
-      req = await _httpClientForPriority(
-        options.priority,
+      req = await _pinnedHttpClientFor(
+        certSha256: certSha256,
+        priority: options.priority,
       ).getUrl(uri).timeout(_httpStreamIdleTimeout);
-      if (token != null && token.isNotEmpty) {
-        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      }
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $streamToken');
       if (cancellation?.isCancelled ?? false) {
         req.abort();
         return null;
@@ -1390,7 +1417,7 @@ class LanSharingRuntime
       if (res.statusCode != HttpStatus.ok) {
         await res.drain<void>();
         log.warning(
-          'LAN HTTP stream returned ${res.statusCode} for ${galleryUrl ?? imagePageHref} #$pageIndex',
+          'LAN HTTPS stream returned ${res.statusCode} for ${galleryUrl ?? imagePageHref} #$pageIndex',
         );
         return null;
       }
@@ -1399,38 +1426,35 @@ class LanSharingRuntime
         '${target.path}.lan-${DateTime.now().microsecondsSinceEpoch}-${++_tempFileSeq}',
       );
       try {
-        final BytesBuilder cipherBuilder = BytesBuilder(copy: false);
-        int cipherTotal = 0;
-        await _readStreamWithTimeout(
-          res: res,
-          cancellation: cancellation,
-          onChunk: (List<int> chunk) {
-            cipherTotal += chunk.length;
-            if (cipherTotal > LanProtocolV2.maxImageBytes + 1024 * 1024) {
-              throw const FormatException(
-                'LAN HTTP stream exceeded maxImageBytes',
-              );
-            }
-            cipherBuilder.add(chunk);
-          },
-        );
+        final IOSink sink = temporary.openWrite();
+        int totalBytes = 0;
+        try {
+          await _readStreamWithTimeout(
+            res: res,
+            cancellation: cancellation,
+            onChunk: (List<int> chunk) {
+              totalBytes += chunk.length;
+              if (totalBytes > LanProtocolV2.maxImageBytes) {
+                throw const FormatException(
+                  'LAN HTTPS stream exceeded maxImageBytes',
+                );
+              }
+              sink.add(chunk);
+            },
+          );
+        } finally {
+          await sink.close();
+        }
         if (cancellation?.isCancelled ?? false) {
           return null;
         }
-        final Uint8List plainBytes = await _LanStreamCipher.decrypt(
-          cipherBuilder.takeBytes(),
-          key: streamKey,
-          baseNonce: streamNonce,
-        );
-        final int totalBytes = plainBytes.length;
         if (totalBytes == 0 ||
             (descriptor.size > 0 && totalBytes != descriptor.size)) {
           log.warning(
-            'LAN HTTP stream (file) truncated/mismatched: got=$totalBytes expected=${descriptor.size}',
+            'LAN HTTPS stream (file) truncated/mismatched: got=$totalBytes expected=${descriptor.size}',
           );
           return null;
         }
-        await temporary.writeAsBytes(plainBytes, flush: true);
         await temporary.rename(target.path);
         log.debug(
           'LAN HTTP stream received (file, ${options.priority.name}): $totalBytes bytes in ${sw.elapsedMilliseconds}ms',
@@ -1813,6 +1837,42 @@ class LanSharingRuntime
         log.trace(stack);
       },
     );
+    await _openTlsStreamServer();
+  }
+
+  Future<void> _openTlsStreamServer() async {
+    if (_tlsStreamServer != null) {
+      return;
+    }
+    try {
+      final LanEphemeralTlsIdentity identity =
+          _tlsIdentity ??= await LanEphemeralTlsIdentity.generate(
+            random: _secureRandom,
+          );
+      final HttpServer tlsServer = await HttpServer.bindSecure(
+        bindAddress,
+        0,
+        identity.createServerSecurityContext(),
+        shared: false,
+      );
+      _tlsStreamServer = tlsServer;
+      tlsServer.listen(
+        (HttpRequest request) {
+          if (request.uri.path == '/v2/image') {
+            unawaited(_handleV2ImageStreamRequest(request));
+          } else {
+            request.response.statusCode = HttpStatus.notFound;
+            unawaited(request.response.close());
+          }
+        },
+        onError: (Object error, StackTrace stack) {
+          log.warning('LAN TLS stream endpoint failed: $error');
+          log.trace(stack);
+        },
+      );
+    } on Object catch (error) {
+      log.warning('LAN TLS stream server unavailable, using WS fallback: $error');
+    }
   }
 
   /// iOS may reclaim the listening socket of a suspended app without telling
@@ -2047,6 +2107,14 @@ class LanSharingRuntime
     _lanFastHttpClient = null;
     _lanPrefetchHttpClient?.close(force: true);
     _lanPrefetchHttpClient = null;
+    for (final HttpClient client in _pinnedFastHttpClients.values) {
+      client.close(force: true);
+    }
+    _pinnedFastHttpClients.clear();
+    for (final HttpClient client in _pinnedPrefetchHttpClients.values) {
+      client.close(force: true);
+    }
+    _pinnedPrefetchHttpClients.clear();
     _refreshDebounce?.cancel();
     _refreshDebounce = null;
     if (!_refreshRunning) {
@@ -2065,6 +2133,8 @@ class LanSharingRuntime
     _pairingHandshakes.clear();
     await androidHost.stop();
     await _stopServiceDiscovery();
+    await _tlsStreamServer?.close(force: true);
+    _tlsStreamServer = null;
     await _server?.close(force: true);
     _server = null;
     for (final WebSocket socket in _acceptedSockets.toList()) {
@@ -5548,19 +5618,7 @@ class LanSharingRuntime
     }
   }
 
-  static Uint8List? _decodeStreamBytes(String? encoded, int expectedLength) {
-    if (encoded == null || encoded.isEmpty) {
-      return null;
-    }
-    try {
-      final Uint8List bytes = base64Url.decode(base64Url.normalize(encoded));
-      return bytes.length == expectedLength ? bytes : null;
-    } on Object {
-      return null;
-    }
-  }
-
-  ({String token, String streamKey, String streamNonce}) _issueStreamToken({
+  String _issueStreamToken({
     required String filePath,
     required String deviceId,
     required LanSharePermission requiredPermission,
@@ -5570,16 +5628,8 @@ class LanSharingRuntime
   }) {
     _pruneStreamTokens();
     final Uint8List raw = Uint8List(24);
-    final Uint8List key = Uint8List(32);
-    final Uint8List nonce = Uint8List(12);
     for (int i = 0; i < raw.length; i++) {
       raw[i] = _secureRandom.nextInt(256);
-    }
-    for (int i = 0; i < key.length; i++) {
-      key[i] = _secureRandom.nextInt(256);
-    }
-    for (int i = 0; i < nonce.length; i++) {
-      nonce[i] = _secureRandom.nextInt(256);
     }
     final String token = base64Url.encode(raw).replaceAll('=', '');
     _streamTokens[token] = (
@@ -5589,15 +5639,9 @@ class LanSharingRuntime
       peerIp: _normalizeIp(peerIp),
       size: size,
       contentType: contentType,
-      key: key,
-      nonce: nonce,
       expiresAt: DateTime.now().add(_streamTokenTtl),
     );
-    return (
-      token: token,
-      streamKey: base64UrlEncode(key).replaceAll('=', ''),
-      streamNonce: base64UrlEncode(nonce).replaceAll('=', ''),
-    );
+    return token;
   }
 
   static String _guessImageContentType(String filePath) {
@@ -5660,28 +5704,21 @@ class LanSharingRuntime
       await request.response.close();
       return;
     }
+    final int total = await file.length();
     final HttpResponse response = request.response;
     response.statusCode = HttpStatus.ok;
-    response.headers.set(
-      HttpHeaders.contentTypeHeader,
-      'application/octet-stream',
-    );
+    response.headers.set(HttpHeaders.contentTypeHeader, entry.contentType);
     response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    response.contentLength = total;
     if (request.method == 'HEAD') {
       await response.close();
       return;
     }
     _streamTokens.remove(token);
     try {
-      final int plainBytes = await _LanStreamCipher.encryptFileToSink(
-        file: file,
-        sink: response,
-        key: entry.key,
-        baseNonce: entry.nonce,
-      );
-      await response.close();
+      await file.openRead().pipe(response);
       log.debug(
-        'LAN HTTP stream served (encrypted) to ${entry.deviceId}: $plainBytes bytes',
+        'LAN HTTPS stream served (TLS 1.3) to ${entry.deviceId}: $total bytes',
       );
     } on SocketException {
       // Client aborted/disconnected mid-stream.
@@ -5835,8 +5872,20 @@ class LanSharingRuntime
       });
       return;
     }
+    final HttpServer? tlsServer = _tlsStreamServer;
+    final LanEphemeralTlsIdentity? tlsIdentity = _tlsIdentity;
+    if (tlsServer == null || tlsIdentity == null) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'image_stream_url',
+        'ok': false,
+        'error': 'tls_unavailable',
+      });
+      return;
+    }
     final String contentType = _guessImageContentType(resolved.file.path);
-    final issued = _issueStreamToken(
+    final String token = _issueStreamToken(
       filePath: resolved.file.path,
       deviceId: deviceId,
       requiredPermission: requiredPermission,
@@ -5850,12 +5899,12 @@ class LanSharingRuntime
       'op': 'image_stream_url',
       'ok': true,
       'data': <String, dynamic>{
-        'token': issued.token,
-        'path': '/v2/image?token=${issued.token}',
+        'token': token,
+        'port': tlsServer.port,
+        'path': '/v2/image',
         'size': size,
         'contentType': contentType,
-        'streamKey': issued.streamKey,
-        'streamNonce': issued.streamNonce,
+        'certSha256': tlsIdentity.certSha256,
         'image': resolved.image,
       },
     });
@@ -7107,8 +7156,8 @@ class _WebSocketLanPeerSession
     int size,
     Map<String, dynamic> image,
     String? contentType,
-    String? streamKey,
-    String? streamNonce,
+    String? token,
+    String? certSha256,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,
@@ -7161,13 +7210,13 @@ class _WebSocketLanPeerSession
     }
     return (
       host: endpoint.host,
-      port: endpoint.port,
+      port: (data['port'] as num?)?.toInt() ?? endpoint.port,
       path: streamPath,
       size: size,
       image: image,
       contentType: data['contentType'] as String?,
-      streamKey: data['streamKey'] as String?,
-      streamNonce: data['streamNonce'] as String?,
+      token: data['token'] as String?,
+      certSha256: data['certSha256'] as String?,
     );
   }
 
@@ -8590,140 +8639,4 @@ class _LanComputeSessionArtifacts {
 
   LanSharePermission? requiredPermissionFor(String hash) =>
       _entries[hash]?.permission;
-}
-
-/// Chunked AES-256-GCM framing for `/v2/image` HTTP streams.
-///
-/// Format:
-/// - Header: `JHTE\x01` (5 bytes)
-/// - Repeated chunks until EOF:
-///   - `plainLen` (uint32 big-endian, <= 256 KiB)
-///   - `cipherText` (`plainLen` bytes)
-///   - `mac` (16 bytes GCM authentication tag)
-///
-/// Each chunk derives a unique 12-byte nonce by XORing bytes 8..11 of
-/// `baseNonce` with the big-endian `chunkIndex`.
-class _LanStreamCipher {
-  _LanStreamCipher._();
-
-  static const int chunkSize = 256 * 1024;
-  static const int macLength = 16;
-  static const List<int> _magic = <int>[0x4a, 0x48, 0x54, 0x45, 0x01]; // JHTE\x01
-  static final AesGcm _aesGcm = AesGcm.with256bits();
-
-  static Uint8List _chunkNonce(Uint8List baseNonce, int chunkIndex) {
-    final Uint8List nonce = Uint8List.fromList(baseNonce);
-    nonce[8] ^= (chunkIndex >> 24) & 0xff;
-    nonce[9] ^= (chunkIndex >> 16) & 0xff;
-    nonce[10] ^= (chunkIndex >> 8) & 0xff;
-    nonce[11] ^= chunkIndex & 0xff;
-    return nonce;
-  }
-
-  static Future<int> encryptFileToSink({
-    required File file,
-    required IOSink sink,
-    required Uint8List key,
-    required Uint8List baseNonce,
-  }) async {
-    final SecretKey secretKey = SecretKey(key);
-    sink.add(_magic);
-    final BytesBuilder pending = BytesBuilder(copy: false);
-    int chunkIndex = 0;
-    int totalPlain = 0;
-
-    Future<void> flushChunk(Uint8List plain) async {
-      final SecretBox box = await _aesGcm.encrypt(
-        plain,
-        secretKey: secretKey,
-        nonce: _chunkNonce(baseNonce, chunkIndex++),
-      );
-      final Uint8List lenHeader = Uint8List(4);
-      ByteData.sublistView(lenHeader).setUint32(0, plain.length, Endian.big);
-      sink.add(lenHeader);
-      sink.add(box.cipherText);
-      sink.add(box.mac.bytes);
-      totalPlain += plain.length;
-    }
-
-    await for (final List<int> raw in file.openRead()) {
-      pending.add(raw);
-      while (pending.length >= chunkSize) {
-        final Uint8List all = pending.takeBytes();
-        final Uint8List head = Uint8List.sublistView(all, 0, chunkSize);
-        await flushChunk(head);
-        if (all.length > chunkSize) {
-          pending.add(Uint8List.sublistView(all, chunkSize));
-        }
-      }
-    }
-    if (pending.length > 0) {
-      await flushChunk(pending.takeBytes());
-    }
-    return totalPlain;
-  }
-
-  static Future<Uint8List> decrypt(
-    Uint8List framed, {
-    required Uint8List key,
-    required Uint8List baseNonce,
-  }) async {
-    if (framed.length < _magic.length) {
-      throw const FormatException('LAN encrypted stream truncated (header)');
-    }
-    for (int i = 0; i < _magic.length; i++) {
-      if (framed[i] != _magic[i]) {
-        throw const FormatException('LAN encrypted stream invalid magic header');
-      }
-    }
-    final SecretKey secretKey = SecretKey(key);
-    final BytesBuilder plainOut = BytesBuilder(copy: false);
-    int offset = _magic.length;
-    int chunkIndex = 0;
-    while (offset < framed.length) {
-      if (offset + 4 > framed.length) {
-        throw const FormatException(
-          'LAN encrypted stream truncated (chunk length)',
-        );
-      }
-      final int plainLen = ByteData.sublistView(
-        framed,
-        offset,
-        offset + 4,
-      ).getUint32(0, Endian.big);
-      offset += 4;
-      if (plainLen == 0 || plainLen > chunkSize) {
-        throw FormatException(
-          'LAN encrypted stream invalid chunk length: $plainLen',
-        );
-      }
-      if (offset + plainLen + macLength > framed.length) {
-        throw const FormatException(
-          'LAN encrypted stream truncated (chunk payload)',
-        );
-      }
-      final Uint8List cipherText = Uint8List.sublistView(
-        framed,
-        offset,
-        offset + plainLen,
-      );
-      offset += plainLen;
-      final Uint8List macBytes = Uint8List.sublistView(
-        framed,
-        offset,
-        offset + macLength,
-      );
-      offset += macLength;
-      final List<int> clear = await _aesGcm.decrypt(
-        SecretBox(
-          cipherText,
-          nonce: _chunkNonce(baseNonce, chunkIndex++),
-          mac: Mac(macBytes),
-        ),
-        secretKey: secretKey,
-      );
-      plainOut.add(clear);
-    }
-    return plainOut.takeBytes();
-  }
 }

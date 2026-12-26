@@ -57,8 +57,8 @@ abstract interface class LanPeerSession {
     int size,
     Map<String, dynamic> image,
     String? contentType,
-    String? streamKey,
-    String? streamNonce,
+    String? token,
+    String? certSha256,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,
@@ -1114,8 +1114,8 @@ class LanDeviceTrustService extends GetxController
     int size,
     Map<String, dynamic> image,
     String? contentType,
-    String? streamKey,
-    String? streamNonce,
+    String? token,
+    String? certSha256,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,

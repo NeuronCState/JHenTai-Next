@@ -48,6 +48,7 @@ run_fast() {
     test/lan_protocol_v2_test.dart \
     test/lan_transport_test.dart \
     test/lan_sharing_runtime_test.dart \
+    test/lan_tls_stream_test.dart \
     test/model_store_download_test.dart \
     test/download_setting_test.dart \
     test/review_fixes_regression_test.dart
