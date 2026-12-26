@@ -338,27 +338,28 @@ class NativeBridgeV3Handlers {
       <String, Map<String, dynamic>>{};
   final Map<String, void Function()> _activeTaskCancellers =
       <String, void Function()>{};
+  /// Task ids by the LAN session that asked for them.
   final Map<String, Set<String>> _peerActiveTaskIds = <String, Set<String>>{};
   final RemoteSuperResolveTasks _remoteSrTasks = RemoteSuperResolveTasks();
 
   void _registerActiveTaskCanceller(
     String taskId,
     void Function() cancel, {
-    String? deviceId,
+    String? sessionKey,
   }) {
     _activeTaskCancellers[taskId] = cancel;
-    if (deviceId != null && deviceId.isNotEmpty) {
-      (_peerActiveTaskIds[deviceId] ??= <String>{}).add(taskId);
+    if (sessionKey != null && sessionKey.isNotEmpty) {
+      (_peerActiveTaskIds[sessionKey] ??= <String>{}).add(taskId);
     }
   }
 
-  void _unregisterActiveTaskCanceller(String taskId, {String? deviceId}) {
+  void _unregisterActiveTaskCanceller(String taskId, {String? sessionKey}) {
     _activeTaskCancellers.remove(taskId);
-    if (deviceId != null && deviceId.isNotEmpty) {
-      final Set<String>? set = _peerActiveTaskIds[deviceId];
+    if (sessionKey != null && sessionKey.isNotEmpty) {
+      final Set<String>? set = _peerActiveTaskIds[sessionKey];
       set?.remove(taskId);
       if (set != null && set.isEmpty) {
-        _peerActiveTaskIds.remove(deviceId);
+        _peerActiveTaskIds.remove(sessionKey);
       }
     }
   }
@@ -455,6 +456,8 @@ class NativeBridgeV3Handlers {
   bool _shareTranslationResults = true;
   bool _shareTranslationCompute = true;
   bool _shareOcrCompute = true;
+  bool _shareSuperResolutionCompute = true;
+  bool _shareModelManagement = false;
   bool _shareLoginState = false;
   bool _shareApplicationHistory = true;
   bool _shareApplicationSettings = true;
@@ -506,6 +509,13 @@ class NativeBridgeV3Handlers {
         } else if (map['computeWorkerEnabled'] is bool) {
           _shareOcrCompute = map['computeWorkerEnabled'] as bool;
         }
+        if (map['shareSuperResolutionCompute'] is bool) {
+          _shareSuperResolutionCompute =
+              map['shareSuperResolutionCompute'] as bool;
+        }
+        if (map['shareModelManagement'] is bool) {
+          _shareModelManagement = map['shareModelManagement'] as bool;
+        }
         if (map['shareLoginState'] is bool) {
           _shareLoginState = map['shareLoginState'] as bool;
         }
@@ -534,6 +544,8 @@ class NativeBridgeV3Handlers {
           'shareTranslationResults': _shareTranslationResults,
           'shareTranslationCompute': _shareTranslationCompute,
           'shareOcrCompute': _shareOcrCompute,
+          'shareSuperResolutionCompute': _shareSuperResolutionCompute,
+          'shareModelManagement': _shareModelManagement,
           'shareLoginState': _shareLoginState,
           'shareApplicationHistory': _shareApplicationHistory,
           'shareApplicationSettings': _shareApplicationSettings,
@@ -1141,6 +1153,9 @@ class NativeBridgeV3Handlers {
         if (_shareTranslationResults) LanSharePermission.translationResults,
         if (_shareTranslationCompute) LanSharePermission.translationCompute,
         if (_shareOcrCompute) LanSharePermission.ocrCompute,
+        if (_shareSuperResolutionCompute)
+          LanSharePermission.superResolutionCompute,
+        if (_shareModelManagement) LanSharePermission.modelManagement,
         if (_shareLoginState) LanSharePermission.loginState,
         if (_shareApplicationHistory) LanSharePermission.applicationHistory,
         if (_shareApplicationSettings) LanSharePermission.applicationSettings,
@@ -1163,6 +1178,12 @@ class NativeBridgeV3Handlers {
           break;
         case 'ocrCompute':
           result.add(LanSharePermission.ocrCompute);
+          break;
+        case 'superResolutionCompute':
+          result.add(LanSharePermission.superResolutionCompute);
+          break;
+        case 'modelManagement':
+          result.add(LanSharePermission.modelManagement);
           break;
         case 'compute':
           result.add(LanSharePermission.translationCompute);
@@ -1338,12 +1359,14 @@ class NativeBridgeV3Handlers {
       }
     } catch (_) {}
 
+    // Local files go only once the host reports the model as installed. A model
+    // it still has to download stays here until the next run.
     int migratedCount = 0;
-    int skippedCount = 0;
+    int pendingCount = 0;
+    int failedCount = 0;
 
     for (final OnnxModelManifest manifest in OnnxModelStore.manifests) {
-      if (manifest.kind == 'asr' ||
-          manifest.id == OnnxModelStore.asrWhisperTinyManifestId) {
+      if (manifest.kind == 'asr') {
         continue;
       }
       OnnxModelInstallState state =
@@ -1364,8 +1387,11 @@ class NativeBridgeV3Handlers {
       if (remoteInstalled.contains(manifest.id)) {
         try {
           await OnnxModelStore.instance.deleteManifest(manifest.id);
-        } catch (_) {}
-        skippedCount++;
+          migratedCount++;
+        } catch (error) {
+          log.warning('LAN model migration cleanup failed: $error');
+          failedCount++;
+        }
         continue;
       }
       final bool ok = await _runtime.trustService.requestRemoteModelDownload(
@@ -1374,10 +1400,9 @@ class NativeBridgeV3Handlers {
         area: area,
       );
       if (ok) {
-        try {
-          await OnnxModelStore.instance.deleteManifest(manifest.id);
-        } catch (_) {}
-        migratedCount++;
+        pendingCount++;
+      } else {
+        failedCount++;
       }
     }
 
@@ -1395,8 +1420,11 @@ class NativeBridgeV3Handlers {
           await GgufModelStore.instance.delete(model.id);
           OnnxModelStore.instance.installStates[model.id] =
               OnnxModelInstallState.notInstalled;
-        } catch (_) {}
-        skippedCount++;
+          migratedCount++;
+        } catch (error) {
+          log.warning('LAN model migration cleanup failed: $error');
+          failedCount++;
+        }
         continue;
       }
       final bool ok = await _runtime.trustService.requestRemoteModelDownload(
@@ -1405,19 +1433,18 @@ class NativeBridgeV3Handlers {
         area: 'translation',
       );
       if (ok) {
-        try {
-          await GgufModelStore.instance.delete(model.id);
-          OnnxModelStore.instance.installStates[model.id] =
-              OnnxModelInstallState.notInstalled;
-        } catch (_) {}
-        migratedCount++;
+        pendingCount++;
+      } else {
+        failedCount++;
       }
     }
 
     return <String, dynamic>{
       'ok': true,
       'migratedCount': migratedCount,
-      'skippedCount': skippedCount,
+      'skippedCount': 0,
+      'pendingCount': pendingCount,
+      'failedCount': failedCount,
       'deviceName': host.displayName,
     };
   }
@@ -1431,18 +1458,36 @@ class NativeBridgeV3Handlers {
     }
     final List<GalleryDownloadedData> snapshot =
         List<GalleryDownloadedData>.from(galleryDownloadService.galleries);
+    // A gallery taken down upstream can never be downloaded again, so the local
+    // files go only after the host confirmed that it holds every page.
     int migratedCount = 0;
+    int pendingCount = 0;
     int failedCount = 0;
 
     for (final GalleryDownloadedData gallery in snapshot) {
-      List<String> tags = const <String>[];
-      if (gallery.tags.trim().isNotEmpty) {
+      if (await _runtime.trustService.peerHasCompleteGallery(
+        host.deviceId,
+        gid: gallery.gid,
+        pageCount: gallery.pageCount,
+        original: gallery.downloadOriginalImage,
+      )) {
+        final GalleryDownloadInfo? info =
+            galleryDownloadService.galleryDownloadInfos[gallery.gid];
         try {
-          final Object? decoded = jsonDecode(gallery.tags);
-          if (decoded is List) {
-            tags = decoded.whereType<String>().toList(growable: false);
+          if (info != null) {
+            await galleryDownloadService.deleteGallery(
+              info,
+              deleteImages: true,
+            );
           }
-        } catch (_) {}
+          migratedCount++;
+        } catch (error) {
+          log.warning(
+            'LAN download migration cleanup failed for ${gallery.gid}: $error',
+          );
+          failedCount++;
+        }
+        continue;
       }
       final bool ok = await _runtime.trustService.requestDownloadGallery(
         host.deviceId,
@@ -1455,26 +1500,12 @@ class NativeBridgeV3Handlers {
           pageCount: gallery.pageCount,
           uploader: gallery.uploader,
           publishTime: gallery.publishTime,
-          tags: tags,
+          tags: parseStoredGalleryTags(gallery.tags),
           downloadOriginalImage: gallery.downloadOriginalImage,
         ),
       );
       if (ok) {
-        final GalleryDownloadInfo? info =
-            galleryDownloadService.galleryDownloadInfos[gallery.gid];
-        if (info != null) {
-          try {
-            await galleryDownloadService.deleteGallery(
-              info,
-              deleteImages: true,
-            );
-          } catch (error) {
-            log.warning(
-              'LAN download migration deleted local gallery ${gallery.gid} failed: $error',
-            );
-          }
-        }
-        migratedCount++;
+        pendingCount++;
       } else {
         failedCount++;
       }
@@ -1483,10 +1514,19 @@ class NativeBridgeV3Handlers {
     return <String, dynamic>{
       'ok': true,
       'migratedCount': migratedCount,
+      'pendingCount': pendingCount,
       'failedCount': failedCount,
       'deviceName': host.displayName,
     };
   }
+
+  /// Splits the comma separated tag column of a downloaded gallery.
+  @visibleForTesting
+  static List<String> parseStoredGalleryTags(String raw) => raw
+      .split(',')
+      .map((String tag) => tag.trim())
+      .where((String tag) => tag.isNotEmpty)
+      .toList(growable: false);
 
   Future<Map<String, dynamic>> handleLanGetStatus() async {
     await _ensureLanPrefsLoaded();
@@ -1608,6 +1648,8 @@ class NativeBridgeV3Handlers {
       'shareTranslationResults': _shareTranslationResults,
       'shareTranslationCompute': _shareTranslationCompute,
       'shareOcrCompute': _shareOcrCompute,
+      'shareSuperResolutionCompute': _shareSuperResolutionCompute,
+      'shareModelManagement': _shareModelManagement,
       'shareLoginState': _shareLoginState,
       'shareApplicationHistory': _shareApplicationHistory,
       'shareApplicationSettings': _shareApplicationSettings,
@@ -1896,6 +1938,15 @@ class NativeBridgeV3Handlers {
     }
     if (args['shareOcrCompute'] is bool) {
       _shareOcrCompute = args['shareOcrCompute'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareSuperResolutionCompute'] is bool) {
+      _shareSuperResolutionCompute =
+          args['shareSuperResolutionCompute'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareModelManagement'] is bool) {
+      _shareModelManagement = args['shareModelManagement'] as bool;
       lanPrefsChanged = true;
     }
     if (args['shareLoginState'] is bool) {
@@ -2443,14 +2494,14 @@ class NativeBridgeV3Handlers {
       if (text.isEmpty) {
         return null;
       }
-      final String peerDeviceId = params['_deviceId']?.toString() ?? '';
+      final String sessionKey = params['_sessionKey']?.toString() ?? '';
       final String taskId = 'lan-tts:${DateTime.now().microsecondsSinceEpoch}';
       final String? modelId = params['modelId']?.toString();
       final FishAudioCancelToken cancelToken = FishAudioCancelToken();
       _registerActiveTaskCanceller(
         taskId,
         cancelToken.cancel,
-        deviceId: peerDeviceId,
+        sessionKey: sessionKey,
       );
       _activeInferenceTasks[taskId] = <String, dynamic>{
         'id': taskId,
@@ -2511,15 +2562,14 @@ class NativeBridgeV3Handlers {
         );
         return null;
       } finally {
-        _unregisterActiveTaskCanceller(taskId, deviceId: peerDeviceId);
+        _unregisterActiveTaskCanceller(taskId, sessionKey: sessionKey);
         _activeInferenceTasks.remove(taskId);
       }
     };
     _runtime.remoteSuperResolveCancelHandler = _remoteSrTasks.cancel;
-    _runtime.onPeerSessionClosed = (String deviceId) {
-      _remoteSrTasks.cancelAllForDevice(deviceId);
-      _runtime.cancelComputeTasksForDevice(deviceId);
-      final Set<String>? peerTasks = _peerActiveTaskIds.remove(deviceId);
+    _runtime.onPeerSessionClosed = (String sessionKey) {
+      _remoteSrTasks.cancelAllForSession(sessionKey);
+      final Set<String>? peerTasks = _peerActiveTaskIds.remove(sessionKey);
       if (peerTasks != null) {
         for (final String tid in peerTasks) {
           _activeTaskCancellers.remove(tid)?.call();
@@ -2529,6 +2579,7 @@ class NativeBridgeV3Handlers {
     };
     _runtime.remoteSuperResolveHandler = (Map<String, dynamic> params) async {
       final String peerDeviceId = params['_deviceId']?.toString() ?? '';
+      final String sessionKey = params['_sessionKey']?.toString() ?? '';
       final String peerRequestId = params['_requestId']?.toString() ?? '';
       final String requestedModelId = params['modelId']?.toString().trim() ?? '';
       String activeModelId = superResolutionSetting.onnxModelId.value;
@@ -2715,11 +2766,11 @@ class NativeBridgeV3Handlers {
           ),
           scale: scale,
         );
-        _remoteSrTasks.register(peerDeviceId, peerRequestId, task.cancel);
+        _remoteSrTasks.register(sessionKey, peerRequestId, task.cancel);
         _registerActiveTaskCanceller(
           taskId,
           task.cancel,
-          deviceId: peerDeviceId,
+          sessionKey: sessionKey,
         );
         final String outputPath = await task.future;
         final File outFile = File(outputPath);
@@ -2762,8 +2813,8 @@ class NativeBridgeV3Handlers {
         log.error('LAN remote super-resolution failed: task=$taskId', error, stackTrace);
         return null;
       } finally {
-        _unregisterActiveTaskCanceller(taskId, deviceId: peerDeviceId);
-        _remoteSrTasks.remove(peerDeviceId, peerRequestId);
+        _unregisterActiveTaskCanceller(taskId, sessionKey: sessionKey);
+        _remoteSrTasks.remove(sessionKey, peerRequestId);
         _activeInferenceTasks.remove(taskId);
         _emit(NativeBridgeEvent.settingsChanged, <String, dynamic>{
           'section': 'lan',
@@ -3119,10 +3170,12 @@ class NativeBridgeV3Handlers {
     Map<String, dynamic> args,
   ) async {
     final String requestedPath = args['path']?.toString().trim() ?? '';
+    // The setting stores a path relative to the data directory.
     final String audioPath =
-        requestedPath.isNotEmpty
-            ? requestedPath
-            : (fishAudioSetting.referenceAudioPath.value?.trim() ?? '');
+        fishAudioSetting.resolveReferenceAudioPath(
+          requestedPath.isEmpty ? null : requestedPath,
+        ) ??
+        '';
     if (audioPath.isEmpty) {
       return <String, dynamic>{
         'ok': false,
@@ -3227,10 +3280,6 @@ class NativeBridgeV3Handlers {
     final List<Map<String, dynamic>> models = <Map<String, dynamic>>[];
 
     for (final OnnxModelManifest manifest in OnnxModelStore.manifests) {
-      if (manifest.kind == 'asr' ||
-          manifest.id == OnnxModelStore.asrWhisperTinyManifestId) {
-        continue;
-      }
       final String area = _mapOnnxKindToArea(manifest.kind);
       final int totalBytes = manifest.files.fold<int>(
         0,
@@ -3425,6 +3474,9 @@ class NativeBridgeV3Handlers {
         id: id,
         area: area,
       );
+      if (!ok) {
+        throw _remoteModelRejected();
+      }
       return <String, dynamic>{
         'ok': ok,
         'started': ok,
@@ -3589,6 +3641,12 @@ class NativeBridgeV3Handlers {
     );
   }
 
+  /// Most often the host has not granted this device model management.
+  PlatformException _remoteModelRejected() => PlatformException(
+    code: 'LAN_MODEL_REJECTED',
+    message: 'lanModelRequestRejected'.tr,
+  );
+
   Future<Map<String, dynamic>> handleAIDeleteModel(
     Map<String, dynamic> args,
   ) async {
@@ -3600,12 +3658,6 @@ class NativeBridgeV3Handlers {
         message: 'ai.deleteModel requires id',
       );
     }
-    if (id == OnnxModelStore.asrWhisperTinyManifestId) {
-      throw PlatformException(
-        code: 'PROTECTED_MODEL',
-        message: 'Bundled ASR model $id cannot be deleted',
-      );
-    }
     final String remoteDeviceId = args['deviceId']?.toString().trim() ?? '';
     if (remoteDeviceId.isNotEmpty) {
       final bool ok = await _runtime.trustService.requestRemoteModelDelete(
@@ -3613,6 +3665,9 @@ class NativeBridgeV3Handlers {
         id: id,
         area: area.isEmpty ? null : area,
       );
+      if (!ok) {
+        throw _remoteModelRejected();
+      }
       return <String, dynamic>{
         'ok': ok,
         'remote': true,
@@ -4012,6 +4067,10 @@ class NativeBridgeV3Handlers {
       if (entity is File) {
         await entity.delete();
         deleted++;
+      } else if (entity is Directory && p.basename(entity.path) == 'remote') {
+        // Logs other devices uploaded over the LAN.
+        deleted += entity.listSync(recursive: true).whereType<File>().length;
+        await entity.delete(recursive: true);
       }
     }
     return <String, dynamic>{'ok': true, 'deletedCount': deleted};

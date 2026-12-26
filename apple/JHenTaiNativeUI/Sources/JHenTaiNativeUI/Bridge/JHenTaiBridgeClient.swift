@@ -7,7 +7,9 @@ import SwiftUI
 public final class JHenTaiBridgeClient: ObservableObject {
     public let transport: any NativeBridgeTransport
 
-    @Published public private(set) var bootstrapState: NativeBootstrapState
+    @Published public private(set) var bootstrapState: NativeBootstrapState {
+        didSet { JHL10n.setAppLocale(bootstrapState.locale) }
+    }
     @Published public private(set) var isEngineReady: Bool
     @Published public private(set) var isLocked: Bool
     @Published public private(set) var activeToast: ToastEvent?
@@ -27,6 +29,9 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public private(set) var favoriteRevision: Int = 0
     @Published public private(set) var historyRevision: Int = 0
 
+    /// Lite ships no third-party AI runtime; only Apple system AI is usable.
+    public var isLiteEdition: Bool { bootstrapState.isLiteEdition ?? false }
+
     private let onRequestSwitchToFlutter: (@MainActor @Sendable () -> Void)?
     private var eventTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
@@ -45,6 +50,7 @@ public final class JHenTaiBridgeClient: ObservableObject {
         self.transport = transport
         let initial = initialBootstrap ?? NativeBootstrapState()
         self.bootstrapState = initial
+        JHL10n.setAppLocale(initial.locale)
         self.isEngineReady = initial.ready
         self.isLocked = initial.lockEnabled
         self.isGalleryTextAutoTranslateEnabled = initial.autoTranslateGalleryText ?? false

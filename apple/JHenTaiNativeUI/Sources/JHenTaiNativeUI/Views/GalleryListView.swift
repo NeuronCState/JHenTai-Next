@@ -249,27 +249,25 @@ public struct GalleryListView: View {
                     Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
                 }
 
-                Menu {
-                    ForEach(NativeGalleryListMode.allCases) { mode in
-                        Button {
-                            Task {
-                                do {
-                                    try await client.updateDetailedSettingsSection(
-                                        "style", values: ["pageListMode": .object([source.styleRoute: .string(mode.rawValue)])]
-                                    )
-                                } catch { client.showLocalToast(error.localizedDescription) }
-                            }
-                        } label: {
-                            if mode == listMode {
-                                Label(l10n.t(mode.titleKey), systemImage: "checkmark")
-                            } else {
-                                Text(l10n.t(mode.titleKey))
-                            }
+                Picker(selection: Binding(
+                    get: { listMode },
+                    set: { mode in
+                        Task {
+                            do {
+                                try await client.updateDetailedSettingsSection(
+                                    "style", values: ["pageListMode": .object([source.styleRoute: .string(mode.rawValue)])]
+                                )
+                            } catch { client.showLocalToast(error.localizedDescription) }
                         }
+                    }
+                )) {
+                    ForEach(NativeGalleryListMode.allCases) { mode in
+                        Text(l10n.t(mode.titleKey)).tag(mode)
                     }
                 } label: {
                     Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
                 }
+                .pickerStyle(.menu)
             }
         }
         .onAppear { GalleryStatusBroadcast.register(navModel) }

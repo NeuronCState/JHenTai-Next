@@ -293,6 +293,7 @@ public struct LogListView: View {
     @State private var files: [LogFileDTO] = []
     @State private var isLoading = true
     @State private var isUploading = false
+    @State private var isConfirmingClear = false
     @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
@@ -370,20 +371,32 @@ public struct LogListView: View {
             }
             ToolbarItem(placement: .automatic) {
                 Button(role: .destructive) {
-                    Task {
-                        do {
-                            let res = try await client.clearAllLogs()
-                            client.showLocalToast("\(l10n.t("clearAll")): \(res.deletedCount)")
-                            await load()
-                        } catch {
-                            client.showLocalToast(error.localizedDescription)
-                        }
-                    }
+                    isConfirmingClear = true
                 } label: {
                     Label(l10n.t("clearAll"), systemImage: "trash")
                 }
                 .disabled(files.isEmpty)
             }
+        }
+        .confirmationDialog(
+            l10n.t("clearAll"),
+            isPresented: $isConfirmingClear.gated(by: client.isLocked),
+            titleVisibility: .visible
+        ) {
+            Button(l10n.t("clearAll"), role: .destructive) {
+                Task {
+                    do {
+                        let res = try await client.clearAllLogs()
+                        client.showLocalToast("\(l10n.t("clearAll")): \(res.deletedCount)")
+                        await load()
+                    } catch {
+                        client.showLocalToast(error.localizedDescription)
+                    }
+                }
+            }
+            Button(l10n.t("cancel"), role: .cancel) {}
+        } message: {
+            Text(l10n.t("clearLogsConfirm"))
         }
         .task { await load() }
     }

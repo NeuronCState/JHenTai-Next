@@ -11,6 +11,7 @@ import '../service/engine/llama_cpp_ffi_engine.dart';
 import '../service/engine/local_translation_model_catalog.dart';
 import '../service/engine/llama_runtime_store.dart';
 import '../service/engine/model_catalog.dart';
+import 'eh_alert_dialog.dart';
 import 'eh_apple_controls.dart';
 import 'eh_apple_glass_toolbar.dart';
 import 'eh_codex_style_dropdown.dart';
@@ -363,7 +364,11 @@ class _GgufModelManagerPanelState extends State<GgufModelManagerPanel> {
                   EHAppleToolbarItem(
                     icon: const Icon(Icons.delete_outline),
                     tooltip: 'delete'.tr,
-                    onPressed: () => manager.delete(model.id),
+                    onPressed:
+                        () => _confirmDelete(
+                          model.displayName,
+                          () => manager.delete(model.id),
+                        ),
                   ),
                 ],
               )
@@ -373,6 +378,21 @@ class _GgufModelManagerPanelState extends State<GgufModelManagerPanel> {
                 onPressed: () => manager.download(model.id),
               ),
     );
+  }
+
+  Future<void> _confirmDelete(
+    String name,
+    Future<void> Function() delete,
+  ) async {
+    final bool? confirmed = await Get.dialog<bool>(
+      EHDialog(
+        title: '${'delete'.tr}?',
+        content: 'deleteModelHint'.trParams({'name': name}),
+      ),
+    );
+    if (confirmed == true) {
+      await delete();
+    }
   }
 
   Widget _buildManagedRuntimeTile(GgufModelManagerController manager) {
@@ -421,7 +441,11 @@ class _GgufModelManagerPanelState extends State<GgufModelManagerPanel> {
                   EHAppleToolbarItem(
                     icon: const Icon(Icons.delete_outline),
                     tooltip: 'delete'.tr,
-                    onPressed: manager.deleteRuntime,
+                    onPressed:
+                        () => _confirmDelete(
+                          'imageTranslationLlamaRuntime'.tr,
+                          manager.deleteRuntime,
+                        ),
                   ),
                 ],
               )

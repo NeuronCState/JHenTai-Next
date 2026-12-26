@@ -13,6 +13,7 @@ public struct AccountSettingsView: View {
     @State private var isCookieImportPresented = false
     @State private var rawCookieInput = ""
     @State private var isWorking = false
+    @State private var isConfirmingSignOut = false
     @State private var loadError: String?
 
     public init(client: JHenTaiBridgeClient) {
@@ -87,11 +88,23 @@ public struct AccountSettingsView: View {
 
                 if status?.hasLoggedIn == true {
                     Button(role: .destructive) {
-                        Task { await performLogout() }
+                        isConfirmingSignOut = true
                     } label: {
                         Label(l10n.t("signOut"), systemImage: "rectangle.portrait.and.arrow.right")
                     }
                     .disabled(isWorking)
+                    .confirmationDialog(
+                        l10n.t("signOut"),
+                        isPresented: $isConfirmingSignOut.gated(by: client.isLocked),
+                        titleVisibility: .visible
+                    ) {
+                        Button(l10n.t("signOut"), role: .destructive) {
+                            Task { await performLogout() }
+                        }
+                        Button(l10n.t("cancel"), role: .cancel) {}
+                    } message: {
+                        Text(l10n.t("signOutConfirm"))
+                    }
                 }
             }
         }

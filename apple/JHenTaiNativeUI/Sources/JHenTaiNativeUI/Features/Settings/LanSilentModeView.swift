@@ -577,7 +577,7 @@ public struct LanSilentModeView: View {
                             await refresh()
                         }
                     } label: {
-                        Label("全部终止", systemImage: "stop.circle.fill")
+                        Label(l10n.t("lanTerminateAll"), systemImage: "stop.circle.fill")
                             .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
@@ -617,7 +617,7 @@ public struct LanSilentModeView: View {
         }
         let kindLabel: String = switch task.kind {
         case "compute": l10n.t("lanTaskKindCompute")
-        case "inference": "本地推理"
+        case "inference": l10n.t("lanTaskKindInference")
         case "download": l10n.t("lanTaskKindDownload")
         case "modelDownload": l10n.t("lanTaskKindModelDownload")
         default: task.kind
@@ -664,7 +664,7 @@ public struct LanSilentModeView: View {
                     await refresh()
                 }
             } label: {
-                Label("终止", systemImage: "stop.circle.fill")
+                Label(l10n.t("lanTerminate"), systemImage: "stop.circle.fill")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)

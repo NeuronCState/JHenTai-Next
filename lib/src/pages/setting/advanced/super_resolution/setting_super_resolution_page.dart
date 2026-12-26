@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
@@ -18,6 +19,7 @@ import '../../../../utils/app_icons.dart';
 import '../../../../utils/route_util.dart';
 import '../../../../widget/eh_apple_settings_list_view.dart';
 import '../../../../widget/eh_codex_style_dropdown.dart';
+import '../../../../widget/lite_edition_placeholder.dart';
 import '../../../../widget/loading_state_indicator.dart';
 import '../../../../widget/onnx_model_tile.dart';
 
@@ -25,8 +27,18 @@ import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingSuperResolutionPage extends StatelessWidget {
   const SettingSuperResolutionPage({Key? key}) : super(key: key);
 
+  /// ncnn-vulkan only ships for desktop; a value synced from another platform
+  /// falls back to ONNX here.
+  static SuperResolutionEngine get _engine =>
+      GetPlatform.isDesktop
+          ? superResolutionSetting.engine.value
+          : SuperResolutionEngine.onnx;
+
   @override
   Widget build(BuildContext context) {
+    if (isLiteEdition) {
+      return LiteEditionPage(title: 'superResolution'.tr);
+    }
     return Scaffold(
       appBar: EHAppBar(
         centerTitle: true,
@@ -51,14 +63,12 @@ class SettingSuperResolutionPage extends StatelessWidget {
             EHAppleSettingsGroup(
               children: [
                 _buildEngine(),
-                if (superResolutionSetting.engine.value ==
-                    SuperResolutionEngine.onnx) ...[
+                if (_engine == SuperResolutionEngine.onnx) ...[
                   _buildOnnxModelPicker(),
                   _buildOnnxModelTile(),
                   _buildInferenceBackend(),
                 ],
-                if (superResolutionSetting.engine.value ==
-                    SuperResolutionEngine.ncnnVulkan) ...[
+                if (_engine == SuperResolutionEngine.ncnnVulkan) ...[
                   _buildModelDirectoryPath(),
                   _buildModelType(),
                   _buildGpuId(),
@@ -75,7 +85,7 @@ class SettingSuperResolutionPage extends StatelessWidget {
     return ListTile(
       title: Text('superResolutionEngine'.tr),
       trailing: EHCodexStyleDropdown<SuperResolutionEngine>(
-        value: superResolutionSetting.engine.value,
+        value: _engine,
         elevation: 4,
         alignment: AlignmentDirectional.centerEnd,
         onChanged: (value) {
@@ -84,10 +94,11 @@ class SettingSuperResolutionPage extends StatelessWidget {
           }
         },
         items: [
-          DropdownMenuItem(
-            value: SuperResolutionEngine.ncnnVulkan,
-            child: Text('superResolutionEngineNcnnVulkan'.tr),
-          ),
+          if (GetPlatform.isDesktop)
+            DropdownMenuItem(
+              value: SuperResolutionEngine.ncnnVulkan,
+              child: Text('superResolutionEngineNcnnVulkan'.tr),
+            ),
           DropdownMenuItem(
             value: SuperResolutionEngine.onnx,
             child: Text('superResolutionEngineOnnx'.tr),

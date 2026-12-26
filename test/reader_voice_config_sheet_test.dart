@@ -86,7 +86,7 @@ void main() {
 
     expect(
       find.byKey(const ValueKey('image-translation-floating-ball-toggle')),
-      findsOneWidget,
+      GetPlatform.isDesktop ? findsNothing : findsOneWidget,
     );
   });
 }

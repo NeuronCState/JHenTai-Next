@@ -388,12 +388,19 @@ class WindowService
   /// Materializes the bundled tray icon to a real file path, which the native
   /// tray plugin requires.
   Future<String> _trayIconPath() async {
+    // The Windows tray only accepts .ico files.
+    final String asset =
+        GetPlatform.isWindows
+            ? 'windows/runner/resources/app_icon.ico'
+            : 'assets/icon/JHenTai_512.png';
     final File file = File(
-      path.join(pathService.tempDir.path, 'jh_tray_icon.png'),
+      path.join(
+        pathService.tempDir.path,
+        'jh_tray_icon${path.extension(asset)}',
+      ),
     );
     if (!await file.exists()) {
-      final ByteData data =
-          await rootBundle.load('assets/icon/JHenTai_512.png');
+      final ByteData data = await rootBundle.load(asset);
       await file.writeAsBytes(data.buffer.asUint8List(), flush: true);
     }
     return file.path;

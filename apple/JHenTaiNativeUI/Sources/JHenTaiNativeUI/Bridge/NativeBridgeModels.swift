@@ -27,6 +27,7 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
     /// Existing MD5 hex of the app PIN. Never log this value.
     public var encryptedPassword: String?
     public var silentModeActive: Bool?
+    public var isLiteEdition: Bool?
 
     public var effectiveUseNativeAppleUI: Bool {
         useNativeAppleUI ?? appleVisualStyle
@@ -55,7 +56,8 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         enableBiometricAuth: Bool? = nil,
         supportBiometricAuth: Bool? = nil,
         encryptedPassword: String? = nil,
-        silentModeActive: Bool? = nil
+        silentModeActive: Bool? = nil,
+        isLiteEdition: Bool? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.ready = ready
@@ -80,6 +82,7 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         self.supportBiometricAuth = supportBiometricAuth
         self.encryptedPassword = encryptedPassword
         self.silentModeActive = silentModeActive
+        self.isLiteEdition = isLiteEdition
     }
 
     public var appLockPolicy: AppLockPolicy {

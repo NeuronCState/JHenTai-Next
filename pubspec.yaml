@@ -202,4 +202,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/models/whisper-tiny-int8/
+    # Tray icon; Windows only accepts .ico.
+    - assets/icon/JHenTai_512.png
+    - windows/runner/resources/app_icon.ico

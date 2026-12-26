@@ -13,6 +13,12 @@ enum LanSharePermission {
   loginState,
   applicationHistory,
   applicationSettings,
+
+  /// Running super-resolution on this device for the peer.
+  superResolutionCompute,
+
+  /// Downloading, deleting and selecting this device's AI models.
+  modelManagement,
 }
 
 enum LanPeerConnectionState {
@@ -25,6 +31,10 @@ enum LanPeerConnectionState {
 }
 
 class TrustedLanDevice {
+  /// 2 added [LanSharePermission.superResolutionCompute] and
+  /// [LanSharePermission.modelManagement].
+  static const int _permissionSchema = 2;
+
   static final RegExp deviceIdPattern = RegExp(r'^[a-zA-Z0-9_-]{16,128}$');
   static final RegExp fingerprintPattern = RegExp(r'^[a-f0-9]{64}$');
 
@@ -105,6 +115,7 @@ class TrustedLanDevice {
     'identityFingerprint': identityFingerprint,
     'permissions':
         permissions.map((permission) => permission.name).toList()..sort(),
+    'permissionSchema': _permissionSchema,
     'autoConnect': autoConnect,
     'syncSelectionReviewed': syncSelectionReviewed,
     'pairedAt': pairedAt.toUtc().toIso8601String(),
@@ -141,6 +152,13 @@ class TrustedLanDevice {
             )
             .whereType<LanSharePermission>()
             .toSet();
+    // Devices that were allowed to compute here keep super-resolution. Model
+    // management was never something the user agreed to, so it has to be ticked.
+    if (((json['permissionSchema'] as num?)?.toInt() ?? 1) < 2 &&
+        (permissions.contains(LanSharePermission.ocrCompute) ||
+            permissions.contains(LanSharePermission.translationCompute))) {
+      permissions.add(LanSharePermission.superResolutionCompute);
+    }
 
     return TrustedLanDevice(
       deviceId: deviceId,

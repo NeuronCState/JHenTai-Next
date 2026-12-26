@@ -494,4 +494,68 @@ struct ReaderSessionBugfixTests {
         #expect(!controller.isZoomed)
         #expect(events == [true, false])
     }
+
+    @Test("Turning super resolution off reloads an upscaled page without forcing a refresh")
+    func discardingSuperResolutionSkipsOnlyUpscaledPages() {
+        #expect(!ReaderPageLoadPolicy.shouldReuseLoaded(
+            fileExists: true, isTranslated: true, isSuperResolved: true,
+            forceRefresh: false, useTranslation: true, useSuperRes: false,
+            discardSuperResolution: true
+        ))
+        #expect(!ReaderPageLoadPolicy.shouldReuseLoaded(
+            fileExists: true, isTranslated: false, isSuperResolved: true,
+            forceRefresh: false, useTranslation: false, useSuperRes: false,
+            discardSuperResolution: true
+        ))
+        #expect(ReaderPageLoadPolicy.shouldReuseLoaded(
+            fileExists: true, isTranslated: false, isSuperResolved: false,
+            forceRefresh: false, useTranslation: false, useSuperRes: false,
+            discardSuperResolution: true
+        ))
+        // Without the flag an upscaled page is still kept as is.
+        #expect(ReaderPageLoadPolicy.shouldReuseLoaded(
+            fileExists: true, isTranslated: false, isSuperResolved: true,
+            forceRefresh: false, useTranslation: false, useSuperRes: false
+        ))
+    }
+
+    @Test("Overlay translations carry over to the original image, repaired images do not")
+    func overlayTranslationReuse() {
+        let block = TranslatedTextBlockDTO(x: 0.1, y: 0.2, width: 0.3, height: 0.1, text: "译文")
+        let overlay = ReaderPageImageDTO(
+            pageIndex: 0, filePath: "/sr.png", isSuperResolved: true, isTranslated: true, translatedBlocks: [block]
+        )
+        let repaired = ReaderPageImageDTO(
+            pageIndex: 0, filePath: "/sr.png", isSuperResolved: true, isTranslated: true,
+            translatedBlocks: [block], translatedImagePath: "/sr-translated.png"
+        )
+        #expect(ReaderPageTranslationMerge.canReuseOnOtherImage(overlay))
+        #expect(!ReaderPageTranslationMerge.canReuseOnOtherImage(repaired))
+
+        let merged = ReaderPageTranslationMerge.merged(
+            ReaderPageImageDTO(pageIndex: 0, filePath: "/original.jpg"), preserving: overlay
+        )
+        #expect(merged.filePath == "/original.jpg")
+        #expect(!merged.isSuperResolved)
+        #expect(merged.translatedBlocks == [block])
+    }
+
+    @Test("Continuous translation gives up on pages and stops when nothing can translate")
+    func continuousTranslationAttempts() {
+        var attempts = ReaderTranslationAttempts()
+        #expect(attempts.record(page: 0, translated: false, error: "NO_TEXT") == .proceed)
+        #expect(attempts.settledPages == [0])
+        // A cancelled page is tried again.
+        #expect(attempts.record(page: 1, translated: false, error: "CANCELED") == .proceed)
+        #expect(attempts.settledPages == [0])
+        #expect(attempts.record(page: 1, translated: false, error: "OCR_NOT_CONFIGURED") == .setupRequired)
+
+        #expect(attempts.record(page: 2, translated: false, error: "OCR_FAILED") == .proceed)
+        #expect(attempts.record(page: 3, translated: false, error: "OCR_FAILED") == .proceed)
+        #expect(attempts.record(page: 4, translated: true, error: nil) == .proceed)
+        #expect(attempts.record(page: 5, translated: false, error: "OCR_FAILED") == .proceed)
+        #expect(attempts.record(page: 6, translated: false, error: "OCR_FAILED") == .proceed)
+        #expect(attempts.record(page: 7, translated: false, error: "OCR_FAILED") == .repeatedFailure)
+        #expect(attempts.settledPages == [0, 2, 3, 5, 6, 7])
+    }
 }

@@ -8,6 +8,7 @@ import 'package:jhentai/src/service/windows_service.dart';
 import 'package:jhentai/src/setting/security_setting.dart';
 import 'package:jhentai/src/utils/byte_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 
@@ -102,6 +103,26 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
     }
   }
 
+  Future<void> _deleteModel(String id, String area, String name) async {
+    final bool? confirmed = await Get.dialog<bool>(
+      EHDialog(
+        title: '${'delete'.tr}?',
+        content: 'deleteModelHint'.trParams({'name': name}),
+      ),
+    );
+    if (confirmed != true) {
+      return;
+    }
+    try {
+      await nativeBridgeService.v3Handlers.handleAIDeleteModel(
+        <String, dynamic>{'id': id, 'area': area},
+      );
+      await _refreshAll();
+    } catch (e) {
+      toast(e.toString());
+    }
+  }
+
   List<EHAppleSettingsGroup> _buildCategorizedModelGroups() {
     const List<({String area, String titleKey})> modules =
         <({String area, String titleKey})>[
@@ -111,6 +132,7 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
           (area: 'translation', titleKey: 'lanSilentModuleTranslation'),
           (area: 'superResolution', titleKey: 'lanSilentModuleSuperRes'),
           (area: 'voice', titleKey: 'lanSilentModuleVoice'),
+          (area: 'asr', titleKey: 'lanSilentModuleAsr'),
         ];
 
     final List<EHAppleSettingsGroup> groups = <EHAppleSettingsGroup>[];
@@ -149,10 +171,17 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
               ),
               title: Text(name),
               subtitle: subParts.isNotEmpty ? Text(subParts.join(' · ')) : null,
-              onTap: installed && !isSelected
+              onTap: installed && !isSelected && area != 'asr'
                   ? () => _selectModel(id, area)
                   : null,
-              trailing: installed
+              trailing: installed && area == 'asr'
+                  // Speech recognition models cannot be selected.
+                  ? IconButton(
+                      tooltip: 'delete'.tr,
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () => _deleteModel(id, area, name),
+                    )
+                  : installed
                   ? (isSelected
                       ? Text(
                           'lanModelActiveBadge'.tr,

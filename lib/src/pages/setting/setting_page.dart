@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import '../../config/ui_config.dart';
 import '../../setting/user_setting.dart';
@@ -150,7 +151,8 @@ class SettingPage extends StatelessWidget {
       'download',
       appleStyle,
     ),
-    _settingTile(
+    if (!imageTranslationSetting.isUnavailableInLite)
+      _settingTile(
       _settingIcon(Icons.memory, CupertinoIcons.cube),
       'inferenceSetting',
       'inference',

@@ -579,6 +579,14 @@ abstract class BaseLayoutLogic extends GetxController
     int index,
     BuildContext context, {
     bool force = false,
+  }) => readPageLogic.continuousTranslation.runExclusive(
+    () => _translateImage(index, context, force: force),
+  );
+
+  Future<void> _translateImage(
+    int index,
+    BuildContext context, {
+    required bool force,
   }) async {
     // A single-page translate is a fresh operation: clear the one-shot cancel
     // latch left over from an earlier cancelled translate or from leaving the

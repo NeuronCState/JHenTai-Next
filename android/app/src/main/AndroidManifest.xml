@@ -68,7 +68,7 @@
         <service
                 android:name=".LanHostService"
                 android:exported="false"
-                android:foregroundServiceType="connectedDevice"/>
+                android:foregroundServiceType="connectedDevice|shortService"/>
 
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

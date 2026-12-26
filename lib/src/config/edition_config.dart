@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 /// Compile-time edition flags injected via `--dart-define-from-file`.
 /// Defaults to Full edition so plain `flutter test` / `flutter run` work out of the box.
 const String kAppEdition = String.fromEnvironment(
@@ -5,8 +7,8 @@ const String kAppEdition = String.fromEnvironment(
   defaultValue: 'full',
 );
 
-/// Whether third-party bundled AI runtimes (ONNX Runtime, llama.cpp,
-/// Whisper-Tiny INT8) are included in this build.
+/// Whether third-party AI runtimes (ONNX Runtime, llama.cpp) are included in
+/// this build. Models are always downloaded on demand.
 const bool kEnableBundledAi = bool.fromEnvironment(
   'JH_BUNDLED_AI',
   defaultValue: true,
@@ -19,4 +21,9 @@ const bool kEnableAppleSystemAi = bool.fromEnvironment(
   defaultValue: true,
 );
 
-bool get isLiteEdition => !kEnableBundledAi || kAppEdition == 'lite';
+/// Lets tests exercise the Lite UI without a separate `--dart-define` run.
+@visibleForTesting
+bool? debugLiteEditionOverride;
+
+bool get isLiteEdition =>
+    debugLiteEditionOverride ?? (!kEnableBundledAi || kAppEdition == 'lite');

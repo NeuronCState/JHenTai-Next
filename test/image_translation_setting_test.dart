@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/service/engine/context_translation_contract.dart';
 import 'package:jhentai/src/service/engine/engine_contract.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
@@ -16,6 +17,69 @@ class _MemoryImageTranslationSetting extends ImageTranslationSetting {
 }
 
 void main() {
+  group('Lite edition', () {
+    setUp(() => debugLiteEditionOverride = true);
+    tearDown(() => debugLiteEditionOverride = null);
+
+    final String fullConfig = jsonEncode({
+      'ocrEngine': 'onnx',
+      'translatorEngine': 'localGguf',
+      'enableBubbleDetection': true,
+      'imageProcessingDisplayMode': 'repairedBackgroundEmbeddedText',
+    });
+
+    test('Apple first run stays on Live Text', () async {
+      final setting = _MemoryImageTranslationSetting(
+        isApplePlatform: true,
+      );
+      await setting.doInitBean();
+      await setting.doAfterBeanReady();
+
+      expect(setting.isLiteLiveTextOnly, isTrue);
+      expect(setting.isUnavailableInLite, isFalse);
+      expect(setting.ocrEngine.value, ImageOcrEngine.appleLiveText);
+      expect(
+        setting.translatorEngine.value,
+        ImageTranslationEngine.appleOnDevice,
+      );
+      expect(setting.enableBubbleDetection.value, isFalse);
+    });
+
+    test('Apple replaces model-based selections of a Full config', () {
+      final setting = _MemoryImageTranslationSetting(
+        isApplePlatform: true,
+      )..applyBeanConfig(fullConfig);
+
+      expect(setting.ocrEngine.value, ImageOcrEngine.appleLiveText);
+      expect(
+        setting.translatorEngine.value,
+        ImageTranslationEngine.appleOnDevice,
+      );
+      expect(setting.enableBubbleDetection.value, isFalse);
+      expect(
+        setting.imageProcessingDisplayMode.value,
+        ImageProcessingDisplayMode.overlay,
+      );
+    });
+
+    test('other platforms get no Live Text', () async {
+      final setting = _MemoryImageTranslationSetting(
+        isApplePlatform: false,
+      )..applyBeanConfig(
+        jsonEncode({
+          'ocrEngine': 'appleLiveText',
+          'translatorEngine': 'appleOnDevice',
+        }),
+      );
+      await setting.doAfterBeanReady();
+
+      expect(setting.isLiteLiveTextOnly, isFalse);
+      expect(setting.isUnavailableInLite, isTrue);
+      expect(setting.ocrEngine.value, ImageOcrEngine.onnx);
+      expect(setting.translatorEngine.value, ImageTranslationEngine.api);
+    });
+  });
+
   test('Apple defaults use unified PP-OCRv6 small OCR and on-device translation', () async {
     final setting = _MemoryImageTranslationSetting(isApplePlatform: true);
 

@@ -35,6 +35,7 @@ import 'package:jhentai/src/pages/setting/read/tap_zone/setting_tap_zone_page.da
 import 'package:jhentai/src/pages/setting/mousewheel/setting_mouse_wheel_page.dart';
 import 'package:jhentai/src/pages/setting/network/proxy/setting_proxy_page.dart';
 import 'package:jhentai/src/pages/setting/network/setting_network_page.dart';
+import 'package:jhentai/src/pages/setting/network/lan/lan_gallery_list_page.dart';
 import 'package:jhentai/src/pages/setting/network/lan/lan_silent_mode_page.dart';
 import 'package:jhentai/src/pages/setting/network/lan/setting_lan_sharing_page.dart';
 import 'package:jhentai/src/pages/setting/performance/setting_performace_page.dart';
@@ -132,6 +133,7 @@ class Routes {
   static const String proxy = "/setting_network/proxy";
   static const String lanSharing = "/setting_advanced/lanSharing";
   static const String lanSilentMode = "/setting_advanced/lanSilentMode";
+  static const String lanGalleryList = "/setting_advanced/lanGalleryList";
 
   static const String extraGalleryScanPath =
       "/setting_download/extraGalleryScanPath";
@@ -341,6 +343,14 @@ class Routes {
       name: lanSharing,
       page: () =>
           const SettingLanSharingPage().withEscOrFifthButton2BackRightRoute(),
+      transition: defaultTransition,
+      offAllBefore: false,
+    ),
+    EHPage(
+      name: lanGalleryList,
+      page: () => LanGalleryListPage(
+        title: Get.arguments is String ? Get.arguments as String : null,
+      ).withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),

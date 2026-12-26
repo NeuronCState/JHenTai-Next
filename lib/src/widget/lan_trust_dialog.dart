@@ -2,11 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart'
     show LanIncomingPairingRequest, LanOutgoingPairingConfirmation;
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 /// Result of a LAN trust decision.
 class LanTrustDecision {
@@ -68,6 +71,7 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
     LanSharePermission.imageCache,
     LanSharePermission.translationResults,
     LanSharePermission.applicationHistory,
+    LanSharePermission.superResolutionCompute,
   };
   bool _autoConnect = true;
   bool _acceptLegacy = false;
@@ -76,11 +80,23 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
   Widget build(BuildContext context) {
     final String? code = widget.request?.verificationCode;
     final bool legacy = widget.request?.legacy ?? false;
-    return AlertDialog(
-      title: Text(
-        'lanTrustDeviceQuestion'.trParams({'name': widget.peer.displayName}),
+    final String title = 'lanTrustDeviceQuestion'.trParams({
+      'name': widget.peer.displayName,
+    });
+    final bool canTrust =
+        _permissions.isNotEmpty && !(legacy && !_acceptLegacy);
+    void decline() =>
+        Navigator.pop(context, const LanTrustDecision(trust: false));
+    void trust() => Navigator.pop(
+      context,
+      LanTrustDecision(
+        trust: true,
+        permissions: Set.unmodifiable(_permissions),
+        autoConnect: _autoConnect,
+        acceptInsecureLegacy: legacy && _acceptLegacy,
       ),
-      content: SingleChildScrollView(
+    );
+    final Widget body = SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -136,26 +152,37 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
             ),
           ],
         ),
-      ),
+      );
+    if (ThemeConfig.isApple) {
+      return EHGlassDialog(
+        settings: UIConfig.glassDialogSettings(context),
+        maxWidth: 340,
+        title: title,
+        content: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.5,
+          ),
+          child: Material(type: MaterialType.transparency, child: body),
+        ),
+        actions: [
+          GlassDialogAction(label: 'lanDoNotTrust'.tr, onPressed: decline),
+          // Glass actions have no disabled state, so it is only offered once
+          // trusting is allowed.
+          if (canTrust)
+            GlassDialogAction(label: 'lanTrustAndPair'.tr, onPressed: trust),
+        ],
+      );
+    }
+    return AlertDialog(
+      title: Text(title),
+      content: body,
       actions: [
         EHAppleTextButton(
-          onPressed:
-              () => Navigator.pop(context, const LanTrustDecision(trust: false)),
+          onPressed: decline,
           child: Text('lanDoNotTrust'.tr),
         ),
         EHAppleFilledButton(
-          onPressed:
-              _permissions.isEmpty || (legacy && !_acceptLegacy)
-                  ? null
-                  : () => Navigator.pop(
-                    context,
-                    LanTrustDecision(
-                      trust: true,
-                      permissions: Set.unmodifiable(_permissions),
-                      autoConnect: _autoConnect,
-                      acceptInsecureLegacy: legacy && _acceptLegacy,
-                    ),
-                  ),
+          onPressed: canTrust ? trust : null,
           child: Text('lanTrustAndPair'.tr),
         ),
       ],
@@ -203,20 +230,42 @@ Future<bool?> showLanPairingCodeDialog(
     final String? code = confirmation.verificationCode;
     return await Get.dialog<bool>(
       Builder(
-        builder:
-            (BuildContext context) => AlertDialog(
+        builder: (BuildContext context) {
+          final Widget body = SingleChildScrollView(
+            child:
+                code != null
+                    ? LanVerificationCode(code: code)
+                    : Text(
+                      'lanLegacyPairingWarning'.tr,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+          );
+          final String confirmLabel =
+              code != null
+                  ? 'lanPairingCodeMatches'.tr
+                  : 'lanLegacyPairingContinue'.tr;
+          if (ThemeConfig.isApple) {
+            return EHGlassDialog(
+              settings: UIConfig.glassDialogSettings(context),
+              title: confirmation.peer.displayName,
+              content: body,
+              actions: [
+                GlassDialogAction(
+                  label: 'cancel'.tr,
+                  onPressed: () => Navigator.pop(context, false),
+                ),
+                GlassDialogAction(
+                  label: confirmLabel,
+                  onPressed: () => Navigator.pop(context, true),
+                ),
+              ],
+            );
+          }
+          return AlertDialog(
               title: Text(confirmation.peer.displayName),
-              content: SingleChildScrollView(
-                child:
-                    code != null
-                        ? LanVerificationCode(code: code)
-                        : Text(
-                          'lanLegacyPairingWarning'.tr,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                          ),
-                        ),
-              ),
+              content: body,
               actions: [
                 EHAppleTextButton(
                   onPressed: () => Navigator.pop(context, false),
@@ -224,14 +273,11 @@ Future<bool?> showLanPairingCodeDialog(
                 ),
                 EHAppleFilledButton(
                   onPressed: () => Navigator.pop(context, true),
-                  child: Text(
-                    code != null
-                        ? 'lanPairingCodeMatches'.tr
-                        : 'lanLegacyPairingContinue'.tr,
-                  ),
+                  child: Text(confirmLabel),
                 ),
               ],
-            ),
+            );
+        },
       ),
       barrierDismissible: false,
     );

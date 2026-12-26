@@ -58,16 +58,16 @@ class _LanSharingPhoneViewState extends State<_LanSharingPhoneView> {
           ],
         ),
         if (service.incomingPairingRequests.isNotEmpty)
-          _group(context, 'lanIncomingPairingRequests'.tr, [
+          EHAppleSettingsGroup(title: 'lanIncomingPairingRequests'.tr, children: [
             for (final LanIncomingPairingRequest request
                 in service.incomingPairingRequests)
               _IncomingPairingTile(request: request),
           ]),
-        _group(context, 'lanNearbyDevices'.tr, [
+        EHAppleSettingsGroup(title: 'lanNearbyDevices'.tr, children: [
           _LanNearbyDevices(key: ValueKey(_searchGeneration)),
         ]),
         if (devices.length > 1)
-          _group(context, 'lanTrustedDevices'.tr, [
+          EHAppleSettingsGroup(title: 'lanTrustedDevices'.tr, children: [
             for (final TrustedLanDevice device in devices)
               _TrustedDeviceTile(
                 key: ValueKey(device.deviceId),
@@ -85,26 +85,6 @@ class _LanSharingPhoneViewState extends State<_LanSharingPhoneView> {
             ),
           ],
         ),
-      ],
-    );
-  }
-
-  /// The Material list drops group titles, so add them as rows there.
-  EHAppleSettingsGroup _group(
-    BuildContext context,
-    String title,
-    List<Widget> children,
-  ) {
-    if (ThemeConfig.isApple) {
-      return EHAppleSettingsGroup(title: title, children: children);
-    }
-    return EHAppleSettingsGroup(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-          child: Text(title, style: Theme.of(context).textTheme.titleSmall),
-        ),
-        ...children,
       ],
     );
   }
@@ -290,9 +270,23 @@ class _LanStatusCardViewState extends State<_LanStatusCard> {
       case LanStatusAction.enable:
         _run(() => _setLanSharingEnabled(true));
       case LanStatusAction.browse:
-        Get.to(() => LanGalleryListPage(title: state.device!.displayName));
+        toRoute(
+          Routes.lanGalleryList,
+          arguments: state.device!.displayName,
+        );
       case LanStatusAction.reconnect:
-        _run(() => lanSharingRuntime.reconnect(state.device!.deviceId));
+        _run(() async {
+          bool reconnected = false;
+          try {
+            reconnected = await lanSharingRuntime.reconnect(
+              state.device!.deviceId,
+            );
+          } finally {
+            if (!reconnected) {
+              toast('lanReconnectFailed'.tr);
+            }
+          }
+        });
       case LanStatusAction.repair:
         _run(() async {
           await widget.onRepair?.call(state.device!);

@@ -84,6 +84,38 @@ void main() {
     );
   });
 
+  test('devices saved before the split keep super-resolution only', () {
+    final DateTime now = DateTime.utc(2026, 8, 9, 12);
+    Map<String, dynamic> saved(Set<LanSharePermission> permissions) =>
+        TrustedLanDevice(
+            deviceId: _peerId,
+            displayName: 'Desktop',
+            identityPublicKey: _publicKey,
+            identityFingerprint: _fingerprint,
+            permissions: permissions,
+            autoConnect: true,
+            pairedAt: now,
+            lastSeenAt: now,
+          ).toJson()
+          ..remove('permissionSchema');
+
+    expect(
+      TrustedLanDevice.fromJson(
+        saved({LanSharePermission.ocrCompute}),
+      ).permissions,
+      {
+        LanSharePermission.ocrCompute,
+        LanSharePermission.superResolutionCompute,
+      },
+    );
+    expect(
+      TrustedLanDevice.fromJson(
+        saved({LanSharePermission.imageCache}),
+      ).permissions,
+      {LanSharePermission.imageCache},
+    );
+  });
+
   test('OCR and translation compute permissions stay independent', () {
     final DateTime now = DateTime.utc(2026, 8, 9, 12);
     final TrustedLanDevice ocrOnly = TrustedLanDevice(
@@ -1237,6 +1269,8 @@ class _FakeSession implements LanPeerSession {
     int size,
     Map<String, dynamic> image,
     String? contentType,
+    String? token,
+    String? certSha256,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,
@@ -1396,6 +1430,8 @@ class _UnifiedStateSession implements LanPeerSession, LanUnifiedStateSession {
     int size,
     Map<String, dynamic> image,
     String? contentType,
+    String? token,
+    String? certSha256,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,

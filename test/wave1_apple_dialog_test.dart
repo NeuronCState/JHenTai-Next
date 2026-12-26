@@ -203,7 +203,7 @@ void main() {
       findsNothing,
     );
 
-    await tester.tap(find.text('OK'));
+    await tester.tap(find.widgetWithText(CupertinoButton, 'lanRevokeTrust'));
     await tester.pumpAndSettle();
 
     expect(result, isTrue);

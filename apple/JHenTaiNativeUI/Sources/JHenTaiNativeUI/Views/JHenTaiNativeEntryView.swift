@@ -175,6 +175,7 @@ public struct JHenTaiRootView: View {
     @Environment(\.duoLayoutMetrics) private var duo
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dynamicTypeSize) private var userTypeSize
     @AppStorage("jhentai.lanFirstRunUnauthPromptShown") private var hasShownUnauthLanPrompt = false
     #if os(iOS)
     @State private var inactiveSince: Date?
@@ -274,7 +275,7 @@ public struct JHenTaiRootView: View {
         }
         .modifier(PairingAlertModifier(client: client, presentedSheet: presentedSheet))
         .modifier(LanOutgoingPairingAlert(client: client, isActive: presentedSheet == nil))
-        .dynamicTypeSize(JHAdaptiveChrome.typeSize(for: duo.viewportSize.width))
+        .dynamicTypeSize(JHAdaptiveChrome.typeSize(for: duo.viewportSize.width, user: userTypeSize))
         #if !os(macOS)
         .controlSize(JHAdaptiveChrome.controlSize(for: duo.viewportSize.width))
         #endif
@@ -489,44 +490,18 @@ public struct JHenTaiRootView: View {
             UserProfileSheetView(client: client, navModel: navModel)
         case .quickLan:
             NavigationStack {
-                VStack(spacing: 0) {
-                    #if os(macOS)
-                    HStack(spacing: 12) {
-                        Button {
-                            Task {
-                                do {
-                                    _ = try await client.setLanEnabled(true)
-                                    _ = try await client.setLanSilentMode(true)
-                                    isQuickLanSheetPresented = false
-                                    navModel.isLanSilentModePresented = true
-                                } catch {
-                                    client.showLocalToast(error.localizedDescription)
-                                }
-                            }
-                        } label: {
-                            Label(client.t("lanEnterSilentMode"), systemImage: "moon.stars.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
+                LanSharingSettingsView(
+                    client: client,
+                    navModel: navModel,
+                    onEnterSilentMode: {
+                        isQuickLanSheetPresented = false
+                        navModel.isLanSilentModePresented = true
+                    },
+                    onOpenGallery: { gallery in
+                        isQuickLanSheetPresented = false
+                        navModel.openGallery(gallery)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
-                    #endif
-                    LanSharingSettingsView(
-                        client: client,
-                        navModel: navModel,
-                        onEnterSilentMode: {
-                            isQuickLanSheetPresented = false
-                            navModel.isLanSilentModePresented = true
-                        },
-                        onOpenGallery: { gallery in
-                            isQuickLanSheetPresented = false
-                            navModel.openGallery(gallery)
-                        }
-                    )
-                }
+                )
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(client.t("done")) {

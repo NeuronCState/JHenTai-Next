@@ -24,13 +24,16 @@ import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_mouse_button_listener.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:jhentai/src/widget/tap_zone_guide_overlay.dart';
+import 'package:jhentai/src/service/reader_translation_setup_service.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../../config/edition_config.dart';
 import '../../config/ui_config.dart';
 import '../../config/theme_config.dart';
 import '../../service/gallery_download/gallery_download_service.dart';
 import '../../setting/fish_audio_setting.dart';
+import '../../setting/image_translation_setting.dart';
 import '../../setting/keyboard_shortcut_setting.dart';
 import '../../setting/read_setting.dart';
 import '../../utils/route_util.dart';
@@ -51,9 +54,9 @@ import 'package:jhentai/src/widget/eh_app_bar.dart';
 enum _ImageTranslationMenuAction {
   start,
   retranslate,
-  settings,
   toggleOverlay,
   toggleFloatingBall,
+  settings,
 }
 
 /// Actions offered by the read-page top-right voice button dropdown.
@@ -552,7 +555,8 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   )
                 : const BackButton(color: UIConfig.readPageButtonColor),
             actions: [
-              if (GetPlatform.isDesktop &&
+              if (!isLiteEdition &&
+                  GetPlatform.isDesktop &&
                   state.readPageInfo.gid != null &&
                   (state.readPageInfo.mode == ReadMode.downloaded ||
                       state.readPageInfo.mode == ReadMode.archive) &&
@@ -633,6 +637,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   ),
                 ),
               ),
+              if (!imageTranslationSetting.isUnavailableInLite)
               GetBuilder<ReadPageLogic>(
                 id: logic.translationMenuId,
                 builder: (_) {
@@ -666,7 +671,10 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                               ),
                               items: [
                                 GlassMenuItem(
-                                  title: 'imageTranslationStart'.tr,
+                                  title: (logic.isTranslationOn
+                                          ? 'readerTranslationTurnOff'
+                                          : 'readerTranslationTurnOn')
+                                      .tr,
                                   icon: const Icon(Icons.play_arrow),
                                   onTap: () =>
                                       _handleImageTranslationMenuAction(
@@ -681,15 +689,6 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                                       _handleImageTranslationMenuAction(
                                     context,
                                     _ImageTranslationMenuAction.retranslate,
-                                  ),
-                                ),
-                                GlassMenuItem(
-                                  title: 'imageTranslationSettings'.tr,
-                                  icon: const Icon(Icons.settings),
-                                  onTap: () =>
-                                      _handleImageTranslationMenuAction(
-                                    context,
-                                    _ImageTranslationMenuAction.settings,
                                   ),
                                 ),
                                 GlassMenuItem(
@@ -708,6 +707,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                                     _ImageTranslationMenuAction.toggleOverlay,
                                   ),
                                 ),
+                                if (!GetPlatform.isDesktop)
                                 GlassMenuItem(
                                   title: (readSetting
                                           .enableTranslationFloatingBall.value
@@ -725,6 +725,15 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                                     context,
                                     _ImageTranslationMenuAction
                                         .toggleFloatingBall,
+                                  ),
+                                ),
+                                GlassMenuItem(
+                                  title: 'imageTranslationSettings'.tr,
+                                  icon: const Icon(Icons.settings),
+                                  onTap: () =>
+                                      _handleImageTranslationMenuAction(
+                                    context,
+                                    _ImageTranslationMenuAction.settings,
                                   ),
                                 ),
                               ],
@@ -751,7 +760,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   );
                 },
               ),
-              _buildVoiceTopBarButton(context),
+              if (!isLiteEdition) _buildVoiceTopBarButton(context),
               if (readSetting.enableBottomMenu.isFalse)
                 Padding(
                   padding: const EdgeInsets.symmetric(
@@ -806,19 +815,18 @@ class _ReadPageBodyState extends State<_ReadPageBody>
       items: [
         _translationMenuItem(
           _ImageTranslationMenuAction.start,
-          Icons.play_arrow,
-          'imageTranslationStart'.tr,
+          logic.isTranslationOn ? Icons.stop : Icons.play_arrow,
+          (logic.isTranslationOn
+                  ? 'readerTranslationTurnOff'
+                  : 'readerTranslationTurnOn')
+              .tr,
         ),
         _translationMenuItem(
           _ImageTranslationMenuAction.retranslate,
           Icons.refresh,
           'imageTranslationRetranslate'.tr,
         ),
-        _translationMenuItem(
-          _ImageTranslationMenuAction.settings,
-          Icons.settings,
-          'imageTranslationSettings'.tr,
-        ),
+        const PopupMenuDivider(),
         _translationMenuItem(
           _ImageTranslationMenuAction.toggleOverlay,
           overlayVisible ? Icons.visibility_off : Icons.visibility,
@@ -826,6 +834,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
               ? 'imageTranslationHide'.tr
               : 'imageTranslationShow'.tr,
         ),
+        if (!GetPlatform.isDesktop)
         _translationMenuItem(
           _ImageTranslationMenuAction.toggleFloatingBall,
           readSetting.enableTranslationFloatingBall.value
@@ -835,6 +844,11 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   ? 'imageTranslationFloatingBallHide'
                   : 'imageTranslationFloatingBallShow')
               .tr,
+        ),
+        _translationMenuItem(
+          _ImageTranslationMenuAction.settings,
+          Icons.settings,
+          'imageTranslationSettings'.tr,
         ),
       ],
     );
@@ -850,7 +864,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
   ) {
     switch (action) {
       case _ImageTranslationMenuAction.start:
-        logic.startImageTranslation(context);
+        logic.toggleContinuousTranslation();
         break;
       case _ImageTranslationMenuAction.retranslate:
         logic.retranslateCurrentImage(context);
@@ -992,6 +1006,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
           Icons.refresh,
           'readerVoiceRespeak'.tr,
         ),
+        const PopupMenuDivider(),
         _voiceMenuItem(
           _VoiceMenuAction.toggleFloatingBall,
           ballVisible
@@ -1043,7 +1058,9 @@ class _ReadPageBodyState extends State<_ReadPageBody>
         children: [
           Icon(icon, size: 20),
           const SizedBox(width: 10),
-          Text(label),
+          Flexible(
+            child: Text(label, overflow: TextOverflow.ellipsis),
+          ),
         ],
       ),
     );
@@ -1060,7 +1077,9 @@ class _ReadPageBodyState extends State<_ReadPageBody>
         children: [
           Icon(icon, size: 20),
           const SizedBox(width: 12),
-          Text(label),
+          Flexible(
+            child: Text(label, overflow: TextOverflow.ellipsis),
+          ),
         ],
       ),
     );
@@ -1073,10 +1092,16 @@ class _ReadPageBodyState extends State<_ReadPageBody>
       left: 0,
       right: 0,
       child: Center(
-        child: GetBuilder<ImageTranslationService>(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildTranslationDownloadProgress(),
+            GetBuilder<ImageTranslationService>(
           id: ImageTranslationService.batchProgressId,
           builder: (_) {
-            if (!imageTranslationService.isBatchTranslating) {
+            // Pages translated ahead of time should not distract from reading.
+            if (!imageTranslationService.isBatchTranslating ||
+                logic.continuousTranslation.isWorkingAhead) {
               return const SizedBox.shrink();
             }
             return Material(
@@ -1116,7 +1141,9 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                     ),
                     const SizedBox(width: 4),
                     InkWell(
-                      onTap: imageTranslationService.cancelBatch,
+                      onTap: logic.isTranslationOn
+                          ? logic.toggleContinuousTranslation
+                          : imageTranslationService.cancelBatch,
                       borderRadius: BorderRadius.circular(12),
                       child: const Padding(
                         padding: EdgeInsets.all(2),
@@ -1128,27 +1155,78 @@ class _ReadPageBodyState extends State<_ReadPageBody>
               ),
             );
           },
+            ),
+          ],
         ),
       ),
     );
   }
 
+  /// Shown while the models for translation are downloading.
+  Widget _buildTranslationDownloadProgress() {
+    return GetBuilder<ReaderTranslationSetupService>(
+      init: readerTranslationSetupService,
+      global: false,
+      autoRemove: false,
+      id: ReaderTranslationSetupService.updateId,
+      builder: (ReaderTranslationSetupService setup) {
+        if (!setup.isDownloading || !logic.isTranslationOn) {
+          return const SizedBox.shrink();
+        }
+        return Material(
+          color: Colors.black87,
+          borderRadius: BorderRadius.circular(18),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'readerTranslationDownloading'.trParams({
+                    'progress': '${(setup.progress * 100).floor()}',
+                  }),
+                  style: const TextStyle(color: Colors.white, fontSize: 12),
+                ),
+                const SizedBox(width: 4),
+                InkWell(
+                  onTap: logic.toggleContinuousTranslation,
+                  borderRadius: BorderRadius.circular(12),
+                  child: const Padding(
+                    padding: EdgeInsets.all(2),
+                    child: Icon(Icons.close, color: Colors.white, size: 16),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget buildFloatingTranslationBall(BuildContext context) {
+    // The setting defaults to on, so desktop cannot tell an explicit opt-in
+    // apart: keep the ball off there.
+    if (GetPlatform.isDesktop ||
+        imageTranslationSetting.isUnavailableInLite) {
+      return const SizedBox.shrink();
+    }
     return Obx(
       () => readSetting.enableTranslationFloatingBall.isFalse
           ? const SizedBox.shrink()
           : GetBuilder<ImageTranslationService>(
               id: ImageTranslationService.batchProgressId,
               builder: (_) => ReaderFloatingTranslationBall(
-                isTranslating: imageTranslationService.isBatchTranslating,
+                isTranslating: logic.isTranslationOn,
                 positionStore: logic.readerFloatingBallPositionStore,
-                onTap: () => logic.toggleFloatingTranslation(context),
+                onTap: logic.toggleContinuousTranslation,
               ),
             ),
     );
   }
 
   Widget buildFloatingVoiceBall(BuildContext context) {
+    if (isLiteEdition) return const SizedBox.shrink();
     return Obx(
       () => fishAudioSetting.enableVoiceFloatingBall.isFalse
           ? const SizedBox.shrink()
@@ -1580,6 +1658,7 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                         logic.saveReadDirection(value),
                   ),
                 ),
+          if (GetPlatform.isMobile)
           ThemeConfig.isApple
               ? EHGlassMenu(
                   trigger: const Icon(

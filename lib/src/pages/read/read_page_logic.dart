@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io' as io;
 import 'dart:math';
 
-import 'package:path/path.dart' as path;
 
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart';
@@ -31,7 +30,9 @@ import 'package:jhentai/src/service/context_translation_service.dart';
 import 'package:jhentai/src/service/engine/context_translation_contract.dart';
 import 'package:jhentai/src/service/reader_image_prefetch_queue.dart';
 import 'package:jhentai/src/service/lan_protocol_v2.dart';
+import 'package:jhentai/src/service/reader_continuous_translation.dart';
 import 'package:jhentai/src/service/reader_pipeline_scheduler.dart';
+import 'package:jhentai/src/service/reader_translation_setup_service.dart';
 import 'package:jhentai/src/service/reader_image_retry_controller.dart';
 import 'package:jhentai/src/service/reader_performance_governor.dart';
 import 'package:jhentai/src/service/super_resolution_service.dart';
@@ -61,6 +62,8 @@ import '../../service/lan_sharing_runtime.dart';
 import '../../service/lan_device_trust_service.dart';
 import '../../service/fish_audio_page_turn.dart';
 import '../../service/fish_audio_speech_service.dart';
+import '../../service/gallery_download/gallery_download_service.dart'
+    show DownloadStatus;
 import '../../service/gallery_download/gallery_images_retainer.dart';
 import '../../service/read_progress_service.dart';
 import '../../setting/fish_audio_setting.dart';
@@ -72,7 +75,9 @@ import '../../utils/eh_spider_parser.dart';
 import '../../utils/route_util.dart';
 import '../../utils/toast_util.dart';
 import '../../widget/auto_mode_interval_dialog.dart';
+import '../../widget/eh_alert_dialog.dart';
 import '../../widget/eh_image.dart';
+import '../../widget/gguf_model_manager.dart';
 import '../../widget/image_translation_config_sheet.dart';
 import '../../widget/reader_voice_config_sheet.dart';
 import '../../widget/loading_state_indicator.dart';
@@ -219,6 +224,49 @@ class ReadPageLogic extends GetxController
       readerBookmarkFloatingBallPositionStore;
   late final ReaderFloatingBallPositionStore
       readerVoiceFloatingBallPositionStore;
+
+  /// Pages kept translated from the reading position on, unless the user
+  /// chose to translate the whole rest of the gallery.
+  static const int _translationWindowSize = 3;
+
+  late final ReaderContinuousTranslation continuousTranslation =
+      ReaderContinuousTranslation(
+    window: () => continuousTranslationWindow(
+      current: state.readPageInfo.currentImageIndex,
+      visible: _translationViewport.visible,
+      pageCount: state.readPageInfo.pageCount,
+      count: imageTranslationSetting.translateSubsequentPages.value
+          ? null
+          : _translationWindowSize,
+    ),
+    visiblePages: () => <int>{
+      state.readPageInfo.currentImageIndex,
+      if (_translationViewport.visible
+          .contains(state.readPageInfo.currentImageIndex))
+        ..._translationViewport.visible,
+    },
+    stateOf: _continuousPageState,
+    translate: _translateContinuousPages,
+    cancelActive: () {
+      imageTranslationService.cancelBatch();
+      _cancelInpaintingTasks();
+    },
+    onSetupRequired: () => unawaited(_recoverTranslationSetup()),
+    onRepeatedFailure: () {
+      _translationOn = false;
+      toast('readerTranslationPaused'.tr);
+      _updateTranslationControls();
+    },
+    batchSize: () => _useContextTranslation
+        ? imageTranslationSetting.contextBatchSize.value.pageCount
+        : 1,
+  );
+
+  /// The switch as shown to the user; already on while models download.
+  bool _translationOn = false;
+  bool _translationSetupRecovered = false;
+
+  bool get isTranslationOn => _translationOn;
 
   late final FishAudioPageTurnController _voicePageTurn =
       FishAudioPageTurnController(
@@ -626,6 +674,8 @@ class ReadPageLogic extends GetxController
     if (!delayInitCompleter.isCompleted) {
       delayInitCompleter.complete();
     }
+
+    unawaited(_restoreContinuousTranslation());
   }
 
   Future<void> _maybeShowTapZoneGuide() async {
@@ -656,6 +706,8 @@ class ReadPageLogic extends GetxController
 
     // Leaving the gallery must stop any in-flight translation batch so the
     // OCR/API work is not carried on in the background.
+    _translationOn = false;
+    continuousTranslation.stop();
     imageTranslationService.cancelBatch();
     _voicePageTurn.dispose();
     unawaited(fishAudioSpeechService.stop());
@@ -1739,6 +1791,7 @@ class ReadPageLogic extends GetxController
     // handleSlide already moved currentImageIndex, so recordReadProgress will
     // not see this as a page change.
     _voicePageTurn.onPageChanged((pageNo - 1).toInt());
+    continuousTranslation.onPageChanged();
   }
 
   /// Sync thumbnails after user scrolling to image whose index is [targetImageIndex]
@@ -1869,19 +1922,227 @@ class ReadPageLogic extends GetxController
     updateSafely([readerBookmarkId]);
   }
 
-  Future<void> toggleFloatingTranslation(BuildContext context) async {
-    if (imageTranslationService.isBatchTranslating) {
-      imageTranslationService.cancelBatch();
-      _cancelInpaintingTasks();
-      state.showImageTranslationOverlay = false;
-      updateSafely([translationMenuId, readerFloatingBallId]);
-      layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
+  void _updateTranslationControls() {
+    if (isClosed) {
       return;
     }
-    state.showImageTranslationOverlay = true;
     updateSafely([translationMenuId, readerFloatingBallId]);
+    // The floating ball and the progress banner listen here.
+    imageTranslationService.update([ImageTranslationService.batchProgressId]);
     layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
-    await startImageTranslation(context);
+  }
+
+  /// The one translation switch: the current page first, the next pages ahead
+  /// of time, remembered for this gallery.
+  Future<void> toggleContinuousTranslation() async {
+    if (_translationOn) {
+      _translationOn = false;
+      continuousTranslation.stop();
+      readerTranslationSetupService.cancelDownload();
+      state.showImageTranslationOverlay = false;
+      _updateTranslationControls();
+      await _rememberTranslation(false);
+      return;
+    }
+    if (state.readPageInfo.mode == ReadMode.local) {
+      toast('imageTranslationSourceUnavailable'.tr);
+      return;
+    }
+    _translationSetupRecovered = false;
+    await _startContinuousTranslation(askToDownload: true);
+  }
+
+  Future<void> _restoreContinuousTranslation() async {
+    if (state.readPageInfo.mode == ReadMode.local ||
+        !await readerTranslationSetupService.isEnabledFor(
+          state.readPageInfo.readProgressRecordStorageKey,
+        ) ||
+        isClosed ||
+        _translationOn) {
+      return;
+    }
+    await _startContinuousTranslation(askToDownload: false);
+  }
+
+  Future<void> _startContinuousTranslation({
+    required bool askToDownload,
+  }) async {
+    TranslationSetupStatus status =
+        await readerTranslationSetupService.prepare();
+    if (isClosed) {
+      return;
+    }
+    if (status == TranslationSetupStatus.unavailable) {
+      if (askToDownload) {
+        toast('liteEditionUnavailableTitle'.tr);
+      }
+      return;
+    }
+    if (status == TranslationSetupStatus.needsDownload) {
+      if (!askToDownload || !await _confirmModelDownload() || isClosed) {
+        return;
+      }
+      status = TranslationSetupStatus.downloading;
+    }
+    _translationOn = true;
+    state.showImageTranslationOverlay = true;
+    _updateTranslationControls();
+    await _rememberTranslation(true);
+    if (status == TranslationSetupStatus.downloading) {
+      bool ready = false;
+      try {
+        ready = await readerTranslationSetupService.downloadMissing();
+      } on Object {
+        if (!isClosed) {
+          toast('readerTranslationDownloadFailed'.tr);
+        }
+      }
+      unawaited(GgufModelManagerController.instance.refreshStates());
+      if (isClosed) {
+        return;
+      }
+      if (!ready) {
+        _translationOn = false;
+        _updateTranslationControls();
+        return;
+      }
+    }
+    if (!isClosed && _translationOn) {
+      continuousTranslation.start();
+    }
+  }
+
+  Future<bool> _confirmModelDownload() async {
+    final String models = readerTranslationSetupService
+        .missingModels()
+        .map(
+          (model) => model.size.isEmpty
+              ? model.name
+              : '${model.name} (${model.size})',
+        )
+        .join('\n');
+    return await Get.dialog<bool>(
+          EHDialog(
+            title: 'readerTranslationDownloadTitle'.tr,
+            content: 'readerTranslationDownloadHint'.trParams({
+              'models': models,
+            }),
+          ),
+        ) ==
+        true;
+  }
+
+  Future<void> _rememberTranslation(bool enabled) =>
+      readerTranslationSetupService.setEnabledFor(
+        state.readPageInfo.readProgressRecordStorageKey,
+        enabled,
+      );
+
+  /// An engine went away, e.g. the computer disconnected: switch to another
+  /// one that works, once, or pause and say why.
+  Future<void> _recoverTranslationSetup() async {
+    if (!_translationSetupRecovered) {
+      _translationSetupRecovered = true;
+      final TranslationSetupStatus status =
+          await readerTranslationSetupService.prepare();
+      if (isClosed || !_translationOn) {
+        return;
+      }
+      if (status == TranslationSetupStatus.ready) {
+        continuousTranslation.start();
+        return;
+      }
+    }
+    _translationOn = false;
+    toast('readerTranslationSetupRequired'.tr);
+    _updateTranslationControls();
+  }
+
+  bool get _useContextTranslation =>
+      imageTranslationSetting.contextBatchSize.value != ContextBatchSize.one &&
+      imageTranslationService.engineRegistry.selectedContextTranslation != null;
+
+  ContinuousPageState _continuousPageState(int index) {
+    final GalleryImage? image = state.images[index];
+    if (image == null ||
+        (state.readPageInfo.mode != ReadMode.online && image.path == null) ||
+        (state.readPageInfo.mode == ReadMode.downloaded &&
+            image.downloadStatus != DownloadStatus.downloaded)) {
+      return ContinuousPageState.waiting;
+    }
+    final ImageTranslationRequest? request =
+        state.imageTranslationRequests[index];
+    if (request == null) {
+      return ContinuousPageState.pending;
+    }
+    return switch (imageTranslationService.resultFor(request.cacheKey).status) {
+      ImageTranslationStatus.success ||
+      ImageTranslationStatus.noText =>
+        ContinuousPageState.done,
+      ImageTranslationStatus.recognizing ||
+      ImageTranslationStatus.translating =>
+        ContinuousPageState.waiting,
+      _ => ContinuousPageState.pending,
+    };
+  }
+
+  static const Set<String> _translationSetupErrors = <String>{
+    'OCR_NOT_CONFIGURED',
+    'OCR_UNSUPPORTED_PLATFORM',
+    'TRANSLATOR_NOT_CONFIGURED',
+    'API_CONFIGURATION_REQUIRED',
+    'HOST_TRANSLATION_NOT_READY',
+    'ENGINE_NOT_READY',
+    'TRANSLATION_UNAVAILABLE',
+    'TRANSLATION_NOT_INSTALLED',
+    'UNSUPPORTED_COMBINATION',
+  };
+
+  Future<Map<int, ContinuousPageOutcome>> _translateContinuousPages(
+    List<int> pages,
+  ) async {
+    final BuildContext? context = Get.context;
+    if (isClosed || context == null) {
+      return <int, ContinuousPageOutcome>{
+        for (final int page in pages) page: ContinuousPageOutcome.cancelled,
+      };
+    }
+    final int generation = imageTranslationService.beginBatch(pages.length);
+    try {
+      if (pages.length > 1) {
+        await _translatePagesWithContext(
+          pages,
+          context,
+          imageTranslationSetting.contextBatchSize.value,
+          generation,
+        );
+      } else {
+        await _translatePagesIndividually(pages, context, generation);
+      }
+    } finally {
+      imageTranslationService.endBatch(generation);
+    }
+    return <int, ContinuousPageOutcome>{
+      for (final int page in pages) page: _continuousOutcome(page),
+    };
+  }
+
+  ContinuousPageOutcome _continuousOutcome(int index) {
+    final ImageTranslationResult result = imageTranslationService.resultFor(
+      state.imageTranslationRequests[index]?.cacheKey ?? _batchPageKey(index),
+    );
+    if (result.needsConfiguration ||
+        _translationSetupErrors.contains(result.errorMessage)) {
+      return ContinuousPageOutcome.setupRequired;
+    }
+    return switch (result.status) {
+      ImageTranslationStatus.success ||
+      ImageTranslationStatus.noText =>
+        ContinuousPageOutcome.done,
+      ImageTranslationStatus.canceled => ContinuousPageOutcome.cancelled,
+      ImageTranslationStatus.downloadError => ContinuousPageOutcome.retry,
+      _ => ContinuousPageOutcome.failed,
+    };
   }
 
   void _cancelInpaintingTasks() {
@@ -2066,6 +2327,7 @@ class ReadPageLogic extends GetxController
 
     state.readPageInfo.currentImageIndex = index;
     _voicePageTurn.onPageChanged(index);
+    continuousTranslation.onPageChanged();
 
     /// The thumbnail strip is only on screen while the menu is open; skip its
     /// rebuild when the menu is closed.
@@ -2377,6 +2639,7 @@ class ReadPageLogic extends GetxController
   }
 
   Future<void> openImageTranslationConfig(BuildContext context) async {
+    final String configurationBefore = imageTranslationService.configurationKey;
     restoreImmersiveMode();
     if (styleSetting.isInDesktopLayout || styleSetting.isInTabletLayout) {
       await _showImageTranslationDrawer(context);
@@ -2391,6 +2654,18 @@ class ReadPageLogic extends GetxController
         ),
       );
     }
+    if (isClosed) {
+      return;
+    }
+    if (_translationOn &&
+        configurationBefore != imageTranslationService.configurationKey) {
+      // Translate again with the new settings, starting at the current page.
+      for (final ImageTranslationRequest request
+          in state.imageTranslationRequests.values) {
+        imageTranslationService.removeResult(request.cacheKey);
+      }
+    }
+    continuousTranslation.retryFailed();
     applyCurrentImmersiveMode();
     state.focusNode.requestFocus();
   }
@@ -2455,42 +2730,6 @@ class ReadPageLogic extends GetxController
         );
       },
     );
-  }
-
-  Future<void> _translateCurrentImage(BuildContext context) async {
-    final int startIndex = state.readPageInfo.currentImageIndex;
-    final bool translateSubsequent =
-        imageTranslationSetting.translateSubsequentPages.value;
-    final ContextBatchSize contextSize =
-        imageTranslationSetting.contextBatchSize.value;
-    final bool useContext = contextSize != ContextBatchSize.one &&
-        imageTranslationService.engineRegistry.selectedContextTranslation !=
-            null;
-    final List<int> order = translateSubsequent
-        ? useContext
-            ? <int>[
-                for (int index = startIndex;
-                    index < state.readPageInfo.pageCount;
-                    index++)
-                  index,
-              ]
-            : await _buildTranslationOrder(startIndex)
-        : [startIndex];
-    final int generation = imageTranslationService.beginBatch(order.length);
-    try {
-      if (useContext) {
-        await _translatePagesWithContext(
-          order,
-          context,
-          contextSize,
-          generation,
-        );
-      } else {
-        await _translatePagesIndividually(order, context, generation);
-      }
-    } finally {
-      imageTranslationService.endBatch(generation);
-    }
   }
 
   Future<void> _translatePagesIndividually(
@@ -2693,53 +2932,6 @@ class ReadPageLogic extends GetxController
     }
   }
 
-  /// Orders the pages to translate: the current page first, then the other
-  /// pages (only those from the current page onward — earlier pages are not
-  /// re-translated) whose images are already ready, then the pages whose
-  /// images are still loading (translated last so a loading page doesn't stall
-  /// the batch).
-  Future<List<int>> _buildTranslationOrder(int startIndex) async {
-    final List<int> indices = [
-      for (var i = startIndex; i < state.readPageInfo.pageCount; i++) i,
-    ];
-    // Resolve the disk-cache directory once for all online-mode probes.
-    final String? cacheDirectory = state.readPageInfo.mode == ReadMode.online
-        ? await getExtendedImageDiskCacheDirectory()
-        : null;
-    final List<bool> readyFlags = await Future.wait(
-      indices.map((index) => _isPageImageReady(index, cacheDirectory)),
-    );
-    final List<int> ready = [];
-    final List<int> deferred = [];
-    for (var i = 0; i < indices.length; i++) {
-      (readyFlags[i] ? ready : deferred).add(indices[i]);
-    }
-    return [...ready, ...deferred];
-  }
-
-  /// Whether the page's source image is already available locally so
-  /// translating it won't wait on a slow network fetch.
-  Future<bool> _isPageImageReady(int index, [String? cacheDirectory]) async {
-    final GalleryImage? image = state.images[index];
-    if (image == null) {
-      return false;
-    }
-    final ReadMode mode = state.readPageInfo.mode;
-    if (mode != ReadMode.online) {
-      // Local images are immediately available (no network wait), so ordering
-      // only needs the current page first. A missing file fails gracefully
-      // during translation.
-      return image.path != null;
-    }
-    // Online: ready when the image is already in the extended_image disk cache
-    // (the reader / prefetch queue fills it as pages are viewed).
-    final String url = effectiveEHImageUrl(image.url);
-    final String cacheKey = normalizedImageCacheKey(url);
-    final String directory =
-        cacheDirectory ?? await getExtendedImageDiskCacheDirectory();
-    return io.File(path.join(directory, cacheKey)).exists();
-  }
-
   /// Runs a page's OCR stage. Any exception is converted into a terminal
   /// observable status so the batch never counts an OCR exception as success.
   Future<RecognizedImage?> _safeRecognize(
@@ -2774,11 +2966,6 @@ class ReadPageLogic extends GetxController
       force: true,
     );
   }
-
-  /// Starts the translation flow for the current page (honouring the
-  /// translate-subsequent-pages scope setting).
-  Future<void> startImageTranslation(BuildContext context) =>
-      _translateCurrentImage(context);
 
   Future<void> _pushReadSettingPage() async {
     restoreImmersiveMode();

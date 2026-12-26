@@ -64,6 +64,7 @@ public struct DownloadsView: View {
     @State private var moveGroupTarget: DownloadedGalleryDTO?
     @State private var customGroupName: String = ""
     @State private var pendingDeleteGallery: DownloadedGalleryDTO?
+    @State private var pendingReDownloadGallery: DownloadedGalleryDTO?
     @State private var pendingDeleteArchive: DownloadedArchiveDTO?
 
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
@@ -146,16 +147,10 @@ public struct DownloadsView: View {
 
                         if !groups.isEmpty {
                             Divider()
-                            Button {
-                                selectedGroup = nil
-                            } label: {
-                                Label(l10n.t("allGroups"), systemImage: selectedGroup == nil ? "checkmark" : "")
-                            }
-                            ForEach(groups, id: \.self) { group in
-                                Button {
-                                    selectedGroup = group
-                                } label: {
-                                    Label(group, systemImage: selectedGroup == group ? "checkmark" : "")
+                            Picker(l10n.t("group"), selection: $selectedGroup) {
+                                Text(l10n.t("allGroups")).tag(String?.none)
+                                ForEach(groups, id: \.self) { group in
+                                    Text(group).tag(String?.some(group))
                                 }
                             }
                         }
@@ -216,6 +211,25 @@ public struct DownloadsView: View {
             }
         } message: {
             Text(l10n.t("confirmDeleteMessage"))
+        }
+        .confirmationDialog(
+            l10n.t("reDownload"),
+            isPresented: Binding(
+                get: { !client.isLocked && pendingReDownloadGallery != nil },
+                set: { if !$0 { pendingReDownloadGallery = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingReDownloadGallery
+        ) { item in
+            Button(l10n.t("reDownload"), role: .destructive) {
+                pendingReDownloadGallery = nil
+                Task { await reDownloadGallery(item) }
+            }
+            Button(l10n.t("cancel"), role: .cancel) {
+                pendingReDownloadGallery = nil
+            }
+        } message: { _ in
+            Text(l10n.t("reDownloadConfirm"))
         }
         .task { await loadSummary() }
         .task(id: segment) {
@@ -567,20 +581,23 @@ public struct DownloadsView: View {
 
         Divider()
 
-        Button {
-            Task { await pauseOrResumeGallery(item) }
-        } label: {
-            let isPaused = item.status.lowercased().contains("pause")
-            Label(isPaused ? l10n.t("resume") : l10n.t("pause"), systemImage: isPaused ? "play.fill" : "pause.fill")
+        let status = client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)?.status ?? item.status
+        if status != "downloaded" {
+            Button {
+                Task { await pauseOrResumeGallery(item) }
+            } label: {
+                let isPaused = status.lowercased().contains("pause")
+                Label(isPaused ? l10n.t("resume") : l10n.t("pause"), systemImage: isPaused ? "play.fill" : "pause.fill")
+            }
+
+            Button {
+                Task { await retryGallery(item) }
+            } label: {
+                Label(l10n.t("retry"), systemImage: "arrow.clockwise")
+            }
         }
 
-        Button {
-            Task { await retryGallery(item) }
-        } label: {
-            Label(l10n.t("retry"), systemImage: "arrow.clockwise")
-        }
-
-        if (client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)?.status ?? item.status) == "downloaded" {
+        if status == "downloaded" {
             Button {
                 Task {
                     do {
@@ -599,7 +616,7 @@ public struct DownloadsView: View {
         }
 
         Button {
-            Task { await reDownloadGallery(item) }
+            pendingReDownloadGallery = item
         } label: {
             Label(l10n.t("reDownload"), systemImage: "arrow.triangle.2.circlepath")
         }
@@ -637,11 +654,15 @@ public struct DownloadsView: View {
             Label(l10n.t("readArchive"), systemImage: "book.fill")
         }
 
-        Button {
-            Task { await pauseOrResumeArchive(item) }
-        } label: {
-            let isPaused = item.status.lowercased().contains("pause")
-            Label(isPaused ? l10n.t("resume") : l10n.t("pause"), systemImage: isPaused ? "play.fill" : "pause.fill")
+        let live = client.liveDownloadProgress(kind: "archive", gid: item.gid, summaryStatus: item.status)
+        let status = live?.status ?? item.status
+        if (live?.progress ?? item.progress) < 1.0 && !status.lowercased().contains("completed") {
+            Button {
+                Task { await pauseOrResumeArchive(item) }
+            } label: {
+                let isPaused = status.lowercased().contains("pause")
+                Label(isPaused ? l10n.t("resume") : l10n.t("pause"), systemImage: isPaused ? "play.fill" : "pause.fill")
+            }
         }
 
         Divider()
@@ -722,6 +743,7 @@ public struct DownloadsView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(client.t(isPaused ? "resumeDownload" : "pauseDownload"))
                     }
 
                     ProgressView(value: progress)
@@ -802,8 +824,10 @@ public struct DownloadsView: View {
                             Image(systemName: isPaused ? "play.circle.fill" : "pause.circle.fill")
                                 .font(.title3)
                                 .foregroundStyle(.tint)
+                                .jhTouchTarget(outset: 11)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(client.t(isPaused ? "resumeDownload" : "pauseDownload"))
                     }
 
                     ProgressView(value: progress)

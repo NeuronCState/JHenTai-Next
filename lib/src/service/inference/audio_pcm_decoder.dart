@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -34,7 +35,14 @@ class AudioPcmDecoder {
     // Pure-Dart fast path for standard RIFF/WAVE files (zero platform overhead).
     final Uint8List bytes = await file.readAsBytes();
     if (_looksLikeWav(bytes)) {
-      return decodeWavBytesToPcm16k(bytes, maxSamples: maxSamples);
+      try {
+        return await Isolate.run(
+          () => decodeWavBytesToPcm16k(bytes, maxSamples: maxSamples),
+        );
+      } on FormatException {
+        // An encoding this decoder does not know, e.g. ADPCM: the platform
+        // decoder or ffmpeg may.
+      }
     }
 
     if (Platform.isMacOS || Platform.isIOS || Platform.isAndroid) {
@@ -207,6 +215,11 @@ class AudioPcmDecoder {
           data.getUint32(payloadStart + 4, Endian.little),
         );
         bitsPerSample = data.getUint16(payloadStart + 14, Endian.little);
+        // WAVE_FORMAT_EXTENSIBLE, usual for 24-bit recordings: the real format
+        // is the first field of the sub-format GUID.
+        if (audioFormat == 0xFFFE && safeSize >= 26) {
+          audioFormat = data.getUint16(payloadStart + 24, Endian.little);
+        }
       } else if (chunkId == 'data') {
         dataOffset = payloadStart;
         dataLength = safeSize;

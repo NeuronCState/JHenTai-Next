@@ -8,7 +8,6 @@ import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
-import 'package:jhentai/src/pages/setting/network/lan/lan_gallery_list_page.dart';
 import 'package:jhentai/src/pages/setting/network/lan/lan_sharing_card_state.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
@@ -22,6 +21,7 @@ import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
 import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
@@ -44,7 +44,7 @@ Future<bool?> showLanRevokeTrustConfirmationDialog(
         title: 'lanRevokeTrust'.tr,
         message: 'lanRevokeTrustHint'.trParams({'name': deviceName}),
         cancelLabel: 'cancel'.tr,
-        confirmLabel: 'OK'.tr,
+        confirmLabel: 'lanRevokeTrust'.tr,
         onCancel: () => navigator.pop(false),
         onConfirm: () => navigator.pop(true),
       ),
@@ -61,9 +61,14 @@ Future<bool?> showLanRevokeTrustConfirmationDialog(
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text('cancel'.tr),
             ),
-            EHAppleFilledButton(
+            EHAppleTextButton(
               onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: Text('OK'.tr),
+              child: Text(
+                'lanRevokeTrust'.tr,
+                style: TextStyle(
+                  color: Theme.of(dialogContext).colorScheme.error,
+                ),
+              ),
             ),
           ],
         ),
@@ -170,7 +175,7 @@ class _AppleLanRevokeTrustDialog extends StatelessWidget {
                         Expanded(
                           child: _AppleDialogAction(
                             label: confirmLabel,
-                            foregroundColor: primaryText,
+                            foregroundColor: Theme.of(context).colorScheme.error,
                             backgroundColor: buttonFill,
                             borderColor: buttonBorder,
                             onPressed: onConfirm,
@@ -317,20 +322,6 @@ class SettingLanSharingPage extends StatelessWidget {
                               value: advancedSetting.lanServerMode.value,
                               onChanged: advancedSetting.saveLanServerMode,
                             ),
-                          ),
-                        if (GetPlatform.isDesktop)
-                          Obx(
-                            () => advancedSetting.lanServerMode.value
-                                ? ListTile(
-                                    leading: const Icon(
-                                      Icons.nights_stay_outlined,
-                                    ),
-                                    title: Text('lanEnterSilentMode'.tr),
-                                    subtitle: Text('lanSilentModeActiveHint'.tr),
-                                    trailing: const Icon(Icons.chevron_right),
-                                    onTap: () => toRoute(Routes.lanSilentMode),
-                                  )
-                                : const SizedBox.shrink(),
                           ),
                         _activeBroadcastSwitch(),
                         _preferredServerTile(),
@@ -667,8 +658,32 @@ class SettingLanSharingPage extends StatelessWidget {
     );
     final String? name = await showDialog<String>(
       context: context,
-      builder:
-          (dialogContext) => AlertDialog(
+      builder: (dialogContext) {
+        if (ThemeConfig.isApple) {
+          return EHGlassDialog(
+            settings: UIConfig.glassDialogSettings(dialogContext),
+            title: 'lanEditDeviceName'.tr,
+            content: EHAppleTextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 128,
+              onSubmitted:
+                  (_) => Navigator.of(dialogContext).pop(controller.text),
+            ),
+            actions: [
+              GlassDialogAction(
+                label: 'cancel'.tr,
+                onPressed: () => Navigator.of(dialogContext).pop(),
+              ),
+              GlassDialogAction(
+                label: 'OK'.tr,
+                onPressed:
+                    () => Navigator.of(dialogContext).pop(controller.text),
+              ),
+            ],
+          );
+        }
+        return AlertDialog(
             title: Text('lanEditDeviceName'.tr),
             content: EHAppleTextField(
               controller: controller,
@@ -689,7 +704,8 @@ class SettingLanSharingPage extends StatelessWidget {
                 child: Text('OK'.tr),
               ),
             ],
-          ),
+          );
+      },
     );
     controller.dispose();
     if (name == null) {

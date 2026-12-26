@@ -256,7 +256,9 @@ public extension JHenTaiBridgeClient {
         shareApplicationHistory: Bool? = nil,
         shareApplicationSettings: Bool? = nil,
         shareReadProgress: Bool? = nil,
-        deviceName: String? = nil
+        deviceName: String? = nil,
+        shareSuperResolutionCompute: Bool? = nil,
+        shareModelManagement: Bool? = nil
     ) async throws -> LanUpdateConfigResponse {
         var args: [String: any Sendable] = [:]
         if let hostRoleEnabled { args["hostRoleEnabled"] = hostRoleEnabled }
@@ -272,6 +274,8 @@ public extension JHenTaiBridgeClient {
         if let shareApplicationSettings { args["shareApplicationSettings"] = shareApplicationSettings }
         if let shareReadProgress { args["shareReadProgress"] = shareReadProgress }
         if let deviceName { args["deviceName"] = deviceName }
+        if let shareSuperResolutionCompute { args["shareSuperResolutionCompute"] = shareSuperResolutionCompute }
+        if let shareModelManagement { args["shareModelManagement"] = shareModelManagement }
         let box = try await transport.invoke(method: "lan.updateConfig", arguments: args)
         let resp = try box.decode(LanUpdateConfigResponse.self)
         if let updated = resp.status {
@@ -500,7 +504,7 @@ public extension JHenTaiBridgeClient {
         let dict = box.value as? [String: Any] ?? [:]
         let ok = (dict["ok"] as? Bool) ?? false
         if !ok {
-            let msg = (dict["error"] as? String) ?? "转写失败"
+            let msg = (dict["error"] as? String) ?? t("transcribeFailed")
             throw NSError(domain: "JHenTaiASR", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         return (
@@ -599,6 +603,20 @@ public extension JHenTaiBridgeClient {
             let uploadedCount: Int
         }
         return try box.decode(UploadLogsResponse.self).uploadedCount
+    }
+
+    func setContinuousTranslation(sessionId: String, enabled: Bool) async throws {
+        _ = try await transport.invoke(
+            method: "reader.setContinuousTranslation",
+            arguments: ["sessionId": sessionId, "enabled": enabled]
+        )
+    }
+
+    /// `check` picks an engine that works now, `download` starts fetching the
+    /// missing models, `cancel` stops that.
+    func prepareTranslation(action: String = "check") async throws -> TranslationSetupDTO {
+        let box = try await transport.invoke(method: "reader.prepareTranslation", arguments: ["action": action])
+        return try box.decode(TranslationSetupDTO.self)
     }
 
     func cancelTranslation() async throws {

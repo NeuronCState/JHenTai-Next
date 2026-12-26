@@ -379,6 +379,7 @@ public struct SearchView: View {
     @State private var quickSearchName: String = ""
 
     @State private var searchHistory: [SearchHistoryItem] = []
+    @State private var isConfirmingClearHistory = false
     @AppStorage(SavedSearchTag.storageKey) private var savedTagsJSON: String = "[]"
 
     private var savedTags: [SavedSearchTag] {
@@ -483,27 +484,25 @@ public struct SearchView: View {
                 }
 
                 if isShowingResults {
-                    Menu {
-                        ForEach(NativeGalleryListMode.allCases) { mode in
-                            Button {
-                                Task {
-                                    do {
-                                        try await client.updateDetailedSettingsSection(
-                                            "style", values: ["pageListMode": .object([GallerySource.search.styleRoute: .string(mode.rawValue)])]
-                                        )
-                                    } catch { client.showLocalToast(error.localizedDescription) }
-                                }
-                            } label: {
-                                if mode == listMode {
-                                    Label(l10n.t(mode.titleKey), systemImage: "checkmark")
-                                } else {
-                                    Text(l10n.t(mode.titleKey))
-                                }
+                    Picker(selection: Binding(
+                        get: { listMode },
+                        set: { mode in
+                            Task {
+                                do {
+                                    try await client.updateDetailedSettingsSection(
+                                        "style", values: ["pageListMode": .object([GallerySource.search.styleRoute: .string(mode.rawValue)])]
+                                    )
+                                } catch { client.showLocalToast(error.localizedDescription) }
                             }
+                        }
+                    )) {
+                        ForEach(NativeGalleryListMode.allCases) { mode in
+                            Text(l10n.t(mode.titleKey)).tag(mode)
                         }
                     } label: {
                         Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
                     }
+                    .pickerStyle(.menu)
                 }
 
                 if !combinedSearchKeyword.isEmpty || filter.hasActiveFilters {
@@ -668,8 +667,10 @@ public struct SearchView: View {
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
                                         .background(Color.accentColor, in: Capsule())
+                                        .jhTouchTarget(outset: 8)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("\(l10n.t("removeTag")) \(tag.displayText)")
                                     .contextMenu {
                                         Button {
                                             if let index = selectedTags.firstIndex(where: { $0.id == tag.id }) {
@@ -841,10 +842,22 @@ public struct SearchView: View {
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button(l10n.t("clear")) {
-                                Task { await clearAllHistory() }
+                                isConfirmingClearHistory = true
                             }
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
+                            .confirmationDialog(
+                                l10n.t("recentSearches"),
+                                isPresented: $isConfirmingClearHistory.gated(by: client.isLocked),
+                                titleVisibility: .visible
+                            ) {
+                                Button(l10n.t("clear"), role: .destructive) {
+                                    Task { await clearAllHistory() }
+                                }
+                                Button(l10n.t("cancel"), role: .cancel) {}
+                            } message: {
+                                Text(l10n.t("clearSearchHistoryConfirm"))
+                            }
                         }
                         .padding(.horizontal, 4)
 

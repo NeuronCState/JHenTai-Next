@@ -108,6 +108,7 @@ public struct DownloadSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "download.\(key)",
                     client: client,
                     apply: { values[key] = .bool(next) },
                     restore: { values[key] = previous },
@@ -123,6 +124,7 @@ public struct DownloadSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "download.\(key)",
                     client: client,
                     apply: { values[key] = .int(next) },
                     restore: { values[key] = previous },
@@ -262,6 +264,7 @@ public struct ArchiveBotSettingsView: View {
                     Text("Archive@Home").tag("archiveAtHome")
                 }
                 TextField(l10n.t("apiAddress"), text: $apiAddress)
+                    .jhURLInput()
                 SecureField(hasApiKey ? l10n.t("apiKeySavedHint") : "API Key", text: $apiKey)
                 Toggle(l10n.t("preferBotSource"), isOn: $useProxyServer)
                 LabeledContent(l10n.t("status"), value: isReady ? l10n.t("ready") : l10n.t("notConfigured"))

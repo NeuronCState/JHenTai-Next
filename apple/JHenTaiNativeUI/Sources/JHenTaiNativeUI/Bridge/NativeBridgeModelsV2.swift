@@ -153,6 +153,20 @@ public struct ReaderSessionDTO: Sendable, Equatable, Codable {
     public let lastReadIndex: Int
     public let bookmarks: [Int]
     public let readSettings: ReaderSettingsDTO
+    /// Translation was left on for this gallery.
+    public var continuousTranslation: Bool? = nil
+}
+
+public struct TranslationSetupDTO: Sendable, Equatable, Codable {
+    public struct Model: Sendable, Equatable, Codable {
+        public let name: String
+        public let size: String
+    }
+
+    /// `ready`, `needsDownload`, `downloading` or `unavailable`.
+    public let status: String
+    public let progress: Double
+    public let models: [Model]
 }
 
 public struct TranslatedTextBlockDTO: Sendable, Equatable, Hashable, Codable, Identifiable {

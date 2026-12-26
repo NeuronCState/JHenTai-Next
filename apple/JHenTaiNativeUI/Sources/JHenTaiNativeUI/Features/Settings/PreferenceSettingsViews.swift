@@ -196,6 +196,7 @@ public struct BlockingRulesView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var isAddSheetPresented = false
+    @State private var groupPendingDelete: String?
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -244,19 +245,35 @@ public struct BlockingRulesView: View {
                         }
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
-                                Task {
-                                    do {
-                                        _ = try await client.deleteBlockingRule(groupId: group.groupId)
-                                    } catch {
-                                        client.showLocalToast(error.localizedDescription)
-                                    }
-                                    await load()
-                                }
+                                groupPendingDelete = group.groupId
                             } label: {
                                 Label(l10n.t("delete"), systemImage: "trash")
                             }
                         }
                     }
+                }
+                .confirmationDialog(
+                    l10n.t("delete"),
+                    isPresented: Binding(
+                        get: { !client.isLocked && groupPendingDelete != nil },
+                        set: { if !$0 { groupPendingDelete = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: groupPendingDelete
+                ) { groupId in
+                    Button(l10n.t("delete"), role: .destructive) {
+                        Task {
+                            do {
+                                _ = try await client.deleteBlockingRule(groupId: groupId)
+                            } catch {
+                                client.showLocalToast(error.localizedDescription)
+                            }
+                            await load()
+                        }
+                    }
+                    Button(l10n.t("cancel"), role: .cancel) {}
+                } message: { _ in
+                    Text(l10n.t("deleteRuleGroupConfirm"))
                 }
                 .refreshable { await load() }
             }

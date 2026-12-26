@@ -83,6 +83,11 @@ public struct ReaderView: View {
     @State private var showTranslationOverlay: Bool = true
     @State private var translatingPages: Set<Int> = []
     @State private var superResolvingPages: Set<Int> = []
+    /// Translated pages dropped when super resolution was turned off. Their next
+    /// load puts the overlay text back, or asks for the translation again when it
+    /// was drawn into the upscaled image.
+    @State private var pagesAwaitingTranslation: [Int: ReaderPageImageDTO] = [:]
+    @State private var bookmarkListFailed = false
     @State private var translateBatchProgress: (completed: Int, total: Int)? = nil
     @State private var batchTranslateTask: Task<Void, Never>? = nil
     @AppStorage("jhentai.reader.translateBatchCount") private var translateBatchCount: Int = 3
@@ -95,6 +100,17 @@ public struct ReaderView: View {
     @State private var pageLoadSeq: [Int: Int] = [:]
     @State private var nextPageLoadSeq: Int = 1
     @State private var translationBatchID = UUID()
+    /// The one translation switch, remembered per gallery; already on while
+    /// models download.
+    @State private var isTranslationOn = false
+    @State private var translationAttempts = ReaderTranslationAttempts()
+    /// Translated with older settings; redone when they come up again.
+    @State private var staleTranslations: Set<Int> = []
+    @State private var translationSetupRecovered = false
+    @State private var translationSyncTask: Task<Void, Never>?
+    @State private var translationSetupTask: Task<Void, Never>?
+    @State private var translationDownloadProgress: Double?
+    @State private var missingTranslationModels: [TranslationSetupDTO.Model] = []
     @State private var continuousScrollArmed = false
     @State private var continuousVisibleRevision = 0
     @State private var sessionLifetime = ReaderSessionLifetime()
@@ -395,7 +411,9 @@ public struct ReaderView: View {
                 }
 
                 // Non-blocking floating translation progress pill over the live page image.
-                if let progress = translateBatchProgress {
+                if let progress = translationDownloadProgress {
+                    translationDownloadPill(progress)
+                } else if let progress = translateBatchProgress {
                     VStack {
                         HStack(spacing: 8) {
                             ProgressView()
@@ -420,7 +438,7 @@ public struct ReaderView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("正在超分辨率…")
+                            Text(client.t("superResolvingProgress"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
                         }
@@ -461,10 +479,11 @@ public struct ReaderView: View {
                 }
 
                 // Draggable floating balls (1:1 finger tracking, edge snapping, persisted positions).
-                if showSuperResFloatingBall || showTranslationFloatingBall || showVoiceFloatingBall {
+                if (!client.isLiteEdition && (showSuperResFloatingBall || showVoiceFloatingBall))
+                    || showTranslationFloatingBall {
                     GeometryReader { geo in
                         ZStack {
-                            if showSuperResFloatingBall {
+                            if showSuperResFloatingBall && !client.isLiteEdition {
                                 ReaderFloatingBallView(
                                     storageKey: "superRes",
                                     defaultYRatio: 0.38,
@@ -480,19 +499,13 @@ public struct ReaderView: View {
                                     storageKey: "translation",
                                     defaultYRatio: 0.52,
                                     containerSize: geo.size,
-                                    systemImage: (!translatingPages.isEmpty || batchTranslateTask != nil) ? "xmark" : "translate",
-                                    accessibilityLabel: client.t("aiImageTranslation"),
-                                    onTap: {
-                                        if !translatingPages.isEmpty || batchTranslateTask != nil {
-                                            cancelBatchTranslation()
-                                        } else {
-                                            handleTranslateButtonTap()
-                                        }
-                                    },
+                                    systemImage: isTranslationOn ? "xmark" : "translate",
+                                    accessibilityLabel: client.t(isTranslationOn ? "translationTurnOff" : "translationTurnOn"),
+                                    onTap: { toggleTranslation() },
                                     onLongPress: { isAITranslationSettingsPresented = true }
                                 )
                             }
-                            if showVoiceFloatingBall {
+                            if showVoiceFloatingBall && !client.isLiteEdition {
                                 ReaderFloatingBallView(
                                     storageKey: "voice",
                                     defaultYRatio: 0.66,
@@ -715,7 +728,10 @@ public struct ReaderView: View {
             loadedThumbnailRanges.removeAll()
             loadingThumbnailRanges.removeAll()
             thumbnails.removeAll()
-            cancelBatchTranslation(silent: true)
+            isTranslationOn = false
+            translationSyncTask?.cancel()
+            translationSetupTask?.cancel()
+            cancelBatchTranslation()
             superResolvingPages = []
             preferTranslation = false
             applyKeepAwake(false)
@@ -729,9 +745,20 @@ public struct ReaderView: View {
                 }
             }
         }
+        .modifier(TranslationDownloadAlert(
+            client: client,
+            models: $missingTranslationModels,
+            pageCount: translateBatchCount,
+            onConfirm: { downloadTranslationModels() },
+            onPageCountChange: { syncContinuousTranslation(after: 0) }
+        ))
         .onReceive(client.$lastSettingsChange) { change in
             guard change?.section == "ai", change?.key == "imageTranslation" else { return }
             translationRevision += 1
+            // Overlay text kept from before the change is stale; ask again for it.
+            pagesAwaitingTranslation = pagesAwaitingTranslation.mapValues {
+                ReaderPageImageDTO(pageIndex: $0.pageIndex, filePath: $0.filePath, isTranslated: true)
+            }
             retranslateAfterImageSettingsChange()
         }
         .onChange(of: currentPage) { _, newPage in
@@ -757,11 +784,11 @@ public struct ReaderView: View {
         }
         .onChange(of: preferSuperResolution) { _, enabled in
             if enabled {
-                client.showLocalToast("正在超分辨率当前页…")
+                client.showLocalToast(client.t("superResEnhancingCurrent"))
                 enhanceVisiblePagesInPlace()
             } else {
-                client.showLocalToast("已关闭超分辨率")
-                restoreOriginalForSuperResolvedVisiblePages()
+                client.showLocalToast(client.t("superResTurnedOff"))
+                restoreOriginalForSuperResolvedPages()
             }
         }
         .onChange(of: baseMode) { _, newMode in
@@ -1244,63 +1271,36 @@ public struct ReaderView: View {
 
     @ViewBuilder
     private var readerToolbarTrailingItems: some View {
-        let isTranslatingNow = !translatingPages.isEmpty
 
         // 1. Super-Resolution dropdown (no color change)
-        Menu {
-            Button {
-                preferSuperResolution.toggle()
-            } label: {
-                Label(
-                    client.t("superResolution"),
-                    systemImage: preferSuperResolution ? "checkmark" : "wand.and.stars"
-                )
-            }
+        if !client.isLiteEdition {
+            Menu {
+                Toggle(isOn: $preferSuperResolution) {
+                    Label(client.t("superResolution"), systemImage: "wand.and.stars")
+                }
 
-            Divider()
+                Divider()
 
-            Button {
-                showSuperResFloatingBall.toggle()
-            } label: {
-                Label(
-                    client.t(showSuperResFloatingBall ? "aiSuperResFloatingBallHide" : "aiSuperResFloatingBallShow"),
-                    systemImage: showSuperResFloatingBall ? "circle.inset.filled" : "circle"
-                )
-            }
+                Toggle(isOn: $showSuperResFloatingBall) {
+                    Label(client.t("aiSuperResFloatingBallShow"), systemImage: "circle.inset.filled")
+                }
 
-            Button {
-                isAISuperResSettingsPresented = true
+                Button {
+                    isAISuperResSettingsPresented = true
+                } label: {
+                    Label(client.t("settings"), systemImage: "gearshape")
+                }
             } label: {
-                Label(client.t("settings"), systemImage: "gearshape")
+                Image(systemName: "wand.and.stars")
+                    .foregroundStyle(Color.primary)
             }
-        } label: {
-            Image(systemName: "wand.and.stars")
-                .foregroundStyle(Color.primary)
+            .accessibilityLabel(client.t("superResolution"))
         }
-        .accessibilityLabel(client.t("superResolution"))
 
         // 2. Translation dropdown (no color change)
         Menu {
-            let hasVisibleTranslation = currentVisiblePagesAllTranslated
-            Button {
-                handleTranslateButtonTap()
-            } label: {
-                if hasVisibleTranslation {
-                    Label(
-                        showTranslationOverlay ? "隐藏翻译" : "显示译文",
-                        systemImage: showTranslationOverlay ? "eye.slash" : "eye"
-                    )
-                } else {
-                    Label(client.t("aiTranslationStart"), systemImage: "play.fill")
-                }
-            }
-
-            if isTranslatingNow {
-                Button(role: .destructive) {
-                    cancelBatchTranslation()
-                } label: {
-                    Label("暂停翻译", systemImage: "pause.fill")
-                }
+            Toggle(isOn: Binding(get: { isTranslationOn }, set: { _ in toggleTranslation() })) {
+                Label(client.t("translationTurnOn"), systemImage: "translate")
             }
 
             Button {
@@ -1308,24 +1308,20 @@ public struct ReaderView: View {
             } label: {
                 Label(client.t("aiTranslationRetranslate"), systemImage: "arrow.clockwise")
             }
+            .disabled(!pageStates.values.contains { state in
+                if case .loaded(let dto) = state { return dto.isTranslated }
+                return false
+            })
 
-            Menu {
-                ForEach([1, 3, 5, 10], id: \.self) { count in
-                    Button {
-                        translateBatchCount = count
-                    } label: {
-                        Label(
-                            "\(count) \(client.t("pagesUnit"))",
-                            systemImage: translateBatchCount == count ? "checkmark" : ""
-                        )
-                    }
-                }
+            Button {
+                showTranslationOverlay.toggle()
             } label: {
                 Label(
-                    "\(client.t("translateBatchCount")) (\(translateBatchCount) \(client.t("pagesUnit")))",
-                    systemImage: "square.stack.3d.up"
+                    client.t(showTranslationOverlay ? "hideTranslation" : "showTranslation"),
+                    systemImage: showTranslationOverlay ? "eye.slash" : "eye"
                 )
             }
+            .disabled(!currentVisiblePagesAllTranslated)
 
             if hostHooks?.invokeLiveTextOCR != nil {
                 Button {
@@ -1338,13 +1334,8 @@ public struct ReaderView: View {
 
             Divider()
 
-            Button {
-                showTranslationFloatingBall.toggle()
-            } label: {
-                Label(
-                    client.t(showTranslationFloatingBall ? "aiTranslationFloatingBallHide" : "aiTranslationFloatingBallShow"),
-                    systemImage: showTranslationFloatingBall ? "circle.inset.filled" : "circle"
-                )
+            Toggle(isOn: $showTranslationFloatingBall) {
+                Label(client.t("aiTranslationFloatingBallShow"), systemImage: "circle.inset.filled")
             }
 
             Button {
@@ -1359,43 +1350,40 @@ public struct ReaderView: View {
         .accessibilityLabel(client.t("aiImageTranslation"))
 
         // 3. Voice dropdown (no color change)
-        Menu {
-            Button {
-                toggleSpeakCurrentPage()
-            } label: {
-                Label(
-                    client.t(isSpeakingVoice ? "aiVoiceStopSpeak" : "aiVoiceSpeakPage"),
-                    systemImage: isSpeakingVoice ? "stop.fill" : "play.fill"
-                )
-            }
+        if !client.isLiteEdition {
+            Menu {
+                Button {
+                    toggleSpeakCurrentPage()
+                } label: {
+                    Label(
+                        client.t(isSpeakingVoice ? "aiVoiceStopSpeak" : "aiVoiceSpeakPage"),
+                        systemImage: isSpeakingVoice ? "stop.fill" : "play.fill"
+                    )
+                }
 
-            Button {
-                speakCurrentPage(forceRegenerate: true)
-            } label: {
-                Label(client.t("aiVoiceRespeakPage"), systemImage: "arrow.clockwise")
-            }
+                Button {
+                    speakCurrentPage(forceRegenerate: true)
+                } label: {
+                    Label(client.t("aiVoiceRespeakPage"), systemImage: "arrow.clockwise")
+                }
 
-            Divider()
+                Divider()
 
-            Button {
-                showVoiceFloatingBall.toggle()
-            } label: {
-                Label(
-                    client.t(showVoiceFloatingBall ? "aiVoiceFloatingBallHide" : "aiVoiceFloatingBallShow"),
-                    systemImage: showVoiceFloatingBall ? "circle.inset.filled" : "circle"
-                )
-            }
+                Toggle(isOn: $showVoiceFloatingBall) {
+                    Label(client.t("aiVoiceFloatingBallShow"), systemImage: "circle.inset.filled")
+                }
 
-            Button {
-                isAIVoiceSettingsPresented = true
+                Button {
+                    isAIVoiceSettingsPresented = true
+                } label: {
+                    Label(client.t("aiVoiceSettings"), systemImage: "gearshape")
+                }
             } label: {
-                Label(client.t("aiVoiceSettings"), systemImage: "gearshape")
+                Image(systemName: "waveform")
+                    .foregroundStyle(Color.primary)
             }
-        } label: {
-            Image(systemName: "waveform")
-                .foregroundStyle(Color.primary)
+            .accessibilityLabel(client.t("aiVoiceSettings"))
         }
-        .accessibilityLabel(client.t("aiVoiceSettings"))
 
         Button {
             Task { await toggleBookmark() }
@@ -1404,9 +1392,6 @@ public struct ReaderView: View {
                 .foregroundStyle(bookmarks.contains(currentPage) ? .yellow : .primary)
         }
         .accessibilityLabel(client.t("bookmarks"))
-        .contextMenu {
-            Button(client.l10n.bookBookmarks(bookmarks.count)) { isBookmarkListPresented = true }
-        }
 
         // Utility menu (non-AI page actions)
         Menu {
@@ -1440,6 +1425,7 @@ public struct ReaderView: View {
             Image(systemName: "ellipsis.circle")
                 .foregroundStyle(Color.primary)
         }
+        .accessibilityLabel(client.t("moreActions"))
     }
 
     private var sortedBookmarkPages: [Int] {
@@ -1474,9 +1460,11 @@ public struct ReaderView: View {
                     Image(systemName: showThumbnailStrip ? "rectangle.grid.1x2.fill" : "rectangle.grid.1x2")
                         .foregroundStyle(showThumbnailStrip ? Color.accentColor : Color.primary)
                         .frame(width: controlWidth, height: controlWidth)
+                        .jhTouchTarget(outset: 8)
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .accessibilityLabel(client.t("toggleThumbnailStrip"))
 
                 if totalPages > 1 {
                     Slider(
@@ -1512,9 +1500,11 @@ public struct ReaderView: View {
                     Image(systemName: "slider.horizontal.3")
                         .foregroundStyle(.primary)
                         .frame(width: controlWidth, height: controlWidth)
+                        .jhTouchTarget(outset: 8)
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .accessibilityLabel(client.t("readerSettings"))
                 .popover(isPresented: $isSettingsPopoverPresented.gated(by: client.isLocked)) {
                     readerSettingsPopover
                 }
@@ -1737,7 +1727,10 @@ public struct ReaderView: View {
     private var bookmarkListSheet: some View {
         NavigationStack {
             List {
-                if bookmarks.isEmpty {
+                if bookmarkListFailed {
+                    Text(client.t("bookmarksLoadFailed")).foregroundStyle(.secondary)
+                    Button(client.t("retry")) { Task { await loadBookmarkList() } }
+                } else if bookmarks.isEmpty {
                     Text(client.t("noBookmarks")).foregroundStyle(.secondary)
                 }
                 ForEach(ReaderBookmarkNavigation.sortedPages(bookmarks, totalPages: totalPages), id: \.self) { index in
@@ -1779,17 +1772,22 @@ public struct ReaderView: View {
                     Button(client.t("done")) { isBookmarkListPresented = false }
                 }
             }
-            .task {
-                guard let session else { return }
-                do {
-                    let response = try await client.listReaderBookmarks(sessionId: session.sessionId)
-                    bookmarks = Set(response.bookmarks.map(\.pageIndex))
-                    bookmarkNotes = response.bookmarks.reduce(into: [:]) { $0[$1.pageIndex] = $1.note }
-                } catch { client.showLocalToast(client.t("bookmarkFailed")) }
-            }
+            .task { await loadBookmarkList() }
         }
         .jhSettingsSheet()
         .presentationDetents([.medium, .large])
+    }
+
+    private func loadBookmarkList() async {
+        guard let session else { return }
+        bookmarkListFailed = false
+        do {
+            let response = try await client.listReaderBookmarks(sessionId: session.sessionId)
+            bookmarks = Set(response.bookmarks.map(\.pageIndex))
+            bookmarkNotes = response.bookmarks.reduce(into: [:]) { $0[$1.pageIndex] = $1.note }
+        } catch {
+            bookmarkListFailed = true
+        }
     }
 
     private func jumpToBookmark(_ index: Int) {
@@ -2015,6 +2013,9 @@ public struct ReaderView: View {
                 }
                 return
             }
+            if opened.continuousTranslation == true, !isTranslationOn {
+                startTranslation(askToDownload: false)
+            }
             let selectedPage = currentPage
             let savedPages = sortedBookmarkPages.filter { $0 != selectedPage }
             thumbnailWarmingTask = Task(priority: .utility) {
@@ -2062,6 +2063,7 @@ public struct ReaderView: View {
 
     private func onPageChanged(to page: Int) {
         pageWarmingTask?.cancel()
+        syncContinuousTranslation(after: 0.3)
         if aiVoiceConfig["interruptOnPageTurn"]?.boolValue ?? true {
             autoSpeakTask?.cancel()
             autoSpeakTask = nil
@@ -2138,7 +2140,7 @@ public struct ReaderView: View {
                 if case .loaded(let loaded) = pageStates[idx] {
                     dto = loaded
                 } else {
-                    if inFlightPages[idx] != nil { continue }
+                    if inFlightPages[idx] != nil || pagesAwaitingTranslation[idx] != nil { continue }
                     guard let fetched = try? await client.getReaderPageImage(
                         sessionId: sessionId, pageIndex: idx, preferSuperResolution: useSuperResolution
                     ) else { continue }
@@ -2230,17 +2232,21 @@ public struct ReaderView: View {
         forceRefresh: Bool = false,
         requestTranslation: Bool? = nil,
         requestSuperResolution: Bool? = nil,
-        retranslate: Bool = false
+        retranslate: Bool = false,
+        discardSuperResolution: Bool = false,
+        quietTranslation: Bool = false
     ) async -> Bool {
         guard let sessionId = session?.sessionId, index >= 0, index < totalPages else { return false }
         // `preferTranslation` only drives the AI progress label while a batch is in
         // flight. A page load outside the batch must not silently start translating
         // every page that appears (it would queue behind the batch on Dart's
         // serialized translation tail and translate non-target pages).
-        let useTranslation = requestTranslation ?? false
+        let dropped = pagesAwaitingTranslation[index]
+        let useTranslation = requestTranslation
+            ?? dropped.map { !ReaderPageTranslationMerge.canReuseOnOtherImage($0) } ?? false
         let useSuperRes = requestSuperResolution ?? preferSuperResolution
         while let existing = inFlightPages[index] {
-            guard forceRefresh || useTranslation || useSuperRes else { return false }
+            guard forceRefresh || useTranslation || useSuperRes || discardSuperResolution else { return false }
             _ = try? await existing.value
             await Task.yield()
             guard !Task.isCancelled, session?.sessionId == sessionId else { return false }
@@ -2254,7 +2260,8 @@ public struct ReaderView: View {
                forceRefresh: forceRefresh,
                useTranslation: useTranslation,
                useSuperRes: useSuperRes,
-               retranslate: retranslate
+               retranslate: retranslate,
+               discardSuperResolution: discardSuperResolution
            ) {
             return true
         }
@@ -2292,14 +2299,28 @@ public struct ReaderView: View {
                 let retryRevision = translationRevision
                 Task {
                     guard !Task.isCancelled, session?.sessionId == sessionId, retryRevision == translationRevision else { return }
-                    _ = await loadPage(index, requestTranslation: true, requestSuperResolution: useSuperRes, retranslate: true)
+                    _ = await loadPage(
+                        index,
+                        requestTranslation: true,
+                        requestSuperResolution: useSuperRes,
+                        retranslate: true,
+                        discardSuperResolution: discardSuperResolution
+                    )
                 }
                 return false
             }
-            if useTranslation, case .loaded(let existing) = previous, existing.isTranslated, !dto.isTranslated {
+            if useTranslation, !discardSuperResolution,
+               case .loaded(let existing) = previous, existing.isTranslated, !dto.isTranslated {
                 dto = ReaderPageTranslationMerge.merged(dto, preserving: existing)
             }
-            if !useTranslation, case .loaded(let existing) = previous,
+            if !useTranslation {
+                var reusable = dropped
+                if discardSuperResolution, case .loaded(let existing) = previous { reusable = existing }
+                if let reusable, ReaderPageTranslationMerge.canReuseOnOtherImage(reusable) {
+                    dto = ReaderPageTranslationMerge.merged(dto, preserving: reusable)
+                }
+            }
+            if !useTranslation, !discardSuperResolution, case .loaded(let existing) = previous,
                existing.isTranslated, dto.filePath == existing.filePath {
                 return true
             }
@@ -2322,17 +2343,18 @@ public struct ReaderView: View {
                 return false
             }
             pageStates[index] = .loaded(dto)
+            pagesAwaitingTranslation[index] = nil
             if let ratio = dto.resolvedAspectRatio, ratio.isFinite, ratio > 0 {
                 knownPageAspectRatios[index] = ratio
             }
-            if let code = dto.translationError {
+            if let code = dto.translationError, !quietTranslation {
                 client.showLocalToast(client.t(JHL10n.translationStatusKey(code)))
             }
             if let srErr = dto.superResolutionError {
                 client.showLocalToast(
                     srErr == "SR_NOT_CONFIGURED"
-                        ? "请先安装超分辨率模型（本机或局域网主机）"
-                        : "超分辨率处理失败"
+                        ? client.t("superResModelRequired")
+                        : client.t("superResFailed")
                 )
             }
             return !useTranslation || (dto.isTranslated && dto.translationError == nil)
@@ -2352,47 +2374,245 @@ public struct ReaderView: View {
                 message = useTranslation ? client.t("translationFailed") : error.localizedDescription
             }
             if previous?.loadedFilePath == nil { pageStates[index] = .failed(message) }
-            else { client.showLocalToast(message) }
+            else if !quietTranslation { client.showLocalToast(message) }
             return false
         }
     }
 
-    private func handleTranslateButtonTap() {
-        reconcileContinuousCurrentPage()
-        let seedPages: [Int] = activeMode.isDoublePage ? currentVisibleActionPages : [currentPage]
-        guard !seedPages.isEmpty else { return }
+    // MARK: - Continuous translation
 
-        let allTranslated = seedPages.allSatisfy { page in
-            if case .loaded(let dto) = pageStates[page] {
-                return dto.isTranslated
+    private func toggleTranslation() {
+        if isTranslationOn {
+            isTranslationOn = false
+            translationSyncTask?.cancel()
+            translationSetupTask?.cancel()
+            if translationDownloadProgress != nil {
+                translationDownloadProgress = nil
+                Task { _ = try? await client.prepareTranslation(action: "cancel") }
             }
-            return false
+            cancelBatchTranslation()
+            showTranslationOverlay = false
+            rememberTranslation(false)
+        } else {
+            translationSetupRecovered = false
+            startTranslation(askToDownload: true)
         }
-        // If visible page(s) already have translations, toggle overlay visibility in-place without re-fetching.
-        if allTranslated {
-            showTranslationOverlay.toggle()
-            client.showLocalToast(
-                showTranslationOverlay ? client.t("translationShown") : client.t("translationHidden")
-            )
-            return
-        }
+    }
 
-        showTranslationOverlay = true
-        let alreadyTranslated: Set<Int> = Set(
-            pageStates.compactMap { index, state in
-                if case .loaded(let dto) = state, dto.isTranslated {
-                    return index
+    private func rememberTranslation(_ enabled: Bool) {
+        guard let sessionId = session?.sessionId else { return }
+        Task { try? await client.setContinuousTranslation(sessionId: sessionId, enabled: enabled) }
+    }
+
+    private func startTranslation(askToDownload: Bool) {
+        translationSetupTask?.cancel()
+        translationSetupTask = Task {
+            do {
+                let setup = try await client.prepareTranslation()
+                guard !Task.isCancelled, session != nil else { return }
+                switch setup.status {
+                case "ready":
+                    beginTranslation()
+                case "downloading":
+                    turnTranslationOn()
+                    await waitForTranslationModels()
+                case "needsDownload":
+                    if askToDownload { missingTranslationModels = setup.models }
+                default:
+                    if askToDownload { client.showLocalToast(client.t("liteUnavailableTitle")) }
                 }
-                return nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                client.showLocalToast(error.localizedDescription)
             }
-        )
-        let targets = ReaderVisiblePageResolver.translationTargets(
-            visiblePages: seedPages,
+        }
+    }
+
+    private func turnTranslationOn() {
+        isTranslationOn = true
+        showTranslationOverlay = true
+        rememberTranslation(true)
+    }
+
+    private func beginTranslation() {
+        turnTranslationOn()
+        translationAttempts = ReaderTranslationAttempts()
+        syncContinuousTranslation(after: 0)
+    }
+
+    private func downloadTranslationModels() {
+        turnTranslationOn()
+        translationDownloadProgress = 0
+        translationSetupTask?.cancel()
+        translationSetupTask = Task {
+            _ = try? await client.prepareTranslation(action: "download")
+            await waitForTranslationModels()
+        }
+    }
+
+    private func waitForTranslationModels() async {
+        while !Task.isCancelled, isTranslationOn {
+            guard let setup = try? await client.prepareTranslation() else { break }
+            guard !Task.isCancelled, isTranslationOn else { return }
+            if setup.status == "ready" {
+                translationDownloadProgress = nil
+                beginTranslation()
+                return
+            }
+            guard setup.status == "downloading" else { break }
+            translationDownloadProgress = setup.progress
+            try? await Task.sleep(for: .seconds(1))
+        }
+        guard !Task.isCancelled, isTranslationOn else { return }
+        translationDownloadProgress = nil
+        isTranslationOn = false
+        client.showLocalToast(client.t("translationDownloadFailed"))
+    }
+
+    /// The visible page first, then the next ones up to the chosen count.
+    private var continuousTranslationTargets: [Int] {
+        var finished = translationAttempts.settledPages
+        for (index, state) in pageStates where !staleTranslations.contains(index) {
+            if case .loaded(let dto) = state, dto.isTranslated { finished.insert(index) }
+        }
+        return ReaderVisiblePageResolver.translationTargets(
+            visiblePages: activeMode.isDoublePage ? currentVisibleActionPages : [currentPage],
             totalPages: totalPages,
             batchCount: max(1, translateBatchCount),
-            alreadyTranslated: alreadyTranslated
+            alreadyTranslated: finished
         )
-        startBatchTranslation(targets: targets)
+    }
+
+    private func syncContinuousTranslation(after delay: Double) {
+        guard isTranslationOn, translationDownloadProgress == nil else { return }
+        translationSyncTask?.cancel()
+        translationSyncTask = Task {
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            guard !Task.isCancelled else { return }
+            runContinuousTranslation()
+        }
+    }
+
+    private func runContinuousTranslation() {
+        guard isTranslationOn, let sessionId = session?.sessionId else { return }
+        reconcileContinuousCurrentPage()
+        let targets = continuousTranslationTargets
+        guard !targets.isEmpty else { return }
+        let hadRunningTask = batchTranslateTask != nil
+        if hadRunningTask {
+            let urgent = targets.filter(isVisibleForTranslation)
+            // Still working on something useful: the loop picks up the rest.
+            if !translatingPages.isDisjoint(with: urgent.isEmpty ? targets : urgent) { return }
+            batchTranslateTask?.cancel()
+        }
+
+        let batchID = UUID()
+        translationBatchID = batchID
+        translatingPages = []
+        translateBatchProgress = nil
+        batchTranslateTask = Task {
+            defer {
+                if translationBatchID == batchID {
+                    translateBatchProgress = nil
+                    batchTranslateTask = nil
+                    translatingPages = []
+                    preferTranslation = false
+                }
+            }
+            if hadRunningTask {
+                try? await client.cancelTranslation()
+            }
+            while !Task.isCancelled, isTranslating(sessionId: sessionId, batchID: batchID),
+                  let page = continuousTranslationTargets.first {
+                translatingPages = [page]
+                if pageStates[page]?.loadedFilePath == nil {
+                    // Show the original first. On its own task, so turning the
+                    // page does not leave this one half loaded.
+                    _ = await Task { await loadPage(page) }.value
+                    guard !Task.isCancelled, isTranslating(sessionId: sessionId, batchID: batchID) else { return }
+                }
+                preferTranslation = true
+                translateBatchProgress = isVisibleForTranslation(page) ? (completed: 0, total: 1) : nil
+                var translated = await loadPage(
+                    page,
+                    requestTranslation: true,
+                    requestSuperResolution: preferSuperResolution,
+                    retranslate: staleTranslations.contains(page),
+                    quietTranslation: true
+                )
+                guard !Task.isCancelled, isTranslating(sessionId: sessionId, batchID: batchID) else { return }
+                var error: String?
+                if case .loaded(let dto) = pageStates[page] {
+                    error = dto.translationError
+                    // Translated, only the background repair fell back.
+                    if dto.isTranslated, error == "INPAINT_FALLBACK" { translated = true }
+                }
+                if translated { staleTranslations.remove(page) }
+                switch translationAttempts.record(page: page, translated: translated, error: error) {
+                case .proceed:
+                    if translationAttempts.settledPages.contains(page) {
+                        staleTranslations.remove(page)
+                        if let error, error != "NO_TEXT", error != "CANCELED", isVisibleForTranslation(page) {
+                            client.showLocalToast(client.t(JHL10n.translationStatusKey(error)))
+                        }
+                    }
+                    if !translated, error == nil { try? await Task.sleep(for: .seconds(1)) }
+                case .setupRequired:
+                    recoverTranslationSetup(error: error)
+                    return
+                case .repeatedFailure:
+                    isTranslationOn = false
+                    client.showLocalToast(client.t("translationPausedFailures"))
+                    return
+                }
+            }
+        }
+    }
+
+    private func isTranslating(sessionId: String, batchID: UUID) -> Bool {
+        isTranslationOn && session?.sessionId == sessionId && translationBatchID == batchID
+    }
+
+    private func isVisibleForTranslation(_ page: Int) -> Bool {
+        activeMode.isDoublePage ? currentVisibleActionPages.contains(page) : page == currentPage
+    }
+
+    /// An engine went away, e.g. the computer disconnected: switch to another
+    /// one that works, once, or pause and say why.
+    private func recoverTranslationSetup(error: String?) {
+        let message = client.t(JHL10n.translationStatusKey(error ?? ""))
+        guard !translationSetupRecovered else {
+            isTranslationOn = false
+            client.showLocalToast(message, isShort: false)
+            return
+        }
+        translationSetupRecovered = true
+        translationSetupTask?.cancel()
+        translationSetupTask = Task {
+            let setup = try? await client.prepareTranslation()
+            guard !Task.isCancelled, isTranslationOn else { return }
+            if setup?.status == "ready" {
+                beginTranslation()
+            } else {
+                isTranslationOn = false
+                client.showLocalToast(message, isShort: false)
+            }
+        }
+    }
+
+    private func translationDownloadPill(_ progress: Double) -> some View {
+        VStack {
+            Text("\(client.t("translationPreparing")) \(Int(progress * 100))%")
+                .font(.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .jhGlassCapsule()
+                .padding(.top, 12)
+            Spacer()
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     private var currentVisiblePagesAllTranslated: Bool {
@@ -2406,7 +2626,7 @@ public struct ReaderView: View {
         }
     }
 
-    private func cancelBatchTranslation(silent: Bool = false) {
+    private func cancelBatchTranslation() {
         batchTranslateTask?.cancel()
         batchTranslateTask = nil
         translationBatchID = UUID()
@@ -2414,9 +2634,6 @@ public struct ReaderView: View {
         translateBatchProgress = nil
         preferTranslation = false
         Task { try? await client.cancelTranslation() }
-        if !silent {
-            client.showLocalToast("已暂停翻译")
-        }
     }
 
     private func startBatchTranslation(targets: [Int], retranslate: Bool = false) {
@@ -2508,7 +2725,7 @@ public struct ReaderView: View {
         let existingText = pageSpeechText(for: targetPage, textSource: textSource)
         let sessionId = session?.sessionId
         if existingText.isEmpty && sessionId == nil {
-            client.showLocalToast("当前页未识别到可朗读文本")
+            client.showLocalToast(client.t("noSpeakableText"))
             return
         }
         speechTask?.cancel()
@@ -2517,7 +2734,7 @@ public struct ReaderView: View {
         speechTask = Task {
             var text = existingText
             if text.isEmpty, let sessionId {
-                client.showLocalToast("正在识别当前页文字...")
+                client.showLocalToast(client.t("recognizingPageText"))
                 do {
                     let extracted = try await client.extractReaderPageSpeechText(
                         sessionId: sessionId,
@@ -2532,9 +2749,9 @@ public struct ReaderView: View {
                     if text.isEmpty {
                         finishSpeechRequest(ticket)
                         if extracted.error == "OCR_NOT_CONFIGURED" {
-                            client.showLocalToast("请先安装 PP-OCRv6 small OCR 模型（本机或局域网主机）")
+                            client.showLocalToast(client.t("ocrModelRequired"))
                         } else {
-                            client.showLocalToast("当前页未识别到可朗读文本")
+                            client.showLocalToast(client.t("noSpeakableText"))
                         }
                         return
                     }
@@ -2703,6 +2920,20 @@ public struct ReaderView: View {
     }
 
     private func retranslateAfterImageSettingsChange() {
+        if isTranslationOn {
+            // Only the pages being read are redone now, the others when they
+            // come up again.
+            for (index, state) in pageStates {
+                if case .loaded(let dto) = state, dto.isTranslated { staleTranslations.insert(index) }
+            }
+            translationAttempts = ReaderTranslationAttempts()
+            if batchTranslateTask != nil {
+                batchTranslateTask?.cancel()
+                translatingPages = []
+            }
+            syncContinuousTranslation(after: 0)
+            return
+        }
         var targets: [Int] = []
         var seen: Set<Int> = []
         for page in currentVisibleActionPages where seen.insert(page).inserted {
@@ -2754,21 +2985,43 @@ public struct ReaderView: View {
                 }
             }
             if anySuccess {
-                client.showLocalToast("超分辨率完成")
+                client.showLocalToast(client.t("superResDone"))
             }
         }
     }
 
-    private func restoreOriginalForSuperResolvedVisiblePages() {
-        let targets: [Int] = activeMode.isDoublePage ? currentVisibleActionPages : [currentPage]
+    private func restoreOriginalForSuperResolvedPages() {
+        pageWarmingTask?.cancel()
+        let visible: [Int] = activeMode.isDoublePage ? currentVisibleActionPages : [currentPage]
+        var nearby = Set(visible)
+        nearby.formUnion(scrollTracker.frames.keys)
+        nearby.formUnion([currentPage - 1, currentPage + 1])
+        var reload = Set(inFlightPages.keys)
+        for (idx, state) in pageStates {
+            guard case .loaded(let dto) = state, dto.isSuperResolved else { continue }
+            if nearby.contains(idx) {
+                reload.insert(idx)
+            } else if inFlightPages[idx] == nil {
+                // Off screen: drop it so it reloads when shown.
+                if dto.isTranslated { pagesAwaitingTranslation[idx] = dto }
+                pageStates[idx] = .idle
+            }
+        }
+        let ordered = reload.sorted { abs($0 - currentPage) < abs($1 - currentPage) }
         Task {
-            for idx in targets {
+            for idx in ordered {
+                // A super-resolution load may still be running for this page.
+                if let running = inFlightPages[idx] {
+                    _ = try? await running.value
+                    await Task.yield()
+                }
+                guard !preferSuperResolution else { return }
                 guard case .loaded(let dto) = pageStates[idx], dto.isSuperResolved else { continue }
                 _ = await loadPage(
                     idx,
-                    forceRefresh: true,
-                    requestTranslation: dto.isTranslated,
-                    requestSuperResolution: false
+                    requestTranslation: dto.isTranslated && !ReaderPageTranslationMerge.canReuseOnOtherImage(dto),
+                    requestSuperResolution: false,
+                    discardSuperResolution: true
                 )
             }
         }
@@ -3183,6 +3436,36 @@ public struct ReaderView: View {
     }
 }
 
+/// Asks once before downloading the models translation needs.
+@available(iOS 26.0, macOS 26.0, *)
+private struct TranslationDownloadAlert: ViewModifier {
+    let client: JHenTaiBridgeClient
+    @Binding var models: [TranslationSetupDTO.Model]
+    let pageCount: Int
+    let onConfirm: () -> Void
+    let onPageCountChange: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: pageCount) { _, _ in onPageCountChange() }
+            .alert(
+            client.t("translationDownloadTitle"),
+            isPresented: Binding(
+                get: { !client.isLocked && !models.isEmpty },
+                set: { if !$0 { models = [] } }
+            )
+        ) {
+            Button(client.t("cancel"), role: .cancel) {}
+            Button(client.t("translationDownloadAction")) { onConfirm() }
+        } message: {
+            Text(
+                models.map { $0.size.isEmpty ? $0.name : "\($0.name) (\($0.size))" }.joined(separator: "\n")
+                    + "\n\n" + client.t("translationDownloadHint")
+            )
+        }
+    }
+}
+
 private struct ScrollGeometrySnapshot: Equatable, Sendable {
     let contentOffset: CGPoint
     let contentSize: CGSize
@@ -3496,7 +3779,7 @@ private struct ReaderVoiceConfigSheetView: View {
 
         JHSettingsForm {
             Section {
-                Toggle(l10n.t(showVoiceFloatingBall ? "aiVoiceFloatingBallHide" : "aiVoiceFloatingBallShow"), isOn: $showVoiceFloatingBall)
+                Toggle(l10n.t("aiVoiceFloatingBallShow"), isOn: $showVoiceFloatingBall)
                 Toggle(l10n.t("aiVoiceAutoSpeak"), isOn: boolBinding("autoSpeakOnPageTurn", defaultValue: false))
                 Picker(l10n.t("aiVoiceDebounce"), selection: intBinding("pageTurnDebounceMs", defaultValue: 300)) {
                     ForEach([0, 300, 600, 1000], id: \.self) { ms in
@@ -3560,16 +3843,16 @@ private struct ReaderVoiceConfigSheetView: View {
                     let refPath = values["referenceAudioPath"]?.stringValue ?? ""
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("参考音频")
+                            Text(l10n.t("referenceAudio"))
                                 .font(.subheadline)
-                            Text(refPath.isEmpty ? "未选择（可选）" : URL(fileURLWithPath: refPath).lastPathComponent)
+                            Text(refPath.isEmpty ? l10n.t("referenceAudioNone") : URL(fileURLWithPath: refPath).lastPathComponent)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         Spacer()
                         if !refPath.isEmpty {
-                            Button("清除", role: .destructive) {
+                            Button(l10n.t("clear"), role: .destructive) {
                                 let prev = values["referenceAudioPath"]
                                 SettingsWrite.commit(
                                     client: client,
@@ -3581,17 +3864,14 @@ private struct ReaderVoiceConfigSheetView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                        Button("选择音频") {
+                        Button(l10n.t("chooseAudio")) {
                             isRefAudioImporterPresented = true
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
                     HStack(spacing: 8) {
-                        TextField(
-                            l10n.t("aiVoiceReferenceText"),
-                            text: stringBinding("referenceAudioText", defaultValue: "")
-                        )
+                        draftField(l10n.t("aiVoiceReferenceText"), key: "referenceAudioText")
                         Button {
                             Task { await runAutoTranscribe(path: refPath) }
                         } label: {
@@ -3599,7 +3879,7 @@ private struct ReaderVoiceConfigSheetView: View {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
-                                Text("自动转写")
+                                Text(l10n.t("autoTranscribe"))
                             }
                         }
                         .buttonStyle(.bordered)
@@ -3616,7 +3896,7 @@ private struct ReaderVoiceConfigSheetView: View {
                     if activeVoiceModel.lowercased().hasPrefix("ming3"),
                        !refPath.isEmpty,
                        refTextValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Ming 3.0 音色克隆建议填写参考音频对应的文字内容，否则克隆效果会下降或回退默认音色")
+                        Text(l10n.t("ming3ReferenceHint"))
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     }
@@ -3631,10 +3911,7 @@ private struct ReaderVoiceConfigSheetView: View {
                             Text(l10n.t("aiVoiceEmotionDramatic")).tag("dramatic")
                         }
                     }
-                    TextField(
-                        l10n.t("aiVoiceCustomInstructPlaceholder"),
-                        text: stringBinding("customToneInstruct", defaultValue: "")
-                    )
+                    draftField(l10n.t("aiVoiceCustomInstructPlaceholder"), key: "customToneInstruct")
                 }
             }
 
@@ -3725,7 +4002,7 @@ private struct ReaderVoiceConfigSheetView: View {
             let existingText = (values["referenceAudioText"]?.stringValue ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if existingText.isEmpty {
-                Task { await runAutoTranscribe(path: absPathForAsr) }
+                Task { await runAutoTranscribe(path: absPathForAsr, autoDownload: false) }
             }
         }
         .task {
@@ -3746,6 +4023,7 @@ private struct ReaderVoiceConfigSheetView: View {
                 Task { await reloadModels() }
             }
         }
+        .jhUnavailableInLite(client, title: l10n.t("aiVoiceSettings"))
     }
 
     @ViewBuilder
@@ -3784,12 +4062,7 @@ private struct ReaderVoiceConfigSheetView: View {
                             .foregroundStyle(Color.accentColor)
                     } else {
                         Button(l10n.t("lanModelUse")) {
-                            values["selectedModelId"] = .string(model.id)
-                            voiceModels = voiceModels.map { $0.withSelected($0.id == model.id) }
-                            Task {
-                                _ = try? await client.selectAIModel(id: model.id, area: model.area, deviceId: targetId)
-                                await reloadModels()
-                            }
+                            useVoiceModel(model, targetDeviceId: targetId)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -3817,27 +4090,43 @@ private struct ReaderVoiceConfigSheetView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             guard isInstalled, !isSelected else { return }
-            values["selectedModelId"] = .string(model.id)
-            voiceModels = voiceModels.map { $0.withSelected($0.id == model.id) }
-            Task {
-                _ = try? await client.selectAIModel(id: model.id, area: model.area, deviceId: targetId)
-                await reloadModels()
-            }
+            useVoiceModel(model, targetDeviceId: targetId)
         }
     }
 
-    private func runAutoTranscribe(path: String) async {
+    private func useVoiceModel(_ model: AIModelItemDTO, targetDeviceId: String?) {
+        let previousId = values["selectedModelId"]
+        let previousModels = voiceModels
+        values["selectedModelId"] = .string(model.id)
+        voiceModels = voiceModels.map { $0.withSelected($0.id == model.id) }
+        Task {
+            do {
+                _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+            } catch {
+                if values["selectedModelId"] == .string(model.id) {
+                    values["selectedModelId"] = previousId
+                    voiceModels = previousModels
+                }
+                client.showLocalToast(error.localizedDescription)
+            }
+            await reloadModels()
+        }
+    }
+
+    /// With `autoDownload` off (a file was just picked) a missing model is not
+    /// an error: the button next to the transcript downloads it on request.
+    private func runAutoTranscribe(path: String, autoDownload: Bool = true) async {
         guard !path.isEmpty, !isTranscribingRefAudio else { return }
         isTranscribingRefAudio = true
         transcribeError = nil
         defer { isTranscribingRefAudio = false }
         do {
-            let result = try await client.transcribeReferenceAudio(path: path, autoDownload: true)
+            let result = try await client.transcribeReferenceAudio(path: path, autoDownload: autoDownload)
             if !result.text.isEmpty {
                 values["referenceAudioText"] = .string(result.text)
             }
         } catch {
-            transcribeError = error.localizedDescription
+            if autoDownload { transcribeError = error.localizedDescription }
         }
     }
 
@@ -3848,12 +4137,20 @@ private struct ReaderVoiceConfigSheetView: View {
         }
     }
 
+    private func draftField(_ title: String, key: String) -> some View {
+        let binding = stringBinding(key, defaultValue: "")
+        return JHDraftTextField(title: title, value: binding.wrappedValue) {
+            binding.wrappedValue = $0
+        }
+    }
+
     private func boolBinding(_ key: String, defaultValue: Bool) -> Binding<Bool> {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .bool(next) },
                     restore: { values[key] = prev },
@@ -3869,6 +4166,7 @@ private struct ReaderVoiceConfigSheetView: View {
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .string(next) },
                     restore: { values[key] = prev },
@@ -3884,6 +4182,7 @@ private struct ReaderVoiceConfigSheetView: View {
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .int(next) },
                     restore: { values[key] = prev },
@@ -3899,6 +4198,7 @@ private struct ReaderVoiceConfigSheetView: View {
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .double(next) },
                     restore: { values[key] = prev },

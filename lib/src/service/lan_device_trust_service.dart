@@ -113,6 +113,15 @@ abstract interface class LanPeerSession {
   Future<void> close();
 }
 
+/// A session that can ask whether the peer holds a gallery completely.
+abstract interface class LanGalleryStatusSession {
+  /// How many pages of [gid] the peer holds as complete files: the whole page
+  /// count or 0. Null when the peer cannot tell (older version, no answer).
+  Future<({int verifiedPages, bool original})?> requestGalleryDownloadStatus(
+    int gid,
+  );
+}
+
 abstract interface class LanGalleryManifestSession {
   Future<LanGalleryManifest?> fetchGalleryManifest(String galleryUrl);
 }
@@ -1116,6 +1125,7 @@ class LanDeviceTrustService extends GetxController
     String? contentType,
     String? token,
     String? certSha256,
+    String deviceId,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,
@@ -1140,7 +1150,17 @@ class LanDeviceTrustService extends GetxController
           pageIndex: pageIndex,
         );
         if (result != null) {
-          return result;
+          return (
+            host: result.host,
+            port: result.port,
+            path: result.path,
+            size: result.size,
+            image: result.image,
+            contentType: result.contentType,
+            token: result.token,
+            certSha256: result.certSha256,
+            deviceId: entry.key,
+          );
         }
       } on Object catch (error) {
         log.warning('LAN image stream URL request failed: $error');
@@ -1406,6 +1426,31 @@ class LanDeviceTrustService extends GetxController
       return accepted;
     } on Object catch (error) {
       log.warning('LAN remote download request failed for $deviceId: $error');
+      return false;
+    }
+  }
+
+  /// Whether [deviceId] holds a complete copy of a gallery with [pageCount]
+  /// pages, in original quality when [original]. False when in doubt.
+  Future<bool> peerHasCompleteGallery(
+    String deviceId, {
+    required int gid,
+    required int pageCount,
+    required bool original,
+  }) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session is! LanGalleryStatusSession || pageCount <= 0) {
+      return false;
+    }
+    try {
+      final ({int verifiedPages, bool original})? status =
+          await (session as LanGalleryStatusSession)
+              .requestGalleryDownloadStatus(gid);
+      return status != null &&
+          status.verifiedPages == pageCount &&
+          (status.original || !original);
+    } on Object catch (error) {
+      log.warning('LAN gallery status failed for $deviceId: $error');
       return false;
     }
   }

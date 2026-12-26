@@ -89,6 +89,9 @@ class NativeBridgeMethod {
   static const String readerCloseSession = 'reader.closeSession';
   static const String readerCancelTranslation = 'reader.cancelTranslation';
   static const String readerCancelPageLoad = 'reader.cancelPageLoad';
+  static const String readerSetContinuousTranslation =
+      'reader.setContinuousTranslation';
+  static const String readerPrepareTranslation = 'reader.prepareTranslation';
   static const String readerExtractPageSpeechText =
       'reader.extractPageSpeechText';
 

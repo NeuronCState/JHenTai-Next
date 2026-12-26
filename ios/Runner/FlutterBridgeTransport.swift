@@ -12,6 +12,12 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
   private let lock = NSLock()
   private var continuations: [UUID: AsyncStream<BridgeBox>.Continuation] = [:]
   private var pendingLocalEvents: [[String: Any]] = []
+  /// Callers of `invoke` still waiting. A cancelled caller still gets its reply:
+  /// failing it early would surface as an error toast on every page change.
+  /// Removing an entry under `lock` is what
+  /// grants the right to resume it, so each is resumed exactly once.
+  private var pendingInvocations: [UUID: CheckedContinuation<BridgeBox, any Error>] = [:]
+  private var isShutDown = false
   private var hostEventHandler: (@MainActor @Sendable (String, [String: Any]) -> Void)?
 
   init(binaryMessenger: FlutterBinaryMessenger) {
@@ -41,32 +47,81 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
   func invoke(method: String, arguments: [String: any Sendable]?) async throws -> BridgeBox {
     let sanitizedArgs: Any? = arguments.map { Self.sanitizeForFlutter($0) }
     let argsBox = BridgeBox(sanitizedArgs)
+    let id = UUID()
     return try await withCheckedThrowingContinuation { continuation in
+      lock.lock()
+      if isShutDown {
+        lock.unlock()
+        continuation.resume(throwing: Self.shutDownError)
+        return
+      }
+      pendingInvocations[id] = continuation
+      lock.unlock()
+
       let channel = self.methodChannel
       DispatchQueue.main.async {
+        self.lock.lock()
+        let engineGone = self.isShutDown
+        self.lock.unlock()
+        guard !engineGone else { return }
+
         channel.invokeMethod(method, arguments: argsBox.value) { result in
           if let error = result as? FlutterError {
-            continuation.resume(
-              throwing: NativeBridgeError.remoteError(
-                code: error.code,
-                message: error.message ?? "Flutter bridge error (\(error.code))"
+            self.finishInvocation(
+              id,
+              with: .failure(
+                NativeBridgeError.remoteError(
+                  code: error.code,
+                  message: error.message ?? "Flutter bridge error (\(error.code))"
+                )
               )
             )
             return
           }
           if let obj = result as? NSObject, obj == FlutterMethodNotImplemented {
-            continuation.resume(
-              throwing: NativeBridgeError.remoteError(
-                code: "NOT_IMPLEMENTED",
-                message: "Method not implemented: \(method)"
+            self.finishInvocation(
+              id,
+              with: .failure(
+                NativeBridgeError.remoteError(
+                  code: "NOT_IMPLEMENTED",
+                  message: "Method not implemented: \(method)"
+                )
               )
             )
             return
           }
-          continuation.resume(returning: BridgeBox(result))
+          self.finishInvocation(id, with: .success(BridgeBox(result)))
         }
       }
     }
+  }
+
+  /// Fails every waiting `invoke` and rejects later ones. Call before the engine
+  /// shuts down, since it will never reply afterwards.
+  func shutDown() {
+    lock.lock()
+    isShutDown = true
+    let waiting = Array(pendingInvocations.values)
+    pendingInvocations.removeAll()
+    lock.unlock()
+
+    for continuation in waiting {
+      continuation.resume(throwing: Self.shutDownError)
+    }
+  }
+
+  private static var shutDownError: NativeBridgeError {
+    NativeBridgeError.remoteError(
+      code: "ENGINE_SHUT_DOWN",
+      message: "The Flutter engine has shut down"
+    )
+  }
+
+  private func finishInvocation(_ id: UUID, with result: Result<BridgeBox, any Error>) {
+    lock.lock()
+    let continuation = pendingInvocations.removeValue(forKey: id)
+    lock.unlock()
+    continuation?.resume(with: result)
   }
 
   var events: AsyncStream<BridgeBox> {

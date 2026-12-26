@@ -143,6 +143,7 @@ public struct AppLockOverlayView: View {
                 if passwordEnabled {
                     SecureField(l10n.t("password"), text: $pin)
                         .textContentType(.password)
+                        .jhPinInput()
                         .focused($isPinFocused)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 180)
@@ -207,37 +208,21 @@ public struct AppLockOverlayView: View {
 
     private var hint: String {
         if passwordEnabled && biometricEnabled {
-            switch l10n.language {
-            case .zhHans: return "输入 4 位应用密码，或使用面容 ID / 触控 ID。"
-            case .zhHant: return "輸入 4 位應用程式密碼，或使用 Face ID / Touch ID。"
-            default: return "Enter the 4-digit app password, or use Face ID / Touch ID."
-            }
+            return l10n.t("appLockHintPinOrBiometric")
         }
         if passwordEnabled {
-            switch l10n.language {
-            case .zhHans: return "输入 4 位应用密码。"
-            case .zhHant: return "輸入 4 位應用程式密碼。"
-            default: return "Enter the 4-digit app password."
-            }
+            return l10n.t("appLockHintPin")
         }
         if biometricEnabled {
             return l10n.t("appLockedHint")
         }
-        switch l10n.language {
-        case .zhHans: return "应用锁已开启，但没有可用的解锁方式。"
-        case .zhHant: return "應用程式鎖已開啟，但沒有可用的解鎖方式。"
-        default: return "App lock is on, but no unlock method is available."
-        }
+        return l10n.t("appLockNoMethod")
     }
 
     private func submitPin() {
         guard AppLockPin.unlocks(pin: pin, encryptedPassword: passwordHash) else {
             pin = ""
-            switch l10n.language {
-            case .zhHans: authError = "密码不正确"
-            case .zhHant: authError = "密碼不正確"
-            default: authError = "Incorrect password"
-            }
+            authError = l10n.t("appLockWrongPassword")
             return
         }
         onUnlocked()

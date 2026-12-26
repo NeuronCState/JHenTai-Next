@@ -29,7 +29,7 @@ void registerAiRuntimeSmokeTests(Directory Function() getTempDir) {
   });
 
   test(
-    'Bundled Whisper-Tiny INT8 fresh extraction, SHA-256, isolate mel, real ASR & UI loop',
+    'Whisper-Tiny INT8 on-demand download, SHA-256, isolate mel, real ASR & UI loop',
     () async {
       final Directory tempDir = getTempDir();
       final Directory whisperStore = Directory(
@@ -86,7 +86,8 @@ void registerAiRuntimeSmokeTests(Directory Function() getTempDir) {
         OnnxModelStore.instance.rootOverride = null;
       }
     },
-    timeout: const Timeout(Duration(seconds: 120)),
+    // Downloads ~42 MB first.
+    timeout: const Timeout(Duration(minutes: 10)),
   );
 
   test(

@@ -11,6 +11,7 @@ import 'package:jhentai/src/bridge/native_bridge_models.dart';
 import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
 import 'package:jhentai/src/bridge/native_image_resolver.dart';
 import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/model/gallery.dart';
@@ -507,6 +508,7 @@ class NativeBridgeService {
       'residentTray': advancedSetting.lanStayResident.value ||
           windowService.isSilentModeActive,
       'isOS26Plus': StyleSetting.isAppleOS26Plus,
+      'isLiteEdition': isLiteEdition,
       'site': ehSetting.site.value,
       'listMode': styleSetting.listMode.value.name,
       'pageListMode': styleSetting.pageListMode
@@ -617,6 +619,10 @@ class NativeBridgeService {
           ownerId: args['sessionId']?.toString(),
         );
         return <String, dynamic>{'ok': true};
+      case NativeBridgeMethod.readerSetContinuousTranslation:
+        return readerSessionManager.setContinuousTranslation(args);
+      case NativeBridgeMethod.readerPrepareTranslation:
+        return readerSessionManager.prepareTranslation(args);
       case NativeBridgeMethod.readerCancelPageLoad:
         return readerSessionManager.cancelPageLoad(args);
       case NativeBridgeMethod.readerExtractPageSpeechText:

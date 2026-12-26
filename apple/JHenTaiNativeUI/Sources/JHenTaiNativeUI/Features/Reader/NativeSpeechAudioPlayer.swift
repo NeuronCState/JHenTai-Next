@@ -50,7 +50,13 @@ final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
         onFinished: @escaping @MainActor () -> Void
     ) throws {
         let url = URL(fileURLWithPath: path)
-        let audioPlayer = try AVAudioPlayer(contentsOf: url)
+        let audioPlayer: AVAudioPlayer
+        do {
+            audioPlayer = try AVAudioPlayer(contentsOf: url)
+        } catch {
+            stop()
+            throw error
+        }
         try start(audioPlayer, speed: speed, volume: volume, onFinished: onFinished)
     }
 
@@ -60,7 +66,13 @@ final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
         volume: Double = 1.0,
         onFinished: @escaping @MainActor () -> Void
     ) throws {
-        let audioPlayer = try AVAudioPlayer(data: data)
+        let audioPlayer: AVAudioPlayer
+        do {
+            audioPlayer = try AVAudioPlayer(data: data)
+        } catch {
+            stop()
+            throw error
+        }
         try start(audioPlayer, speed: speed, volume: volume, onFinished: onFinished)
     }
 
@@ -70,7 +82,8 @@ final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
         volume: Double,
         onFinished: @escaping @MainActor () -> Void
     ) throws {
-        stop()
+        // Replacing a clip keeps the session active, so other audio stays ducked.
+        discardPlayer()
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
@@ -84,20 +97,32 @@ final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
         self.onFinished = onFinished
         self.player = audioPlayer
         guard audioPlayer.play() else {
-            self.player = nil
-            self.onFinished = nil
+            stop()
             throw NSError(
                 domain: "JHenTai.SpeechPlayer",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "音频播放启动失败"]
+                userInfo: [NSLocalizedDescriptionKey: JHL10n.app.t("audioPlaybackFailed")]
             )
         }
     }
 
     func stop() {
+        let hadPlayer = player != nil
+        discardPlayer()
+        if hadPlayer { deactivateSession() }
+    }
+
+    private func discardPlayer() {
         player?.stop()
         player = nil
         onFinished = nil
+    }
+
+    /// Lets other apps' audio return to full volume.
+    private func deactivateSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -107,6 +132,7 @@ final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
             let callback = self.onFinished
             self.player = nil
             self.onFinished = nil
+            self.deactivateSession()
             callback?()
         }
     }
@@ -118,6 +144,7 @@ final class NativeSpeechAudioPlayer: NSObject, AVAudioPlayerDelegate {
             let callback = self.onFinished
             self.player = nil
             self.onFinished = nil
+            self.deactivateSession()
             callback?()
         }
     }

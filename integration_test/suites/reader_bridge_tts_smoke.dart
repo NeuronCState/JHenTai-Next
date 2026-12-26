@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
@@ -262,11 +261,11 @@ void registerReaderBridgeTtsSmokeTests(Directory Function() getTempDir) {
   );
 
   test(
-    'NativeBridgeV3 / OnnxModelStore hide & protect bundled whisper-tiny-int8',
+    'NativeBridgeV3 / OnnxModelStore list & delete on-demand whisper-tiny-int8',
     () async {
       final Directory tempDir = getTempDir();
       final Directory whisperStore = Directory(
-        p.join(tempDir.path, 'whisper_protect_store'),
+        p.join(tempDir.path, 'whisper_manage_store'),
       );
       OnnxModelStore.instance.rootOverride = whisperStore;
       try {
@@ -277,23 +276,12 @@ void registerReaderBridgeTtsSmokeTests(Directory Function() getTempDir) {
           (dynamic m) =>
               m is Map && m['id'] == OnnxModelStore.asrWhisperTinyManifestId,
         );
-        expect(
-          hasWhisper,
-          isFalse,
-          reason:
-              'Bundled internal ASR model (${OnnxModelStore.asrWhisperTinyManifestId}) '
-              'must be hidden from user-visible ai.listModels output',
-        );
+        expect(hasWhisper, isTrue);
 
-        await expectLater(
-          handlers.handleAIDeleteModel(<String, dynamic>{
-            'id': OnnxModelStore.asrWhisperTinyManifestId,
-          }),
-          throwsA(anyOf(isA<PlatformException>(), isA<UnsupportedError>(), isA<StateError>())),
-          reason:
-              'Bundled internal ASR model (${OnnxModelStore.asrWhisperTinyManifestId}) '
-              'must refuse deletion via ai.deleteModel',
+        final Map<String, dynamic> deleted = await handlers.handleAIDeleteModel(
+          <String, dynamic>{'id': OnnxModelStore.asrWhisperTinyManifestId},
         );
+        expect(deleted['ok'], isTrue);
       } finally {
         OnnxModelStore.instance.rootOverride = null;
       }

@@ -3,19 +3,26 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/engine/fish_audio_model_catalog.dart';
 import 'package:jhentai/src/service/fish_audio_speech_service.dart';
+import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/service/inference/onnx_whisper_asr_service.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
+import 'package:jhentai/src/widget/lite_edition_placeholder.dart';
+import 'package:jhentai/src/widget/onnx_model_tile.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:path/path.dart' as p;
 
@@ -89,328 +96,346 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
             ),
           ),
           const Divider(height: 1),
-          Flexible(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
-              child: Obx(() {
-                final String? modelId = fishAudioSetting.selectedModelId.value;
-                final FishAudioModelDescriptor? model =
-                    modelId == null
-                        ? null
-                        : FishAudioModelCatalog.find(modelId);
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    if (_isMobile && !lanDeviceTrustService.hasConnectedDevice)
-                      _buildMobileGateBanner(context),
-                    _sectionTitle(context, 'readerVoiceSectionPlayback'.tr),
-                    EHAppleSwitchListTile(
-                      key: const ValueKey('reader-voice-floating-ball-toggle'),
-                      title: Text('readerVoiceFloatingBall'.tr),
-                      subtitle: Text('readerVoiceFloatingBallHint'.tr),
-                      value: fishAudioSetting.enableVoiceFloatingBall.value,
-                      onChanged: fishAudioSetting.saveEnableVoiceFloatingBall,
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoiceAutoSpeak'.tr),
-                      subtitle: Text('readerVoiceAutoSpeakHint'.tr),
-                      value: fishAudioSetting.autoSpeakOnPageTurn.value,
-                      onChanged: fishAudioSetting.saveAutoSpeakOnPageTurn,
-                    ),
-                    _dropdownRow(
-                      'readerVoiceDebounce'.tr,
-                      EHCodexStyleDropdown<int>(
-                        value:
-                            _debounceOptions.contains(
-                                  fishAudioSetting.pageTurnDebounceMs.value,
-                                )
-                                ? fishAudioSetting.pageTurnDebounceMs.value
-                                : 300,
-                        onChanged: (int? value) {
-                          if (value != null) {
-                            fishAudioSetting.savePageTurnDebounceMs(value);
-                          }
-                        },
-                        items:
-                            _debounceOptions
-                                .map(
-                                  (int ms) => DropdownMenuItem<int>(
-                                    value: ms,
-                                    child: Text('${ms}ms'),
-                                  ),
-                                )
-                                .toList(),
+          if (isLiteEdition)
+            const LiteEditionPlaceholder()
+          else
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                child: Obx(() {
+                  final String? modelId = fishAudioSetting.selectedModelId.value;
+                  final FishAudioModelDescriptor? model =
+                      modelId == null
+                          ? null
+                          : FishAudioModelCatalog.find(modelId);
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      if (_isMobile && !lanDeviceTrustService.hasConnectedDevice)
+                        _buildMobileGateBanner(context),
+                      _sectionTitle(context, 'readerVoiceSectionPlayback'.tr),
+                      EHAppleSwitchListTile(
+                        key: const ValueKey('reader-voice-floating-ball-toggle'),
+                        title: Text('readerVoiceFloatingBall'.tr),
+                        subtitle: Text('readerVoiceFloatingBallHint'.tr),
+                        value: fishAudioSetting.enableVoiceFloatingBall.value,
+                        onChanged: fishAudioSetting.saveEnableVoiceFloatingBall,
                       ),
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoicePrefetchNext'.tr),
-                      subtitle: Text('readerVoicePrefetchNextHint'.tr),
-                      value: fishAudioSetting.prefetchNextPage.value,
-                      onChanged: fishAudioSetting.savePrefetchNextPage,
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoiceInterruptOnTurn'.tr),
-                      value: fishAudioSetting.interruptOnPageTurn.value,
-                      onChanged: fishAudioSetting.saveInterruptOnPageTurn,
-                    ),
-                    _sliderRow(
-                      context,
-                      label: 'readerVoiceSpeed'.tr,
-                      valueLabel:
-                          '${fishAudioSetting.speechSpeed.value.toStringAsFixed(2)}x',
-                      value: fishAudioSetting.speechSpeed.value.clamp(
-                        0.75,
-                        1.5,
+                      EHAppleSwitchListTile(
+                        title: Text('readerVoiceAutoSpeak'.tr),
+                        subtitle: Text('readerVoiceAutoSpeakHint'.tr),
+                        value: fishAudioSetting.autoSpeakOnPageTurn.value,
+                        onChanged: fishAudioSetting.saveAutoSpeakOnPageTurn,
                       ),
-                      min: 0.75,
-                      max: 1.5,
-                      divisions: 15,
-                      onChanged: fishAudioSetting.saveSpeechSpeed,
-                    ),
-                    _sliderRow(
-                      context,
-                      label: 'readerVoiceVolume'.tr,
-                      valueLabel:
-                          '${(fishAudioSetting.speechVolume.value * 100).round()}%',
-                      value: fishAudioSetting.speechVolume.value,
-                      min: 0.0,
-                      max: 1.0,
-                      divisions: 20,
-                      onChanged: fishAudioSetting.saveSpeechVolume,
-                    ),
-                    const SizedBox(height: 8),
-                    _sectionTitle(context, 'readerVoiceSectionContent'.tr),
-                    _dropdownRow(
-                      'readerVoiceTextSource'.tr,
-                      EHCodexStyleDropdown<FishAudioTextSource>(
-                        // vlmScript has no implementation and behaves as
-                        // translatedFirst.
-                        value: fishAudioSetting.textSource.value ==
-                                FishAudioTextSource.vlmScript
-                            ? FishAudioTextSource.translatedFirst
-                            : fishAudioSetting.textSource.value,
-                        onChanged: (FishAudioTextSource? value) {
-                          if (value != null) {
-                            fishAudioSetting.saveTextSource(value);
-                          }
-                        },
-                        items: <DropdownMenuItem<FishAudioTextSource>>[
-                          DropdownMenuItem(
-                            value: FishAudioTextSource.translatedFirst,
-                            child: Text('readerVoiceSourceTranslated'.tr),
-                          ),
-                          DropdownMenuItem(
-                            value: FishAudioTextSource.ocrOriginal,
-                            child: Text('readerVoiceSourceOcr'.tr),
-                          ),
-                        ],
+                      _dropdownRow(
+                        'readerVoiceDebounce'.tr,
+                        EHCodexStyleDropdown<int>(
+                          value:
+                              _debounceOptions.contains(
+                                    fishAudioSetting.pageTurnDebounceMs.value,
+                                  )
+                                  ? fishAudioSetting.pageTurnDebounceMs.value
+                                  : 300,
+                          onChanged: (int? value) {
+                            if (value != null) {
+                              fishAudioSetting.savePageTurnDebounceMs(value);
+                            }
+                          },
+                          items:
+                              _debounceOptions
+                                  .map(
+                                    (int ms) => DropdownMenuItem<int>(
+                                      value: ms,
+                                      child: Text('${ms}ms'),
+                                    ),
+                                  )
+                                  .toList(),
+                        ),
                       ),
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoiceSkipSfx'.tr),
-                      subtitle: Text('readerVoiceSkipSfxHint'.tr),
-                      value: fishAudioSetting.skipOnomatopoeia.value,
-                      onChanged: fishAudioSetting.saveSkipOnomatopoeia,
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoiceAudioCache'.tr),
-                      value: fishAudioSetting.enableAudioCache.value,
-                      onChanged: fishAudioSetting.saveEnableAudioCache,
-                    ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.cleaning_services_outlined),
-                      title: Text('readerVoiceClearCache'.tr),
-                      onTap: () async {
-                        final int count =
-                            await fishAudioSpeechService.clearCache();
-                        toast(
-                          'readerVoiceCacheCleared'.trParams(<String, String>{
-                            'count': count.toString(),
-                          }),
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 8),
-                    _sectionTitle(context, 'readerVoiceSectionModel'.tr),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.record_voice_over),
-                      title: Text('fishAudioActiveModel'.tr),
-                      subtitle: Text(
-                        model?.displayName ?? 'fishAudioNoActiveModel'.tr,
+                      EHAppleSwitchListTile(
+                        title: Text('readerVoicePrefetchNext'.tr),
+                        subtitle: Text('readerVoicePrefetchNextHint'.tr),
+                        value: fishAudioSetting.prefetchNextPage.value,
+                        onChanged: fishAudioSetting.savePrefetchNextPage,
                       ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () {
-                        if (widget.onOpenAdvancedSettings != null) {
-                          widget.onOpenAdvancedSettings!();
-                        } else {
-                          Navigator.of(context).pop();
-                          toRoute(Routes.fishAudio);
-                        }
-                      },
-                    ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.audio_file_outlined),
-                      title: Text('readerVoiceReferenceAudio'.tr),
-                      subtitle: Text(
-                        fishAudioSetting.referenceAudioPath.value != null
-                            ? p.basename(
-                              fishAudioSetting.referenceAudioPath.value!,
-                            )
-                            : 'readerVoiceReferenceAudioNone'.tr,
+                      EHAppleSwitchListTile(
+                        title: Text('readerVoiceInterruptOnTurn'.tr),
+                        value: fishAudioSetting.interruptOnPageTurn.value,
+                        onChanged: fishAudioSetting.saveInterruptOnPageTurn,
                       ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          if (fishAudioSetting.referenceAudioPath.value != null)
-                            IconButton(
-                              icon: const Icon(Icons.clear, size: 18),
-                              onPressed:
-                                  () => fishAudioSetting.saveReferenceAudioPath(
-                                    null,
-                                  ),
-                            ),
-                          TextButton(
-                            onPressed: _pickReferenceAudio,
-                            child: Text('readerVoicePickFile'.tr),
-                          ),
-                        ],
-                      ),
-                    ),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.subtitles_outlined),
-                      title: Text('readerVoiceReferenceText'.tr),
-                      subtitle: Text(
-                        fishAudioSetting.referenceAudioText.value.isNotEmpty
-                            ? fishAudioSetting.referenceAudioText.value
-                            : 'readerVoiceReferenceTextHint'.tr,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          if (fishAudioSetting.referenceAudioPath.value != null)
-                            TextButton(
-                              onPressed:
-                                  _isTranscribing ? null : _autoTranscribeRef,
-                              child:
-                                  _isTranscribing
-                                      ? const SizedBox(
-                                        width: 14,
-                                        height: 14,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                        ),
-                                      )
-                                      : const Text('自动转写'),
-                            ),
-                          const Icon(Icons.edit_outlined, size: 18),
-                        ],
-                      ),
-                      onTap: () => _editReferenceText(context),
-                    ),
-                    _dropdownRow(
-                      'readerVoiceEmotionStyle'.tr,
-                      EHCodexStyleDropdown<FishAudioEmotionStyle>(
-                        value: fishAudioSetting.emotionStyle.value,
-                        onChanged: (FishAudioEmotionStyle? value) {
-                          if (value != null) {
-                            fishAudioSetting.saveEmotionStyle(value);
-                          }
-                        },
-                        items: <DropdownMenuItem<FishAudioEmotionStyle>>[
-                          DropdownMenuItem(
-                            value: FishAudioEmotionStyle.off,
-                            child: Text('readerVoiceEmotionOff'.tr),
-                          ),
-                          DropdownMenuItem(
-                            value: FishAudioEmotionStyle.natural,
-                            child: Text('readerVoiceEmotionNatural'.tr),
-                          ),
-                          DropdownMenuItem(
-                            value: FishAudioEmotionStyle.dramatic,
-                            child: Text('readerVoiceEmotionDramatic'.tr),
-                          ),
-                        ],
-                      ),
-                    ),
-                    EHAppleSwitchListTile(
-                      title: Text('readerVoiceStreaming'.tr),
-                      subtitle: Text('readerVoiceStreamingHint'.tr),
-                      value: fishAudioSetting.enableStreaming.value,
-                      onChanged: fishAudioSetting.saveEnableStreaming,
-                    ),
-                    const SizedBox(height: 8),
-                    Theme(
-                      data: Theme.of(
+                      _sliderRow(
                         context,
-                      ).copyWith(dividerColor: Colors.transparent),
-                      child: ExpansionTile(
-                        key: const ValueKey('reader-voice-advanced-section'),
-                        initiallyExpanded: false,
-                        tilePadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.tune),
-                        title: Text('readerVoiceSectionAdvanced'.tr),
-                        children: <Widget>[
-                          _sliderRow(
-                            context,
-                            label: 'Temperature',
-                            valueLabel: fishAudioSetting.temperature.value
-                                .toStringAsFixed(2),
-                            value: fishAudioSetting.temperature.value.clamp(
-                              0.1,
-                              1.5,
-                            ),
-                            min: 0.1,
-                            max: 1.5,
-                            divisions: 28,
-                            onChanged: fishAudioSetting.saveTemperature,
-                          ),
-                          _sliderRow(
-                            context,
-                            label: 'Top-P',
-                            valueLabel: fishAudioSetting.topP.value
-                                .toStringAsFixed(2),
-                            value: fishAudioSetting.topP.value.clamp(0.1, 1.0),
-                            min: 0.1,
-                            max: 1.0,
-                            divisions: 18,
-                            onChanged: fishAudioSetting.saveTopP,
-                          ),
-                          _sliderRow(
-                            context,
-                            label: 'Repetition Penalty',
-                            valueLabel: fishAudioSetting.repetitionPenalty.value
-                                .toStringAsFixed(2),
-                            value: fishAudioSetting.repetitionPenalty.value
-                                .clamp(0.8, 1.6),
-                            min: 0.8,
-                            max: 1.6,
-                            divisions: 16,
-                            onChanged: fishAudioSetting.saveRepetitionPenalty,
-                          ),
-                          ListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text('Seed'),
-                            subtitle: Text(
-                              fishAudioSetting.seed.value?.toString() ??
-                                  'readerVoiceSeedRandom'.tr,
-                            ),
-                            trailing: const Icon(Icons.edit_outlined, size: 18),
-                            onTap: () => _editSeed(context),
-                          ),
-                        ],
+                        label: 'readerVoiceSpeed'.tr,
+                        valueLabel:
+                            '${fishAudioSetting.speechSpeed.value.toStringAsFixed(2)}x',
+                        value: fishAudioSetting.speechSpeed.value.clamp(
+                          0.75,
+                          1.5,
+                        ),
+                        min: 0.75,
+                        max: 1.5,
+                        divisions: 15,
+                        onChanged: fishAudioSetting.saveSpeechSpeed,
                       ),
-                    ),
-                  ],
-                );
-              }),
+                      _sliderRow(
+                        context,
+                        label: 'readerVoiceVolume'.tr,
+                        valueLabel:
+                            '${(fishAudioSetting.speechVolume.value * 100).round()}%',
+                        value: fishAudioSetting.speechVolume.value,
+                        min: 0.0,
+                        max: 1.0,
+                        divisions: 20,
+                        onChanged: fishAudioSetting.saveSpeechVolume,
+                      ),
+                      const SizedBox(height: 8),
+                      _sectionTitle(context, 'readerVoiceSectionContent'.tr),
+                      _dropdownRow(
+                        'readerVoiceTextSource'.tr,
+                        EHCodexStyleDropdown<FishAudioTextSource>(
+                          // vlmScript has no implementation and behaves as
+                          // translatedFirst.
+                          value: fishAudioSetting.textSource.value ==
+                                  FishAudioTextSource.vlmScript
+                              ? FishAudioTextSource.translatedFirst
+                              : fishAudioSetting.textSource.value,
+                          onChanged: (FishAudioTextSource? value) {
+                            if (value != null) {
+                              fishAudioSetting.saveTextSource(value);
+                            }
+                          },
+                          items: <DropdownMenuItem<FishAudioTextSource>>[
+                            DropdownMenuItem(
+                              value: FishAudioTextSource.translatedFirst,
+                              child: Text('readerVoiceSourceTranslated'.tr),
+                            ),
+                            DropdownMenuItem(
+                              value: FishAudioTextSource.ocrOriginal,
+                              child: Text('readerVoiceSourceOcr'.tr),
+                            ),
+                          ],
+                        ),
+                      ),
+                      EHAppleSwitchListTile(
+                        title: Text('readerVoiceSkipSfx'.tr),
+                        subtitle: Text('readerVoiceSkipSfxHint'.tr),
+                        value: fishAudioSetting.skipOnomatopoeia.value,
+                        onChanged: fishAudioSetting.saveSkipOnomatopoeia,
+                      ),
+                      EHAppleSwitchListTile(
+                        title: Text('readerVoiceAudioCache'.tr),
+                        value: fishAudioSetting.enableAudioCache.value,
+                        onChanged: fishAudioSetting.saveEnableAudioCache,
+                      ),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.cleaning_services_outlined),
+                        title: Text('readerVoiceClearCache'.tr),
+                        onTap: () async {
+                          final bool? confirmed = await Get.dialog<bool>(
+                            EHDialog(
+                              title: '${'readerVoiceClearCache'.tr}?',
+                              content: 'readerVoiceClearCacheHint'.tr,
+                            ),
+                          );
+                          if (confirmed != true) {
+                            return;
+                          }
+                          final int count =
+                              await fishAudioSpeechService.clearCache();
+                          toast(
+                            'readerVoiceCacheCleared'.trParams(<String, String>{
+                              'count': count.toString(),
+                            }),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      _sectionTitle(context, 'readerVoiceSectionModel'.tr),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.record_voice_over),
+                        title: Text('fishAudioActiveModel'.tr),
+                        subtitle: Text(
+                          model?.displayName ?? 'fishAudioNoActiveModel'.tr,
+                        ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () {
+                          if (widget.onOpenAdvancedSettings != null) {
+                            widget.onOpenAdvancedSettings!();
+                          } else {
+                            Navigator.of(context).pop();
+                            toRoute(Routes.fishAudio);
+                          }
+                        },
+                      ),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.audio_file_outlined),
+                        title: Text('readerVoiceReferenceAudio'.tr),
+                        subtitle: Text(
+                          fishAudioSetting.referenceAudioPath.value != null
+                              ? p.basename(
+                                fishAudioSetting.referenceAudioPath.value!,
+                              )
+                              : 'readerVoiceReferenceAudioNone'.tr,
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (fishAudioSetting.referenceAudioPath.value != null)
+                              IconButton(
+                                icon: const Icon(Icons.clear, size: 18),
+                                onPressed:
+                                    () => fishAudioSetting.saveReferenceAudioPath(
+                                      null,
+                                    ),
+                              ),
+                            TextButton(
+                              onPressed: _pickReferenceAudio,
+                              child: Text('readerVoicePickFile'.tr),
+                            ),
+                          ],
+                        ),
+                      ),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.subtitles_outlined),
+                        title: Text('readerVoiceReferenceText'.tr),
+                        subtitle: Text(
+                          fishAudioSetting.referenceAudioText.value.isNotEmpty
+                              ? fishAudioSetting.referenceAudioText.value
+                              : 'readerVoiceReferenceTextHint'.tr,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (fishAudioSetting.referenceAudioPath.value != null)
+                              TextButton(
+                                onPressed:
+                                    _isTranscribing ? null : _autoTranscribeRef,
+                                child:
+                                    _isTranscribing
+                                        ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                        : Text('readerVoiceAutoTranscribe'.tr),
+                              ),
+                            const Icon(Icons.edit_outlined, size: 18),
+                          ],
+                        ),
+                        onTap: () => _editReferenceText(context),
+                      ),
+                      if (fishAudioSetting.referenceAudioPath.value != null &&
+                          Get.isRegistered<OnnxModelStore>())
+                        const OnnxModelTile(
+                          manifestId: OnnxModelStore.asrWhisperTinyManifestId,
+                          title: 'Whisper Tiny (42 MB)',
+                        ),
+                      _dropdownRow(
+                        'readerVoiceEmotionStyle'.tr,
+                        EHCodexStyleDropdown<FishAudioEmotionStyle>(
+                          value: fishAudioSetting.emotionStyle.value,
+                          onChanged: (FishAudioEmotionStyle? value) {
+                            if (value != null) {
+                              fishAudioSetting.saveEmotionStyle(value);
+                            }
+                          },
+                          items: <DropdownMenuItem<FishAudioEmotionStyle>>[
+                            DropdownMenuItem(
+                              value: FishAudioEmotionStyle.off,
+                              child: Text('readerVoiceEmotionOff'.tr),
+                            ),
+                            DropdownMenuItem(
+                              value: FishAudioEmotionStyle.natural,
+                              child: Text('readerVoiceEmotionNatural'.tr),
+                            ),
+                            DropdownMenuItem(
+                              value: FishAudioEmotionStyle.dramatic,
+                              child: Text('readerVoiceEmotionDramatic'.tr),
+                            ),
+                          ],
+                        ),
+                      ),
+                      EHAppleSwitchListTile(
+                        title: Text('readerVoiceStreaming'.tr),
+                        subtitle: Text('readerVoiceStreamingHint'.tr),
+                        value: fishAudioSetting.enableStreaming.value,
+                        onChanged: fishAudioSetting.saveEnableStreaming,
+                      ),
+                      const SizedBox(height: 8),
+                      Theme(
+                        data: Theme.of(
+                          context,
+                        ).copyWith(dividerColor: Colors.transparent),
+                        child: ExpansionTile(
+                          key: const ValueKey('reader-voice-advanced-section'),
+                          initiallyExpanded: false,
+                          tilePadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.tune),
+                          title: Text('readerVoiceSectionAdvanced'.tr),
+                          children: <Widget>[
+                            _sliderRow(
+                              context,
+                              label: 'Temperature',
+                              valueLabel: fishAudioSetting.temperature.value
+                                  .toStringAsFixed(2),
+                              value: fishAudioSetting.temperature.value.clamp(
+                                0.1,
+                                1.5,
+                              ),
+                              min: 0.1,
+                              max: 1.5,
+                              divisions: 28,
+                              onChanged: fishAudioSetting.saveTemperature,
+                            ),
+                            _sliderRow(
+                              context,
+                              label: 'Top-P',
+                              valueLabel: fishAudioSetting.topP.value
+                                  .toStringAsFixed(2),
+                              value: fishAudioSetting.topP.value.clamp(0.1, 1.0),
+                              min: 0.1,
+                              max: 1.0,
+                              divisions: 18,
+                              onChanged: fishAudioSetting.saveTopP,
+                            ),
+                            _sliderRow(
+                              context,
+                              label: 'Repetition Penalty',
+                              valueLabel: fishAudioSetting.repetitionPenalty.value
+                                  .toStringAsFixed(2),
+                              value: fishAudioSetting.repetitionPenalty.value
+                                  .clamp(0.8, 1.6),
+                              min: 0.8,
+                              max: 1.6,
+                              divisions: 16,
+                              onChanged: fishAudioSetting.saveRepetitionPenalty,
+                            ),
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Seed'),
+                              subtitle: Text(
+                                fishAudioSetting.seed.value?.toString() ??
+                                    'readerVoiceSeedRandom'.tr,
+                              ),
+                              trailing: const Icon(Icons.edit_outlined, size: 18),
+                              onTap: () => _editSeed(context),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                }),
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -566,7 +591,11 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
         }
         fishAudioSetting.referenceAudioMissing.value = false;
         await fishAudioSetting.saveReferenceAudioPath(savedPath);
-        if (fishAudioSetting.referenceAudioText.value.trim().isEmpty) {
+        // Picking a file must not start a 42 MB download on its own.
+        if (fishAudioSetting.referenceAudioText.value.trim().isEmpty &&
+            OnnxModelStore.instance.isManifestDownloaded(
+              OnnxModelStore.asrWhisperTinyManifestId,
+            )) {
           await _autoTranscribeRef(audioPath: resolvedForAsr);
         }
       }
@@ -590,12 +619,21 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
           );
       if (res.text.isNotEmpty) {
         await fishAudioSetting.saveReferenceAudioText(res.text);
-        toast('已自动转写（${res.language}，${(res.elapsedMs / 1000).toStringAsFixed(1)}s）');
+        toast(
+          'readerVoiceTranscribed'.trParams(<String, String>{
+            'language': res.language,
+            'seconds': (res.elapsedMs / 1000).toStringAsFixed(1),
+          }),
+        );
       } else {
-        toast('未识别到语音内容');
+        toast('readerVoiceNoSpeech'.tr);
       }
     } on Object catch (error) {
-      toast('转写失败：$error');
+      toast(
+        'readerVoiceTranscribeFailed'.trParams(<String, String>{
+          'error': '$error',
+        }),
+      );
     } finally {
       if (mounted) {
         setState(() => _isTranscribing = false);
@@ -609,8 +647,33 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
     );
     final String? updated = await showDialog<String>(
       context: context,
-      builder:
-          (BuildContext dialogContext) => AlertDialog(
+      builder: (BuildContext dialogContext) {
+        if (ThemeConfig.isApple) {
+          return EHGlassDialog(
+            settings: UIConfig.glassDialogSettings(dialogContext),
+            title: 'readerVoiceReferenceText'.tr,
+            content: EHAppleTextField(
+              controller: controller,
+              maxLines: 3,
+              autofocus: true,
+              decoration: InputDecoration(
+                hintText: 'readerVoiceReferenceTextHint'.tr,
+              ),
+            ),
+            actions: <GlassDialogAction>[
+              GlassDialogAction(
+                label: 'cancel'.tr,
+                onPressed: () => Navigator.of(dialogContext).pop(),
+              ),
+              GlassDialogAction(
+                label: 'OK'.tr,
+                onPressed:
+                    () => Navigator.of(dialogContext).pop(controller.text),
+              ),
+            ],
+          );
+        }
+        return AlertDialog(
             title: Text('readerVoiceReferenceText'.tr),
             content: TextField(
               controller: controller,
@@ -631,7 +694,8 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
                 child: Text('OK'.tr),
               ),
             ],
-          ),
+          );
+      },
     );
     controller.dispose();
     if (updated != null) {
@@ -645,8 +709,31 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
     );
     final String? updated = await showDialog<String>(
       context: context,
-      builder:
-          (BuildContext dialogContext) => AlertDialog(
+      builder: (BuildContext dialogContext) {
+        if (ThemeConfig.isApple) {
+          return EHGlassDialog(
+            settings: UIConfig.glassDialogSettings(dialogContext),
+            title: 'Seed',
+            content: EHAppleTextField(
+              controller: controller,
+              keyboardType: TextInputType.number,
+              autofocus: true,
+              decoration: InputDecoration(hintText: 'readerVoiceSeedRandom'.tr),
+            ),
+            actions: <GlassDialogAction>[
+              GlassDialogAction(
+                label: 'cancel'.tr,
+                onPressed: () => Navigator.of(dialogContext).pop(),
+              ),
+              GlassDialogAction(
+                label: 'OK'.tr,
+                onPressed:
+                    () => Navigator.of(dialogContext).pop(controller.text),
+              ),
+            ],
+          );
+        }
+        return AlertDialog(
             title: const Text('Seed'),
             content: TextField(
               controller: controller,
@@ -667,7 +754,8 @@ class _ReaderVoiceConfigSheetState extends State<ReaderVoiceConfigSheet> {
                 child: Text('OK'.tr),
               ),
             ],
-          ),
+          );
+      },
     );
     controller.dispose();
     if (updated == null) {

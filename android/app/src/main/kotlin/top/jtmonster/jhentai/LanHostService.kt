@@ -32,7 +32,13 @@ class LanHostService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             LanHost.onStopAction()
-            stopSelf()
+            // Stopping now would crash if a foreground start is still queued;
+            // that start stops the service once it is in the foreground.
+            if (LanHost.startPending) {
+                LanHost.stopWhenStarted = true
+            } else {
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         if (intent == null) {
@@ -54,11 +60,40 @@ class LanHostService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            LanHost.onStartHandled()
+            if (LanHost.stopWhenStarted) {
+                // A newer queued start keeps the service until it is handled.
+                stopSelf(startId)
+            }
         } catch (error: Exception) {
             Log.w(TAG, "LAN foreground service was not allowed", error)
-            stopSelf()
+            satisfyForegroundContract()
+            LanHost.onStartHandled()
+            stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * A service started with startForegroundService must reach startForeground
+     * before it stops, or the system kills the app. After a failed start, try
+     * once more with what needs the fewest permissions.
+     */
+    private fun satisfyForegroundContract() {
+        try {
+            val notification = buildNotification("LAN sharing", "", "Stop")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "Fallback foreground start failed", error)
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -122,6 +157,16 @@ object LanHost {
     private var labels: Map<String, String> = emptyMap()
     private var askedForNotifications = false
 
+    // Only touched on the main thread: starts requested with
+    // startForegroundService that the service has not handled yet.
+    private var pendingStarts = 0
+    val startPending: Boolean get() = pendingStarts > 0
+    var stopWhenStarted = false
+
+    fun onStartHandled() {
+        pendingStarts = (pendingStarts - 1).coerceAtLeast(0)
+    }
+
     fun attach(activity: Activity, messenger: BinaryMessenger) {
         channel = MethodChannel(messenger, CHANNEL).apply {
             setMethodCallHandler { call, result ->
@@ -167,7 +212,12 @@ object LanHost {
 
     fun stop(context: Context) {
         releaseMulticastLock()
-        context.stopService(Intent(context, LanHostService::class.java))
+        if (startPending) {
+            // onStartCommand calls startForeground first, then stops itself.
+            stopWhenStarted = true
+        } else {
+            context.stopService(Intent(context, LanHostService::class.java))
+        }
     }
 
     private fun start(activity: Activity): Boolean {
@@ -182,9 +232,11 @@ object LanHost {
             .putExtra(LanHostService.EXTRA_TITLE, labels["title"])
             .putExtra(LanHostService.EXTRA_TEXT, labels["text"])
             .putExtra(LanHostService.EXTRA_STOP, labels["stop"])
+        stopWhenStarted = false
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
+                pendingStarts++
             } else {
                 context.startService(intent)
             }

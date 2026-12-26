@@ -41,6 +41,7 @@ struct AppPasswordSetupSheet: View {
                 Section {
                     SecureField(l10n.t("password"), text: $pin)
                         .textContentType(.newPassword)
+                        .jhPinInput()
                         .onChange(of: pin) { _, newValue in
                             let limited = String(newValue.prefix(4))
                             if limited != newValue {
@@ -50,6 +51,7 @@ struct AppPasswordSetupSheet: View {
                         }
                     SecureField(l10n.t("confirmPasswordHint"), text: $confirmation)
                         .textContentType(.newPassword)
+                        .jhPinInput()
                         .onChange(of: confirmation) { _, newValue in
                             let limited = String(newValue.prefix(4))
                             if limited != newValue {

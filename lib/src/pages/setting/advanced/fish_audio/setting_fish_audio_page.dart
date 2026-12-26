@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/engine/fish_audio_host_probe.dart';
@@ -13,6 +14,7 @@ import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
@@ -20,6 +22,7 @@ import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 import 'package:jhentai/src/widget/gguf_model_manager.dart'
     show formatDownloadSpeed;
+import 'package:jhentai/src/widget/lite_edition_placeholder.dart';
 
 import 'fish_audio_controller.dart';
 
@@ -51,13 +54,16 @@ class _SettingFishAudioPageState extends State<SettingFishAudioPage> {
     _isMobile =
         widget.isMobileOverride ?? (GetPlatform.isAndroid || GetPlatform.isIOS);
     _controller = widget.controllerOverride ?? FishAudioController.instance;
-    if (!_isMobile) {
+    if (!_isMobile && !isLiteEdition) {
       unawaited(_controller.initialize());
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (isLiteEdition) {
+      return LiteEditionPage(title: 'fishAudioSetting'.tr);
+    }
     return Scaffold(
       appBar: EHAppBar(
         centerTitle: true,
@@ -549,7 +555,19 @@ class _SettingFishAudioPageState extends State<SettingFishAudioPage> {
                     label: Text('fishAudioCopyCommand'.tr),
                   ),
                 TextButton.icon(
-                  onPressed: () => ctrl.deleteModel(model.id),
+                  onPressed: () async {
+                    final bool? confirmed = await Get.dialog<bool>(
+                      EHDialog(
+                        title: '${'delete'.tr}?',
+                        content: 'deleteModelHint'.trParams({
+                          'name': model.displayName,
+                        }),
+                      ),
+                    );
+                    if (confirmed == true) {
+                      await ctrl.deleteModel(model.id);
+                    }
+                  },
                   icon: const Icon(Icons.delete_outline, size: 16),
                   label: Text('delete'.tr),
                 ),

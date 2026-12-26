@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/service/fish_audio_speech_service.dart';
+import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:path/path.dart' as p;
 
@@ -93,6 +95,39 @@ void main() {
   tearDown(() async {
     await service.stop();
     await cache.delete(recursive: true);
+  });
+
+  test('local synthesis finds the relative reference audio path', () async {
+    pathService.jhDataDir = Directory(p.join(cache.path, 'data'));
+    pathService.jhFishAudioModelDir = Directory(p.join(cache.path, 'models'));
+    final File reference = File(
+      p.join(pathService.jhDataDir.path, 'voice_refs', 'ref.wav'),
+    );
+    await reference.create(recursive: true);
+    await reference.writeAsBytes(<int>[1, 2, 3]);
+
+    Map<String, dynamic>? body;
+    final HttpServer server = await HttpServer.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    addTearDown(() => server.close(force: true));
+    server.listen((HttpRequest request) async {
+      body =
+          jsonDecode(await utf8.decodeStream(request)) as Map<String, dynamic>;
+      request.response.add(<int>[9]);
+      await request.response.close();
+    });
+    fishAudioSetting.applyBeanConfig(
+      jsonEncode(<String, dynamic>{
+        'endpointUrl': 'http://127.0.0.1:${server.port}',
+        'referenceAudioPath': p.join('voice_refs', 'ref.wav'),
+      }),
+    );
+
+    expect(await service.synthesizeAudioBytes(text: 'hello'), <int>[9]);
+    expect(body!['reference_audio'], reference.path);
+    expect((body!['references'] as List).single['audio'], 'AQID');
   });
 
   group('cancellation', () {

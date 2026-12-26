@@ -268,6 +268,7 @@ public struct LanMigrateModelsResponse: Sendable, Equatable, Codable {
     public let ok: Bool
     public let migratedCount: Int?
     public let skippedCount: Int?
+    public let pendingCount: Int?
     public let deviceName: String?
     public let message: String?
 }
@@ -276,6 +277,7 @@ public struct LanMigrateDownloadsResponse: Sendable, Equatable, Codable {
     public let ok: Bool
     public let migratedCount: Int?
     public let failedCount: Int?
+    public let pendingCount: Int?
     public let deviceName: String?
     public let message: String?
 }
@@ -301,6 +303,8 @@ public struct LanStatusDTO: Sendable, Equatable, Codable {
     public let shareLoginState: Bool?
     public let shareApplicationHistory: Bool?
     public let shareApplicationSettings: Bool?
+    public let shareSuperResolutionCompute: Bool?
+    public let shareModelManagement: Bool?
     public let shareReadProgress: Bool?
     public let peers: [LanPeerDTO]
     public let trustedDevices: [LanTrustedDeviceDTO]

@@ -52,8 +52,6 @@ final class NativeHostManager {
   private var privacyBlurView: NSVisualEffectView?
   private var lifecycleObservers: [NSObjectProtocol] = []
 
-  private var deepLinkContinuation: AsyncStream<String>.Continuation?
-  private var pendingDeepLinkURLs: [String] = []
   private var flutterDeepLinkChannel: FlutterMethodChannel?
   private var pendingFlutterDeepLinks: [String] = []
   private var geometryNoteTask: Task<Void, Never>?
@@ -186,6 +184,23 @@ final class NativeHostManager {
     }
   }
 
+  private static func trayMenuTitles() -> (show: String, quit: String) {
+    let language = Locale.preferredLanguages.first ?? "en"
+    if language.hasPrefix("zh") {
+      let traditional = ["Hant", "TW", "HK", "MO"].contains { language.contains($0) }
+      if traditional && !language.contains("Hans") {
+        return ("顯示", "結束")
+      }
+      return ("显示", "退出")
+    }
+    switch language.prefix(2) {
+    case "ko": return ("표시", "종료")
+    case "pt": return ("Mostrar", "Sair")
+    case "ru": return ("Показать", "Выйти")
+    default: return ("Show", "Quit")
+    }
+  }
+
   func shutDown() {
     guard isEngineStarted, !isShutDown else { return }
     isShutDown = true
@@ -204,6 +219,7 @@ final class NativeHostManager {
     flutterDeepLinkChannel = nil
     pendingFlutterDeepLinks.removeAll()
     singleImageSaveDirectory.stopAccessing()
+    transport?.shutDown()
     engine.shutDownEngine()
   }
 
@@ -295,7 +311,6 @@ final class NativeHostManager {
 
   private func showFlutterUI(in window: NSWindow) {
     transport?.clearPendingLocalEvents()
-    pendingDeepLinkURLs.removeAll()
     let windowFrame = window.frame
 
     window.toolbar = nil
@@ -392,14 +407,6 @@ final class NativeHostManager {
       return
     }
     let urlString = url.absoluteString
-    if let continuation = deepLinkContinuation {
-      continuation.yield(urlString)
-    } else {
-      if pendingDeepLinkURLs.count >= 8 {
-        pendingDeepLinkURLs.removeFirst()
-      }
-      pendingDeepLinkURLs.append(urlString)
-    }
     transport?.emitLocalEvent(type: "app.openUrl", payload: ["url": urlString])
   }
 
@@ -1005,15 +1012,16 @@ extension NativeHostManager {
         systemSymbolName: "books.vertical",
         accessibilityDescription: "JHenTai-Next"
       )
+      let trayTitles = Self.trayMenuTitles()
       let menu = NSMenu()
       let showItem = NSMenuItem(
-        title: "Show",
+        title: trayTitles.show,
         action: #selector(ResidentTrayController.showWindow(_:)),
         keyEquivalent: ""
       )
       showItem.target = trayController
       let quitItem = NSMenuItem(
-        title: "Quit",
+        title: trayTitles.quit,
         action: #selector(ResidentTrayController.quit(_:)),
         keyEquivalent: "q"
       )

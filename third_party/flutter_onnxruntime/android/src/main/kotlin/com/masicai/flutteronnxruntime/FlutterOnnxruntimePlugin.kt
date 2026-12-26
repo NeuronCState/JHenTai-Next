@@ -27,6 +27,7 @@ import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
 import java.nio.ShortBuffer
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -149,6 +150,53 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
 
     // Lock to serialize method handler and cleanup to prevent use-after-close races
     private val lock = Any()
+
+    // Native objects held by a running inference are closed by the last user
+    // instead of by closeSession / releaseOrtValue. Guarded by useLock.
+    private val useLock = Any()
+    private val useCounts = IdentityHashMap<AutoCloseable, Int>()
+    private val closeAfterUse = IdentityHashMap<AutoCloseable, Boolean>()
+
+    @Volatile
+    private var detached = false
+
+    /** Caller holds useLock. */
+    private fun retain(target: AutoCloseable) {
+        useCounts[target] = (useCounts[target] ?: 0) + 1
+    }
+
+    private fun releaseUse(targets: List<AutoCloseable>) {
+        synchronized(useLock) {
+            for (target in targets) {
+                val remaining = (useCounts[target] ?: 1) - 1
+                if (remaining > 0) {
+                    useCounts[target] = remaining
+                } else {
+                    useCounts.remove(target)
+                    if (closeAfterUse.remove(target) != null) {
+                        closeQuietly(target)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Caller holds useLock and has already removed the target from its map. */
+    private fun closeWhenUnused(target: AutoCloseable) {
+        if (useCounts.containsKey(target)) {
+            closeAfterUse[target] = true
+        } else {
+            target.close()
+        }
+    }
+
+    private fun closeQuietly(target: AutoCloseable) {
+        try {
+            target.close()
+        } catch (e: Exception) {
+            Log.e("ORT_ERROR", "Error closing native object: ${e.message}")
+        }
+    }
 
     // Background thread pool so concurrent ONNX sessions (e.g. SR + Whisper + OCR)
     // do not block each other or the platform thread.
@@ -388,12 +436,21 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
         if (call.method == "runInference") {
             try {
                 inferenceExecutor.execute {
+                    val inUse = ArrayList<AutoCloseable>()
+                    var ortRunOptions: OrtSession.RunOptions? = null
                     try {
                         val sessionId = call.argument<String>("sessionId")
                         val inputs = call.argument<Map<String, Any>>("inputs")
                         val runOptions = call.argument<Map<String, Any>>("runOptions")
 
-                        val session = if (sessionId != null) sessions[sessionId] else null
+                        val session = synchronized(useLock) {
+                            val found = if (sessionId != null) sessions[sessionId] else null
+                            if (found != null) {
+                                retain(found)
+                                inUse.add(found)
+                            }
+                            found
+                        }
                         if (session == null) {
                             postError(result, "INVALID_SESSION", "Session not found", null)
                             return@execute
@@ -412,7 +469,14 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                                 // Only process value as a Map with valueId
                                 if (value is Map<*, *> && value.containsKey("valueId")) {
                                     val valueId = value["valueId"] as String
-                                    val existingTensor = ortValues[valueId]
+                                    val existingTensor = synchronized(useLock) {
+                                        val found = ortValues[valueId]
+                                        if (found != null) {
+                                            retain(found)
+                                            inUse.add(found)
+                                        }
+                                        found
+                                    }
                                     if (existingTensor != null) {
                                         ortInputs[name] = existingTensor
                                     } else {
@@ -444,47 +508,44 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                             }
 
                             // Create OrtSession.RunOptions if provided
-                            val ortRunOptions =
-                                if (runOptions != null && runOptions.isNotEmpty()) {
-                                    val options = OrtSession.RunOptions()
+                            if (runOptions != null && runOptions.isNotEmpty()) {
+                                val options = OrtSession.RunOptions()
+                                ortRunOptions = options
 
-                                    // Configure log severity level if provided
-                                    if (runOptions.containsKey("logSeverityLevel")) {
-                                        val level = (runOptions["logSeverityLevel"] as Number).toInt()
-                                        val logLevel =
-                                            when (level) {
-                                                0 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_VERBOSE
-                                                1 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_INFO
-                                                2 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING
-                                                3 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR
-                                                4 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_FATAL
-                                                // Handle unexpected levels
-                                                else -> OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING // default to warning
-                                            }
-                                        options.setLogLevel(logLevel)
-                                    }
-
-                                    // Configure log verbosity level if provided
-                                    if (runOptions.containsKey("logVerbosityLevel")) {
-                                        val level = (runOptions["logVerbosityLevel"] as Number).toInt()
-                                        options.setLogVerbosityLevel(level)
-                                    }
-
-                                    // Configure terminate flag if provided
-                                    if (runOptions.containsKey("terminate")) {
-                                        val terminate = runOptions["terminate"] as Boolean
-                                        options.setTerminate(terminate)
-                                    }
-
-                                    options
-                                } else {
-                                    null
+                                // Configure log severity level if provided
+                                if (runOptions.containsKey("logSeverityLevel")) {
+                                    val level = (runOptions["logSeverityLevel"] as Number).toInt()
+                                    val logLevel =
+                                        when (level) {
+                                            0 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_VERBOSE
+                                            1 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_INFO
+                                            2 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING
+                                            3 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR
+                                            4 -> OrtLoggingLevel.ORT_LOGGING_LEVEL_FATAL
+                                            // Handle unexpected levels
+                                            else -> OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING // default to warning
+                                        }
+                                    options.setLogLevel(logLevel)
                                 }
 
+                                // Configure log verbosity level if provided
+                                if (runOptions.containsKey("logVerbosityLevel")) {
+                                    val level = (runOptions["logVerbosityLevel"] as Number).toInt()
+                                    options.setLogVerbosityLevel(level)
+                                }
+
+                                // Configure terminate flag if provided
+                                if (runOptions.containsKey("terminate")) {
+                                    val terminate = runOptions["terminate"] as Boolean
+                                    options.setTerminate(terminate)
+                                }
+                            }
+
                             // Run inference with correctly typed inputs and optional run options
+                            val activeRunOptions = ortRunOptions
                             val ortOutputs =
-                                if (ortRunOptions != null) {
-                                    session.run(runInputs, ortRunOptions)
+                                if (activeRunOptions != null) {
+                                    session.run(runInputs, activeRunOptions)
                                 } else {
                                     session.run(runInputs)
                                 }
@@ -518,9 +579,6 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                                 outputs[outputName] = outputValueParams
                             }
 
-                            // Clean up run options if created
-                            ortRunOptions?.close()
-
                             postSuccess(result, outputs)
                         } catch (e: Exception) {
                             throw e
@@ -529,6 +587,9 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                         postError(result, "INFERENCE_ERROR", e.message, e.stackTraceToString())
                     } catch (e: Exception) {
                         postError(result, "PLUGIN_ERROR", e.message, e.stackTraceToString())
+                    } finally {
+                        ortRunOptions?.let { closeQuietly(it) }
+                        releaseUse(inUse)
                     }
                 }
             } catch (e: RejectedExecutionException) {
@@ -538,6 +599,10 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
         }
 
         synchronized(lock) {
+            if (detached) {
+                result.error("PLUGIN_DETACHED", "ONNX plugin is shutting down", null)
+                return
+            }
             when (call.method) {
                 "getPlatformVersion" -> {
                     result.success("Android ${android.os.Build.VERSION.RELEASE}")
@@ -568,9 +633,9 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                             return
                         }
 
-                        val session = sessions[sessionId]!!
-                        session.close()
-                        sessions.remove(sessionId)
+                        synchronized(useLock) {
+                            sessions.remove(sessionId)?.let { closeWhenUnused(it) }
+                        }
 
                         result.success(null)
                     } catch (e: OrtException) {
@@ -1243,14 +1308,13 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
                             return
                         }
 
-                        val tensor = ortValues.remove(valueId)
-                        if (tensor != null) {
-                            try {
-                                tensor.close()
-                            } catch (e: Exception) {
-                                // Log error but continue
-                                Log.e("ORT_ERROR", "Error closing tensor: ${e.message}")
+                        try {
+                            synchronized(useLock) {
+                                ortValues.remove(valueId)?.let { closeWhenUnused(it) }
                             }
+                        } catch (e: Exception) {
+                            // Log error but continue
+                            Log.e("ORT_ERROR", "Error closing tensor: ${e.message}")
                         }
 
                         result.success(null)
@@ -1271,14 +1335,30 @@ class FlutterOnnxruntimePlugin : FlutterPlugin, MethodCallHandler {
         // Stop accepting new calls and stop scheduling new inference work
         channel.setMethodCallHandler(null)
         inferenceExecutor.shutdown()
-        try {
-            inferenceExecutor.awaitTermination(5, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            // Proceeding with cleanup
-        }
 
+        // Inference can take a long time: wait and clean up off the platform
+        // thread, and never close anything that is still running.
+        Thread({
+            var interrupted = false
+            while (!inferenceExecutor.isTerminated) {
+                try {
+                    inferenceExecutor.awaitTermination(1, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            closeAll()
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }, "onnxruntime-cleanup").start()
+    }
+
+    private fun closeAll() {
         // Wait for any in-flight handler call to finish, then clean up
         synchronized(lock) {
+            detached = true
+
             // Close all OrtValues
             for (value in ortValues.values) {
                 try {

@@ -2335,6 +2335,8 @@ void main() {
             'shareTranslationResults',
             'shareTranslationCompute',
             'shareOcrCompute',
+            'shareSuperResolutionCompute',
+            'shareModelManagement',
             'shareLoginState',
             'shareApplicationHistory',
             'shareApplicationSettings',
@@ -2351,6 +2353,8 @@ void main() {
               'shareTranslationResults': false,
               'shareTranslationCompute': false,
               'shareOcrCompute': true,
+              'shareSuperResolutionCompute': false,
+              'shareModelManagement': true,
               'shareLoginState': true,
               'shareApplicationHistory': true,
               'shareApplicationSettings': false,
@@ -2364,6 +2368,8 @@ void main() {
         expect(nextStatus['shareTranslationResults'], isFalse);
         expect(nextStatus['shareTranslationCompute'], isFalse);
         expect(nextStatus['shareOcrCompute'], isTrue);
+        expect(nextStatus['shareSuperResolutionCompute'], isFalse);
+        expect(nextStatus['shareModelManagement'], isTrue);
         expect(nextStatus['shareLoginState'], isTrue);
         expect(nextStatus['shareApplicationHistory'], isTrue);
         expect(nextStatus['shareApplicationSettings'], isFalse);

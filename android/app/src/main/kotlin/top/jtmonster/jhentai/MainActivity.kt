@@ -1,5 +1,6 @@
 package top.jtmonster.jhentai
 
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -50,7 +51,7 @@ class MainActivity : FlutterFragmentActivity() {
                     result.error("INVALID_ARGUMENT", "Missing audio path", null)
                     return@setMethodCallHandler
                 }
-                val maxSeconds = call.argument<Double>("maxSeconds") ?: 30.0
+                val maxSeconds = call.argument<Number>("maxSeconds")?.toDouble() ?: 30.0
                 val maxSamples = (maxSeconds * 16000.0).toInt().coerceAtLeast(1)
                 audioExecutor.execute {
                     try {
@@ -129,76 +130,86 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun decodeAudioToPcm16k(path: String, maxSamples: Int): FloatArray {
         val extractor = MediaExtractor()
-        extractor.setDataSource(path)
-        var trackIndex = -1
-        var format: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val f = extractor.getTrackFormat(i)
-            val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
-            if (mime.startsWith("audio/")) {
-                trackIndex = i
-                format = f
-                break
-            }
-        }
-        if (trackIndex < 0 || format == null) {
-            extractor.release()
-            throw IllegalStateException("No audio track found in $path")
-        }
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        extractor.selectTrack(trackIndex)
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
-
-        var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        var codec: MediaCodec? = null
+        var sampleRate = 0
         val monoChunkList = ArrayList<FloatArray>()
         var totalMono = 0
-        val maxSrcSamples = (maxSamples.toLong() * sampleRate / 16000L).toInt().coerceAtLeast(maxSamples)
-        val info = MediaCodec.BufferInfo()
-        var inputDone = false
-        var outputDone = false
 
         try {
+            extractor.setDataSource(path)
+            var trackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    format = f
+                    break
+                }
+            }
+            if (trackIndex < 0 || format == null) {
+                throw IllegalStateException("No audio track found in $path")
+            }
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            extractor.selectTrack(trackIndex)
+            val decoder = MediaCodec.createDecoderByType(mime)
+            codec = decoder
+            decoder.configure(format, null, null, 0)
+            decoder.start()
+
+            sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var floatOutput = false
+            val maxSrcSamples = (maxSamples.toLong() * sampleRate / 16000L).toInt().coerceAtLeast(maxSamples)
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+
             while (!outputDone && totalMono < maxSrcSamples) {
                 if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    val inIdx = decoder.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)!!
+                        val inBuf = decoder.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(inBuf, 0)
                         if (sampleSize < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
                             extractor.advance()
                         }
                     }
                 }
-                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                val outIdx = decoder.dequeueOutputBuffer(info, 10_000)
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val outFmt = codec.outputFormat
+                    val outFmt = decoder.outputFormat
                     sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                     channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    floatOutput = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                        outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                        outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                 } else if (outIdx >= 0) {
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         outputDone = true
                     }
-                    val outBuf = codec.getOutputBuffer(outIdx)
+                    val outBuf = decoder.getOutputBuffer(outIdx)
                     if (outBuf != null && info.size > 0) {
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
-                        val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        val count = shortBuf.remaining()
-                        val frames = count / channels.coerceAtLeast(1)
+                        outBuf.order(ByteOrder.nativeOrder())
+                        val floatBuf = if (floatOutput) outBuf.asFloatBuffer() else null
+                        val shortBuf = if (floatOutput) null else outBuf.asShortBuffer()
+                        val count = floatBuf?.remaining() ?: shortBuf!!.remaining()
+                        val ch = channels.coerceAtLeast(1)
+                        val frames = count / ch
                         if (frames > 0) {
                             val mono = FloatArray(frames)
-                            val ch = channels.coerceAtLeast(1)
                             for (f in 0 until frames) {
                                 var sum = 0f
                                 for (c in 0 until ch) {
-                                    sum += shortBuf.get(f * ch + c) / 32768f
+                                    val index = f * ch + c
+                                    sum += floatBuf?.get(index) ?: (shortBuf!!.get(index) / 32768f)
                                 }
                                 mono[f] = sum / ch
                             }
@@ -206,12 +217,12 @@ class MainActivity : FlutterFragmentActivity() {
                             totalMono += frames
                         }
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
+                    decoder.releaseOutputBuffer(outIdx, false)
                 }
             }
         } finally {
-            try { codec.stop() } catch (_: Throwable) {}
-            try { codec.release() } catch (_: Throwable) {}
+            try { codec?.stop() } catch (_: Throwable) {}
+            try { codec?.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
         }
 

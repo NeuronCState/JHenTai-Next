@@ -44,8 +44,16 @@ class ImageTranslationSetting
           isApplePlatform ?? (Platform.isIOS || Platform.isMacOS);
 
   final bool _isApplePlatform;
+
+  /// Lite on Apple platforms: Live Text is the only OCR engine.
+  bool get isLiteLiveTextOnly =>
+      isLiteEdition && kEnableAppleSystemAi && _isApplePlatform;
+
+  /// Lite everywhere else: there is nothing to configure.
+  bool get isUnavailableInLite => isLiteEdition && !isLiteLiveTextOnly;
+
   late final Rx<ImageOcrEngine> ocrEngine =
-      (_isApplePlatform && !kEnableBundledAi && kEnableAppleSystemAi
+      (isLiteLiveTextOnly
               ? ImageOcrEngine.appleLiveText
               : ImageOcrEngine.onnx)
           .obs;
@@ -246,19 +254,32 @@ class ImageTranslationSetting
     }
     autoTranslateGalleryText.value =
         config['autoTranslateGalleryText'] ?? autoTranslateGalleryText.value;
-    if (!kEnableBundledAi) {
-      if (_isApplePlatform &&
-          kEnableAppleSystemAi &&
-          ocrEngine.value != ImageOcrEngine.appleLiveText) {
-        ocrEngine.value = ImageOcrEngine.appleLiveText;
-      }
-      if (translatorEngine.value == ImageTranslationEngine.localGguf) {
-        translatorEngine.value =
-            (_isApplePlatform && kEnableAppleSystemAi)
-                ? ImageTranslationEngine.appleOnDevice
-                : ImageTranslationEngine.api;
-      }
+    _applyLiteConstraints();
+  }
+
+  /// Drops every selection whose runtime the Lite edition does not ship, so a
+  /// config coming from a Full build (or another device) stays usable.
+  void _applyLiteConstraints() {
+    if (!isLiteEdition) {
+      return;
     }
+    if (isLiteLiveTextOnly) {
+      ocrEngine.value = ImageOcrEngine.appleLiveText;
+      if (translatorEngine.value == ImageTranslationEngine.localGguf) {
+        translatorEngine.value = ImageTranslationEngine.appleOnDevice;
+        contextBatchSize.value = ContextBatchSize.one;
+      }
+    } else {
+      if (ocrEngine.value == ImageOcrEngine.appleLiveText) {
+        ocrEngine.value = ImageOcrEngine.onnx;
+      }
+      translatorEngine.value = ImageTranslationEngine.api;
+    }
+    appleLiveTextUseThirdPartyApi.value =
+        translatorEngine.value == ImageTranslationEngine.api;
+    // Both need ONNX models.
+    enableBubbleDetection.value = false;
+    imageProcessingDisplayMode.value = ImageProcessingDisplayMode.overlay;
   }
 
   @override
@@ -294,7 +315,7 @@ class ImageTranslationSetting
   });
 
   @override
-  Future<void> doInitBean() async {}
+  Future<void> doInitBean() async => _applyLiteConstraints();
 
   @override
   Future<void> doAfterBeanReady() async {
@@ -322,6 +343,8 @@ class ImageTranslationSetting
       _appleOnDeviceDefaultsApplied = true;
       changed = true;
     }
+    // The first-run defaults above target the Full edition.
+    _applyLiteConstraints();
     if (changed) {
       await saveBeanConfig();
     }

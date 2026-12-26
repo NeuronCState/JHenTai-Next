@@ -31,6 +31,63 @@ enum SuperResolutionModelType: String, CaseIterable, Sendable {
     static let defaultEngine = "onnx"
 }
 
+/// Stand-in for AI settings the Lite edition does not ship.
+@available(iOS 26.0, macOS 26.0, *)
+struct JHLiteEditionPlaceholder: View {
+    let l10n: JHL10n
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(l10n.t("liteUnavailableTitle"), systemImage: "shippingbox")
+        } description: {
+            Text(l10n.t("liteUnavailableMessage"))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+extension View {
+    /// Replaces the whole page, including its loading tasks, in the Lite edition.
+    @ViewBuilder
+    func jhUnavailableInLite(_ client: JHenTaiBridgeClient, title: String) -> some View {
+        if client.isLiteEdition {
+            JHLiteEditionPlaceholder(l10n: client.l10n).navigationTitle(title)
+        } else {
+            self
+        }
+    }
+}
+
+/// Text field that edits a local draft and commits it on submit, focus loss
+/// or disappearance instead of on every keystroke.
+@available(iOS 26.0, macOS 26.0, *)
+struct JHDraftTextField: View {
+    let title: String
+    let value: String
+    let onCommit: (String) -> Void
+
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField(title, text: $draft)
+            .focused($isFocused)
+            .onAppear { draft = value }
+            .onChange(of: value) { _, newValue in draft = newValue }
+            .onChange(of: isFocused) { _, focused in
+                if !focused { commit() }
+            }
+            .onSubmit { commit() }
+            .onDisappear { commit() }
+    }
+
+    private func commit() {
+        guard draft != value else { return }
+        onCommit(draft)
+    }
+}
+
 /// Progressive-disclosure Inference Backend settings mirroring Flutter's `setting_inference_page.dart`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct InferenceSettingsView: View {
@@ -46,6 +103,7 @@ public struct InferenceSettingsView: View {
 
     public var body: some View {
         let l10n = client.l10n
+        let isLite = client.isLiteEdition
         let currentMode = status.inference["mode"]?.stringValue ?? "auto"
         let ocrInstalled = models.contains { $0.area == "ocr" && $0.isInstalled }
         let srInstalled = models.contains { $0.area == "superResolution" && $0.isInstalled }
@@ -59,70 +117,78 @@ public struct InferenceSettingsView: View {
                     Button(l10n.t("retry")) { Task { await loadStatus() } }
                 }
             }
-            // Section 1 — Run Mode
-            Section(l10n.t("runMode")) {
-                Picker(
-                    l10n.t("inferenceBackendMode"),
-                    selection: stringBinding("mode", defaultValue: "auto")
-                ) {
-                    Text(l10n.t("backendModeAuto")).tag("auto")
-                    Text(l10n.t("backendModeManual")).tag("manual")
-                    Text(l10n.t("backendModeCPU")).tag("cpu")
-                }
-                .pickerStyle(.segmented)
-            }
-
-            // Section 2 — Preferred Backend (ONLY when manual)
-            if currentMode == "manual" {
-                Section(l10n.t("preferredBackend")) {
+            if !isLite {
+                // Section 1 — Run Mode
+                Section(l10n.t("runMode")) {
                     Picker(
-                        l10n.t("preferredBackend"),
-                        selection: stringBinding("preferredBackend", defaultValue: "coreml")
+                        l10n.t("inferenceBackendMode"),
+                        selection: stringBinding("mode", defaultValue: "auto")
                     ) {
                         Text(l10n.t("backendModeAuto")).tag("auto")
-                        Text("Apple CoreML").tag("coreml")
-                        Text("XNNPACK").tag("xnnpack")
-                        Text("CPU").tag("cpu")
+                        Text(l10n.t("backendModeManual")).tag("manual")
+                        Text(l10n.t("backendModeCPU")).tag("cpu")
                     }
+                    .pickerStyle(.segmented)
                 }
-            }
 
-            // Section 3 — Device & Backend Detection
-            Section(l10n.t("deviceAndBackendDetection")) {
-                let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
-                Picker(
-                    l10n.t("aiInferenceDevice"),
-                    selection: stringBinding("inferenceDeviceId", defaultValue: "")
-                ) {
-                    Text(l10n.t("aiLocalDevice")).tag("")
-                    ForEach(connectedDevices) { device in
-                        Text(device.name).tag(device.deviceId)
+                // Section 2 — Preferred Backend (ONLY when manual)
+                if currentMode == "manual" {
+                    Section(l10n.t("preferredBackend")) {
+                        Picker(
+                            l10n.t("preferredBackend"),
+                            selection: stringBinding("preferredBackend", defaultValue: "coreml")
+                        ) {
+                            Text(l10n.t("backendModeAuto")).tag("auto")
+                            Text("Apple CoreML").tag("coreml")
+                            Text("XNNPACK").tag("xnnpack")
+                            Text("CPU").tag("cpu")
+                        }
                     }
                 }
-                LabeledContent(
-                    l10n.t("detectedDevice"),
-                    value: status.inference["detectedDeviceLabel"]?.stringValue ?? "Apple Silicon"
-                )
-                LabeledContent(
-                    l10n.t("ocrBackend"),
-                    value: currentMode == "cpu" ? "CPU" : "Apple CoreML"
-                )
-                LabeledContent(
-                    l10n.t("srBackend"),
-                    value: currentMode == "cpu" ? "CPU" : "Apple CoreML"
-                )
-                Toggle(
-                    l10n.t("enableCpuFallback"),
-                    isOn: boolBinding("enableCpuFallback", defaultValue: true)
-                )
+
+                // Section 3 — Device & Backend Detection
+                Section(l10n.t("deviceAndBackendDetection")) {
+                    let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
+                    Picker(
+                        l10n.t("aiInferenceDevice"),
+                        selection: stringBinding("inferenceDeviceId", defaultValue: "")
+                    ) {
+                        Text(l10n.t("aiLocalDevice")).tag("")
+                        ForEach(connectedDevices) { device in
+                            Text(device.name).tag(device.deviceId)
+                        }
+                    }
+                    LabeledContent(
+                        l10n.t("detectedDevice"),
+                        value: status.inference["detectedDeviceLabel"]?.stringValue ?? "Apple Silicon"
+                    )
+                    let backendLabel: String = {
+                        if currentMode == "cpu" { return "CPU" }
+                        guard currentMode == "manual" else { return "Apple CoreML" }
+                        switch status.inference["preferredBackend"]?.stringValue ?? "coreml" {
+                        case "auto": return l10n.t("backendModeAuto")
+                        case "xnnpack": return "XNNPACK"
+                        case "cpu": return "CPU"
+                        default: return "Apple CoreML"
+                        }
+                    }()
+                    LabeledContent(l10n.t("ocrBackend"), value: backendLabel)
+                    LabeledContent(l10n.t("srBackend"), value: backendLabel)
+                    Toggle(
+                        l10n.t("enableCpuFallback"),
+                        isOn: boolBinding("enableCpuFallback", defaultValue: true)
+                    )
+                }
             }
 
             // Section 4 — Models & Feature Entry Links
             Section(l10n.t("modelsAndFeatures")) {
-                NavigationLink {
-                    AIModelManagementView(client: client)
-                } label: {
-                    Label(l10n.t("aiModelManagement"), systemImage: "internaldrive")
+                if !isLite {
+                    NavigationLink {
+                        AIModelManagementView(client: client)
+                    } label: {
+                        Label(l10n.t("aiModelManagement"), systemImage: "internaldrive")
+                    }
                 }
 
                 NavigationLink {
@@ -131,33 +197,37 @@ public struct InferenceSettingsView: View {
                     HStack {
                         Label(l10n.t("aiImageTranslation"), systemImage: "translate")
                         Spacer()
-                        Text(ocrInstalled ? l10n.t("modelInstalled") : l10n.t("modelNotInstalled"))
-                            .font(.caption)
-                            .foregroundStyle(ocrInstalled ? .green : .secondary)
+                        if !isLite {
+                            Text(ocrInstalled ? l10n.t("modelInstalled") : l10n.t("modelNotInstalled"))
+                                .font(.caption)
+                                .foregroundStyle(ocrInstalled ? .green : .secondary)
+                        }
                     }
                 }
 
-                NavigationLink {
-                    SuperResolutionSettingsView(client: client, values: $status.superResolution)
-                } label: {
-                    HStack {
-                        Label(l10n.t("superResolution"), systemImage: "wand.and.stars")
-                        Spacer()
-                        Text(srInstalled ? l10n.t("modelInstalled") : l10n.t("modelNotInstalled"))
-                            .font(.caption)
-                            .foregroundStyle(srInstalled ? .green : .secondary)
+                if !isLite {
+                    NavigationLink {
+                        SuperResolutionSettingsView(client: client, values: $status.superResolution)
+                    } label: {
+                        HStack {
+                            Label(l10n.t("superResolution"), systemImage: "wand.and.stars")
+                            Spacer()
+                            Text(srInstalled ? l10n.t("modelInstalled") : l10n.t("modelNotInstalled"))
+                                .font(.caption)
+                                .foregroundStyle(srInstalled ? .green : .secondary)
+                        }
                     }
-                }
 
-                NavigationLink {
-                    FishAudioSettingsView(client: client, values: $status.fishAudio)
-                } label: {
-                    HStack {
-                        Label(l10n.t("aiVoice"), systemImage: "waveform")
-                        Spacer()
-                        Text(voiceConfigured ? l10n.t("aiVoiceConfigured") : l10n.t("aiVoiceNotConfigured"))
-                            .font(.caption)
-                            .foregroundStyle(voiceConfigured ? .green : .secondary)
+                    NavigationLink {
+                        FishAudioSettingsView(client: client, values: $status.fishAudio)
+                    } label: {
+                        HStack {
+                            Label(l10n.t("aiVoice"), systemImage: "waveform")
+                            Spacer()
+                            Text(voiceConfigured ? l10n.t("aiVoiceConfigured") : l10n.t("aiVoiceNotConfigured"))
+                                .font(.caption)
+                                .foregroundStyle(voiceConfigured ? .green : .secondary)
+                        }
                     }
                 }
             }
@@ -209,6 +279,7 @@ public struct InferenceSettingsView: View {
             set: { next in
                 let previous = status.inference[key]
                 SettingsWrite.commit(
+                    id: "inference.\(key)",
                     client: client,
                     apply: { status.inference[key] = .string(next) },
                     restore: { status.inference[key] = previous },
@@ -224,6 +295,7 @@ public struct InferenceSettingsView: View {
             set: { next in
                 let previous = status.inference[key]
                 SettingsWrite.commit(
+                    id: "inference.\(key)",
                     client: client,
                     apply: { status.inference[key] = .bool(next) },
                     restore: { status.inference[key] = previous },
@@ -261,7 +333,9 @@ public struct ImageTranslationSettingsView: View {
         let l10n = client.l10n
         let translatorEngine = values["translatorEngine"]?.stringValue ?? Self.defaultTranslatorEngine
         let displayMode = values["imageProcessingDisplayMode"]?.stringValue ?? "overlay"
-        let bubbleEnabled = values["enableBubbleDetection"]?.boolValue ?? true
+        // Lite only ships Apple Live Text; everything model-based is hidden.
+        let isLite = client.isLiteEdition
+        let bubbleEnabled = !isLite && (values["enableBubbleDetection"]?.boolValue ?? true)
         let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
         let activeDeviceId: String? = {
             if !inferenceDeviceId.isEmpty && connectedDevices.contains(where: { $0.deviceId == inferenceDeviceId }) {
@@ -271,48 +345,52 @@ public struct ImageTranslationSettingsView: View {
         }()
 
         JHSettingsForm {
-            // Section 0 — Inference Device (Local vs LAN)
-            Section(l10n.t("aiInferenceDevice")) {
-                Picker(
-                    l10n.t("aiInferenceDevice"),
-                    selection: Binding(
-                        get: { inferenceDeviceId },
-                        set: { next in
-                            let prev = inferenceDeviceId
-                            SettingsWrite.commit(
-                                client: client,
-                                apply: { inferenceDeviceId = next },
-                                restore: { inferenceDeviceId = prev },
-                                save: {
-                                    try await client.updateAIConfig(
-                                        area: "inference",
-                                        values: ["inferenceDeviceId": .string(next)]
-                                    )
-                                }
-                            )
+            if !isLite {
+                // Section 0 — Inference Device (Local vs LAN)
+                Section(l10n.t("aiInferenceDevice")) {
+                    Picker(
+                        l10n.t("aiInferenceDevice"),
+                        selection: Binding(
+                            get: { inferenceDeviceId },
+                            set: { next in
+                                let prev = inferenceDeviceId
+                                SettingsWrite.commit(
+                                    client: client,
+                                    apply: { inferenceDeviceId = next },
+                                    restore: { inferenceDeviceId = prev },
+                                    save: {
+                                        try await client.updateAIConfig(
+                                            area: "inference",
+                                            values: ["inferenceDeviceId": .string(next)]
+                                        )
+                                    }
+                                )
+                            }
+                        )
+                    ) {
+                        Text(l10n.t("aiLocalDevice")).tag("")
+                        ForEach(connectedDevices) { device in
+                            Text(device.name).tag(device.deviceId)
                         }
-                    )
-                ) {
-                    Text(l10n.t("aiLocalDevice")).tag("")
-                    ForEach(connectedDevices) { device in
-                        Text(device.name).tag(device.deviceId)
                     }
+                    #if os(iOS)
+                    if activeDeviceId == nil && !connectedDevices.isEmpty {
+                        Text(l10n.t("aiSwitchHostForModels"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    #endif
                 }
-                #if os(iOS)
-                if activeDeviceId == nil && !connectedDevices.isEmpty {
-                    Text("切换到已连接的 Mac 主机后，将直接显示并使用主机已安装的模型。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                #endif
             }
 
             // Section 1 — Text Recognition (Unified PP-OCRv6 small)
             Section(l10n.t("ocrSectionTitle")) {
-                Toggle(
-                    l10n.t("enableBubbleDetection"),
-                    isOn: boolBinding("enableBubbleDetection", defaultValue: true)
-                )
+                if !isLite {
+                    Toggle(
+                        l10n.t("enableBubbleDetection"),
+                        isOn: boolBinding("enableBubbleDetection", defaultValue: true)
+                    )
+                }
 
                 if bubbleEnabled {
                     let bubbleModels = models.filter {
@@ -325,13 +403,19 @@ public struct ImageTranslationSettingsView: View {
                     }
                 }
 
-                let currentOcrEngine = values["ocrEngine"]?.stringValue ?? "onnx"
+                let defaultOcrEngine = isLite ? "appleLiveText" : Self.defaultOcrEngine
+                let currentOcrEngine = values["ocrEngine"]?.stringValue ?? defaultOcrEngine
                 Picker(
                     l10n.t("ocrEngine"),
-                    selection: stringBinding("ocrEngine", defaultValue: "onnx")
+                    selection: stringBinding("ocrEngine", defaultValue: defaultOcrEngine)
                 ) {
                     Text("Apple Live Text").tag("appleLiveText")
-                    Text("PP-OCR v6").tag("onnx")
+                    if !isLite {
+                        Text("PP-OCR v6").tag("onnx")
+                    }
+                    if currentOcrEngine == "mangaOcr" {
+                        Text("Manga OCR").tag("mangaOcr")
+                    }
                 }
 
                 if currentOcrEngine == "appleLiveText" {
@@ -341,8 +425,8 @@ public struct ImageTranslationSettingsView: View {
                         l10n.t("model"),
                         selection: stringBinding("onnxModelId", defaultValue: "rapidocr-ppocrv6-small-multilingual")
                     ) {
-                        Text("PP-OCRv6 small（多语言）").tag("rapidocr-ppocrv6-small-multilingual")
-                        Text("PP-OCRv6 tiny（轻量多语言）").tag("rapidocr-ppocrv6-tiny-multilingual")
+                        Text(l10n.t("ppocrSmallName")).tag("rapidocr-ppocrv6-small-multilingual")
+                        Text(l10n.t("ppocrTinyName")).tag("rapidocr-ppocrv6-tiny-multilingual")
                     }
 
                     let ocrModels = models.filter { $0.area == "ocr" }
@@ -362,7 +446,9 @@ public struct ImageTranslationSettingsView: View {
                 ) {
                     Text(l10n.t("translatorAppleOnDevice")).tag("appleOnDevice")
                     Text(l10n.t("translatorAPI")).tag("api")
-                    Text(l10n.t("translatorLocalGguf")).tag("localGguf")
+                    if !isLite {
+                        Text(l10n.t("translatorLocalGguf")).tag("localGguf")
+                    }
                 }
 
                 Picker(
@@ -406,6 +492,7 @@ public struct ImageTranslationSettingsView: View {
                     }
 
                     TextField(l10n.t("apiAddress"), text: $apiEndpoint)
+                        .jhURLInput()
                     TextField(l10n.t("modelName"), text: $apiModel)
                     let hasKey = values["translatorApiKeyConfigured"]?.boolValue == true
                     SecureField(l10n.t(hasKey ? "apiKeySavedHint" : "translationAPIKey"), text: $apiKey)
@@ -432,7 +519,7 @@ public struct ImageTranslationSettingsView: View {
                     }
                     .disabled(isSavingAPI)
                 } else if translatorEngine == "appleOnDevice" {
-                    if (values["ocrEngine"]?.stringValue ?? "onnx") != "appleLiveText" {
+                    if !isLite && (values["ocrEngine"]?.stringValue ?? "onnx") != "appleLiveText" {
                         appleLiveTextLanguagePicker
                     }
                     Text(l10n.t("appleOnDeviceHint"))
@@ -470,46 +557,48 @@ public struct ImageTranslationSettingsView: View {
                 }
             }
 
-            // Section 3 — Rendering & Background Inpainting
-            Section(l10n.t("renderingAndInpainting")) {
-                Picker(
-                    l10n.t("displayMode"),
-                    selection: stringBinding("imageProcessingDisplayMode", defaultValue: "overlay")
-                ) {
-                    Text(l10n.t("displayModeOverlay")).tag("overlay")
-                    Text(l10n.t("displayModeInpaint")).tag("repairedBackgroundEmbeddedText")
-                }
-
-                if displayMode == "repairedBackgroundEmbeddedText" {
-                    let inpaintingDetector = values["inpaintingDetectionEngine"]?.stringValue ?? "ctd"
+            if !isLite {
+                // Section 3 — Rendering & Background Inpainting
+                Section(l10n.t("renderingAndInpainting")) {
                     Picker(
-                        l10n.t("inpaintingDetector"),
-                        selection: stringBinding("inpaintingDetectionEngine", defaultValue: "ctd")
+                        l10n.t("displayMode"),
+                        selection: stringBinding("imageProcessingDisplayMode", defaultValue: "overlay")
                     ) {
-                        Text(l10n.t("inpaintingDetectorCtd")).tag("ctd")
-                        Text(l10n.t("inpaintingDetectorPpocrDet")).tag("ppocrV6DetSmall")
+                        Text(l10n.t("displayModeOverlay")).tag("overlay")
+                        Text(l10n.t("displayModeInpaint")).tag("repairedBackgroundEmbeddedText")
                     }
 
-                    if inpaintingDetector == "ppocrV6DetSmall" {
-                        Text(l10n.t("inpaintingDetectorPpocrDetHint"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    let inpaintModels = models.filter { model in
-                        guard model.area == "inpaint" else { return false }
-                        let id = model.id.lowercased()
-                        if id.contains("migan") {
-                            return true
+                    if displayMode == "repairedBackgroundEmbeddedText" {
+                        let inpaintingDetector = values["inpaintingDetectionEngine"]?.stringValue ?? "ctd"
+                        Picker(
+                            l10n.t("inpaintingDetector"),
+                            selection: stringBinding("inpaintingDetectionEngine", defaultValue: "ctd")
+                        ) {
+                            Text(l10n.t("inpaintingDetectorCtd")).tag("ctd")
+                            Text(l10n.t("inpaintingDetectorPpocrDet")).tag("ppocrV6DetSmall")
                         }
+
                         if inpaintingDetector == "ppocrV6DetSmall" {
-                            return id.contains("ppocr-v6-det")
+                            Text(l10n.t("inpaintingDetectorPpocrDetHint"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
-                        return id.contains("comic-text-detector")
-                    }
-                    ForEach(inpaintModels) { model in
-                        AIModelInlineRow(client: client, model: model, targetDeviceId: activeDeviceId) {
-                            await reloadModels()
+
+                        let inpaintModels = models.filter { model in
+                            guard model.area == "inpaint" else { return false }
+                            let id = model.id.lowercased()
+                            if id.contains("migan") {
+                                return true
+                            }
+                            if inpaintingDetector == "ppocrV6DetSmall" {
+                                return id.contains("ppocr-v6-det")
+                            }
+                            return id.contains("comic-text-detector")
+                        }
+                        ForEach(inpaintModels) { model in
+                            AIModelInlineRow(client: client, model: model, targetDeviceId: activeDeviceId) {
+                                await reloadModels()
+                            }
                         }
                     }
                 }
@@ -583,6 +672,7 @@ public struct ImageTranslationSettingsView: View {
     }
 
     private func reloadModels() async {
+        guard !client.isLiteEdition else { return }
         let connectedDevices = (client.cachedLanStatus?.trustedDevices ?? []).filter { $0.connected == true }
         let deviceId: String? = (!inferenceDeviceId.isEmpty && connectedDevices.contains(where: { $0.deviceId == inferenceDeviceId }))
             ? inferenceDeviceId
@@ -740,15 +830,8 @@ public struct ImageTranslationSettingsView: View {
 
 private let srArchitectureOrder: [String] = ["HAT", "DAT", "PLKSR", "SPAN", "CNN"]
 
-private func srArchitectureTitle(_ arch: String) -> String {
-    switch arch {
-    case "HAT": return "HAT · 极致画质（主机推荐）"
-    case "DAT": return "DAT / DAT2 · 高画质"
-    case "PLKSR": return "PLKSR · 均衡档"
-    case "SPAN": return "SPAN · 端侧推荐"
-    case "CNN": return "CNN · 极速与漫画网点"
-    default: return arch
-    }
+private func srArchitectureTitle(_ arch: String, l10n: JHL10n) -> String {
+    srArchitectureOrder.contains(arch) ? l10n.t("srArch\(arch)") : arch
 }
 
 private func isDisplayableModelDescription(_ description: String?) -> Bool {
@@ -776,6 +859,7 @@ public struct AIModelManagementView: View {
         ("translation", "lanSilentModuleTranslation"),
         ("superResolution", "lanSilentModuleSuperRes"),
         ("voice", "lanSilentModuleVoice"),
+        ("asr", "aiModuleAsr"),
     ]
 
     public init(client: JHenTaiBridgeClient) {
@@ -828,7 +912,7 @@ public struct AIModelManagementView: View {
                                                 }
                                             }
                                         } label: {
-                                            Text("\(srArchitectureTitle(arch)) (\(archModels.count))")
+                                            Text("\(srArchitectureTitle(arch, l10n: l10n)) (\(archModels.count))")
                                                 .font(.subheadline.weight(.semibold))
                                         }
                                     }
@@ -970,7 +1054,7 @@ public struct SuperResolutionSettingsView: View {
                 }
                 #if os(iOS)
                 if targetId == nil && !connectedDevices.isEmpty {
-                    Text("切换到已连接的 Mac 主机后，超分辨率将直接使用主机模型与算力。")
+                    Text(l10n.t("aiSwitchHostForSuperRes"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1038,6 +1122,8 @@ public struct SuperResolutionSettingsView: View {
                                                         .foregroundStyle(Color.accentColor)
                                                 } else {
                                                     Button(l10n.t("lanModelUse")) {
+                                                        let previousId = values["onnxModelId"]
+                                                        let previousModels = models
                                                         values["onnxModelId"] = .string(model.id)
                                                         models = models.map {
                                                             $0.area == model.area ? $0.withSelected($0.id == model.id) : $0
@@ -1046,6 +1132,10 @@ public struct SuperResolutionSettingsView: View {
                                                             do {
                                                                 _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetId)
                                                             } catch {
+                                                                if values["onnxModelId"] == .string(model.id) {
+                                                                    values["onnxModelId"] = previousId
+                                                                    models = previousModels
+                                                                }
                                                                 client.showLocalToast(error.localizedDescription)
                                                             }
                                                             await reloadModels()
@@ -1059,7 +1149,7 @@ public struct SuperResolutionSettingsView: View {
                                     }
                                 }
                             } label: {
-                                Text("\(srArchitectureTitle(arch)) (\(archModels.count))")
+                                Text("\(srArchitectureTitle(arch, l10n: l10n)) (\(archModels.count))")
                                     .font(.subheadline.weight(.semibold))
                             }
                         }
@@ -1151,6 +1241,7 @@ public struct SuperResolutionSettingsView: View {
                 await reloadModels()
             }
         }
+        .jhUnavailableInLite(client, title: l10n.t("superResolution"))
     }
 
     private func reloadModels() async {
@@ -1169,6 +1260,8 @@ public struct AIModelInlineRow: View {
     public let model: AIModelItemDTO
     public let targetDeviceId: String?
     public let onMutated: () async -> Void
+
+    @State private var isConfirmingDelete = false
 
     public init(
         client: JHenTaiBridgeClient,
@@ -1223,17 +1316,29 @@ public struct AIModelInlineRow: View {
                     AIModelDownloadProgressLabel(client: client, model: model, live: live, isLocal: targetDeviceId == nil)
                 } else if isInstalled {
                     Button(l10n.t("modelDeleteAction"), role: .destructive) {
-                        Task {
-                            do {
-                                _ = try await client.deleteAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
-                            } catch {
-                                client.showLocalToast(error.localizedDescription)
-                            }
-                            await onMutated()
-                        }
+                        isConfirmingDelete = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .confirmationDialog(
+                        model.name,
+                        isPresented: $isConfirmingDelete.gated(by: client.isLocked),
+                        titleVisibility: .visible
+                    ) {
+                        Button(l10n.t("modelDeleteAction"), role: .destructive) {
+                            Task {
+                                do {
+                                    _ = try await client.deleteAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+                                } catch {
+                                    client.showLocalToast(error.localizedDescription)
+                                }
+                                await onMutated()
+                            }
+                        }
+                        Button(l10n.t("cancel"), role: .cancel) {}
+                    } message: {
+                        Text(l10n.t("modelDeleteConfirm"))
+                    }
                 } else {
                     #if os(iOS)
                     if targetDeviceId == nil && model.area == "voice" {
@@ -1441,7 +1546,7 @@ public struct FishAudioSettingsView: View {
             } else {
                 Section(l10n.t("aiVoice")) {
                     Toggle(l10n.t("aiVoice"), isOn: boolBinding("enabled", defaultValue: false))
-                    TextField(l10n.t("aiVoiceEndpoint"), text: stringBinding("endpointUrl", defaultValue: "http://127.0.0.1:8080"))
+                    endpointField(l10n)
                 }
 
                 Section {
@@ -1473,7 +1578,7 @@ public struct FishAudioSettingsView: View {
             #else
             Section(l10n.t("aiVoice")) {
                 Toggle(l10n.t("aiVoice"), isOn: boolBinding("enabled", defaultValue: false))
-                TextField(l10n.t("aiVoiceEndpoint"), text: stringBinding("endpointUrl", defaultValue: "http://127.0.0.1:8080"))
+                endpointField(l10n)
                 Picker(l10n.t("aiVoiceDownloadThreads"), selection: intBinding("downloadThreads", defaultValue: 6)) {
                     ForEach([2, 4, 6, 8, 12, 16], id: \.self) { count in
                         Text("\(count)").tag(count)
@@ -1546,6 +1651,7 @@ public struct FishAudioSettingsView: View {
                 await loadModels()
             }
         }
+        .jhUnavailableInLite(client, title: l10n.t("aiVoice"))
     }
 
     @ViewBuilder
@@ -1595,19 +1701,7 @@ public struct FishAudioSettingsView: View {
                             .foregroundStyle(Color.accentColor)
                     } else {
                         Button(l10n.t("lanModelUse")) {
-                            values["selectedModelId"] = .string(model.id)
-                            values["enabled"] = .bool(true)
-                            models = models.map {
-                                $0.area == "voice" ? $0.withSelected($0.id == model.id) : $0
-                            }
-                            Task {
-                                do {
-                                    _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
-                                } catch {
-                                    client.showLocalToast(error.localizedDescription)
-                                }
-                                await loadModels()
-                            }
+                            useVoiceModel(model, targetDeviceId: targetDeviceId)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1640,21 +1734,33 @@ public struct FishAudioSettingsView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             guard isInstalled, !isSelected else { return }
-            values["selectedModelId"] = .string(model.id)
-            values["enabled"] = .bool(true)
-            models = models.map {
-                $0.area == "voice" ? $0.withSelected($0.id == model.id) : $0
-            }
-            Task {
-                do {
-                    _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
-                } catch {
-                    client.showLocalToast(error.localizedDescription)
-                }
-                await loadModels()
-            }
+            useVoiceModel(model, targetDeviceId: targetDeviceId)
         }
         .padding(.vertical, 2)
+    }
+
+    private func useVoiceModel(_ model: AIModelItemDTO, targetDeviceId: String?) {
+        let previousId = values["selectedModelId"]
+        let previousEnabled = values["enabled"]
+        let previousModels = models
+        values["selectedModelId"] = .string(model.id)
+        values["enabled"] = .bool(true)
+        models = models.map {
+            $0.area == "voice" ? $0.withSelected($0.id == model.id) : $0
+        }
+        Task {
+            do {
+                _ = try await client.selectAIModel(id: model.id, area: model.area, deviceId: targetDeviceId)
+            } catch {
+                if values["selectedModelId"] == .string(model.id) {
+                    values["selectedModelId"] = previousId
+                    values["enabled"] = previousEnabled
+                    models = previousModels
+                }
+                client.showLocalToast(error.localizedDescription)
+            }
+            await loadModels()
+        }
     }
 
     private func loadModels() async {
@@ -1666,12 +1772,21 @@ public struct FishAudioSettingsView: View {
         }
     }
 
+    private func endpointField(_ l10n: JHL10n) -> some View {
+        let binding = stringBinding("endpointUrl", defaultValue: "http://127.0.0.1:8080")
+        return JHDraftTextField(title: l10n.t("aiVoiceEndpoint"), value: binding.wrappedValue) {
+            binding.wrappedValue = $0
+        }
+        .jhURLInput()
+    }
+
     private func boolBinding(_ key: String, defaultValue: Bool) -> Binding<Bool> {
         Binding(
             get: { values[key]?.boolValue ?? defaultValue },
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .bool(next) },
                     restore: { values[key] = prev },
@@ -1687,6 +1802,7 @@ public struct FishAudioSettingsView: View {
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .string(next) },
                     restore: { values[key] = prev },
@@ -1702,6 +1818,7 @@ public struct FishAudioSettingsView: View {
             set: { next in
                 let prev = values[key]
                 SettingsWrite.commit(
+                    id: "fishAudio.\(key)",
                     client: client,
                     apply: { values[key] = .int(next) },
                     restore: { values[key] = prev },

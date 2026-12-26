@@ -41,8 +41,6 @@ final class NativeHostManager {
   private var authOnResumeEnabled = false
   private var privacyBlurView: UIVisualEffectView?
 
-  private var deepLinkContinuation: AsyncStream<String>.Continuation?
-  private var pendingDeepLinkURLs: [String] = []
   private var flutterDeepLinkChannel: FlutterMethodChannel?
   private var pendingFlutterDeepLinks: [String] = []
 
@@ -318,7 +316,6 @@ final class NativeHostManager {
 
   private func showFlutterUI(in window: UIWindow, animated: Bool) {
     transport?.clearPendingLocalEvents()
-    pendingDeepLinkURLs.removeAll()
     let fvc = flutterViewController ?? FlutterViewController(
       engine: engine,
       nibName: nil,
@@ -382,14 +379,6 @@ final class NativeHostManager {
       return
     }
     let urlString = url.absoluteString
-    if let continuation = deepLinkContinuation {
-      continuation.yield(urlString)
-    } else {
-      if pendingDeepLinkURLs.count >= 8 {
-        pendingDeepLinkURLs.removeFirst()
-      }
-      pendingDeepLinkURLs.append(urlString)
-    }
     transport?.emitLocalEvent(type: "app.openUrl", payload: ["url": urlString])
   }
 
@@ -442,22 +431,6 @@ final class NativeHostManager {
       result(FlutterMethodNotImplemented)
     }
     flutterDeepLinkChannel = channel
-  }
-
-  func makeDeepLinkStream() -> AsyncStream<String> {
-    AsyncStream<String> { continuation in
-      self.deepLinkContinuation = continuation
-      let buffered = self.pendingDeepLinkURLs
-      self.pendingDeepLinkURLs.removeAll()
-      for url in buffered {
-        continuation.yield(url)
-      }
-      continuation.onTermination = { [weak self] _ in
-        Task { @MainActor [weak self] in
-          self?.deepLinkContinuation = nil
-        }
-      }
-    }
   }
 
   private func refreshSecurityFlags() {

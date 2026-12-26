@@ -144,12 +144,25 @@ public enum NativeBridgeError: Error, LocalizedError, Sendable {
     case notConnected
     case missingFilePath
 
+    /// Codes whose host message is not meant for users.
+    private static let messageKeys: [String: String] = [
+        "LITE_EDITION": "bridgeErrorLiteEdition",
+        "LAN_HOST_REQUIRED": "bridgeErrorLanHostRequired",
+        "NOT_FOUND": "bridgeErrorNotFound",
+        "INVALID_ARGS": "bridgeErrorInvalidArgs",
+        "UNSUPPORTED": "bridgeErrorUnsupported",
+        "NOT_CONFIGURED": "bridgeErrorNotConfigured",
+    ]
+
     public var errorDescription: String? {
         switch self {
         case .invalidPayload(let detail):
             return "Invalid bridge payload: \(detail)"
         case .remoteError(let code, let message):
-            return "[\(code)] \(message)"
+            if let key = Self.messageKeys[code] {
+                return JHL10n.app.t(key)
+            }
+            return message.isEmpty ? "[\(code)]" : message
         case .notConnected:
             return "Native bridge transport is not connected."
         case .missingFilePath:

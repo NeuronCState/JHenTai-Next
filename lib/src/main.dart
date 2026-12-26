@@ -336,6 +336,7 @@ class MyApp extends StatelessWidget {
         Locale('zh', 'TW'),
         Locale('ko', 'KR'),
         Locale('pt', 'BR'),
+        Locale('ru', 'RU'),
       ],
       locale: preferenceSetting.locale.value,
       fallbackLocale: const Locale('en', 'US'),

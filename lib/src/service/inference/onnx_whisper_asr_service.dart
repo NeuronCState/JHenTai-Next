@@ -6,7 +6,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show MethodChannel, rootBundle;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/service/inference/audio_pcm_decoder.dart';
@@ -330,14 +330,6 @@ class OnnxWhisperAsrService {
   Future<void> _ensureModelReady() async {
     const String id = OnnxModelStore.asrWhisperTinyManifestId;
     if (OnnxModelStore.instance.isManifestDownloaded(id)) {
-      return;
-    }
-    final bool extracted = await OnnxModelStore.instance.installBundledManifest(
-      id,
-      assetPrefix: 'assets/models/whisper-tiny-int8',
-      loadAsset: rootBundle.load,
-    );
-    if (extracted) {
       return;
     }
     try {

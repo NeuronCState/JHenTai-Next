@@ -122,8 +122,8 @@ public struct ReadSettingsView: View {
                 )
 
                 Stepper(
-                    "\(l10n.t("autoTurnPages")): \(String(format: "%.1fs", values["autoModeInterval"]?.doubleValue ?? 2.0))",
-                    value: doubleBinding("autoModeInterval", defaultValue: 2.0),
+                    "\(l10n.t("autoTurnPages")): \(String(format: "%.1fs", values["autoModeInterval"]?.doubleValue ?? 3.0))",
+                    value: doubleBinding("autoModeInterval", defaultValue: 3.0),
                     in: 1.0...15.0,
                     step: 0.5
                 )
@@ -177,6 +177,7 @@ public struct ReadSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "read.\(key)",
                     client: client,
                     apply: { values[key] = .bool(next) },
                     restore: { values[key] = previous },
@@ -192,6 +193,7 @@ public struct ReadSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "read.\(key)",
                     client: client,
                     apply: { values[key] = .int(next) },
                     restore: { values[key] = previous },
@@ -207,6 +209,7 @@ public struct ReadSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "read.\(key)",
                     client: client,
                     apply: { values[key] = .double(next) },
                     restore: { values[key] = previous },
@@ -222,6 +225,7 @@ public struct ReadSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "read.\(key)",
                     client: client,
                     apply: { values[key] = .string(next) },
                     restore: { values[key] = previous },

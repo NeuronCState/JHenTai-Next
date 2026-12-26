@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
@@ -69,11 +70,24 @@ class OnnxModelTile extends StatelessWidget {
                 )
               else if (downloaded)
                 EHAppleIconButton(
+                  tooltip: 'delete'.tr,
                   icon: const Icon(Icons.delete_outline),
                   onPressed:
                       anotherDownload
                           ? null
-                          : () => store.deleteManifest(manifestId),
+                          : () async {
+                            final bool? confirmed = await Get.dialog<bool>(
+                              EHDialog(
+                                title: '${'delete'.tr}?',
+                                content: 'deleteModelHint'.trParams({
+                                  'name': title,
+                                }),
+                              ),
+                            );
+                            if (confirmed == true) {
+                              await store.deleteManifest(manifestId);
+                            }
+                          },
                 )
               else
                 EHAppleIconButton(

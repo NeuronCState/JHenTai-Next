@@ -24,6 +24,8 @@ import '../../../routes/routes.dart';
 import '../../../service/isolate_service.dart';
 import '../../../utils/route_util.dart';
 import '../../../utils/text_input_formatter.dart';
+import '../../../widget/eh_alert_dialog.dart';
+import '../../../widget/eh_apple_button.dart';
 import '../../../widget/eh_config_type_select_dialog.dart';
 import '../../../widget/eh_apple_settings_list_view.dart';
 import '../../../widget/eh_apple_controls.dart';
@@ -238,10 +240,25 @@ class _SettingAdvancedPageState extends State<SettingAdvancedPage> {
             ),
             errorTapCallback: _loadingLogSize,
           ).marginOnly(right: 8),
+          // Long press is not discoverable with a mouse.
+          if (GetPlatform.isDesktop)
+            EHAppleTextButton(
+              onPressed: _confirmClearLogs,
+              child: Text('delete'.tr),
+            ),
         ],
       ),
       onLongPress: _clearAndLoadingLogSize,
     );
+  }
+
+  Future<void> _confirmClearLogs() async {
+    final bool? confirmed = await Get.dialog<bool>(
+      EHDialog(title: '${'clearLogs'.tr}?', content: 'clearLogsHint'.tr),
+    );
+    if (confirmed == true) {
+      await _clearAndLoadingLogSize();
+    }
   }
 
   Widget _buildMaxGalleryNum4Animation(BuildContext context) {

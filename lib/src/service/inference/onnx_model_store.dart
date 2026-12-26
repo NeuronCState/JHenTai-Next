@@ -927,53 +927,6 @@ class OnnxModelStore extends GetxController {
     }
   }
 
-  /// Installs [manifestId] from bundled Flutter assets atomically and marks it verified.
-  Future<bool> installBundledManifest(
-    String manifestId, {
-    required String assetPrefix,
-    required Future<ByteData> Function(String assetKey) loadAsset,
-  }) async {
-    final OnnxModelManifest? manifest = manifestOf(manifestId);
-    if (manifest == null) {
-      return false;
-    }
-    if (isManifestDownloaded(manifestId)) {
-      return true;
-    }
-    final Directory destination = manifestDir(manifestId);
-    final Directory staging = Directory(
-      '${destination.path}.bundle-${DateTime.now().microsecondsSinceEpoch}',
-    );
-    try {
-      await staging.create(recursive: true);
-      for (final OnnxModelFile file in manifest.files) {
-        final ByteData data = await loadAsset('$assetPrefix/${file.fileName}');
-        final Uint8List bytes = data.buffer.asUint8List(
-          data.offsetInBytes,
-          data.lengthInBytes,
-        );
-        final File target = File(join(staging.path, file.fileName));
-        await target.writeAsBytes(bytes, flush: true);
-      }
-      await _writeVerifiedMarker(staging, manifest);
-      await destination.parent.create(recursive: true);
-      if (await destination.exists()) {
-        await destination.delete(recursive: true);
-      }
-      await staging.rename(destination.path);
-      installStates[manifestId] = OnnxModelInstallState.ready;
-      update();
-      log.info('ONNX bundled model extracted: ${manifest.displayName}');
-      return true;
-    } on Object catch (error) {
-      if (await staging.exists()) {
-        await staging.delete(recursive: true);
-      }
-      log.warning('Failed to extract bundled ONNX model $manifestId: $error');
-      return false;
-    }
-  }
-
   /// [onProgress] reports bytes of the whole manifest, not of one file.
   Future<void> downloadManifest(
     String manifestId, {
@@ -1209,11 +1162,6 @@ class OnnxModelStore extends GetxController {
   }
 
   Future<void> deleteManifest(String manifestId) async {
-    if (manifestId == asrWhisperTinyManifestId) {
-      throw UnsupportedError(
-        'Bundled ASR model $manifestId cannot be deleted',
-      );
-    }
     final Future<void>? active = _activeDownloads[manifestId];
     if (active != null) {
       cancelDownload(manifestId);

@@ -322,6 +322,7 @@ class LanSharingRuntime
   static const int _maxStreamTokens = 512;
   static const Duration _tlsBlobTtl = Duration(minutes: 2);
   static const int _maxTlsBlobs = 64;
+  static const int _maxTlsBlobBytes = 256 * 1024 * 1024;
   static const int _tlsBlobThresholdBytes = 32 * 1024;
   final Map<
     String,
@@ -451,7 +452,8 @@ class LanSharingRuntime
   remoteSuperResolveHandler;
   void Function(String deviceId, String requestId)?
   remoteSuperResolveCancelHandler;
-  void Function(String deviceId)? onPeerSessionClosed;
+  /// Called with the `_sessionKey` that the session's requests carried.
+  void Function(String sessionKey)? onPeerSessionClosed;
   Future<({List<int> bytes, bool embedded})?> Function(
     Map<String, dynamic> params,
   )?
@@ -495,10 +497,32 @@ class LanSharingRuntime
 
   final Set<String> _cancelledRemoteSrKeys = <String>{};
   final Set<String> _cancelledRemoteTtsKeys = <String>{};
-  final Map<String, Set<String>> _pendingRemoteSrKeysByDevice =
+
+  /// Queued work by [_LanV2SocketChannel.sessionKey]. A peer that reconnects
+  /// has its old and new session open side by side, so the end of one must not
+  /// touch work requested over the other.
+  final Map<String, Set<String>> _pendingRemoteSrKeysBySession =
       <String, Set<String>>{};
-  final Map<String, Set<String>> _pendingRemoteTtsKeysByDevice =
+  final Map<String, Set<String>> _pendingRemoteTtsKeysBySession =
       <String, Set<String>>{};
+
+  /// Cancels everything one session asked for. Other sessions of the same
+  /// device keep their work.
+  void _endServedSession(String sessionKey) {
+    final Set<String>? queuedSr = _pendingRemoteSrKeysBySession.remove(
+      sessionKey,
+    );
+    if (queuedSr != null) {
+      _cancelledRemoteSrKeys.addAll(queuedSr);
+    }
+    final Set<String>? queuedTts = _pendingRemoteTtsKeysBySession.remove(
+      sessionKey,
+    );
+    if (queuedTts != null) {
+      _cancelledRemoteTtsKeys.addAll(queuedTts);
+    }
+    onPeerSessionClosed?.call(sessionKey);
+  }
 
   /// Resolves a local image file on the host for zero-upload remote SR,
   /// enforcing the peer's downloads / imageCache permissions.
@@ -1312,6 +1336,10 @@ class LanSharingRuntime
         res: res,
         cancellation: cancellation,
         onChunk: (List<int> chunk) {
+          trustService.recordTrafficReceived(
+            chunk.length,
+            deviceId: descriptor.deviceId,
+          );
           totalBytes += chunk.length;
           if (totalBytes > LanProtocolV2.maxImageBytes) {
             throw const FormatException('LAN HTTPS stream exceeded maxImageBytes');
@@ -1460,6 +1488,10 @@ class LanSharingRuntime
             res: res,
             cancellation: cancellation,
             onChunk: (List<int> chunk) {
+              trustService.recordTrafficReceived(
+                chunk.length,
+                deviceId: descriptor.deviceId,
+              );
               totalBytes += chunk.length;
               if (totalBytes > LanProtocolV2.maxImageBytes) {
                 throw const FormatException(
@@ -3080,19 +3112,23 @@ class LanSharingRuntime
                   );
                 },
       );
-      if (outboundComputeRuntime != null) {
-        final LanComputeHostRuntime runtimeToClose = outboundComputeRuntime;
-        final Future<void> Function()? advertiserToRemove =
-            outboundComputeAdvertiser;
-        unawaited(
-          session.closed.whenComplete(() {
-            if (advertiserToRemove != null) {
-              _activeComputeAdvertisers.remove(advertiserToRemove);
-            }
-            _activeComputeRuntimes.remove(runtimeToClose);
-          }),
-        );
-      }
+      final LanComputeHostRuntime? runtimeToClose = outboundComputeRuntime;
+      final Future<void> Function()? advertiserToRemove =
+          outboundComputeAdvertiser;
+      unawaited(
+        session.closed
+            .then((_) async {
+              _endServedSession(channel.sessionKey);
+              if (advertiserToRemove != null) {
+                _activeComputeAdvertisers.remove(advertiserToRemove);
+              }
+              if (runtimeToClose != null) {
+                _activeComputeRuntimes.remove(runtimeToClose);
+                await runtimeToClose.close();
+              }
+            })
+            .catchError(_logV2HandlerFailure),
+      );
       return session;
     } on Object {
       if (claimed) {
@@ -3787,20 +3823,8 @@ class LanSharingRuntime
       untrack();
       openChannel?.close();
       if (inboundRegistered) {
-        final Set<String>? queuedSr = _pendingRemoteSrKeysByDevice.remove(
-          deviceId,
-        );
-        if (queuedSr != null) {
-          _cancelledRemoteSrKeys.addAll(queuedSr);
-        }
-        final Set<String>? queuedTts = _pendingRemoteTtsKeysByDevice.remove(
-          deviceId,
-        );
-        if (queuedTts != null) {
-          _cancelledRemoteTtsKeys.addAll(queuedTts);
-        }
-        cancelComputeTasksForDevice(deviceId);
-        onPeerSessionClosed?.call(deviceId);
+        // Compute tasks end with this session's own runtime below.
+        _endServedSession(openChannel!.sessionKey);
         trustService.unregisterInboundSession(deviceId);
       }
       if (computeAdvertiser != null) {
@@ -3982,6 +4006,15 @@ class LanSharingRuntime
               })
               .catchError(_logV2HandlerFailure),
         );
+      } else if (operation == 'fetch_blob') {
+        await _handleV2FetchBlob(channel, deviceId, requestId, message);
+      } else if (operation == 'gallery_download_status') {
+        await _handleV2GalleryDownloadStatus(
+          channel,
+          deviceId,
+          requestId,
+          message,
+        );
       } else if (operation == 'compute_put_artifact') {
         await _handleV2ComputePutArtifact(
           channel,
@@ -4003,7 +4036,8 @@ class LanSharingRuntime
         if (!_hasAnyPermission(deviceId, const {
           LanSharePermission.ocrCompute,
           LanSharePermission.translationCompute,
-          LanSharePermission.applicationSettings,
+          LanSharePermission.superResolutionCompute,
+          LanSharePermission.modelManagement,
         })) {
           await _sendPermissionDenied(channel, requestId, operation);
           return;
@@ -4021,9 +4055,7 @@ class LanSharingRuntime
         });
       } else if (operation == 'download_ai_model') {
         if (!_hasAnyPermission(deviceId, const {
-          LanSharePermission.ocrCompute,
-          LanSharePermission.translationCompute,
-          LanSharePermission.applicationSettings,
+          LanSharePermission.modelManagement,
         })) {
           await _sendPermissionDenied(channel, requestId, operation);
           return;
@@ -4046,9 +4078,7 @@ class LanSharingRuntime
         });
       } else if (operation == 'delete_ai_model') {
         if (!_hasAnyPermission(deviceId, const {
-          LanSharePermission.ocrCompute,
-          LanSharePermission.translationCompute,
-          LanSharePermission.applicationSettings,
+          LanSharePermission.modelManagement,
         })) {
           await _sendPermissionDenied(channel, requestId, operation);
           return;
@@ -4070,9 +4100,7 @@ class LanSharingRuntime
         });
       } else if (operation == 'select_ai_model') {
         if (!_hasAnyPermission(deviceId, const {
-          LanSharePermission.ocrCompute,
-          LanSharePermission.translationCompute,
-          LanSharePermission.applicationSettings,
+          LanSharePermission.modelManagement,
         })) {
           await _sendPermissionDenied(channel, requestId, operation);
           return;
@@ -4105,15 +4133,17 @@ class LanSharingRuntime
           message['params'] as Map? ?? const {},
         )
           ..['_deviceId'] = deviceId
+          ..['_sessionKey'] = channel.sessionKey
           ..['_requestId'] = requestId;
-        final String ttsCancelKey = '$deviceId|$requestId';
-        (_pendingRemoteTtsKeysByDevice[deviceId] ??= <String>{}).add(
+        final String ttsCancelKey = '${channel.sessionKey}|$requestId';
+        (_pendingRemoteTtsKeysBySession[channel.sessionKey] ??= <String>{}).add(
           ttsCancelKey,
         );
         unawaited(
           _ttsRemoteTasks
               .run<void>(() async {
-                _pendingRemoteTtsKeysByDevice[deviceId]?.remove(ttsCancelKey);
+                _pendingRemoteTtsKeysBySession[channel.sessionKey]
+                    ?.remove(ttsCancelKey);
                 if (_cancelledRemoteTtsKeys.remove(ttsCancelKey)) {
                   log.debug(
                     'LAN remote TTS skipped (cancelled in queue): $ttsCancelKey',
@@ -4165,10 +4195,7 @@ class LanSharingRuntime
         );
       } else if (operation == 'cancel_super_resolve') {
         if (!_hasAnyPermission(deviceId, const {
-          LanSharePermission.imageCache,
-          LanSharePermission.downloads,
-          LanSharePermission.ocrCompute,
-          LanSharePermission.translationCompute,
+          LanSharePermission.superResolutionCompute,
         })) {
           await _sendPermissionDenied(channel, requestId, operation);
           return;
@@ -4181,8 +4208,13 @@ class LanSharingRuntime
           if (_cancelledRemoteSrKeys.length >= 256) {
             _cancelledRemoteSrKeys.remove(_cancelledRemoteSrKeys.first);
           }
-          _cancelledRemoteSrKeys.add('$deviceId|$targetRequestId');
-          remoteSuperResolveCancelHandler?.call(deviceId, targetRequestId);
+          _cancelledRemoteSrKeys.add(
+            '${channel.sessionKey}|$targetRequestId',
+          );
+          remoteSuperResolveCancelHandler?.call(
+            channel.sessionKey,
+            targetRequestId,
+          );
         }
         await channel.send(<String, dynamic>{
           'type': 'response',
@@ -4192,10 +4224,7 @@ class LanSharingRuntime
         });
       } else if (operation == 'super_resolve_image') {
         if (!_hasAnyPermission(deviceId, const {
-          LanSharePermission.imageCache,
-          LanSharePermission.downloads,
-          LanSharePermission.ocrCompute,
-          LanSharePermission.translationCompute,
+          LanSharePermission.superResolutionCompute,
         })) {
           await _sendPermissionDenied(channel, requestId, operation);
           return;
@@ -4204,18 +4233,20 @@ class LanSharingRuntime
           message['params'] as Map? ?? const {},
         )
           ..['_deviceId'] = deviceId
+          ..['_sessionKey'] = channel.sessionKey
           ..['_requestId'] = requestId;
         if (binaryPayload != null && binaryPayload.isNotEmpty) {
           params['imageBytes'] = binaryPayload;
         }
-        final String srCancelKey = '$deviceId|$requestId';
-        (_pendingRemoteSrKeysByDevice[deviceId] ??= <String>{}).add(
+        final String srCancelKey = '${channel.sessionKey}|$requestId';
+        (_pendingRemoteSrKeysBySession[channel.sessionKey] ??= <String>{}).add(
           srCancelKey,
         );
         unawaited(
           _heavyRemoteTasks
               .run<void>(() async {
-                _pendingRemoteSrKeysByDevice[deviceId]?.remove(srCancelKey);
+                _pendingRemoteSrKeysBySession[channel.sessionKey]
+                    ?.remove(srCancelKey);
                 if (_cancelledRemoteSrKeys.remove(srCancelKey)) {
                   log.debug('LAN remote SR skipped (cancelled in queue): $srCancelKey');
                   return;
@@ -5446,7 +5477,7 @@ class LanSharingRuntime
         tags:
             (params['tags'] as List? ?? const <dynamic>[])
                 .whereType<String>()
-                .join(', '),
+                .join(','),
         tagRefreshTime: DateTime.now().toString(),
       );
       await galleryDownloadService.downloadGallery(gallery);
@@ -5472,6 +5503,57 @@ class LanSharingRuntime
         'error': 'download_failed',
       });
     }
+  }
+
+  /// Tells a peer which galleries this device holds completely, so that it can
+  /// free its own copies without losing anything.
+  Future<void> _handleV2GalleryDownloadStatus(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    if (!_hasAnyPermission(deviceId, const {LanSharePermission.downloads})) {
+      await _sendPermissionDenied(
+        channel,
+        requestId,
+        'gallery_download_status',
+      );
+      return;
+    }
+    final Object? gid = (request['params'] as Map?)?['gid'];
+    final int pages = gid is int ? await _verifiedPageCount(gid) : 0;
+    final GalleryDownloadInfo? info =
+        galleryDownloadService.galleryDownloadInfos[gid];
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'gallery_download_status',
+      'ok': true,
+      'data': <String, dynamic>{
+        'verifiedPages': pages,
+        'original': info?.downloadOriginalImage ?? false,
+      },
+    });
+  }
+
+  /// Page count of a finished gallery whose files all exist, otherwise 0.
+  Future<int> _verifiedPageCount(int gid) async {
+    final GalleryDownloadInfo? info =
+        galleryDownloadService.galleryDownloadInfos[gid];
+    if (info == null ||
+        info.pageCount <= 0 ||
+        info.downloadProgress.downloadStatus != DownloadStatus.downloaded) {
+      return 0;
+    }
+    for (int index = 0; index < info.pageCount; index++) {
+      final ({File file, Map<String, dynamic> image})? page =
+          await _resolveLocalDownloadFile(info.galleryUrl, index);
+      if (page == null || await page.file.length() == 0) {
+        return 0;
+      }
+    }
+    return info.pageCount;
   }
 
   /// Stores a cache file a peer pushed so this device can serve it later
@@ -5714,12 +5796,53 @@ class LanSharingRuntime
     }
   }
 
-  void _pruneTlsBlobs() {
+  void _pruneTlsBlobs({int incomingBytes = 0}) {
     final DateTime now = DateTime.now();
     _tlsBlobs.removeWhere((_, entry) => now.isAfter(entry.expiresAt));
-    while (_tlsBlobs.length >= _maxTlsBlobs) {
-      _tlsBlobs.remove(_tlsBlobs.keys.first);
+    int held = _tlsBlobs.values.fold<int>(
+      0,
+      (int total, entry) => total + entry.bytes.length,
+    );
+    while (_tlsBlobs.length >= _maxTlsBlobs ||
+        (_tlsBlobs.isNotEmpty && held + incomingBytes > _maxTlsBlobBytes)) {
+      held -= _tlsBlobs.remove(_tlsBlobs.keys.first)!.bytes.length;
     }
+  }
+
+  /// Sends a parked result over the socket, for a peer that could not reach
+  /// the TLS port (firewall, guest Wi-Fi).
+  Future<void> _handleV2FetchBlob(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    _pruneTlsBlobs();
+    final Object? token = (request['params'] as Map?)?['blobToken'];
+    final entry = token is String ? _tlsBlobs[token] : null;
+    if (entry == null ||
+        entry.deviceId != deviceId ||
+        !channel.supportsBinaryFrames) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'fetch_blob',
+        'ok': false,
+        'error': 'not_found',
+      });
+      return;
+    }
+    _tlsBlobs.remove(token);
+    await channel.sendBinary(
+      <String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'fetch_blob',
+        'ok': true,
+        'data': <String, dynamic>{},
+      },
+      entry.bytes,
+    );
   }
 
   Future<bool> _trySendTlsBlobResponse({
@@ -5737,7 +5860,7 @@ class LanSharingRuntime
         bytes.length < _tlsBlobThresholdBytes) {
       return false;
     }
-    _pruneTlsBlobs();
+    _pruneTlsBlobs(incomingBytes: bytes.length);
     final Uint8List raw = Uint8List(24);
     for (int i = 0; i < raw.length; i++) {
       raw[i] = _secureRandom.nextInt(256);
@@ -5787,7 +5910,8 @@ class LanSharingRuntime
       await request.response.close();
       return;
     }
-    final entry = _tlsBlobs.remove(token);
+    // Removed once delivered, so a broken transfer can fall back to the socket.
+    final entry = _tlsBlobs[token];
     if (entry == null) {
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
@@ -5814,6 +5938,11 @@ class LanSharingRuntime
     try {
       response.add(entry.bytes);
       await response.close();
+      _tlsBlobs.remove(token);
+      trustService.recordTrafficSent(
+        entry.bytes.length,
+        deviceId: entry.deviceId,
+      );
       log.debug(
         'LAN TLS 1.3 blob served to ${entry.deviceId}: ${entry.bytes.length} bytes',
       );
@@ -5922,10 +6051,22 @@ class LanSharingRuntime
     }
     _streamTokens.remove(token);
     try {
-      await file.openRead().pipe(response);
+      await file
+          .openRead()
+          .map((List<int> chunk) {
+            trustService.recordTrafficSent(
+              chunk.length,
+              deviceId: entry.deviceId,
+            );
+            return chunk;
+          })
+          .pipe(response);
       log.debug(
         'LAN HTTPS stream served (TLS 1.3) to ${entry.deviceId}: $total bytes',
       );
+    } on FileSystemException catch (error) {
+      // Deleted or unreadable while streaming; the peer sees a short body.
+      _logV2HandlerFailure(error);
     } on SocketException {
       // Client aborted/disconnected mid-stream.
     } on HttpException {
@@ -6763,6 +6904,10 @@ class _LanConnectRace {
 }
 
 class _LanV2SocketChannel {
+  static int _lastSessionKey = 0;
+
+  /// Tells apart several sessions of one device.
+  final String sessionKey = 'lan-session-${++_lastSessionKey}';
   final WebSocket socket;
   final StreamIterator<dynamic> iterator;
   final LanSecureSession secureSession;
@@ -6956,6 +7101,7 @@ class _WebSocketLanPeerSession
     implements
         LanPeerSession,
         LanGalleryManifestSession,
+        LanGalleryStatusSession,
         LanIndexedCacheSession,
         LanUnifiedStateSession,
         LanApplicationSettingsSession,
@@ -7007,6 +7153,16 @@ class _WebSocketLanPeerSession
     timerScheduler: _timerScheduler,
     timeout: LanSharingRuntime.uploadRequestTimeout,
   );
+  late final LanPendingRequestRegistry<Map<String, dynamic>?>
+  _pendingGalleryStatus = LanPendingRequestRegistry<Map<String, dynamic>?>(
+    timerScheduler: _timerScheduler,
+    timeout: LanSharingRuntime.uploadRequestTimeout,
+  );
+  late final LanPendingRequestRegistry<List<int>?> _pendingBlobs =
+      LanPendingRequestRegistry<List<int>?>(
+        timerScheduler: _timerScheduler,
+        timeout: LanSharingRuntime.uploadRequestTimeout,
+      );
   final LanPendingRequestRegistry<bool> _pendingUploads;
   final LanSecureSession? _secureSession;
   final _LanV2SocketChannel? _secureChannel;
@@ -7270,6 +7426,8 @@ class _WebSocketLanPeerSession
       _pendingRemoteInpaint.completeAll(null);
       _pendingDownloads.completeAll(false);
       _pendingRotations.completeAll(null);
+      _pendingBlobs.completeAll(null);
+      _pendingGalleryStatus.completeAll(null);
       _pendingUploads.completeAll(false);
       await _computeRuntime.close();
       _secureSession?.close();
@@ -7441,6 +7599,8 @@ class _WebSocketLanPeerSession
     'inpaint_and_embed',
     'list_ai_models',
     'upload_logs',
+    'fetch_blob',
+    'gallery_download_status',
   };
 
   bool get _supportsProgress =>
@@ -7628,6 +7788,33 @@ class _WebSocketLanPeerSession
       onError: () => _pendingDownloads.complete(id, false),
     );
     return future;
+  }
+
+  @override
+  Future<({int verifiedPages, bool original})?> requestGalleryDownloadStatus(
+    int gid,
+  ) async {
+    if (_secureSession == null) {
+      return null;
+    }
+    final String id = 'ds${++_nextRequestId}';
+    final Future<Map<String, dynamic>?> future = _pendingGalleryStatus.register(
+      id,
+      timeoutValue: null,
+    );
+    _sendSecureRequest(<String, dynamic>{
+      'type': 'request',
+      'id': id,
+      'op': 'gallery_download_status',
+      'params': <String, dynamic>{'gid': gid},
+    }, onError: () => _pendingGalleryStatus.complete(id, null));
+    final Map<String, dynamic>? data = await future;
+    return data == null
+        ? null
+        : (
+          verifiedPages: (data['verifiedPages'] as num?)?.toInt() ?? 0,
+          original: data['original'] == true,
+        );
   }
 
   @override
@@ -8435,6 +8622,10 @@ class _WebSocketLanPeerSession
         _pendingRemoteTts.complete(id, null);
       } else if (op == 'super_resolve_image') {
         _pendingRemoteSuperResolve.complete(id, null);
+      } else if (op == 'fetch_blob') {
+        _pendingBlobs.complete(id, null);
+      } else if (op == 'gallery_download_status') {
+        _pendingGalleryStatus.complete(id, null);
       } else if (op == 'fetch_url_image') {
         _pendingUrlImages.complete(id, null);
       } else if (op == 'inpaint_and_embed') {
@@ -8541,7 +8732,10 @@ class _WebSocketLanPeerSession
               : null;
       if (_hasTlsBlobRef(data)) {
         unawaited(
-          _fetchTlsBlob(data!).then(
+          _fetchBlob(
+            data!,
+            onFallback: () => _pendingRemoteTts.touch(id),
+          ).then(
             (List<int>? bytes) => _pendingRemoteTts.complete(id, bytes),
             onError: (Object _) => _pendingRemoteTts.complete(id, null),
           ),
@@ -8565,7 +8759,10 @@ class _WebSocketLanPeerSession
               : null;
       if (_hasTlsBlobRef(data)) {
         unawaited(
-          _fetchTlsBlob(data!).then(
+          _fetchBlob(
+            data!,
+            onFallback: () => _pendingRemoteSuperResolve.touch(id),
+          ).then(
             (List<int>? bytes) => _pendingRemoteSuperResolve.complete(id, bytes),
             onError: (Object _) => _pendingRemoteSuperResolve.complete(id, null),
           ),
@@ -8582,6 +8779,15 @@ class _WebSocketLanPeerSession
                     : null;
               })();
       _pendingRemoteSuperResolve.complete(id, bytes);
+    } else if (op == 'fetch_blob') {
+      _pendingBlobs.complete(id, binaryPayload);
+    } else if (op == 'gallery_download_status') {
+      _pendingGalleryStatus.complete(
+        id,
+        message['data'] is Map
+            ? Map<String, dynamic>.from(message['data'] as Map)
+            : null,
+      );
     } else if (op == 'fetch_url_image') {
       final Map<String, dynamic>? data =
           message['data'] is Map
@@ -8804,6 +9010,31 @@ class _WebSocketLanPeerSession
         port.toInt() > 0;
   }
 
+  /// The TLS port first; when it cannot be reached, the finished result comes
+  /// over this socket instead of being thrown away.
+  Future<List<int>?> _fetchBlob(
+    Map<String, dynamic> data, {
+    required void Function() onFallback,
+  }) async {
+    final List<int>? direct = await _fetchTlsBlob(data);
+    if (direct != null || _closed.isCompleted) {
+      return direct;
+    }
+    onFallback();
+    final String id = 'blob${++_nextRequestId}';
+    final Future<List<int>?> future = _pendingBlobs.register(
+      id,
+      timeoutValue: null,
+    );
+    _sendSecureRequest(<String, dynamic>{
+      'type': 'request',
+      'id': id,
+      'op': 'fetch_blob',
+      'params': <String, dynamic>{'blobToken': data['blobToken']},
+    }, onError: () => _pendingBlobs.complete(id, null));
+    return future;
+  }
+
   Future<List<int>?> _fetchTlsBlob(Map<String, dynamic> data) async {
     final LanEndpoint? endpoint = remoteEndpoint;
     if (endpoint == null) {
@@ -8848,6 +9079,7 @@ class _WebSocketLanPeerSession
       await for (final List<int> chunk in res.timeout(
         const Duration(seconds: 15),
       )) {
+        _onBytesReceived(chunk.length);
         builder.add(chunk);
         if (builder.length > LanProtocolV2.maxImageBytes) {
           throw const FormatException('LAN TLS blob exceeded maxImageBytes');

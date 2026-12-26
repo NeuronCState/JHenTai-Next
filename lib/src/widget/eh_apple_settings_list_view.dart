@@ -13,8 +13,8 @@ class EHAppleSettingsGroup {
 /// Unified settings list.
 ///
 /// When the Apple visual style is enabled the tiles are rendered in grouped
-/// rounded cards (macOS/iOS Settings look). Otherwise it keeps the original
-/// Material flat list so existing behavior is unchanged.
+/// rounded cards (macOS/iOS Settings look). Otherwise it renders a flat
+/// Material list with a small header above each titled group.
 class EHAppleSettingsListView extends StatelessWidget {
   const EHAppleSettingsListView({
     super.key,
@@ -60,7 +60,19 @@ class EHAppleSettingsListView extends StatelessWidget {
         controller: controller,
         padding: padding,
         children: [
-          for (final group in groups) ...group.children,
+          for (final group in groups) ...[
+            if (group.title != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                child: Text(
+                  group.title!,
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                ),
+              ),
+            ...group.children,
+          ],
         ],
       );
     }

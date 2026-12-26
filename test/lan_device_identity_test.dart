@@ -73,6 +73,8 @@ class _FakeSession implements LanPeerSession {
     int size,
     Map<String, dynamic> image,
     String? contentType,
+    String? token,
+    String? certSha256,
   })?> requestImageStreamUrl(
     String imagePageHref, {
     String? galleryUrl,

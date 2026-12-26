@@ -42,6 +42,7 @@ enum ConfigEnum {
   searchConfig('searchConfig'),
   dismissVersion('dismissVersion'),
   readIndexRecord('readIndexRecord'),
+  readerContinuousTranslation('readerContinuousTranslation'),
   readerActionPosition('readerActionPosition'),
   quickSearch('quickSearch'),
   oldGalleryHistory('history'),

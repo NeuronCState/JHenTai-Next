@@ -214,9 +214,11 @@ public enum ReaderPageLoadPolicy {
         forceRefresh: Bool,
         useTranslation: Bool,
         useSuperRes: Bool,
-        retranslate: Bool = false
+        retranslate: Bool = false,
+        discardSuperResolution: Bool = false
     ) -> Bool {
         guard !forceRefresh, !retranslate, fileExists else { return false }
+        if discardSuperResolution && isSuperResolved { return false }
         return (!useTranslation || isTranslated) && (!useSuperRes || isSuperResolved)
     }
 }
@@ -280,6 +282,12 @@ public enum ReaderReadSettingWriteback {
 
 /// Keeps translation metadata when a super-resolution refetch returns an untranslated DTO.
 public enum ReaderPageTranslationMerge {
+    /// Overlay blocks are normalized to the page, so they fit any resolution of
+    /// it. A repaired image is tied to the pixels it was made from.
+    public static func canReuseOnOtherImage(_ page: ReaderPageImageDTO) -> Bool {
+        page.isTranslated && page.translatedImagePath == nil && !(page.translatedBlocks ?? []).isEmpty
+    }
+
     public static func merged(_ incoming: ReaderPageImageDTO, preserving existing: ReaderPageImageDTO?) -> ReaderPageImageDTO {
         guard let existing, existing.isTranslated, !incoming.isTranslated else { return incoming }
         return ReaderPageImageDTO(
@@ -524,6 +532,59 @@ public enum ReaderVisiblePageResolver {
             return window
         }
         return window.filter { !alreadyTranslated.contains($0) }
+    }
+}
+
+/// Decides which pages continuous translation still tries, and when to stop.
+struct ReaderTranslationAttempts: Equatable {
+    enum Verdict: Equatable {
+        case proceed
+        /// No engine can translate; every other page would fail as well.
+        case setupRequired
+        case repeatedFailure
+    }
+
+    static let maxAttempts = 3
+    static let maxConsecutiveFailures = 3
+    static let setupErrors: Set<String> = [
+        "OCR_NOT_CONFIGURED", "OCR_UNSUPPORTED_PLATFORM", "TRANSLATOR_NOT_CONFIGURED",
+        "API_CONFIGURATION_REQUIRED", "HOST_TRANSLATION_NOT_READY", "ENGINE_NOT_READY",
+        "TRANSLATION_UNAVAILABLE", "TRANSLATION_NOT_INSTALLED", "UNSUPPORTED_COMBINATION",
+    ]
+
+    private var attempts: [Int: Int] = [:]
+    private var consecutiveFailures = 0
+
+    /// Pages which are not tried again.
+    var settledPages: Set<Int> {
+        Set(attempts.filter { $0.value >= Self.maxAttempts }.keys)
+    }
+
+    /// `error` is nil when the page image itself could not be loaded.
+    mutating func record(page: Int, translated: Bool, error: String?) -> Verdict {
+        if translated {
+            attempts[page] = nil
+            consecutiveFailures = 0
+            return .proceed
+        }
+        switch error {
+        case "NO_TEXT":
+            attempts[page] = Self.maxAttempts
+            consecutiveFailures = 0
+            return .proceed
+        case "CANCELED", "OCR_CANCELLED":
+            attempts[page, default: 0] += 1
+            return .proceed
+        case .some(let code) where Self.setupErrors.contains(code):
+            return .setupRequired
+        case nil:
+            attempts[page, default: 0] += 1
+            if attempts[page, default: 0] < Self.maxAttempts { return .proceed }
+        default:
+            attempts[page] = Self.maxAttempts
+        }
+        consecutiveFailures += 1
+        return consecutiveFailures >= Self.maxConsecutiveFailures ? .repeatedFailure : .proceed
     }
 }
 

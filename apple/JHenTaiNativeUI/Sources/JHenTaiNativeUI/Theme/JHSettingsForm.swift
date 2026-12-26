@@ -37,6 +37,11 @@ enum JHAdaptiveChrome {
         }
     }
 
+    /// The window-based size only ever enlarges the user's own text size.
+    static func typeSize(for width: CGFloat, user: DynamicTypeSize) -> DynamicTypeSize {
+        max(user, typeSize(for: width))
+    }
+
     static func controlSize(for width: CGFloat) -> ControlSize {
         width >= 1800 ? .large : .regular
     }
@@ -66,6 +71,37 @@ struct JHSettingsForm<Content: View>: View {
 }
 
 extension View {
+    /// Keyboard setup for endpoint, API address and proxy fields.
+    func jhURLInput() -> some View {
+        #if os(iOS)
+        self.keyboardType(.URL)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+        #else
+        self
+        #endif
+    }
+
+    func jhPinInput() -> some View {
+        #if os(iOS)
+        self.keyboardType(.numberPad)
+        #else
+        self
+        #endif
+    }
+
+    /// Extends the touch area on iOS by `outset` on each side without changing
+    /// the layout. Pick it so the drawn size plus twice the outset reaches 44pt.
+    func jhTouchTarget(outset: CGFloat = 16) -> some View {
+        #if os(iOS)
+        self.padding(outset)
+            .contentShape(Rectangle())
+            .padding(-outset)
+        #else
+        self
+        #endif
+    }
+
     func jhSettingsSheet() -> some View {
         #if os(macOS)
         self.frame(minWidth: 480, idealWidth: 600, minHeight: 420, idealHeight: 640)

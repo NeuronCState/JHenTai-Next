@@ -138,8 +138,10 @@ public struct SingleImageView: View {
                             .font(.headline)
                             .foregroundStyle(.white)
                             .padding(10)
+                            .jhTouchTarget(outset: 4)
                     }
                     .jhGlassCapsule(interactive: true)
+                    .accessibilityLabel(l10n.t("close"))
 
                     Text(title)
                         .font(.subheadline.weight(.medium))

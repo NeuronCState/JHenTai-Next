@@ -110,6 +110,28 @@ void main() {
       expect(maxAbs, closeTo(0.5, 0.02));
     });
 
+    test('decodes WAVE_FORMAT_EXTENSIBLE recordings', () {
+      final Uint8List plain = _buildPcm16Wav(
+        sampleRate: 16000,
+        channels: 1,
+        numFrames: 1600,
+      );
+      // The same samples behind a 40 byte extensible fmt chunk.
+      final Uint8List wav = Uint8List(plain.length + 24);
+      wav.setRange(0, 36, plain);
+      wav.setRange(60, wav.length, plain, 36);
+      ByteData.sublistView(wav)
+        ..setUint32(4, wav.length - 8, Endian.little)
+        ..setUint32(16, 40, Endian.little)
+        ..setUint16(20, 0xFFFE, Endian.little)
+        ..setUint16(36, 22, Endian.little)
+        ..setUint16(44, 1, Endian.little);
+      expect(
+        AudioPcmDecoder.decodeWavBytesToPcm16k(wav),
+        AudioPcmDecoder.decodeWavBytesToPcm16k(plain),
+      );
+    });
+
     test('downmixes stereo and resamples 44.1 kHz WAV to 16 kHz', () {
       final Uint8List wav = _buildPcm16Wav(
         sampleRate: 44100,

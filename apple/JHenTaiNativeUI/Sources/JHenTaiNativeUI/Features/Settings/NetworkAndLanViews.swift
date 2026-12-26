@@ -248,6 +248,7 @@ public struct ProxySettingsView: View {
 
             Section(l10n.t("server")) {
                 TextField(l10n.t("proxyAddressHint"), text: $config.proxyAddress)
+                    .jhURLInput()
                 TextField(l10n.t("usernameOptional"), text: $username)
                 SecureField(
                     config.hasProxyPassword ? l10n.t("passwordSavedHint") : l10n.t("passwordOptional"),
@@ -428,6 +429,7 @@ private func lanPermissionNames(_ keys: [String], l10n: JHL10n) -> String {
 private enum LanPhoneConfirmation {
     case rePair(LanTrustedDeviceDTO)
     case forget(LanTrustedDeviceDTO)
+    case revoke(LanTrustedDeviceDTO)
     case moveCache, migrateModels, migrateDownloads
 }
 
@@ -448,10 +450,10 @@ public struct LanSharingSettingsView: View {
     @State private var isSyncingHandoff = false
     @State private var peerToTrust: LanPeerDTO?
     @State private var loadError: String?
+    @State private var confirmation: LanPhoneConfirmation?
     #if os(iOS)
     @State private var connectedPeer: LanPeerDTO?
     @State private var reconnectingIds: Set<String> = []
-    @State private var confirmation: LanPhoneConfirmation?
     @State private var showsMoreOptions = false
     @State private var searchTimedOut = false
     @Environment(\.openURL) private var openURL
@@ -531,23 +533,6 @@ public struct LanSharingSettingsView: View {
                         )
                     )
 
-                    #if os(macOS)
-                    if status.enabled, (status.hostRoleEnabled ?? true) {
-                        Button {
-                            Task {
-                                do {
-                                    _ = try await client.setLanSilentMode(true)
-                                    navModel.isLanSilentModePresented = true
-                                } catch {
-                                    client.showLocalToast(error.localizedDescription)
-                                }
-                            }
-                        } label: {
-                            Label(l10n.t("lanEnterSilentMode"), systemImage: "moon.stars")
-                        }
-                    }
-                    #endif
-
                     Toggle(
                         l10n.t("lanShareDownloads"),
                         isOn: Binding(
@@ -577,6 +562,22 @@ public struct LanSharingSettingsView: View {
                         isOn: Binding(
                             get: { status.shareTranslationCompute ?? (status.computeWorkerEnabled ?? false) },
                             set: { next in Task { await updateConfig(shareTranslationCompute: next) } }
+                        )
+                    )
+
+                    Toggle(
+                        l10n.t("lanShareSuperResolutionCompute"),
+                        isOn: Binding(
+                            get: { status.shareSuperResolutionCompute ?? false },
+                            set: { next in Task { await updateConfig(shareSuperResolutionCompute: next) } }
+                        )
+                    )
+
+                    Toggle(
+                        l10n.t("lanShareModelManagement"),
+                        isOn: Binding(
+                            get: { status.shareModelManagement ?? false },
+                            set: { next in Task { await updateConfig(shareModelManagement: next) } }
                         )
                     )
 
@@ -622,7 +623,7 @@ public struct LanSharingSettingsView: View {
                 if status.enabled, status.hostRoleEnabled == false {
                     Section(l10n.t("lanMigrationSection")) {
                         Button {
-                            Task { await moveCache() }
+                            confirmation = .moveCache
                         } label: {
                             HStack {
                                 Label(l10n.t("lanMoveCacheToHost"), systemImage: "internaldrive.fill")
@@ -635,7 +636,7 @@ public struct LanSharingSettingsView: View {
                         .disabled(isMovingCache)
 
                         Button {
-                            Task { await migrateModels() }
+                            confirmation = .migrateModels
                         } label: {
                             HStack {
                                 Label(l10n.t("lanMigrateModelsToHost"), systemImage: "cpu.fill")
@@ -648,7 +649,7 @@ public struct LanSharingSettingsView: View {
                         .disabled(isMigratingModels)
 
                         Button {
-                            Task { await migrateDownloads() }
+                            confirmation = .migrateDownloads
                         } label: {
                             HStack {
                                 Label(l10n.t("lanMigrateDownloadsToHost"), systemImage: "arrow.down.doc.fill")
@@ -755,14 +756,7 @@ public struct LanSharingSettingsView: View {
                                     .controlSize(.small)
                                 }
                                 Button(l10n.t("revoke"), role: .destructive) {
-                                    Task {
-                                        do {
-                                            _ = try await client.revokeLanPeer(deviceId: device.deviceId)
-                                        } catch {
-                                            client.showLocalToast(error.localizedDescription)
-                                        }
-                                        await load()
-                                    }
+                                    confirmation = .revoke(device)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -814,6 +808,7 @@ public struct LanSharingSettingsView: View {
         .onChange(of: client.incomingPairingRequest?.id) { _, requestId in
             if requestId == nil { Task { await load() } }
         }
+        #endif
         .alert(
             confirmationTitle,
             isPresented: Binding(
@@ -826,7 +821,6 @@ public struct LanSharingSettingsView: View {
         } message: { pendingConfirmation in
             Text(confirmationMessage(pendingConfirmation))
         }
-        #endif
         .refreshable { await load() }
         .onReceive(client.$lastSettingsChange) { change in
             guard change?.section == "lan" else { return }
@@ -1261,6 +1255,12 @@ public struct LanSharingSettingsView: View {
         configToggle("lanShareOcrCompute", status.shareOcrCompute ?? (status.computeWorkerEnabled ?? false)) {
             await updateConfig(shareOcrCompute: $0)
         }
+        configToggle("lanShareSuperResolutionCompute", status.shareSuperResolutionCompute ?? false) {
+            await updateConfig(shareSuperResolutionCompute: $0)
+        }
+        configToggle("lanShareModelManagement", status.shareModelManagement ?? false) {
+            await updateConfig(shareModelManagement: $0)
+        }
         configToggle("lanShareLoginState", status.shareLoginState ?? false) { await updateConfig(shareLoginState: $0) }
         configToggle("lanShareApplicationHistory", status.shareApplicationHistory ?? (status.shareReadProgress ?? true)) {
             await updateConfig(shareApplicationHistory: $0)
@@ -1338,10 +1338,11 @@ public struct LanSharingSettingsView: View {
     private func byteText(_ bytes: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
+    #endif
 
     private var confirmationTitle: String {
         switch confirmation {
-        case .rePair(let device), .forget(let device): return device.name
+        case .rePair(let device), .forget(let device), .revoke(let device): return device.name
         case .moveCache: return client.t("lanMoveCacheToHost")
         case .migrateModels: return client.t("lanMigrateModelsToHost")
         case .migrateDownloads: return client.t("lanMigrateDownloadsToHost")
@@ -1353,6 +1354,7 @@ public struct LanSharingSettingsView: View {
         switch confirmation {
         case .rePair: return client.t("lanUiRePairConfirm")
         case .forget: return client.t("lanUiForgetConfirm")
+        case .revoke: return client.t("lanRevokeConfirm")
         case .moveCache, .migrateModels, .migrateDownloads: return client.t("lanUiMigrateConfirm")
         }
     }
@@ -1361,12 +1363,24 @@ public struct LanSharingSettingsView: View {
     private func confirmationButtons(_ confirmation: LanPhoneConfirmation) -> some View {
         switch confirmation {
         case .rePair(let device):
+            #if os(iOS)
             Button(client.t("lanUiRePair"), role: .destructive) {
                 Task { await forget(device, thenPairAgain: true) }
             }
+            #else
+            EmptyView()
+            #endif
         case .forget(let device):
+            #if os(iOS)
             Button(client.t("lanUiForget"), role: .destructive) {
                 Task { await forget(device, thenPairAgain: false) }
+            }
+            #else
+            EmptyView()
+            #endif
+        case .revoke(let device):
+            Button(client.t("revoke"), role: .destructive) {
+                Task { await revoke(device) }
             }
         case .moveCache:
             Button(client.t("lanUiContinue")) { Task { await moveCache() } }
@@ -1377,8 +1391,15 @@ public struct LanSharingSettingsView: View {
         }
         Button(client.t("cancel"), role: .cancel) {}
     }
-    #endif
 
+    private func revoke(_ device: LanTrustedDeviceDTO) async {
+        do {
+            _ = try await client.revokeLanPeer(deviceId: device.deviceId)
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+        await load()
+    }
 
     private func moveCache() async {
         guard !isMovingCache else { return }
@@ -1404,12 +1425,19 @@ public struct LanSharingSettingsView: View {
         do {
             let result = try await client.migrateModelsToHost()
             if result.ok {
-                client.showLocalToast(
-                    client.l10n.lanModelsMigrated(
-                        result.migratedCount ?? 0,
-                        skipped: result.skippedCount ?? 0
+                if let pending = result.pendingCount, pending > 0 {
+                    client.showLocalToast(
+                        client.l10n.migrationPending(moved: result.migratedCount ?? 0, pending: pending),
+                        isShort: false
                     )
-                )
+                } else {
+                    client.showLocalToast(
+                        client.l10n.lanModelsMigrated(
+                            result.migratedCount ?? 0,
+                            skipped: result.skippedCount ?? 0
+                        )
+                    )
+                }
             } else {
                 client.showLocalToast(client.t(result.message ?? "lanMigrateModelsFailed"))
             }
@@ -1425,12 +1453,20 @@ public struct LanSharingSettingsView: View {
         do {
             let result = try await client.migrateDownloadsToHost()
             if result.ok {
-                client.showLocalToast(
-                    client.l10n.lanDownloadsMigrated(
-                        result.migratedCount ?? 0,
-                        failed: result.failedCount ?? 0
+                if let pending = result.pendingCount, pending > 0 {
+                    var message = client.l10n.migrationPending(moved: result.migratedCount ?? 0, pending: pending)
+                    if let failed = result.failedCount, failed > 0 {
+                        message += "\n" + client.l10n.lanDownloadsMigrated(result.migratedCount ?? 0, failed: failed)
+                    }
+                    client.showLocalToast(message, isShort: false)
+                } else {
+                    client.showLocalToast(
+                        client.l10n.lanDownloadsMigrated(
+                            result.migratedCount ?? 0,
+                            failed: result.failedCount ?? 0
+                        )
                     )
-                )
+                }
             } else {
                 client.showLocalToast(client.t(result.message ?? "lanMigrateDownloadsFailed"))
             }
@@ -1449,7 +1485,9 @@ public struct LanSharingSettingsView: View {
         shareOcrCompute: Bool? = nil,
         shareLoginState: Bool? = nil,
         shareApplicationHistory: Bool? = nil,
-        shareApplicationSettings: Bool? = nil
+        shareApplicationSettings: Bool? = nil,
+        shareSuperResolutionCompute: Bool? = nil,
+        shareModelManagement: Bool? = nil
     ) async {
         do {
             let res = try await client.updateLanConfig(
@@ -1462,7 +1500,9 @@ public struct LanSharingSettingsView: View {
                 shareOcrCompute: shareOcrCompute,
                 shareLoginState: shareLoginState,
                 shareApplicationHistory: shareApplicationHistory,
-                shareApplicationSettings: shareApplicationSettings
+                shareApplicationSettings: shareApplicationSettings,
+                shareSuperResolutionCompute: shareSuperResolutionCompute,
+                shareModelManagement: shareModelManagement
             )
             if let updated = res.status {
                 status = updated
@@ -1501,6 +1541,8 @@ public struct LanTrustPermissionSheet: View {
     @State private var permTranslationResults = false
     @State private var permTranslationCompute = false
     @State private var permOcrCompute = false
+    @State private var permSuperResolutionCompute = true
+    @State private var permModelManagement = false
     @State private var permLoginState = false
     @State private var permApplicationHistory = true
     @State private var permApplicationSettings = false
@@ -1522,6 +1564,8 @@ public struct LanTrustPermissionSheet: View {
                     Toggle(l10n.t("lanPermTranslationResults"), isOn: $permTranslationResults)
                     Toggle(l10n.t("lanPermTranslationCompute"), isOn: $permTranslationCompute)
                     Toggle(l10n.t("lanPermOcrCompute"), isOn: $permOcrCompute)
+                    Toggle(l10n.t("lanPermSuperResolutionCompute"), isOn: $permSuperResolutionCompute)
+                    Toggle(l10n.t("lanPermModelManagement"), isOn: $permModelManagement)
                     Toggle(l10n.t("lanPermLoginState"), isOn: $permLoginState)
                     Toggle(l10n.t("lanPermApplicationHistory"), isOn: $permApplicationHistory)
                     Toggle(l10n.t("lanPermApplicationSettings"), isOn: $permApplicationSettings)
@@ -1554,6 +1598,8 @@ public struct LanTrustPermissionSheet: View {
         if permTranslationResults { perms.append("translationResults") }
         if permTranslationCompute { perms.append("translationCompute") }
         if permOcrCompute { perms.append("ocrCompute") }
+        if permSuperResolutionCompute { perms.append("superResolutionCompute") }
+        if permModelManagement { perms.append("modelManagement") }
         if permLoginState { perms.append("loginState") }
         if permApplicationHistory { perms.append("applicationHistory") }
         if permApplicationSettings { perms.append("applicationSettings") }

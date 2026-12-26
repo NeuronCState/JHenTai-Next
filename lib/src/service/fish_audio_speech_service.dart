@@ -929,10 +929,10 @@ class FishAudioSpeechService extends GetxController {
     }
     final String refText =
         referenceAudioTextOverride ?? fishAudioSetting.referenceAudioText.value;
-    String? refPath =
-        (referenceAudioPathOverride ??
-                fishAudioSetting.referenceAudioPath.value)
-            ?.trim();
+    // The setting stores a path relative to the data directory.
+    String? refPath = fishAudioSetting.resolveReferenceAudioPath(
+      referenceAudioPathOverride,
+    );
     File? tempRefFile;
     List<Map<String, dynamic>>? references = referencesOverride;
     try {

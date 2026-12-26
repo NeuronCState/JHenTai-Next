@@ -304,6 +304,7 @@ void main() {
                 LanSharePermission.downloads,
                 LanSharePermission.ocrCompute,
                 LanSharePermission.translationCompute,
+                LanSharePermission.superResolutionCompute,
               },
             );
         await _waitUntil(() => mobileTrust.incomingPairingRequests.isNotEmpty);
@@ -314,6 +315,7 @@ void main() {
             LanSharePermission.downloads,
             LanSharePermission.ocrCompute,
             LanSharePermission.translationCompute,
+            LanSharePermission.superResolutionCompute,
           },
         );
         await pairing;
@@ -352,6 +354,32 @@ void main() {
         );
         expect(ttsOut, equals(fakeWav));
 
+        // Computing for a peer does not let it manage the host's models.
+        bool deleted = false;
+        hostRuntime.remoteModelDeleteHandler = (String id, String? area) async {
+          deleted = true;
+          return true;
+        };
+        expect(
+          await mobileTrust.requestRemoteModelDelete(
+            hostTrust.localDeviceId,
+            id: 'span-hfa2k-x2',
+          ),
+          isFalse,
+        );
+        expect(deleted, isFalse);
+
+        // A gallery the host does not hold is never reported as complete.
+        expect(
+          await mobileTrust.peerHasCompleteGallery(
+            hostTrust.localDeviceId,
+            gid: 123456,
+            pageCount: 3,
+            original: false,
+          ),
+          isFalse,
+        );
+
         // Mobile -> Host: 300 KiB URL image fetch via binary frames
         final ({List<int> bytes, String? mimeType})? fetched =
             await mobileTrust.requestUrlImage(url: coverUrl);
@@ -364,6 +392,13 @@ void main() {
         );
         expect(
           hostTrust.sentBytesFor(mobileTrust.localDeviceId),
+          greaterThanOrEqualTo(
+            bigOutput.length + fakeWav.length + coverBytes.length,
+          ),
+        );
+        // Large results travel over the TLS port and count on both sides.
+        expect(
+          mobileTrust.receivedBytesFor(hostTrust.localDeviceId),
           greaterThanOrEqualTo(
             bigOutput.length + fakeWav.length + coverBytes.length,
           ),

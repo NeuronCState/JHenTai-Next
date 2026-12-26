@@ -157,8 +157,10 @@ public struct GalleryDetailView: View {
                                 Image(systemName: "xmark")
                                     .font(.caption.weight(.bold))
                                     .foregroundStyle(.secondary)
+                                    .jhTouchTarget()
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(client.t("dismiss"))
                         }
                     }
                     .padding()
@@ -230,6 +232,7 @@ public struct GalleryDetailView: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel(client.t("moreActions"))
             }
         }
         .sheet(item: $activeSheet.gated(by: client.isLocked)) { sheet in
@@ -663,7 +666,7 @@ public struct GalleryDetailView: View {
                         }
                     }
                 } label: {
-                    Label(isThumbnailsReversed ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
+                    Label(client.t(isThumbnailsReversed ? "thumbnailsReversed" : "thumbnailsForward"), systemImage: "arrow.up.arrow.down")
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
@@ -1270,14 +1273,14 @@ public struct GalleryDetailView: View {
     }
 
     private func localizedBridgeErrorMessage(_ error: Error) -> String {
-        if case NativeBridgeError.remoteError(let code, let message) = error {
+        if case NativeBridgeError.remoteError(let code, _) = error {
             switch code {
             case "AUTH_REQUIRED":
                 return client.t("loginRequired")
             case "ARCHIVE_BOT_NOT_READY":
                 return client.t("archiveBotNotConfigured")
             default:
-                return message.isEmpty ? error.localizedDescription : message
+                return error.localizedDescription
             }
         }
         return error.localizedDescription
@@ -1428,8 +1431,10 @@ public struct CommentsSheetView: View {
                         Image(systemName: comment.votedUp ? "hand.thumbsup.fill" : "hand.thumbsup")
                             .font(.caption)
                             .foregroundStyle(comment.votedUp ? Color.accentColor : Color.secondary)
+                            .jhTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(client.t("voteUp"))
 
                     Text(comment.score)
                         .font(.caption.monospacedDigit())
@@ -1441,8 +1446,10 @@ public struct CommentsSheetView: View {
                         Image(systemName: comment.votedDown ? "hand.thumbsdown.fill" : "hand.thumbsdown")
                             .font(.caption)
                             .foregroundStyle(comment.votedDown ? Color.red : Color.secondary)
+                            .jhTouchTarget()
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(client.t("voteDown"))
                 }
             }
             if client.isGalleryTextAutoTranslateEnabled,

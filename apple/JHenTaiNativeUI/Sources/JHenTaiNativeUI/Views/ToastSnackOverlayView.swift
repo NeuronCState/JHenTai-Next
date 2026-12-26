@@ -82,8 +82,10 @@ public struct ToastSnackOverlayView: View {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
+                    .jhTouchTarget()
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(client.t("close"))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)

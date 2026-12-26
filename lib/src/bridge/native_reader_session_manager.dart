@@ -38,6 +38,7 @@ import 'package:jhentai/src/utils/convert_util.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/service/reader_translation_setup_service.dart';
 import 'package:jhentai/src/model/read_action.dart';
 import 'package:jhentai/src/setting/keyboard_shortcut_setting.dart';
 import 'package:jhentai/src/service/reader_bookmark_service.dart';
@@ -562,6 +563,7 @@ class NativeReaderSessionManager {
       'lastReadIndex': lastReadIndex,
       'bookmarks': bookmarks,
       'readSettings': buildReadSettingsMap(nativeReadPrefs: nativeReadPrefs),
+      'continuousTranslation': await _isContinuousTranslationOn(session),
     };
   }
 
@@ -1836,6 +1838,61 @@ class NativeReaderSessionManager {
     }
 
     return <String, dynamic>{'ok': true, 'pageIndex': clamped};
+  }
+
+  Future<bool> _isContinuousTranslationOn(NativeReaderSession session) async {
+    try {
+      return await readerTranslationSetupService.isEnabledFor(
+        session.progressRecordKey,
+      );
+    } on Object catch (error) {
+      // Opening the gallery matters more than this preference.
+      log.warning('Failed to read the translation switch: $error');
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>> setContinuousTranslation(
+    Map<String, dynamic> args,
+  ) async {
+    final NativeReaderSession session = _requireSession(args);
+    await readerTranslationSetupService.setEnabledFor(
+      session.progressRecordKey,
+      args['enabled'] == true,
+    );
+    return <String, dynamic>{'ok': true};
+  }
+
+  /// `action`: `check` picks an engine that works now, `download` starts
+  /// fetching the missing models, `cancel` stops that. Poll `check` for the
+  /// progress.
+  Future<Map<String, dynamic>> prepareTranslation(
+    Map<String, dynamic> args,
+  ) async {
+    final ReaderTranslationSetupService setup = readerTranslationSetupService;
+    switch (args['action']?.toString()) {
+      case 'cancel':
+        setup.cancelDownload();
+      case 'download':
+        unawaited(
+          setup.downloadMissing().then<void>(
+            (_) {},
+            // The next check reports needsDownload again.
+            onError: (Object _) {},
+          ),
+        );
+    }
+    final TranslationSetupStatus status = await setup.prepare();
+    return <String, dynamic>{
+      'status': status.name,
+      'progress': setup.progress,
+      'models': <Map<String, dynamic>>[
+        if (status == TranslationSetupStatus.needsDownload)
+          for (final ({String name, String size}) model
+              in setup.missingModels())
+            <String, dynamic>{'name': model.name, 'size': model.size},
+      ],
+    };
   }
 
   Future<Map<String, dynamic>> removeBookmark(Map<String, dynamic> args) =>

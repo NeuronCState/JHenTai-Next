@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
@@ -141,6 +142,8 @@ class LanApplicationSettingsService {
         'translatorEndpoint',
         'translatorApiKey',
         'localLlamaServerPath',
+        // Forced by what the Lite edition ships, not chosen by the user.
+        if (isLiteEdition) ..._liteImageTranslationFields,
       },
     ),
     _LanSettingBinding(
@@ -156,6 +159,15 @@ class LanApplicationSettingsService {
       },
     ),
   ];
+
+  static const Set<String> _liteImageTranslationFields = <String>{
+    'ocrEngine',
+    'translatorEngine',
+    'appleLiveTextUseThirdPartyApi',
+    'enableBubbleDetection',
+    'imageProcessingDisplayMode',
+    'contextBatchSize',
+  };
 
   static const String blockRulesConfigKey = 'blockRules';
 

@@ -12,6 +12,7 @@ public struct UserProfileSheetView: View {
     @State private var lanStatus: LanStatusDTO?
     @State private var isLoading = true
     @State private var isWorking = false
+    @State private var isConfirmingSignOut = false
     @State private var isSyncingHandoff = false
     @State private var trustingPeerIds: Set<String> = []
     @State private var isWebLoginPresented = false
@@ -431,7 +432,7 @@ public struct UserProfileSheetView: View {
 
             Section {
                 Button(role: .destructive) {
-                    Task { await performLogout() }
+                    isConfirmingSignOut = true
                 } label: {
                     HStack {
                         Spacer()
@@ -445,6 +446,18 @@ public struct UserProfileSheetView: View {
                     }
                 }
                 .disabled(isWorking)
+                .confirmationDialog(
+                    client.t("signOut"),
+                    isPresented: $isConfirmingSignOut.gated(by: client.isLocked),
+                    titleVisibility: .visible
+                ) {
+                    Button(client.t("signOut"), role: .destructive) {
+                        Task { await performLogout() }
+                    }
+                    Button(client.t("cancel"), role: .cancel) {}
+                } message: {
+                    Text(client.t("signOutConfirm"))
+                }
             }
 
             if !untrustedPeers.isEmpty {

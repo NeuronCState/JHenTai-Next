@@ -64,7 +64,9 @@ class HistoryPageLogic extends OldBasePageLogic {
   }
 
   Future<void> handleTapDeleteButton() async {
-    bool? result = await Get.dialog(EHDialog(title: 'delete'.tr + '?'));
+    bool? result = await Get.dialog(
+      EHDialog(title: 'deleteAll'.tr + '?', content: 'clearHistoryHint'.tr),
+    );
 
     if (result == true) {
       await historyService.deleteAll();

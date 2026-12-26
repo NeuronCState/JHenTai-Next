@@ -17,6 +17,7 @@ import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 import 'package:jhentai/src/widget/gguf_model_manager.dart';
+import 'package:jhentai/src/widget/lite_edition_placeholder.dart';
 import 'package:jhentai/src/widget/onnx_model_tile.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
@@ -28,7 +29,7 @@ class _LanguageOption {
 }
 
 const List<_LanguageOption> _appleLanguageOptions = [
-  _LanguageOption('auto', '自动检测 / Auto'),
+  _LanguageOption('auto', 'languageAutoDetect'),
   _LanguageOption('ja-JP', '日本語'),
   _LanguageOption('en-US', 'English'),
   _LanguageOption('ja-JP,en-US', '日本語 + English'),
@@ -94,13 +95,16 @@ class _ImageTranslationConfigSheetState
     _imageProcessingDisplayMode =
         imageTranslationSetting.imageProcessingDisplayMode.value;
     _availableModels = [_model];
-    if (_translatorEngine == ImageTranslationEngine.api) {
+    if (_translatorEngine == ImageTranslationEngine.api &&
+        !imageTranslationSetting.isUnavailableInLite) {
       _fetchModels();
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final bool unavailable = imageTranslationSetting.isUnavailableInLite;
+    final bool liveTextOnly = imageTranslationSetting.isLiteLiveTextOnly;
     final bool appleOcr = _ocrEngine == ImageOcrEngine.appleLiveText;
     final Widget body = SafeArea(
       top: false,
@@ -130,58 +134,66 @@ class _ImageTranslationConfigSheetState
               ],
             ),
           ),
-          Flexible(
-            child: ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              children: [
-                _buildTranslationFloatingBallToggle(),
-                _buildBubbleDetection(),
-                _buildBubbleDetectionModelTile(),
-                _buildOcrEngine(),
-                if (appleOcr ||
-                    _translatorEngine == ImageTranslationEngine.appleOnDevice)
-                  _buildOcrLanguage(),
-                _buildTranslatorEngine(),
-                if (_translatorEngine == ImageTranslationEngine.api) ...[
-                  _buildModel(),
-                  _buildEnableThinking(),
+          if (unavailable)
+            const LiteEditionPlaceholder()
+          else ...[
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                children: [
+                  // The reader never shows the ball on desktop.
+                  if (!GetPlatform.isDesktop)
+                    _buildTranslationFloatingBallToggle(),
+                  if (!liveTextOnly) ...[
+                    _buildBubbleDetection(),
+                    _buildBubbleDetectionModelTile(),
+                  ],
+                  _buildOcrEngine(),
+                  if (appleOcr ||
+                      _translatorEngine == ImageTranslationEngine.appleOnDevice)
+                    _buildOcrLanguage(),
+                  _buildTranslatorEngine(),
+                  if (_translatorEngine == ImageTranslationEngine.api) ...[
+                    _buildModel(),
+                    _buildEnableThinking(),
+                  ],
+                  if (_translatorEngine == ImageTranslationEngine.appleOnDevice)
+                    _buildOnDeviceTranslationHint(),
+                  if (_translatorEngine == ImageTranslationEngine.localGguf)
+                    _buildLocalTranslationSettings(),
+                  _buildTargetLanguage(),
+                  _buildTranslateScope(),
+                  _buildContextBatchSize(),
+                  _buildAutoMergeText(),
+                  if (!liveTextOnly) _buildImageProcessingMode(),
+                  _buildTranslationBackgroundStyle(),
                 ],
-                if (_translatorEngine == ImageTranslationEngine.appleOnDevice)
-                  _buildOnDeviceTranslationHint(),
-                if (_translatorEngine == ImageTranslationEngine.localGguf)
-                  _buildLocalTranslationSettings(),
-                _buildTargetLanguage(),
-                _buildTranslateScope(),
-                _buildContextBatchSize(),
-                _buildAutoMergeText(),
-                _buildImageProcessingMode(),
-                _buildTranslationBackgroundStyle(),
-              ],
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-            child: Wrap(
-              alignment: WrapAlignment.end,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                EHAppleTextButton(
-                  onPressed: () {
-                    if (widget.onOpenAdvancedSettings != null) {
-                      widget.onOpenAdvancedSettings!();
-                    } else {
-                      Navigator.of(context).pop();
-                      toRoute(Routes.imageTranslation);
-                    }
-                  },
-                  child: Text('advancedSetting'.tr),
-                ),
-              ],
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  EHAppleTextButton(
+                    onPressed: () {
+                      if (widget.onOpenAdvancedSettings != null) {
+                        widget.onOpenAdvancedSettings!();
+                      } else {
+                        Navigator.of(context).pop();
+                        toRoute(Routes.imageTranslation);
+                      }
+                    },
+                    child: Text('advancedSetting'.tr),
+                  ),
+                ],
+              ),
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -451,14 +463,16 @@ class _ImageTranslationConfigSheetState
           imageTranslationSetting.saveOcrEngine(next);
         },
         items: [
-          DropdownMenuItem(
-            value: ImageOcrEngine.onnx,
-            child: Text('imageTranslationOcrEngineOnnx'.tr),
-          ),
-          DropdownMenuItem(
-            value: ImageOcrEngine.mangaOcr,
-            child: Text('imageTranslationOcrEngineMangaOcr'.tr),
-          ),
+          if (!imageTranslationSetting.isLiteLiveTextOnly) ...[
+            DropdownMenuItem(
+              value: ImageOcrEngine.onnx,
+              child: Text('imageTranslationOcrEngineOnnx'.tr),
+            ),
+            DropdownMenuItem(
+              value: ImageOcrEngine.mangaOcr,
+              child: Text('imageTranslationOcrEngineMangaOcr'.tr),
+            ),
+          ],
           DropdownMenuItem(
             value: ImageOcrEngine.appleLiveText,
             enabled: Platform.isIOS || Platform.isMacOS,
@@ -493,10 +507,11 @@ class _ImageTranslationConfigSheetState
             enabled: Platform.isIOS || Platform.isMacOS,
             child: Text('imageTranslationTranslatorEngineApple'.tr),
           ),
-          DropdownMenuItem(
-            value: ImageTranslationEngine.localGguf,
-            child: Text('imageTranslationTranslatorEngineLocal'.tr),
-          ),
+          if (!imageTranslationSetting.isLiteLiveTextOnly)
+            DropdownMenuItem(
+              value: ImageTranslationEngine.localGguf,
+              child: Text('imageTranslationTranslatorEngineLocal'.tr),
+            ),
         ],
       ),
     );
@@ -517,7 +532,7 @@ class _ImageTranslationConfigSheetState
         items: [
           ..._appleLanguageOptions.map(
             (option) =>
-                DropdownMenuItem(value: option.code, child: Text(option.label)),
+                DropdownMenuItem(value: option.code, child: Text(option.label.tr)),
           ),
           if (!_appleLanguageOptions.any(
             (option) => option.code == _appleLiveTextLanguage,

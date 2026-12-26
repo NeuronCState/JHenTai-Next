@@ -4,6 +4,7 @@ import 'package:flex_color_picker/flex_color_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/service/image_inpainting_service.dart';
@@ -19,8 +20,10 @@ import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
+import 'package:jhentai/src/widget/eh_glass_dialog.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
+import 'package:jhentai/src/widget/lite_edition_placeholder.dart';
 import 'package:jhentai/src/widget/onnx_model_tile.dart';
 import 'package:jhentai/src/widget/gguf_model_manager.dart';
 
@@ -33,7 +36,7 @@ class _OcrModel {
 }
 
 const List<_OcrModel> _appleLanguageOptions = [
-  _OcrModel('auto', '自动检测 / Auto'),
+  _OcrModel('auto', 'languageAutoDetect'),
   _OcrModel('ja-JP', '日本語'),
   _OcrModel('en-US', 'English'),
   _OcrModel('ja-JP,en-US', '日本語 + English'),
@@ -139,6 +142,10 @@ class _SettingImageTranslationPageState
 
   @override
   Widget build(BuildContext context) {
+    if (imageTranslationSetting.isUnavailableInLite) {
+      return LiteEditionPage(title: 'imageTextTranslation'.tr);
+    }
+    final bool liveTextOnly = imageTranslationSetting.isLiteLiveTextOnly;
     return Scaffold(
       appBar: EHAppBar(centerTitle: true, title: Text('imageTextTranslation'.tr)),
       body: EHAppleSettingsListView(
@@ -147,8 +154,10 @@ class _SettingImageTranslationPageState
           EHAppleSettingsGroup(
             title: 'imageTranslationOcrSection'.tr,
             children: [
-              _buildBubbleDetection(),
-              _buildBubbleDetectionModelTile(),
+              if (!liveTextOnly) ...[
+                _buildBubbleDetection(),
+                _buildBubbleDetectionModelTile(),
+              ],
               _buildOcrEngineSelector(),
               if (_ocrEngine == ImageOcrEngine.appleLiveText) ...[
                 _buildAppleLiveTextLanguage(),
@@ -193,7 +202,7 @@ class _SettingImageTranslationPageState
           EHAppleSettingsGroup(
             title: 'imageTranslationImageProcessingSection'.tr,
             children: [
-              _buildImageProcessingDisplayMode(),
+              if (!liveTextOnly) _buildImageProcessingDisplayMode(),
               _buildTranslationBackgroundStyle(),
               Obx(
                 () =>
@@ -273,6 +282,11 @@ class _SettingImageTranslationPageState
     );
   }
 
+  static String _defaultEndpoint(ImageTranslationProvider provider) =>
+      provider == ImageTranslationProvider.anthropic
+          ? 'https://api.anthropic.com/v1'
+          : 'https://api.openai.com/v1';
+
   Widget _buildProvider() {
     return ListTile(
       title: Text('imageTranslationProvider'.tr),
@@ -284,13 +298,17 @@ class _SettingImageTranslationPageState
           if (value == null) {
             return;
           }
+          // Keep a custom endpoint; only swap an empty one or the other
+          // provider's default.
+          final String current = _endpointController.text.trim();
+          final bool replaceEndpoint =
+              current.isEmpty || current == _defaultEndpoint(_provider);
           setState(() {
             _provider = value;
             _availableModels = [];
-            _endpointController.text =
-                _provider == ImageTranslationProvider.anthropic
-                    ? 'https://api.anthropic.com/v1'
-                    : 'https://api.openai.com/v1';
+            if (replaceEndpoint) {
+              _endpointController.text = _defaultEndpoint(value);
+            }
           });
           imageTranslationSetting.saveTranslatorProvider(value);
           imageTranslationSetting.saveTranslatorEndpoint(
@@ -602,30 +620,54 @@ class _SettingImageTranslationPageState
               onTap: () async {
                 Color selected =
                     imageTranslationSetting.translationBackgroundColor.value;
+                Widget picker() => ColorPicker(
+                  color: selected,
+                  pickersEnabled: const <ColorPickerType, bool>{
+                    ColorPickerType.both: true,
+                    ColorPickerType.primary: false,
+                    ColorPickerType.accent: false,
+                    ColorPickerType.bw: false,
+                    ColorPickerType.custom: false,
+                    ColorPickerType.wheel: true,
+                  },
+                  showColorCode: true,
+                  onColorChanged: (Color color) => selected = color,
+                );
                 final Color? result = await showDialog<Color>(
                   context: context,
-                  builder:
-                      (BuildContext context) => AlertDialog(
-                        content: ColorPicker(
-                          color: selected,
-                          pickersEnabled: const <ColorPickerType, bool>{
-                            ColorPickerType.both: true,
-                            ColorPickerType.primary: false,
-                            ColorPickerType.accent: false,
-                            ColorPickerType.bw: false,
-                            ColorPickerType.custom: false,
-                            ColorPickerType.wheel: true,
-                          },
-                          showColorCode: true,
-                          onColorChanged: (Color color) => selected = color,
+                  builder: (BuildContext context) {
+                    if (ThemeConfig.isApple) {
+                      return EHGlassDialog(
+                        settings: UIConfig.glassDialogSettings(context),
+                        maxWidth: 360,
+                        content: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight:
+                                MediaQuery.sizeOf(context).height * 0.6,
+                          ),
+                          child: Material(
+                            type: MaterialType.transparency,
+                            child: SingleChildScrollView(child: picker()),
+                          ),
                         ),
                         actions: [
-                          EHAppleTextButton(
+                          GlassDialogAction(
+                            label: 'confirm'.tr,
                             onPressed: () => Navigator.pop(context, selected),
-                            child: Text('confirm'.tr),
                           ),
                         ],
-                      ),
+                      );
+                    }
+                    return AlertDialog(
+                      content: picker(),
+                      actions: [
+                        EHAppleTextButton(
+                          onPressed: () => Navigator.pop(context, selected),
+                          child: Text('confirm'.tr),
+                        ),
+                      ],
+                    );
+                  },
                 );
                 if (result != null) {
                   await imageTranslationSetting.saveTranslationBackgroundColor(
@@ -694,7 +736,7 @@ class _SettingImageTranslationPageState
                 .map(
                   (option) => DropdownMenuItem(
                     value: option.code,
-                    child: Text(option.label),
+                    child: Text(option.label.tr),
                   ),
                 )
                 .toList(),
@@ -731,14 +773,16 @@ class _SettingImageTranslationPageState
           imageTranslationSetting.saveOcrEngine(value);
         },
         items: [
-          DropdownMenuItem(
-            value: ImageOcrEngine.onnx,
-            child: Text('imageTranslationOcrEngineOnnx'.tr),
-          ),
-          DropdownMenuItem(
-            value: ImageOcrEngine.mangaOcr,
-            child: Text('imageTranslationOcrEngineMangaOcr'.tr),
-          ),
+          if (!imageTranslationSetting.isLiteLiveTextOnly) ...[
+            DropdownMenuItem(
+              value: ImageOcrEngine.onnx,
+              child: Text('imageTranslationOcrEngineOnnx'.tr),
+            ),
+            DropdownMenuItem(
+              value: ImageOcrEngine.mangaOcr,
+              child: Text('imageTranslationOcrEngineMangaOcr'.tr),
+            ),
+          ],
           DropdownMenuItem(
             value: ImageOcrEngine.appleLiveText,
             enabled: Platform.isIOS || Platform.isMacOS,
@@ -772,10 +816,11 @@ class _SettingImageTranslationPageState
             enabled: Platform.isIOS || Platform.isMacOS,
             child: Text('imageTranslationTranslatorEngineApple'.tr),
           ),
-          DropdownMenuItem(
-            value: ImageTranslationEngine.localGguf,
-            child: Text('imageTranslationTranslatorEngineLocal'.tr),
-          ),
+          if (!imageTranslationSetting.isLiteLiveTextOnly)
+            DropdownMenuItem(
+              value: ImageTranslationEngine.localGguf,
+              child: Text('imageTranslationTranslatorEngineLocal'.tr),
+            ),
         ],
       ),
     );

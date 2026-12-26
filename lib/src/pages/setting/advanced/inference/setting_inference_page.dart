@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/inference/inference_policy.dart';
 import 'package:jhentai/src/service/inference/inference_probe.dart';
@@ -18,6 +19,7 @@ import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
+import 'package:jhentai/src/widget/lite_edition_placeholder.dart';
 
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 /// OCR 与图像超分共用的 AI Core 运行后端入口。
@@ -26,6 +28,11 @@ class SettingInferencePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (isLiteEdition) {
+      return imageTranslationSetting.isLiteLiveTextOnly
+          ? _buildLiteEntries()
+          : LiteEditionPage(title: 'inferenceSetting'.tr);
+    }
     return Scaffold(
       appBar: EHAppBar(
         centerTitle: true,
@@ -90,6 +97,27 @@ class SettingInferencePage extends StatelessWidget {
           ],
         );
       }),
+    );
+  }
+
+  /// Lite on Apple OS 26+: only the image translation entry remains, the
+  /// backend options have no runtime to act on.
+  Widget _buildLiteEntries() {
+    return Scaffold(
+      appBar: EHAppBar(centerTitle: true, title: Text('inferenceSetting'.tr)),
+      body: EHAppleSettingsListView(
+        groups: [
+          EHAppleSettingsGroup(
+            children: [
+              ListTile(
+                title: Text('imageTextTranslation'.tr),
+                trailing: const Icon(Icons.chevron_right, size: 18),
+                onTap: () => toRoute(Routes.imageTranslation),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

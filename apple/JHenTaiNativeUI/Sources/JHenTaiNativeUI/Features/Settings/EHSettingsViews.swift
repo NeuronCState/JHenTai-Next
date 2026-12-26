@@ -81,6 +81,7 @@ public struct EHSettingsView: View {
             set: { next in
                 let previous = values[key]
                 SettingsWrite.commit(
+                    id: "eh.\(key)",
                     client: client,
                     apply: { values[key] = .bool(next) },
                     restore: { values[key] = previous },
@@ -189,8 +190,10 @@ public struct TagSetsView: View {
                                         }
                                     } label: {
                                         Image(systemName: tag.watched ? "eye.fill" : "eye.slash")
+                                            .jhTouchTarget()
                                     }
                                     .buttonStyle(.borderless)
+                                    .accessibilityLabel(l10n.t(tag.watched ? "unwatchTag" : "watchTag"))
                                 }
                                 .swipeActions(edge: .trailing) {
                                     Button(role: .destructive) {

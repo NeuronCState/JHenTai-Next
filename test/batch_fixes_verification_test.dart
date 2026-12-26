@@ -187,7 +187,7 @@ void main() {
   });
 
   group('RemoteSuperResolveTasks cancellation', () {
-    test('cancels single task and all tasks for disconnected device', () {
+    test('cancels single task and all tasks of a closed session', () {
       final RemoteSuperResolveTasks tasks = RemoteSuperResolveTasks();
       int c1 = 0;
       int c2 = 0;
@@ -202,7 +202,7 @@ void main() {
       expect(tasks.cancel('ios-1', 'sr1'), isFalse);
       expect(tasks.activeCount, 2);
 
-      expect(tasks.cancelAllForDevice('ios-1'), 1);
+      expect(tasks.cancelAllForSession('ios-1'), 1);
       expect(c2, 1);
       expect(c3, 0);
       expect(tasks.activeCount, 1);

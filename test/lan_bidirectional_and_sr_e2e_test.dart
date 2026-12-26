@@ -117,8 +117,9 @@ void main() {
         registerWithGet: false,
         pairingConfirmationPresenter: (_) async => true,
       );
+      final _MemoryTrustRepository mobileRepository = _MemoryTrustRepository();
       final LanDeviceTrustService mobileTrust = LanDeviceTrustService(
-        repository: _MemoryTrustRepository(),
+        repository: mobileRepository,
         secureRandom: Random(202),
         registerWithGet: false,
         pairingConfirmationPresenter: (_) async => true,
@@ -204,6 +205,7 @@ void main() {
                 LanSharePermission.downloads,
                 LanSharePermission.ocrCompute,
                 LanSharePermission.translationCompute,
+                LanSharePermission.superResolutionCompute,
               },
             );
         await _waitUntil(() => mobileTrust.incomingPairingRequests.isNotEmpty);
@@ -214,6 +216,7 @@ void main() {
             LanSharePermission.downloads,
             LanSharePermission.ocrCompute,
             LanSharePermission.translationCompute,
+            LanSharePermission.superResolutionCompute,
           },
         );
         await pairing;
@@ -250,6 +253,43 @@ void main() {
           },
         );
         expect(upscaled, equals(fakeUpscaledPng));
+
+        // A phone that reconnects has two sessions for a while. The end of the
+        // old one must not cancel work requested over the new one.
+        Future<LanPeerSession> dial() => mobileRuntime.connect(
+          peer: _peerFor(hostTrust, hostRuntime.serverPort!),
+          accessToken:
+              mobileRepository
+                  .credentials[hostTrust.localDeviceId]!
+                  .remoteAccessToken,
+          expectedIdentityPublicKey: hostTrust.localIdentityPublicKey,
+          expectedIdentityFingerprint: hostTrust.localIdentityFingerprint,
+        );
+        final LanPeerSession oldSession = await dial();
+        final LanPeerSession newSession = await dial();
+        final List<String> ended = <String>[];
+        hostRuntime.onPeerSessionClosed = ended.add;
+        final Completer<String> started = Completer<String>();
+        final Completer<void> gate = Completer<void>();
+        hostRuntime.remoteSuperResolveHandler =
+            (Map<String, dynamic> params) async {
+              started.complete(params['_sessionKey'] as String);
+              await gate.future;
+              return fakeUpscaledPng;
+            };
+        final Future<List<int>?> work = (newSession
+                as LanModelManagementSession)
+            .requestRemoteSuperResolve(<String, dynamic>{
+              'imageBytes': samplePng,
+            });
+        final String workingSession = await started.future;
+        await oldSession.close();
+        await _waitUntil(() => ended.isNotEmpty);
+        expect(ended, isNot(contains(workingSession)));
+        gate.complete();
+        expect(await work, equals(fakeUpscaledPng));
+        await newSession.close();
+        await _waitUntil(() => ended.contains(workingSession));
 
         // Verify Host recorded both received and sent traffic bytes.
         expect(hostTrust.receivedBytesFor(mobileTrust.localDeviceId), greaterThan(0));

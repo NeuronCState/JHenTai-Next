@@ -3,12 +3,13 @@ import SwiftUI
 enum LanSyncPermission: String, CaseIterable, Identifiable, Sendable {
     case downloads, imageCache, translationResults, translationCompute, ocrCompute
     case loginState, applicationHistory, applicationSettings
+    case superResolutionCompute, modelManagement
 
     var id: String { rawValue }
     var titleKey: String { "lanPerm" + rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
 
     static func selection(from saved: [String]?) -> Set<Self> {
-        guard let saved else { return [.downloads, .imageCache, .applicationHistory] }
+        guard let saved else { return [.downloads, .imageCache, .applicationHistory, .superResolutionCompute] }
         var result = Set(saved.compactMap(Self.init(rawValue:)))
         if saved.contains("readProgress") { result.insert(.applicationHistory) }
         if saved.contains("compute") { result.formUnion([.translationCompute, .ocrCompute]) }
