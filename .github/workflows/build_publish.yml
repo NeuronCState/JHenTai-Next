@@ -142,12 +142,13 @@ jobs:
           restore-keys: |
             ${{ matrix.cache_pod_key }}-
       # Setup JDK
-      - name: Setup JDK 17 (Android)
+      # Android lint in AGP 9 calls Java 21 APIs (List.removeLast).
+      - name: Setup JDK 21 (Android)
         if: matrix.target == 'Android'
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '17'
+          java-version: '21'
           cache: gradle
       # Flutter Pub Get
       - name: Flutter Pub Get

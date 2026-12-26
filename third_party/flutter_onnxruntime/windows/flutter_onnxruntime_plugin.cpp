@@ -629,7 +629,9 @@ void FlutterOnnxruntimePlugin::HandleCreateSession(
             result->Error("INVALID_ARGUMENT", "freeDimensionOverrides must contain positive integers", nullptr);
             return;
           }
-          session_options.AddFreeDimensionOverrideByName(dim_name.c_str(), dim_value);
+          // The C++ wrapper does not expose this call.
+          Ort::ThrowOnError(
+              Ort::GetApi().AddFreeDimensionOverrideByName(session_options, dim_name.c_str(), dim_value));
         }
       }
 

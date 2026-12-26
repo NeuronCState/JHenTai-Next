@@ -326,7 +326,13 @@ static FlMethodResponse *create_session(FlutterOnnxruntimePlugin *self, FlValue 
               fl_method_error_response_new("INVALID_ARGUMENT",
                                            "freeDimensionOverrides must contain positive integers", nullptr));
         }
-        session_options.AddFreeDimensionOverrideByName(entry.first.c_str(), dim_value);
+        // The C++ wrapper does not expose this call.
+        Ort::Status status(
+            Ort::GetApi().AddFreeDimensionOverrideByName(session_options, entry.first.c_str(), dim_value));
+        if (!status.IsOK()) {
+          return FL_METHOD_RESPONSE(
+              fl_method_error_response_new("INVALID_ARGUMENT", status.GetErrorMessage().c_str(), nullptr));
+        }
       }
     }
 
