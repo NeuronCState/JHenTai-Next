@@ -194,12 +194,16 @@ jobs:
           mv app-armeabi-v7a-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-armeabi-v7a.apk
           mv app-x86_64-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-x64.apk
           cd ../../../..
-      # Build Android .apk (Lite: zero-native AI stubs, universal APK with a 70 MB gate)
+      # Build Android .apk (Lite: zero-native AI stubs, split-per-abi like Full,
+      # each APK gated at 70 MB by the script)
       - name: Build Android Lite
         if: matrix.target == 'Android'
         run: |
           bash scripts/build_edition.sh lite android
-          mv build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/apk/release/JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.apk"
+          cd build/app/outputs/apk/release
+          mv app-arm64-v8a-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-arm64-v8a.apk"
+          mv app-armeabi-v7a-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-armeabi-v7a.apk"
+          mv app-x86_64-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-x64.apk"
       # Build iOS .ipa
       - name: Build iOS
         if: matrix.target == 'iOS'

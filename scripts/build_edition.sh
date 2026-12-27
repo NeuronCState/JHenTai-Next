@@ -121,12 +121,18 @@ case "$PLATFORM" in
       EXTRA_ARGS+=(--target-platform android-arm64)
       MAX_MB=160
     else
+      # Split like the CI Full build: a universal Lite APK triple-counts every
+      # ABI's Dart AOT and engine (~106 MB), while per-ABI APKs stay under 70.
+      EXTRA_ARGS+=(--split-per-abi)
       MAX_MB=70
     fi
     flutter build apk --release -t lib/src/main.dart --dart-define-from-file="$CONFIG_FILE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-    if [[ -f "build/app/outputs/flutter-apk/app-release.apk" ]]; then
-      bash "$ROOT_DIR/scripts/check_bundle_size.sh" "build/app/outputs/flutter-apk/app-release.apk" "$MAX_MB"
-    fi
+    for abi in arm64-v8a armeabi-v7a x86_64; do
+      apk="build/app/outputs/flutter-apk/app-${abi}-release.apk"
+      if [[ -e "$apk" ]]; then
+        bash "$ROOT_DIR/scripts/check_bundle_size.sh" "$apk" "$MAX_MB"
+      fi
+    done
     ;;
   macos)
     MAX_MB=180
