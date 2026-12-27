@@ -86,10 +86,16 @@ public actor NativeImageLoader {
         case memoryData(Data, identity: String)
     }
 
+    #if os(macOS)
+    public static let defaultTotalCostLimit = 256 * 1024 * 1024
+    #else
+    public static let defaultTotalCostLimit = 128 * 1024 * 1024
+    #endif
+
     public init(
         transport: any NativeBridgeTransport,
         countLimit: Int = 250,
-        totalCostLimit: Int = 128 * 1024 * 1024,
+        totalCostLimit: Int = NativeImageLoader.defaultTotalCostLimit,
         thumbnailDirectory: URL? = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
             .first?.appendingPathComponent("JHenTaiNativeThumbnails", isDirectory: true),
         retryDelayNanoseconds: UInt64 = 250_000_000

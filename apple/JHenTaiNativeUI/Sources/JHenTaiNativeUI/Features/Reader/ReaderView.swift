@@ -21,9 +21,10 @@ import AppKit
 ///   long-press Share/Save.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ReaderView: View {
-    @ObservedObject var client: JHenTaiBridgeClient
+    let client: JHenTaiBridgeClient
     public let request: ReaderLaunchRequest
     public let onDismiss: () -> Void
+    @State private var isClientLocked: Bool
 
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.nativeImageLoader) private var imageLoader
@@ -174,6 +175,7 @@ public struct ReaderView: View {
         _currentPage = State(initialValue: initialPage)
         _sliderValue = State(initialValue: Double(initialPage))
         _lastSyncedSliderValue = State(initialValue: Double(initialPage))
+        _isClientLocked = State(initialValue: client.isLocked)
     }
 
     private var displayedPageIndex: Int {
@@ -346,7 +348,7 @@ public struct ReaderView: View {
                             .allowsHitTesting(false)
                             .background {
                                 ReaderInputMonitor(
-                                    isEnabled: !client.isLocked,
+                                    isEnabled: !isClientLocked,
                                     reloadBindings: reloadImageBindings,
                                     keyboardFocused: keyboardFocused && enableKeyboardNavigation,
                                     reload: { location, viewSize, overReader in
@@ -535,7 +537,7 @@ public struct ReaderView: View {
             .toolbar(isHUDVisible ? .visible : .hidden, for: .navigationBar)
             .statusBarHidden(!isHUDVisible)
             #else
-            .toolbar(isHUDVisible && !client.isLocked ? .visible : .hidden)
+            .toolbar(isHUDVisible && !isClientLocked ? .visible : .hidden)
             #endif
             .toolbar {
                 #if os(iOS)
@@ -578,59 +580,62 @@ public struct ReaderView: View {
         .focusable()
         .focused($keyboardFocused)
         .onKeyPress(.leftArrow) {
-            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
+            guard enableKeyboardNavigation, !isClientLocked else { return .ignored }
             handleStep(activeMode.isRTL ? 1 : -1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
-            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
+            guard enableKeyboardNavigation, !isClientLocked else { return .ignored }
             handleStep(activeMode.isRTL ? -1 : 1)
             return .handled
         }
         .onKeyPress(.upArrow) {
-            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
+            guard enableKeyboardNavigation, !isClientLocked else { return .ignored }
             handleStep(-1)
             return .handled
         }
         .onKeyPress(.downArrow) {
-            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
+            guard enableKeyboardNavigation, !isClientLocked else { return .ignored }
             handleStep(1)
             return .handled
         }
         .onKeyPress(.space) {
-            guard enableKeyboardNavigation, !client.isLocked else { return .ignored }
+            guard enableKeyboardNavigation, !isClientLocked else { return .ignored }
             handleStep(1)
             return .handled
         }
         .onKeyPress(.escape) {
-            guard !client.isLocked else { return .ignored }
+            guard !isClientLocked else { return .ignored }
             closeAndDismiss()
             return .handled
         }
-        .onChange(of: client.isLocked) { _, locked in
+        #endif
+        .onReceive(client.$isLocked) { locked in
+            isClientLocked = locked
+            #if os(macOS)
             guard !locked else { return }
             // Locking disables the reader, which drops its keyboard focus.
             Task { @MainActor in
                 await Task.yield()
                 keyboardFocused = true
             }
+            #endif
         }
-        #endif
         .sheet(
             isPresented: Binding(
-                get: { !client.isLocked && ocrResultText != nil },
+                get: { !isClientLocked && ocrResultText != nil },
                 set: { if !$0 { ocrResultText = nil } }
             )
         ) {
             ocrSheet
         }
-        .sheet(isPresented: $isBookmarkListPresented.gated(by: client.isLocked)) {
+        .sheet(isPresented: $isBookmarkListPresented.gated(by: isClientLocked)) {
             bookmarkListSheet
         }
         .task(id: showThumbnailStrip) {
             if showThumbnailStrip { await prefetchThumbnails(around: currentPage) }
         }
-        .sheet(isPresented: $isAITranslationSettingsPresented.gated(by: client.isLocked)) {
+        .sheet(isPresented: $isAITranslationSettingsPresented.gated(by: isClientLocked)) {
             NavigationStack {
                 ImageTranslationSettingsView(client: client, values: $aiTranslationConfig)
                     .toolbar {
@@ -650,7 +655,7 @@ public struct ReaderView: View {
                 }
             }
         }
-        .sheet(isPresented: $isAIVoiceSettingsPresented.gated(by: client.isLocked), onDismiss: {
+        .sheet(isPresented: $isAIVoiceSettingsPresented.gated(by: isClientLocked), onDismiss: {
             Task {
                 if let status = try? await client.getAIStatus() {
                     aiVoiceConfig = status.fishAudio
@@ -680,7 +685,7 @@ public struct ReaderView: View {
                 }
             }
         }
-        .sheet(isPresented: $isAISuperResSettingsPresented.gated(by: client.isLocked)) {
+        .sheet(isPresented: $isAISuperResSettingsPresented.gated(by: isClientLocked)) {
             NavigationStack {
                 SuperResolutionSettingsView(client: client, values: $aiSuperResConfig)
                     .toolbar {
@@ -980,14 +985,26 @@ public struct ReaderView: View {
     }
 
     private var verticalCanvas: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical) {
-                LazyVStack(spacing: 0) {
-                    ForEach(0..<totalPages, id: \.self) { index in
-                        pageSurface(for: index, fitMode: .verticalContinuous)
+        GeometryReader { viewportProxy in
+            let viewportWidth = max(1, viewportProxy.size.width)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(0..<totalPages, id: \.self) { index in
+                            pageSurface(
+                                for: index,
+                                fitMode: .verticalContinuous,
+                                viewportWidth: viewportWidth
+                            )
                             .id(index)
                             .onGeometryChange(for: CGRect.self) { geo in
-                                geo.frame(in: .named("readerContinuousViewport"))
+                                let raw = geo.frame(in: .named("readerContinuousViewport"))
+                                return CGRect(
+                                    x: (raw.origin.x / 4).rounded() * 4,
+                                    y: (raw.origin.y / 4).rounded() * 4,
+                                    width: raw.size.width.rounded(),
+                                    height: raw.size.height.rounded()
+                                )
                             } action: { frame in
                                 let previousHeight = scrollTracker.itemLengths[index]
                                 scrollTracker.itemLengths[index] = frame.height
@@ -1014,11 +1031,10 @@ public struct ReaderView: View {
                                         return
                                     }
                                 }
-                                if pendingVerticalJump != nil
-                                    || (scrollTracker.scrollPhase.isScrolling && Date() >= scrollTracker.suppressReconcileUntil) {
+                                if pendingVerticalJump != nil {
                                     reconcileContinuousCurrentPage()
+                                    publishContinuousVisiblePages()
                                 }
-                                publishContinuousVisiblePages()
                             }
                             .onAppear {
                                 if shouldLoadOnAppear(index) {
@@ -1031,62 +1047,66 @@ public struct ReaderView: View {
                                 scrollTracker.itemLengths.removeValue(forKey: index)
                                 publishContinuousVisiblePages()
                             }
+                        }
                     }
                 }
-            }
-            .coordinateSpace(name: "readerContinuousViewport")
-            .scrollPosition($verticalScrollPosition)
-            .onScrollPhaseChange { _, newPhase in
-                scrollTracker.scrollPhase = newPhase
-                if newPhase == .interacting {
-                    scrollTracker.pendingTargetOffsetY = nil
+                .coordinateSpace(name: "readerContinuousViewport")
+                .scrollPosition($verticalScrollPosition)
+                .onScrollPhaseChange { _, newPhase in
+                    scrollTracker.scrollPhase = newPhase
+                    if newPhase == .interacting {
+                        scrollTracker.pendingTargetOffsetY = nil
+                    }
                 }
-            }
-            .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
-                ScrollGeometrySnapshot(
-                    contentOffset: geo.contentOffset,
-                    contentSize: geo.contentSize,
-                    containerSize: geo.containerSize,
-                    contentInsets: geo.contentInsets
-                )
-            } action: { _, snapshot in
-                let offsetMoved: Bool = {
-                    guard let last = scrollTracker.lastObservedOffset else { return false }
-                    return abs(snapshot.contentOffset.y - last.y) > 0.5
-                }()
-                scrollTracker.geometry = snapshot
-                scrollTracker.lastObservedOffset = snapshot.contentOffset
-                if let target = scrollTracker.pendingTargetOffsetY,
-                   abs(snapshot.contentOffset.y - target) < 2 {
-                    scrollTracker.pendingTargetOffsetY = nil
+                .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
+                    ScrollGeometrySnapshot(
+                        contentOffset: CGPoint(
+                            x: (geo.contentOffset.x / 2).rounded() * 2,
+                            y: (geo.contentOffset.y / 2).rounded() * 2
+                        ),
+                        contentSize: geo.contentSize,
+                        containerSize: geo.containerSize,
+                        contentInsets: geo.contentInsets
+                    )
+                } action: { _, snapshot in
+                    let offsetMoved: Bool = {
+                        guard let last = scrollTracker.lastObservedOffset else { return false }
+                        return abs(snapshot.contentOffset.y - last.y) > 0.5
+                    }()
+                    scrollTracker.geometry = snapshot
+                    scrollTracker.lastObservedOffset = snapshot.contentOffset
+                    if let target = scrollTracker.pendingTargetOffsetY,
+                       abs(snapshot.contentOffset.y - target) < 2 {
+                        scrollTracker.pendingTargetOffsetY = nil
+                    }
+                    guard continuousScrollArmed else { return }
+                    if pendingVerticalJump != nil
+                        || ((offsetMoved || scrollTracker.scrollPhase.isScrolling)
+                            && Date() >= scrollTracker.suppressReconcileUntil) {
+                        reconcileContinuousCurrentPage()
+                    }
+                    publishContinuousVisiblePages()
                 }
-                guard continuousScrollArmed else { return }
-                if pendingVerticalJump != nil
-                    || ((offsetMoved || scrollTracker.scrollPhase.isScrolling)
-                        && Date() >= scrollTracker.suppressReconcileUntil) {
-                    reconcileContinuousCurrentPage()
+                .scrollEdgeEffectHidden(true, for: [.top, .bottom])
+                .onAppear {
+                    continuousScrollArmed = false
+                    if currentPage > 0 {
+                        armContinuousJump(to: currentPage)
+                    }
+                    lastGeometryResolvedPage = currentPage
+                    proxy.scrollTo(currentPage, anchor: .top)
+                    continuousScrollArmed = true
                 }
-                publishContinuousVisiblePages()
-            }
-            .scrollEdgeEffectHidden(true, for: [.top, .bottom])
-            .onAppear {
-                continuousScrollArmed = false
-                if currentPage > 0 {
-                    armContinuousJump(to: currentPage)
+                .task(id: session?.sessionId) {
+                    await Task.yield()
+                    if activeMode == .vertical {
+                        proxy.scrollTo(currentPage, anchor: .top)
+                    }
                 }
-                lastGeometryResolvedPage = currentPage
-                proxy.scrollTo(currentPage, anchor: .top)
-                continuousScrollArmed = true
-            }
-            .task(id: session?.sessionId) {
-                await Task.yield()
-                if activeMode == .vertical {
+                .onChange(of: jumpSerial) { _, _ in
+                    lastGeometryResolvedPage = currentPage
                     proxy.scrollTo(currentPage, anchor: .top)
                 }
-            }
-            .onChange(of: jumpSerial) { _, _ in
-                lastGeometryResolvedPage = currentPage
-                proxy.scrollTo(currentPage, anchor: .top)
             }
         }
     }
@@ -1105,7 +1125,13 @@ public struct ReaderView: View {
                             .id(index)
                             .environment(\.layoutDirection, .leftToRight)
                             .onGeometryChange(for: CGRect.self) { geo in
-                                geo.frame(in: .named("readerContinuousViewport"))
+                                let raw = geo.frame(in: .named("readerContinuousViewport"))
+                                return CGRect(
+                                    x: (raw.origin.x / 4).rounded() * 4,
+                                    y: (raw.origin.y / 4).rounded() * 4,
+                                    width: raw.size.width.rounded(),
+                                    height: raw.size.height.rounded()
+                                )
                             } action: { frame in
                                 let previousWidth = scrollTracker.itemLengths[index]
                                 scrollTracker.itemLengths[index] = frame.width
@@ -1133,11 +1159,10 @@ public struct ReaderView: View {
                                         return
                                     }
                                 }
-                                if pendingVerticalJump != nil
-                                    || (scrollTracker.scrollPhase.isScrolling && Date() >= scrollTracker.suppressReconcileUntil) {
+                                if pendingVerticalJump != nil {
                                     reconcileContinuousCurrentPage()
+                                    publishContinuousVisiblePages()
                                 }
-                                publishContinuousVisiblePages()
                             }
                             .onAppear {
                                 if shouldLoadOnAppear(index) {
@@ -1163,7 +1188,10 @@ public struct ReaderView: View {
                 }
                 .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
                     ScrollGeometrySnapshot(
-                        contentOffset: geo.contentOffset,
+                        contentOffset: CGPoint(
+                            x: (geo.contentOffset.x / 2).rounded() * 2,
+                            y: (geo.contentOffset.y / 2).rounded() * 2
+                        ),
                         contentSize: geo.contentSize,
                         containerSize: geo.containerSize,
                         contentInsets: geo.contentInsets
@@ -1212,7 +1240,12 @@ public struct ReaderView: View {
         }
     }
 
-    private func pageSurface(for index: Int, fitMode: ReaderPageFitMode, handleTapLocally: Bool = true) -> some View {
+    private func pageSurface(
+        for index: Int,
+        fitMode: ReaderPageFitMode,
+        handleTapLocally: Bool = true,
+        viewportWidth: CGFloat? = nil
+    ) -> some View {
         let tapHandler: ((ReaderTapZone) -> Void)? = handleTapLocally ? { zone in handleTapZone(zone) } : nil
         let source = thumbnailSource(for: index, includePageImage: false)
         let preview = source.isAvailable ? imageLoader?.cachedImage(
@@ -1257,7 +1290,8 @@ public struct ReaderView: View {
             enableInternalZoom: false,
             onExternalDoubleTapZoom: {
                 toggleViewportDoubleTapZoom()
-            }
+            },
+            viewportWidth: viewportWidth
         )
     }
 
@@ -1515,7 +1549,7 @@ public struct ReaderView: View {
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
                 .accessibilityLabel(client.t("readerSettings"))
-                .popover(isPresented: $isSettingsPopoverPresented.gated(by: client.isLocked)) {
+                .popover(isPresented: $isSettingsPopoverPresented.gated(by: isClientLocked)) {
                     readerSettingsPopover
                 }
             }
@@ -1694,7 +1728,11 @@ public struct ReaderView: View {
                 )
             }
         }
+        #if os(macOS)
+        .frame(width: 340, height: 420)
+        #else
         .frame(minWidth: 300, minHeight: 360)
+        #endif
     }
 
     private var ocrSheet: some View {

@@ -57,11 +57,13 @@ struct JHSettingsForm<Content: View>: View {
     var body: some View {
         #if os(macOS)
         GeometryReader { proxy in
-            let width = min(proxy.size.width - 32, JHAdaptiveChrome.settingsWidth(for: proxy.size.width))
+            let available = max(0, proxy.size.width)
+            let preferred = min(max(0, available - 32), JHAdaptiveChrome.settingsWidth(for: available))
+            let formWidth = available <= 512 ? available : max(480, preferred)
             Form { content }
                 .formStyle(.grouped)
                 .scrollEdgeEffectStyle(.soft, for: .top)
-                .frame(width: max(480, width))
+                .frame(width: formWidth)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         #else

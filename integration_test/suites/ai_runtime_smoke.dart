@@ -107,7 +107,7 @@ void registerAiRuntimeSmokeTests(Directory Function() getTempDir) {
         );
         await expectLater(
           AudioPcmDecoder.decodeFileToPcm16k(emptyWavPath),
-          throwsA(isA<FormatException>()),
+          throwsA(anyOf(isA<FormatException>(), isA<StateError>())),
         );
 
         // 2. Garbage bytes -> FormatException / StateError (never crashes).

@@ -688,24 +688,24 @@ class OnnxModelStore extends GetxController {
     OnnxModelManifest(
       id: asrWhisperTinyManifestId,
       kind: 'asr',
-      version: 'openai-whisper-tiny-int8',
+      version: 'openai-whisper-tiny-hybrid-int8',
       displayName: 'Whisper Tiny INT8（参考音频转写）',
-      description: '端侧多语言轻量语音转写模型（~40 MB），用于自动识别参考音频文本',
+      description: '端侧多语言轻量语音转写模型（~64 MB），用于自动识别参考音频文本',
       licenseName: 'MIT',
       licenseUrl: 'https://github.com/openai/whisper/blob/main/LICENSE',
       sourceProjectUrl: 'https://huggingface.co/onnx-community/whisper-tiny',
       files: [
         OnnxModelFile(
           id: 'encoder',
-          fileName: 'encoder_model_int8.onnx',
-          sizeBytes: 10124977,
+          fileName: 'encoder_model.onnx',
+          sizeBytes: 32904992,
           sha256:
-              '03ff3c99ce804f79a42afd6212c9492eb75e55625926de66f8fc192e9567d336',
+              '6642befb640f950d4a8cbbd17834d59e7e75f575b81ccf213e06b050623ab1dd',
           urls: {
             OnnxModelSource.modelScope:
-                'https://www.modelscope.cn/models/onnx-community/whisper-tiny/resolve/master/onnx/encoder_model_int8.onnx',
+                'https://www.modelscope.cn/models/onnx-community/whisper-tiny/resolve/master/onnx/encoder_model.onnx',
             OnnxModelSource.huggingFace:
-                'https://huggingface.co/onnx-community/whisper-tiny/resolve/main/onnx/encoder_model_int8.onnx',
+                'https://huggingface.co/onnx-community/whisper-tiny/resolve/main/onnx/encoder_model.onnx',
           },
         ),
         OnnxModelFile(

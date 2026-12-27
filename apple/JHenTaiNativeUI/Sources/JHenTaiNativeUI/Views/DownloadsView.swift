@@ -109,79 +109,86 @@ public struct DownloadsView: View {
         }
         .navigationTitle(selectedGroup.map { "\(l10n.t("download")) · \($0)" } ?? l10n.t("download"))
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                NavigationLink {
-                    DownloadSearchView(client: client, navModel: navModel)
-                } label: {
-                    Label(l10n.t("searchDownloads"), systemImage: "magnifyingglass")
-                }
+            #if os(macOS)
+            let showsDownloadsToolbar = navModel.activeReaderRequest == nil && navModel.detailPath.isEmpty
+            #else
+            let showsDownloadsToolbar = true
+            #endif
+            if showsDownloadsToolbar {
+                ToolbarItemGroup(placement: .automatic) {
+                    NavigationLink {
+                        DownloadSearchView(client: client, navModel: navModel)
+                    } label: {
+                        Label(l10n.t("searchDownloads"), systemImage: "magnifyingglass")
+                    }
 
-                if segment == .galleries || segment == .archives {
-                    Menu {
-                        Button {
-                            Task { await pauseAll() }
-                        } label: {
-                            Label(l10n.t("pauseAll"), systemImage: "pause.circle")
-                        }
-                        Button {
-                            Task { await resumeAll() }
-                        } label: {
-                            Label(l10n.t("resumeAll"), systemImage: "play.circle")
-                        }
-
-                        Divider()
-
-                        Picker(l10n.t("sortBy"), selection: $sortOrder) {
-                            Text(l10n.t("sortNewest")).tag(SortOrder.newest)
-                            Text(l10n.t("sortTitle")).tag(SortOrder.title)
-                            Text(l10n.t("sortPages")).tag(SortOrder.pages)
-                        }
-
-                        if segment == .galleries {
-                            Picker(l10n.t("readingProgressFilter"), selection: $readFilter) {
-                                ForEach(ReadFilter.allCases, id: \.self) { filter in
-                                    Text(l10n.t("downloadReadFilter_\(filter.rawValue)")).tag(filter)
-                                }
+                    if segment == .galleries || segment == .archives {
+                        Menu {
+                            Button {
+                                Task { await pauseAll() }
+                            } label: {
+                                Label(l10n.t("pauseAll"), systemImage: "pause.circle")
                             }
-                        }
+                            Button {
+                                Task { await resumeAll() }
+                            } label: {
+                                Label(l10n.t("resumeAll"), systemImage: "play.circle")
+                            }
 
-                        if !groups.isEmpty {
                             Divider()
-                            Picker(l10n.t("group"), selection: $selectedGroup) {
-                                Text(l10n.t("allGroups")).tag(String?.none)
-                                ForEach(groups, id: \.self) { group in
-                                    Text(group).tag(String?.some(group))
+
+                            Picker(l10n.t("sortBy"), selection: $sortOrder) {
+                                Text(l10n.t("sortNewest")).tag(SortOrder.newest)
+                                Text(l10n.t("sortTitle")).tag(SortOrder.title)
+                                Text(l10n.t("sortPages")).tag(SortOrder.pages)
+                            }
+
+                            if segment == .galleries {
+                                Picker(l10n.t("readingProgressFilter"), selection: $readFilter) {
+                                    ForEach(ReadFilter.allCases, id: \.self) { filter in
+                                        Text(l10n.t("downloadReadFilter_\(filter.rawValue)")).tag(filter)
+                                    }
                                 }
                             }
+
+                            if !groups.isEmpty {
+                                Divider()
+                                Picker(l10n.t("group"), selection: $selectedGroup) {
+                                    Text(l10n.t("allGroups")).tag(String?.none)
+                                    ForEach(groups, id: \.self) { group in
+                                        Text(group).tag(String?.some(group))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                selectedGroup ?? l10n.t("filter"),
+                                systemImage: selectedGroup == nil
+                                    ? "ellipsis.circle"
+                                    : "line.3.horizontal.decrease.circle.fill"
+                            )
                         }
-                    } label: {
-                        Label(
-                            selectedGroup ?? l10n.t("filter"),
-                            systemImage: selectedGroup == nil
-                                ? "ellipsis.circle"
-                                : "line.3.horizontal.decrease.circle.fill"
-                        )
-                    }
-                } else if segment == .local {
-                    Menu {
-                        Picker(l10n.t("sortBy"), selection: $localSort) {
-                            Text(l10n.t("sortByName")).tag(LocalSort.name)
-                            Text(l10n.t("sortByLastModified")).tag(LocalSort.lastModified)
+                    } else if segment == .local {
+                        Menu {
+                            Picker(l10n.t("sortBy"), selection: $localSort) {
+                                Text(l10n.t("sortByName")).tag(LocalSort.name)
+                                Text(l10n.t("sortByLastModified")).tag(LocalSort.lastModified)
+                            }
+                        } label: {
+                            Label(l10n.t("sortBy"), systemImage: "arrow.up.arrow.down")
                         }
-                    } label: {
-                        Label(l10n.t("sortBy"), systemImage: "arrow.up.arrow.down")
-                    }
-                    Button {
-                        Task { await refreshLocal() }
-                    } label: {
-                        if isRefreshingLocal {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
+                        Button {
+                            Task { await refreshLocal() }
+                        } label: {
+                            if isRefreshingLocal {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
+                            }
                         }
+                        .disabled(isRefreshingLocal)
                     }
-                    .disabled(isRefreshingLocal)
                 }
             }
         }

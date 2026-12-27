@@ -234,40 +234,47 @@ public struct GalleryListView: View {
                 #endif
             }
 
-            ToolbarItemGroup(placement: .automatic) {
-                Button {
-                    Task { await loadInitial(useCacheIfAvailable: false) }
-                } label: {
-                    Label(l10n.t("refresh"), systemImage: "arrow.clockwise")
-                }
-                .disabled(isLoading)
-                .symbolEffect(.rotate, isActive: isLoading)
+            #if os(macOS)
+            let showsListToolbar = navModel.activeReaderRequest == nil && navModel.detailPath.isEmpty
+            #else
+            let showsListToolbar = true
+            #endif
+            if showsListToolbar {
+                ToolbarItemGroup(placement: .automatic) {
+                    Button {
+                        Task { await loadInitial(useCacheIfAvailable: false) }
+                    } label: {
+                        Label(l10n.t("refresh"), systemImage: "arrow.clockwise")
+                    }
+                    .disabled(isLoading)
+                    .symbolEffect(.rotate, isActive: isLoading)
 
-                Button {
-                    navModel.isQuickSearchPresented = true
-                } label: {
-                    Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
-                }
+                    Button {
+                        navModel.isQuickSearchPresented = true
+                    } label: {
+                        Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
+                    }
 
-                Picker(selection: Binding(
-                    get: { listMode },
-                    set: { mode in
-                        Task {
-                            do {
-                                try await client.updateDetailedSettingsSection(
-                                    "style", values: ["pageListMode": .object([source.styleRoute: .string(mode.rawValue)])]
-                                )
-                            } catch { client.showLocalToast(error.localizedDescription) }
+                    Picker(selection: Binding(
+                        get: { listMode },
+                        set: { mode in
+                            Task {
+                                do {
+                                    try await client.updateDetailedSettingsSection(
+                                        "style", values: ["pageListMode": .object([source.styleRoute: .string(mode.rawValue)])]
+                                    )
+                                } catch { client.showLocalToast(error.localizedDescription) }
+                            }
                         }
+                    )) {
+                        ForEach(NativeGalleryListMode.allCases) { mode in
+                            Text(l10n.t(mode.titleKey)).tag(mode)
+                        }
+                    } label: {
+                        Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
                     }
-                )) {
-                    ForEach(NativeGalleryListMode.allCases) { mode in
-                        Text(l10n.t(mode.titleKey)).tag(mode)
-                    }
-                } label: {
-                    Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
+                    .pickerStyle(.menu)
                 }
-                .pickerStyle(.menu)
             }
         }
         .onAppear { GalleryStatusBroadcast.register(navModel) }

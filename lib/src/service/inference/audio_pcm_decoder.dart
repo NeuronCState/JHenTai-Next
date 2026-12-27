@@ -54,21 +54,23 @@ class AudioPcmDecoder {
             'maxSeconds': maxSamples / targetSampleRate,
           },
         );
-        if (raw is Float32List) {
+        if (raw is Float32List && raw.isNotEmpty) {
           return raw.length <= maxSamples
               ? raw
               : Float32List.sublistView(raw, 0, maxSamples);
         }
-        if (raw is Uint8List) {
+        if (raw is Uint8List && raw.lengthInBytes >= 4) {
           final Float32List view = raw.buffer.asFloat32List(
             raw.offsetInBytes,
             raw.lengthInBytes ~/ 4,
           );
-          return view.length <= maxSamples
-              ? view
-              : Float32List.sublistView(view, 0, maxSamples);
+          if (view.isNotEmpty) {
+            return view.length <= maxSamples
+                ? view
+                : Float32List.sublistView(view, 0, maxSamples);
+          }
         }
-        if (raw is List) {
+        if (raw is List && raw.isNotEmpty) {
           final int len = math.min(raw.length, maxSamples);
           final Float32List out = Float32List(len);
           for (int i = 0; i < len; i++) {

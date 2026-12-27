@@ -461,63 +461,70 @@ public struct SearchView: View {
         }
         .onAppear { GalleryStatusBroadcast.register(navModel) }
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                Menu {
-                    Button(l10n.t("editSearchFilters")) { isFilterSheetPresented = true }
-                    Toggle(l10n.t("useSearchFilters"), isOn: Binding(
-                        get: { useSearchFilters },
-                        set: { enabled in
-                            useSearchFilters = enabled
-                            restartVisibleSearch()
-                        }
-                    ))
-                    Toggle(l10n.t("onlySearchExpungedGalleries"), isOn: Binding(
-                        get: { filter.onlySearchExpunged },
-                        set: { expunged in
-                            filter.onlySearchExpunged = expunged
-                            restartVisibleSearch()
-                        }
-                    ))
-                } label: {
-                    Label(l10n.t("filter"), systemImage: useSearchFilters && filter.hasActiveFilters
-                          ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-
-                if isShowingResults {
-                    Picker(selection: Binding(
-                        get: { listMode },
-                        set: { mode in
-                            Task {
-                                do {
-                                    try await client.updateDetailedSettingsSection(
-                                        "style", values: ["pageListMode": .object([GallerySource.search.styleRoute: .string(mode.rawValue)])]
-                                    )
-                                } catch { client.showLocalToast(error.localizedDescription) }
+            #if os(macOS)
+            let showsSearchToolbar = navModel.activeReaderRequest == nil && navModel.detailPath.isEmpty
+            #else
+            let showsSearchToolbar = true
+            #endif
+            if showsSearchToolbar {
+                ToolbarItemGroup(placement: .automatic) {
+                    Menu {
+                        Button(l10n.t("editSearchFilters")) { isFilterSheetPresented = true }
+                        Toggle(l10n.t("useSearchFilters"), isOn: Binding(
+                            get: { useSearchFilters },
+                            set: { enabled in
+                                useSearchFilters = enabled
+                                restartVisibleSearch()
                             }
-                        }
-                    )) {
-                        ForEach(NativeGalleryListMode.allCases) { mode in
-                            Text(l10n.t(mode.titleKey)).tag(mode)
-                        }
+                        ))
+                        Toggle(l10n.t("onlySearchExpungedGalleries"), isOn: Binding(
+                            get: { filter.onlySearchExpunged },
+                            set: { expunged in
+                                filter.onlySearchExpunged = expunged
+                                restartVisibleSearch()
+                            }
+                        ))
                     } label: {
-                        Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
+                        Label(l10n.t("filter"), systemImage: useSearchFilters && filter.hasActiveFilters
+                              ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                     }
-                    .pickerStyle(.menu)
-                }
 
-                if !combinedSearchKeyword.isEmpty || filter.hasActiveFilters {
+                    if isShowingResults {
+                        Picker(selection: Binding(
+                            get: { listMode },
+                            set: { mode in
+                                Task {
+                                    do {
+                                        try await client.updateDetailedSettingsSection(
+                                            "style", values: ["pageListMode": .object([GallerySource.search.styleRoute: .string(mode.rawValue)])]
+                                        )
+                                    } catch { client.showLocalToast(error.localizedDescription) }
+                                }
+                            }
+                        )) {
+                            ForEach(NativeGalleryListMode.allCases) { mode in
+                                Text(l10n.t(mode.titleKey)).tag(mode)
+                            }
+                        } label: {
+                            Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
+                        }
+                        .pickerStyle(.menu)
+                    }
+
+                    if !combinedSearchKeyword.isEmpty || filter.hasActiveFilters {
+                        Button {
+                            quickSearchName = combinedSearchKeyword
+                            isSaveQuickSearchAlertPresented = true
+                        } label: {
+                            Label(l10n.t("saveQuickSearch"), systemImage: "star.badge.plus")
+                        }
+                    }
+
                     Button {
-                        quickSearchName = combinedSearchKeyword
-                        isSaveQuickSearchAlertPresented = true
+                        navModel.isQuickSearchPresented = true
                     } label: {
-                        Label(l10n.t("saveQuickSearch"), systemImage: "star.badge.plus")
+                        Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
                     }
-                }
-
-                Button {
-                    navModel.isQuickSearchPresented = true
-                } label: {
-                    Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
                 }
             }
         }

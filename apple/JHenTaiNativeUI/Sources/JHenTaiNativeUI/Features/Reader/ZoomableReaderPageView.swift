@@ -21,10 +21,11 @@ public enum ReaderPageFitMode: Equatable {
 /// continuous modes, long-press share/save, and tap-zone navigation without ever using raw `AsyncImage(url:)`.
 @available(iOS 26.0, macOS 26.0, *)
 public struct ZoomableReaderPageView: View {
-    static let decodePixelLimit = 2800
     #if os(macOS)
-    static let superResolvedDecodePixelLimit = 5600
+    static let decodePixelLimit = 2400
+    static let superResolvedDecodePixelLimit = 3840
     #else
+    static let decodePixelLimit = 2800
     static let superResolvedDecodePixelLimit: Int =
         ProcessInfo.processInfo.physicalMemory >= 7_500_000_000 ? 4200 : 3400
     #endif
@@ -56,6 +57,7 @@ public struct ZoomableReaderPageView: View {
     public let onAspectRatioResolved: ((CGFloat) -> Void)?
     public let enableInternalZoom: Bool
     public let onExternalDoubleTapZoom: (() -> Void)?
+    public let viewportWidth: CGFloat?
 
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var cgImage: CGImage?
@@ -104,7 +106,8 @@ public struct ZoomableReaderPageView: View {
         knownAspectRatio: CGFloat? = nil,
         onAspectRatioResolved: ((CGFloat) -> Void)? = nil,
         enableInternalZoom: Bool = true,
-        onExternalDoubleTapZoom: (() -> Void)? = nil
+        onExternalDoubleTapZoom: (() -> Void)? = nil,
+        viewportWidth: CGFloat? = nil
     ) {
         let fallback = JHL10n()
         self.pageIndex = pageIndex
@@ -132,6 +135,7 @@ public struct ZoomableReaderPageView: View {
         self.onAspectRatioResolved = onAspectRatioResolved
         self.enableInternalZoom = enableInternalZoom
         self.onExternalDoubleTapZoom = onExternalDoubleTapZoom
+        self.viewportWidth = viewportWidth
     }
 
     public var body: some View {
@@ -291,10 +295,21 @@ public struct ZoomableReaderPageView: View {
                         .aspectRatio(placeholderRatio, contentMode: .fit)
                 } else if let resolved = resolvedCachedImage(for: dto) {
                     let ratio = CGFloat(resolved.image.width) / max(1, CGFloat(resolved.image.height))
-                    GeometryReader { proxy in
-                        continuousImage(resolved.image, decodedPath: resolved.path, dto: dto, size: proxy.size)
+                    if let viewportWidth, viewportWidth > 1 {
+                        let targetHeight = max(1, viewportWidth / ratio)
+                        continuousImage(
+                            resolved.image,
+                            decodedPath: resolved.path,
+                            dto: dto,
+                            size: CGSize(width: viewportWidth, height: targetHeight)
+                        )
+                        .frame(width: viewportWidth, height: targetHeight)
+                    } else {
+                        GeometryReader { proxy in
+                            continuousImage(resolved.image, decodedPath: resolved.path, dto: dto, size: proxy.size)
+                        }
+                        .aspectRatio(ratio, contentMode: .fit)
                     }
-                    .aspectRatio(ratio, contentMode: .fit)
                 } else {
                     loadingPlaceholder
                         .frame(maxWidth: .infinity)
