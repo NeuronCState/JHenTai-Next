@@ -6,8 +6,12 @@ app_path="build/macos/Build/Products/Release/JHenTai-Next.app"
 
 # FLUTTER_BUILD_ARGS passes extra flutter build flags, e.g. a Lite edition
 # --dart-define-from-file; DMG_SUFFIX renames the image (e.g. "-Lite") so a
-# Lite pass does not overwrite the Full one.
-flutter build macos --release -t lib/src/main.dart ${FLUTTER_BUILD_ARGS:-}
+# Lite pass does not overwrite the Full one. DMG_SKIP_BUILD=1 packages the
+# app that is already on disk (e.g. built by scripts/build_edition.sh, whose
+# Lite pass also swaps the pubspec to the zero-native stubs).
+if [[ "${DMG_SKIP_BUILD:-}" != "1" ]]; then
+  flutter build macos --release -t lib/src/main.dart ${FLUTTER_BUILD_ARGS:-}
+fi
 
 xattr -cr "$app_path"
 

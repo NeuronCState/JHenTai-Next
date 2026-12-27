@@ -246,15 +246,17 @@ jobs:
           pod update
           cd ..
           bash dmg.sh
-      # Build macOS .dmg (Lite: zero-native AI stubs with a 60 MB gate). dmg.sh
-      # rebuilds into the same .app path, so the Full dmg is parked first.
+      # Build macOS .dmg (Lite: zero-native AI stubs with an 80 MB gate).
+      # build_edition.sh swaps the pubspec to the stubs and builds the app;
+      # dmg.sh then only packages it (DMG_SKIP_BUILD) — building via dmg.sh
+      # alone would bundle the Full native frameworks again.
       - name: Build macOS Lite
         if: matrix.target == 'macOS'
         env:
-          FLUTTER_BUILD_ARGS: --dart-define-from-file=config/edition_lite.json
           DMG_SUFFIX: -Lite
         run: |
-          bash dmg.sh
+          bash scripts/build_edition.sh lite macos
+          DMG_SKIP_BUILD=1 bash dmg.sh
           ls -l "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.dmg"
       # Optional ffmpeg bundling: needs repository variables holding the URL of a
       # static ffmpeg executable and its SHA-256.
@@ -299,6 +301,9 @@ jobs:
       - name: Build Windows Lite
         if: matrix.target == 'Windows'
         run: |
+          # The lite build must not inherit DLLs the Full build copied into
+          # the output directory (flutter does not remove stale plugin files).
+          Remove-Item -Recurse -Force build\windows\x64\runner\Release -ErrorAction SilentlyContinue
           & "$env:ProgramFiles\Git\bin\bash.exe" scripts/build_edition.sh lite windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $DestDir = "build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Lite"
