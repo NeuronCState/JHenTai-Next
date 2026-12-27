@@ -91,7 +91,19 @@ if [[ "$ACTUAL" != "$SHA256" ]]; then
 fi
 
 if [[ "$FILE" == *.zip ]]; then
-  unzip -q "$ARCHIVE" -d "${TMP_DIR}/unpack"
+  mkdir -p "${TMP_DIR}/unpack"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$ARCHIVE" -d "${TMP_DIR}/unpack"
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    ARCHIVE_WIN="$(cygpath -w "$ARCHIVE" 2>/dev/null || printf '%s' "$ARCHIVE")"
+    UNPACK_WIN="$(cygpath -w "${TMP_DIR}/unpack" 2>/dev/null || printf '%s' "${TMP_DIR}/unpack")"
+    powershell.exe -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath '${ARCHIVE_WIN}' -DestinationPath '${UNPACK_WIN}' -Force"
+  elif command -v tar >/dev/null 2>&1; then
+    tar -xf "$ARCHIVE" -C "${TMP_DIR}/unpack"
+  else
+    echo "No zip extraction tool (unzip, powershell.exe, tar) found" >&2
+    exit 1
+  fi
   FOUND="$(find "${TMP_DIR}/unpack" -type f -iname '*.exe' | head -n 1)"
   if [[ -z "$FOUND" ]]; then
     echo "No .exe found inside ${FILE}" >&2

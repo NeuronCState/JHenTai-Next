@@ -1095,7 +1095,9 @@ private struct WebLoginProxyConfig: Sendable, Equatable, Hashable {
 private func makeIsolatedLoginWebViewConfiguration(proxy: WebLoginProxyConfig?) -> WKWebViewConfiguration {
     let config = WKWebViewConfiguration()
     let dataStore = WKWebsiteDataStore.nonPersistent()
-    if let proxy, let nwPort = NWEndpoint.Port(rawValue: proxy.port) {
+    if #available(iOS 17.0, macOS 14.0, *),
+       let proxy,
+       let nwPort = NWEndpoint.Port(rawValue: proxy.port) {
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(proxy.host), port: nwPort)
         let proxyConfig: ProxyConfiguration = switch proxy.kind {
         case .http:
