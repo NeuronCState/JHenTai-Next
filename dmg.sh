@@ -15,6 +15,16 @@ fi
 
 xattr -cr "$app_path"
 
+# Bundle mihomo core inside Full macOS builds only. Lite keeps it optional /
+# on-demand via MihomoRuntimeStore.
+if [[ "${JH_EDITION:-full}" != "lite" && "${DMG_SUFFIX:-}" != *"Lite"* ]]; then
+  case "$(uname -m)" in
+    arm64|aarch64) mihomo_arch=arm64 ;;
+    *) mihomo_arch=x64 ;;
+  esac
+  bash scripts/fetch_mihomo.sh macos "$mihomo_arch" "$app_path/Contents/Resources"
+fi
+
 # pub.dev tarballs flatten symlinks in prebuilt macOS frameworks (e.g.
 # lib_llama_cpp_macos.framework), causing Apple's codesign/Gatekeeper to reject
 # the app as "damaged" with "bundle format is ambiguous". Restore standard

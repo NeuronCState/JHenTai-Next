@@ -68,14 +68,17 @@ MihomoArtifact? selectMihomoArtifact({
   _ => null,
 };
 
-/// Downloads the official mihomo (Clash.Meta, GPL-3.0) binary on demand. It is
-/// only ever run as a separate program and is not shipped with the app.
+/// Resolves the mihomo binary bundled inside Full desktop packages, or
+/// downloads the official mihomo (Clash.Meta, GPL-3.0) binary on demand for
+/// Lite editions (or local dev builds).
 class MihomoRuntimeStore {
   MihomoRuntimeStore({
     required this.rootDirectory,
     DownloadEngine? engine,
     MihomoArtifact? artifact,
+    File? bundledExecutableOverride,
   }) : _engine = engine ?? SelectingDownloadEngine.shared,
+       _bundledExecutableOverride = bundledExecutableOverride,
        artifact =
            artifact ??
            selectMihomoArtifact(
@@ -86,6 +89,7 @@ class MihomoRuntimeStore {
   final Directory rootDirectory;
   final MihomoArtifact? artifact;
   final DownloadEngine _engine;
+  final File? _bundledExecutableOverride;
   DownloadHandle? _active;
 
   Directory get _installDirectory =>
@@ -98,12 +102,50 @@ class MihomoRuntimeStore {
     ),
   );
 
-  Future<bool> isInstalled() => executable.exists();
+  /// Finds a bundled mihomo executable shipped with the Full desktop package.
+  static Future<File?> resolveBundledExecutable({
+    String? exeDirOverride,
+  }) async {
+    final String binName = Platform.isWindows ? 'mihomo.exe' : 'mihomo';
+    final String exeDir = exeDirOverride ?? p.dirname(Platform.resolvedExecutable);
+    final List<String> candidates = <String>[
+      if (Platform.isMacOS) p.join(exeDir, '..', 'Resources', binName),
+      p.join(exeDir, binName),
+      p.join(exeDir, 'bin', binName),
+    ];
+    for (final String candidate in candidates) {
+      final File file = File(p.normalize(candidate));
+      if (await file.exists()) {
+        return file;
+      }
+    }
+    return null;
+  }
+
+  /// Returns the bundled executable (Full edition) if present, otherwise the
+  /// downloaded executable (Lite edition / local dev), or null when missing.
+  Future<File?> resolveInstalledExecutable() async {
+    final File? override = _bundledExecutableOverride;
+    if (override != null && await override.exists()) {
+      return override;
+    }
+    final File? bundled = await resolveBundledExecutable();
+    if (bundled != null) {
+      return bundled;
+    }
+    if (await executable.exists()) {
+      return executable;
+    }
+    return null;
+  }
+
+  Future<bool> isInstalled() async => await resolveInstalledExecutable() != null;
 
   /// Returns the verified executable, downloading it if needed.
   Future<File> ensureInstalled({void Function(double)? onProgress}) async {
-    if (await isInstalled()) {
-      return executable;
+    final File? existing = await resolveInstalledExecutable();
+    if (existing != null) {
+      return existing;
     }
     final MihomoArtifact? selected = artifact;
     if (selected == null) {

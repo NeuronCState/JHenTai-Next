@@ -269,11 +269,12 @@ class ProxySubscriptionService extends ChangeNotifier
       return;
     }
     final String? content = await _vault.read(_contentKey);
-    if (content == null || exits.isEmpty || !await _store.isInstalled()) {
+    final File? executable = await _store.resolveInstalledExecutable();
+    if (content == null || exits.isEmpty || executable == null) {
       throw const _Failure(ProxySubscriptionError.needsCheck);
     }
     final MihomoCore core = await MihomoCore.start(
-      executable: _store.executable,
+      executable: executable,
       runtimeDirectory: _runtimeDirectory,
       subscription: content,
       laneCount: maxLanes + _testLanes,

@@ -335,6 +335,7 @@ class ImageRouteService extends ChangeNotifier
         results = measured;
         testedAt = DateTime.now();
         unawaited(_saveLocalResults());
+        final Set<String> seenExitKeys = <String>{};
         final String summary = measured.entries
             .map((MapEntry<NetworkRoute, ProxyNodeResult> e) {
               final ProxyNodeResult r = e.value;
@@ -344,7 +345,10 @@ class ImageRouteService extends ChangeNotifier
                   r.bytesPerSecond == null
                       ? '-'
                       : '${(r.bytesPerSecond! / 1024 / 1024).toStringAsFixed(2)}MB/s';
-              return '${e.key.id}=${r.status.name}(latency=$latency, speed=$speed)';
+              final String ip = r.exitIp ?? '-';
+              final bool sameExit =
+                  r.exitIp != null && !seenExitKeys.add(exitKey(r.exitIp!));
+              return '${e.key.id}=${r.status.name}(latency=$latency, speed=$speed, exit=$ip${sameExit ? ', sameExit=true' : ''})';
             })
             .join(', ');
         log.info(

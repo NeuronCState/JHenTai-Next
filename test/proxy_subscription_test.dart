@@ -388,6 +388,21 @@ void main() {
       await store.ensureInstalled();
       expect(engine.starts, 1);
     }, skip: Platform.isWindows);
+
+    test('prefers bundled executable without triggering download', () async {
+      final File bundled = File(p.join(root.path, 'bundled-mihomo'));
+      await bundled.writeAsString('bundled');
+      final _FileEngine engine = _FileEngine(const <int>[]);
+      final MihomoRuntimeStore store = MihomoRuntimeStore(
+        rootDirectory: Directory(p.join(root.path, 'downloads')),
+        engine: engine,
+        bundledExecutableOverride: bundled,
+      );
+      expect(await store.isInstalled(), isTrue);
+      final File resolved = await store.ensureInstalled();
+      expect(resolved.path, bundled.path);
+      expect(engine.starts, 0);
+    });
   });
 
   group('subscription import', () {

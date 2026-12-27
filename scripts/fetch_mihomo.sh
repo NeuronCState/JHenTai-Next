@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Downloads and verifies the official mihomo binary (same version & SHA-256 as
+# lib/src/service/proxy_core/mihomo_runtime_store.dart) into <dest_dir> for
+# Full desktop packages. Lite packages intentionally skip this script.
+
+if [[ $# -ne 3 ]]; then
+  echo "Usage: $0 <macos|windows|linux> <arm64|x64> <dest_dir>" >&2
+  exit 2
+fi
+
+OS="$1"
+ARCH="$2"
+DEST_DIR="$3"
+VERSION="v1.19.36"
+
+case "${OS}-${ARCH}" in
+  macos-arm64)
+    FILE="mihomo-darwin-arm64-${VERSION}.gz"
+    SHA256="49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb"
+    OUT_NAME="mihomo"
+    ;;
+  macos-x64)
+    FILE="mihomo-darwin-amd64-compatible-${VERSION}.gz"
+    SHA256="36cd7990fe964a73fc17d0cfa7faf95e29e2d4cdfbd7c810bdb395f3e34c3f63"
+    OUT_NAME="mihomo"
+    ;;
+  linux-arm64)
+    FILE="mihomo-linux-arm64-${VERSION}.gz"
+    SHA256="8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925"
+    OUT_NAME="mihomo"
+    ;;
+  linux-x64)
+    FILE="mihomo-linux-amd64-compatible-${VERSION}.gz"
+    SHA256="fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69"
+    OUT_NAME="mihomo"
+    ;;
+  windows-arm64)
+    FILE="mihomo-windows-arm64-${VERSION}.zip"
+    SHA256="814bfafc43d5d5ddc51b7cf9d8c97f8a083a84b8ba9aab1a002d6ca4a69a96ed"
+    OUT_NAME="mihomo.exe"
+    ;;
+  windows-x64)
+    FILE="mihomo-windows-amd64-compatible-${VERSION}.zip"
+    SHA256="db4f54de11ebc2e8dcfeb1fe5bee722a4cdcafe66c5f79fc652a55ad98911609"
+    OUT_NAME="mihomo.exe"
+    ;;
+  *)
+    echo "Unsupported target: ${OS}-${ARCH}" >&2
+    exit 1
+    ;;
+esac
+
+mkdir -p "$DEST_DIR"
+OUT_PATH="${DEST_DIR}/${OUT_NAME}"
+if [[ -f "$OUT_PATH" ]]; then
+  echo "==> [mihomo] already present at ${OUT_PATH}"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+ARCHIVE="${TMP_DIR}/${FILE}"
+URL="https://github.com/MetaCubeX/mihomo/releases/download/${VERSION}/${FILE}"
+
+echo "==> [mihomo] downloading ${URL}"
+curl -fL --retry 3 -o "$ARCHIVE" "$URL"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+else
+  ACTUAL="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+fi
+
+if [[ "$ACTUAL" != "$SHA256" ]]; then
+  echo "SHA-256 mismatch for ${FILE}: expected ${SHA256}, got ${ACTUAL}" >&2
+  exit 1
+fi
+
+if [[ "$FILE" == *.zip ]]; then
+  unzip -q "$ARCHIVE" -d "${TMP_DIR}/unpack"
+  FOUND="$(find "${TMP_DIR}/unpack" -type f -iname '*.exe' | head -n 1)"
+  if [[ -z "$FOUND" ]]; then
+    echo "No .exe found inside ${FILE}" >&2
+    exit 1
+  fi
+  cp "$FOUND" "$OUT_PATH"
+else
+  gzip -dc "$ARCHIVE" > "$OUT_PATH"
+  chmod 755 "$OUT_PATH"
+fi
+
+echo "==> [mihomo] installed ${OUT_PATH}"

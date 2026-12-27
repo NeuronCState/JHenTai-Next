@@ -202,12 +202,20 @@ class MihomoCore {
         ),
         flush: true,
       );
-      process = await Process.start(executable.path, <String>[
-        '-d',
-        runtimeDirectory.path,
-        '-f',
-        config.path,
-      ]);
+      final Map<String, String> env = Map<String, String>.from(
+        Platform.environment,
+      )..removeWhere((String key, String _) {
+        final String lower = key.toLowerCase();
+        return lower == 'http_proxy' ||
+            lower == 'https_proxy' ||
+            lower == 'all_proxy';
+      });
+      process = await Process.start(
+        executable.path,
+        <String>['-d', runtimeDirectory.path, '-f', config.path],
+        environment: env,
+        includeParentEnvironment: false,
+      );
       // Drained so a full pipe cannot block it; the output may name servers.
       unawaited(process.stdout.drain<void>());
       unawaited(process.stderr.drain<void>());
