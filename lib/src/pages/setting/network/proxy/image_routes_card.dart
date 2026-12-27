@@ -427,9 +427,19 @@ class _Segments extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
+      final List<GlassSegment> segments = [
+        for (final String label in labels) GlassSegment(label: label),
+      ];
+      if (segments.length > 6) {
+        return GlassSegmentedControl.scrollable(
+          selectedIndex: selected,
+          segments: segments,
+          onSegmentSelected: onSelected,
+        );
+      }
       return GlassSegmentedControl(
         selectedIndex: selected,
-        segments: [for (final String label in labels) GlassSegment(label: label)],
+        segments: segments,
         onSegmentSelected: onSelected,
       );
     }
