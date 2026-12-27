@@ -93,6 +93,7 @@ class ImageRouteService extends ChangeNotifier
   int _run = 0;
   (int, int)? _concurrencyFor;
   String? _lastPlanLog;
+  String? _lastFingerprint;
 
   List<NetworkRoute> get localRoutes => ehRequest.localImageRoutes;
 
@@ -128,9 +129,10 @@ class ImageRouteService extends ChangeNotifier
       networkSetting.proxyAddress,
       networkSetting.proxyUsername,
       networkSetting.proxyPassword,
-    ], (_) => _invalidate());
+    ], (_) => _onConfigMaybeChanged());
     ever(downloadSetting.downloadTaskConcurrency, (_) => update());
-    ehRequest.networkRouteGeneration.addListener(_invalidate);
+    ehRequest.networkRouteGeneration.addListener(_onConfigMaybeChanged);
+    _lastFingerprint = _localConfigFingerprint;
     await _loadLocalResults();
     update();
     // Checked often, so that a device waking from sleep catches up soon.
@@ -214,11 +216,29 @@ class ImageRouteService extends ChangeNotifier
     }
   }
 
-  String get _localConfigFingerprint => jsonEncode(<String, Object?>{
-    'fronting': networkSetting.enableDomainFronting.value,
-    'proxyType': networkSetting.proxyType.value.name,
-    'proxyAddress': networkSetting.proxyAddress.value,
-  });
+  String get _localConfigFingerprint {
+    final sys = ehRequest.systemProxyMonitor.settings;
+    return jsonEncode(<String, Object?>{
+      'fronting': networkSetting.enableDomainFronting.value,
+      'proxyType': networkSetting.proxyType.value.name,
+      'proxyAddress': networkSetting.proxyAddress.value,
+      'proxyUsername': networkSetting.proxyUsername.value,
+      'proxyPassword': networkSetting.proxyPassword.value,
+      'sysHttp': sys?.http,
+      'sysHttps': sys?.https,
+      'sysSocks': sys?.socks,
+      'sysAuto': sys?.usesAutoConfiguration,
+    });
+  }
+
+  void _onConfigMaybeChanged() {
+    final String current = _localConfigFingerprint;
+    if (current == _lastFingerprint) {
+      return;
+    }
+    _lastFingerprint = current;
+    _invalidate();
+  }
 
   File get _localResultsFile => File(
     p.join(
@@ -296,6 +316,7 @@ class ImageRouteService extends ChangeNotifier
 
   Future<void> measure() async {
     final int run = ++_run;
+    final Stopwatch watch = Stopwatch()..start();
     _checker?.cancel();
     isMeasuring = true;
     notifyListeners();
@@ -326,7 +347,9 @@ class ImageRouteService extends ChangeNotifier
               return '${e.key.id}=${r.status.name}(latency=$latency, speed=$speed)';
             })
             .join(', ');
-        log.info('Route test finished: $summary');
+        log.info(
+          'Route test finished in ${watch.elapsedMilliseconds}ms: $summary',
+        );
       } else {
         // Most likely offline: keep what worked and try again soon.
         log.warning('Route test reached the site on no route');
@@ -352,6 +375,8 @@ class ImageRouteService extends ChangeNotifier
         lanes: const <ProxyLane>[],
         select: (_, _) async {},
         measureSpeed: true,
+        checkExHentai: false,
+        timeout: const Duration(seconds: 6),
         addresses: <String, String>{
           if (useFronting)
             for (final MapEntry<String, List<String>> entry

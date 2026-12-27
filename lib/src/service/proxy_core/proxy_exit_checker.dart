@@ -144,13 +144,14 @@ class ProxyExitChecker {
     this.speedUrl =
         'https://speed.cloudflare.com/__down?bytes=$speedTestBytes',
     this.measureSpeed = false,
+    this.checkExHentai = true,
     this.addresses = const <String, String>{},
     this.timeout = const Duration(seconds: 10),
   }) : _clientFactory = clientFactory ?? ((ProxyLane l) => l.createClient());
 
   static const int speedTestBytes = 1000000;
-  static const Duration _speedTestLimit = Duration(seconds: 6);
-  static const int _minSpeedSample = 64 * 1024;
+  static const Duration _speedTestLimit = Duration(seconds: 3);
+  static const int _minSpeedSample = 32 * 1024;
   static const int _maxBodyBytes = 64 * 1024;
 
   final List<ProxyLane> lanes;
@@ -161,6 +162,7 @@ class ProxyExitChecker {
   final String fallbackTrace;
   final String speedUrl;
   final bool measureSpeed;
+  final bool checkExHentai;
 
   /// Hosts to contact at a fixed address without naming them (fronting).
   final Map<String, String> addresses;
@@ -223,17 +225,22 @@ class ProxyExitChecker {
         );
       }
 
-      // E-Hentai is served by Cloudflare, so this is the address it sees.
-      final String? ip =
-          await _exitIp(client, '$site/cdn-cgi/trace') ??
-          await _exitIp(client, fallbackTrace);
+      // Run exit IP lookup and optional ExHentai reachability in parallel.
+      final Future<String?> ipFuture = () async {
+        return await _exitIp(client, '$site/cdn-cgi/trace') ??
+            await _exitIp(client, fallbackTrace);
+      }();
+      final Future<bool> exFuture =
+          checkExHentai ? _answers(client, '$exSite/') : Future<bool>.value(false);
+      final String? ip = await ipFuture;
+      final bool exReachable = await exFuture;
       return ProxyNodeResult(
         node: node,
         status:
             ip == null ? ProxyNodeStatus.unknownExit : ProxyNodeStatus.usable,
         exitIp: ip,
         latency: latency,
-        exReachable: await _answers(client, '$exSite/'),
+        exReachable: exReachable,
         bytesPerSecond:
             measureSpeed && (ip != null || node.type == 'local')
                 ? await _speed(client)
@@ -260,12 +267,16 @@ class ProxyExitChecker {
   Future<double?> _speed(HttpClient client) async {
     final Stopwatch watch = Stopwatch()..start();
     int received = 0;
+    final Duration connectLimit =
+        timeout < const Duration(seconds: 5)
+            ? timeout
+            : const Duration(seconds: 5);
     try {
       final HttpClientRequest request = await client
           .getUrl(Uri.parse(speedUrl))
-          .timeout(timeout);
+          .timeout(connectLimit);
       final HttpClientResponse response = await request.close().timeout(
-        timeout,
+        connectLimit,
       );
       if (response.statusCode != HttpStatus.ok) {
         return null;
