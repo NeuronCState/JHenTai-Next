@@ -1220,6 +1220,7 @@ class NativeBridgeV3Handlers {
           'phase': service.phase.name,
           'error': service.error?.name,
           'host': service.host,
+          'url': service.subscriptionUrl,
           'coreProgress': service.coreProgress,
           'nodeCount': service.nodeCount,
           'checkedCount': service.checkedCount,

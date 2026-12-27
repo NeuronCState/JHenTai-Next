@@ -22,6 +22,7 @@ struct ImageRoutesDTO: Sendable, Equatable, Codable {
         var phase = "idle"
         var error: String?
         var host: String?
+        var url: String?
         var coreProgress: Double = 0
         var nodeCount = 0
         var checkedCount = 0
@@ -54,6 +55,7 @@ struct ImageRoutesSection: View {
     @State private var showProxy = false
     @State private var showAll = false
     @State private var url = ""
+    @State private var syncedUrl: String?
 
     var body: some View {
         let l10n = client.l10n
@@ -125,9 +127,7 @@ struct ImageRoutesSection: View {
     @ViewBuilder
     private func proxyRows(_ subscription: ImageRoutesDTO.Subscription) -> some View {
         let l10n = client.l10n
-        if subscription.host == nil {
-            importRow(busy: subscription.isBusy)
-        }
+        importRow(subscription)
         if subscription.isBusy {
             progressRow(subscription)
         } else if let error = subscription.error {
@@ -160,26 +160,30 @@ struct ImageRoutesSection: View {
         }
     }
 
-    private func importRow(busy: Bool) -> some View {
+    private func importRow(_ subscription: ImageRoutesDTO.Subscription) -> some View {
         let l10n = client.l10n
+        let hasSub = subscription.host != nil
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                // The link is a credential. It stays in the field, so that a
-                // failed import can be retried.
-                SecureField(
+                TextField(
                     l10n.t("proxySubscriptionUrl"),
                     text: $url,
                     prompt: Text(l10n.t("proxySubscriptionUrl"))
                 )
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
-                .onSubmit(importLink)
-                Button(l10n.t("proxySubscriptionImport"), action: importLink)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(url.isEmpty)
+                .autocorrectionDisabled()
+                .onSubmit { submitLink(hasSub: hasSub) }
+                Button(l10n.t(hasSub ? "reload" : "proxySubscriptionImport")) {
+                    submitLink(hasSub: hasSub)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!hasSub && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .disabled(busy)
-            note(l10n.t("proxyEntryCost"))
+            .disabled(subscription.isBusy)
+            if !hasSub {
+                note(l10n.t("proxyEntryCost"))
+            }
         }
     }
 
@@ -193,11 +197,12 @@ struct ImageRoutesSection: View {
             value = subscription.coreProgress
             detail = "\(Int(subscription.coreProgress * 100))%"
         case "checking" where total > 0:
-            value = Double(subscription.checkedCount) / total
-            detail = "\(subscription.checkedCount)/\(subscription.nodeCount)"
+            // Both steps share one bar, so that it never starts over.
+            value = Double(subscription.checkedCount) / total / 2
+            detail = "\(subscription.checkedCount)/\(subscription.nodeCount) · \(stepText(1))"
         case "measuring" where total > 0:
-            value = Double(subscription.measuredCount) / total
-            detail = "\(subscription.measuredCount)/\(subscription.nodeCount)"
+            value = (1 + Double(subscription.measuredCount) / total) / 2
+            detail = "\(subscription.measuredCount)/\(subscription.nodeCount) · \(stepText(2))"
         default:
             break
         }
@@ -214,6 +219,10 @@ struct ImageRoutesSection: View {
                 Task { await perform("cancel") }
             }
         }
+    }
+
+    private func stepText(_ step: Int) -> String {
+        client.l10n.t("proxySubStep").replacingOccurrences(of: "@step", with: "\(step)")
     }
 
     /// Name on the left, latency and speed in columns on the right.
@@ -324,9 +333,25 @@ struct ImageRoutesSection: View {
         return "\(Int64(speed).formatted(.byteCount(style: .binary)))/s"
     }
 
-    private func importLink() {
-        guard !url.isEmpty else { return }
-        Task { await perform("import", ["url": url]) }
+    private func submitLink(hasSub: Bool) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, trimmed != state.subscription?.url?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            Task { await perform("import", ["url": trimmed]) }
+        } else if hasSub {
+            Task { await perform("check") }
+        }
+    }
+
+    private func syncSubscriptionUrl(_ loaded: ImageRoutesDTO) {
+        let remote = loaded.subscription?.url
+        if remote != syncedUrl {
+            syncedUrl = remote
+            if let remote, !remote.isEmpty {
+                url = remote
+            } else {
+                url = ""
+            }
+        }
     }
 
     private func refresh() async {
@@ -334,7 +359,10 @@ struct ImageRoutesSection: View {
             method: "network.getImageRoutes",
             arguments: [:]
         ), let loaded = try? box.decode(ImageRoutesDTO.self) else { return }
-        if loaded != state { state = loaded }
+        if loaded != state {
+            state = loaded
+            syncSubscriptionUrl(loaded)
+        }
     }
 
     private func perform(_ action: String, _ values: [String: any Sendable] = [:]) async {
@@ -345,7 +373,9 @@ struct ImageRoutesSection: View {
                 method: "network.imageRouteAction",
                 arguments: args
             )
-            state = try box.decode(ImageRoutesDTO.self)
+            let loaded = try box.decode(ImageRoutesDTO.self)
+            state = loaded
+            syncSubscriptionUrl(loaded)
         } catch {
             client.showLocalToast(error.localizedDescription)
         }

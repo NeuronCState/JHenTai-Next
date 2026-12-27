@@ -233,6 +233,33 @@ default            192.168.31.1       UGScg                 en1
     });
   });
 
+  test('a speed test that ended early keeps what it did not get to', () {
+    final List<ProxyNodeResult> exits = partialExits(
+      found: <ProxyNodeResult>[
+        _usable('failed', '203.0.113.1', 10),
+        _usable('waiting', '203.0.113.2', 20),
+        _usable('measured', '203.0.113.3', 30),
+      ],
+      measured: <ProxyNodeResult>[
+        ProxyNodeResult(
+          node: _node('failed'),
+          status: ProxyNodeStatus.unreachable,
+        ),
+        ProxyNodeResult(
+          node: _node('measured'),
+          status: ProxyNodeStatus.usable,
+          exitIp: '203.0.113.3',
+          latency: const Duration(milliseconds: 30),
+          bytesPerSecond: 1000,
+        ),
+      ],
+    );
+    expect(exits.map((ProxyNodeResult r) => r.node.name), <String>[
+      'measured',
+      'waiting',
+    ]);
+  });
+
   group('ranking', () {
     ProxyNodeResult result(String name, {double? speed, int ms = 100}) =>
         ProxyNodeResult(
@@ -479,7 +506,42 @@ default            192.168.31.1       UGScg                 en1
 
       await service.remove();
       expect(service.hasSubscription, isFalse);
+      expect(service.subscriptionUrl, isNull);
       expect(vault.values, isEmpty);
+    });
+
+    test('keeps existing subscription and exits when new import fails', () async {
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => server.close(force: true));
+      int status = HttpStatus.ok;
+      server.listen((HttpRequest request) async {
+        request.response.statusCode = status;
+        request.response.write('proxies: []');
+        await request.response.close();
+      });
+      final String goodUrl = 'http://127.0.0.1:${server.port}/good';
+      final String badUrl = 'http://127.0.0.1:${server.port}/bad';
+
+      await service.importFrom(goodUrl);
+      expect(service.subscriptionUrl, goodUrl);
+      service.exits = <ProxyNodeResult>[_usable('n1', '1.1.1.1', 100)];
+
+      status = HttpStatus.notFound;
+      await service.importFrom(badUrl);
+      expect(service.error, ProxySubscriptionError.importFailed);
+      expect(service.subscriptionUrl, goodUrl);
+      expect(service.host, '127.0.0.1');
+      expect(service.exits, hasLength(1));
+
+      final ProxySubscriptionService reloaded = ProxySubscriptionService(
+        vault: vault,
+        dataDirectory: root,
+      );
+      await reloaded.load();
+      expect(reloaded.subscriptionUrl, goodUrl);
     });
   });
 

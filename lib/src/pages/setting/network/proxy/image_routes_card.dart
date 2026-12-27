@@ -30,6 +30,7 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
 
   final ProxySubscriptionService service = proxySubscriptionService;
   final TextEditingController urlController = TextEditingController();
+  String? _syncedUrl;
   bool showProxy = false;
   bool showAll = false;
 
@@ -148,11 +149,16 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
   }
 
   List<Widget> _buildProxy(BuildContext context) {
+    final String? remoteUrl = service.subscriptionUrl;
+    if (remoteUrl != _syncedUrl) {
+      _syncedUrl = remoteUrl;
+      urlController.text = remoteUrl ?? '';
+    }
     final List<(ProxyNode, ProxyNodeResult?)> rows = service.rows;
     // Never hide a node that is in use.
     final int collapsed = max(_collapsedRows, service.activeLanes);
     return <Widget>[
-      if (!service.hasSubscription) _buildImport(),
+      _buildImport(),
       if (service.isBusy) _buildProgress(),
       if (!service.isBusy && service.error != null)
         ListTile(
@@ -200,7 +206,7 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
   }
 
   Widget _buildImport() {
-    // The link stays in the field, so that a failed import can be retried.
+    final bool hasSub = service.hasSubscription;
     void submit() => unawaited(service.importAndCheck(urlController.text));
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -213,8 +219,6 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
                 child: EHAppleTextField(
                   controller: urlController,
                   enabled: !service.isBusy,
-                  // The link is a credential.
-                  obscureText: true,
                   autocorrect: false,
                   enableSuggestions: false,
                   decoration: InputDecoration(
@@ -228,12 +232,14 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
               const SizedBox(width: 12),
               EHAppleFilledButton(
                 onPressed: service.isBusy ? null : submit,
-                child: Text('proxySubscriptionImport'.tr),
+                child: Text(hasSub ? 'reload'.tr : 'proxySubscriptionImport'.tr),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          _Note('proxyEntryCost'.tr),
+          if (!hasSub) ...[
+            const SizedBox(height: 10),
+            _Note('proxyEntryCost'.tr),
+          ],
         ],
       ),
     );
@@ -245,8 +251,8 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
         service.coreProgress,
         '${(service.coreProgress * 100).toStringAsFixed(0)}%',
       ),
-      ProxySubscriptionPhase.checking => _ratio(service.checkedCount),
-      ProxySubscriptionPhase.measuring => _ratio(service.measuredCount),
+      ProxySubscriptionPhase.checking => _step(1, service.checkedCount),
+      ProxySubscriptionPhase.measuring => _step(2, service.measuredCount),
       _ => (null, ''),
     };
     return ListTile(
@@ -265,10 +271,14 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
     );
   }
 
-  (double?, String) _ratio(int done) =>
+  (double?, String) _step(int step, int done) =>
       service.nodeCount == 0
           ? (null, '')
-          : (min(1, done / service.nodeCount), '$done/${service.nodeCount}');
+          : (
+            service.testProgress,
+            '$done/${service.nodeCount} · '
+                '${'proxySubStep'.trParams(<String, String>{'step': '$step'})}',
+          );
 
   Widget _buildFooter({
     String? source,
