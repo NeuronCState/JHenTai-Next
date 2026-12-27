@@ -43,8 +43,8 @@ class MobileLayoutPageV2 extends StatelessWidget {
   /// Codex-style content-shift drawer (Apple mode only): the current page is
   /// pulled right, revealing the sidebar underneath on a deeper layer.
   static const double _drawerWidth = 278;
-  final GlobalKey<EHAppleContentShiftDrawerState> _drawerKey =
-      GlobalKey<EHAppleContentShiftDrawerState>();
+  GlobalKey<EHAppleContentShiftDrawerState> get _drawerKey =>
+      state.appleDrawerKey;
   void _toggleDrawer() => _drawerKey.currentState?.toggle();
 
   void _handleAppleDrawerItemTap(int index) {
@@ -257,6 +257,8 @@ class MobileLayoutPageV2 extends StatelessWidget {
     return EHAppleContentShiftDrawer(
       key: _drawerKey,
       width: _drawerWidth,
+      gestureEnabled: preferenceSetting.enableLeftMenuDrawerGesture.isTrue,
+      edgeDragWidth: preferenceSetting.drawerGestureEdgeWidth.value.toDouble(),
       onOpenChanged: AppleNativeShellService.instance.setDrawerOpen,
       panel: buildLeftDrawerPanel(
         context,
@@ -324,7 +326,7 @@ class MobileLayoutPageV2 extends StatelessWidget {
             16,
             0,
             16,
-            UIConfig.liquidGlassNavBarMarginBottom,
+            UIConfig.liquidGlassNavBarBottomMargin(context),
           ),
           child: GlassTabBar.bottom(
             tabs: [

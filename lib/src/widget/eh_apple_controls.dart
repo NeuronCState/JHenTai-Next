@@ -1,6 +1,7 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:jhentai/src/config/theme_config.dart';
@@ -235,9 +236,29 @@ class EHAppleSwitchListTile extends StatelessWidget {
             thumbColor: CupertinoColors.white,
           );
 
+    final ThemeData theme = Theme.of(context);
+    // [CupertinoListTile] clamps both texts to one line, which cut off most
+    // setting hints. Re-apply plain styles (matching neighbouring ListTiles)
+    // without a line limit.
+    Widget unclamped(Widget child, TextStyle? style) => Opacity(
+          opacity: enabled ? 1 : 0.45,
+          child: DefaultTextStyle(
+            style: style ?? DefaultTextStyle.of(context).style,
+            child: child,
+          ),
+        );
+
     return CupertinoListTile(
-      title: title,
-      subtitle: subtitle,
+      padding: contentPadding ??
+          const EdgeInsetsDirectional.fromSTEB(16, 10, 14, 10),
+      title: unclamped(title, theme.textTheme.bodyLarge),
+      subtitle: subtitle == null
+          ? null
+          : unclamped(
+              subtitle!,
+              theme.textTheme.bodyMedium
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
       onTap: enabled && onChanged != null
           ? () {
               // The same medium-impact tick the sidebar/drawer uses when it
@@ -272,7 +293,7 @@ class EHAppleSwitch extends StatelessWidget {
       return EHAppleNativeSwitch(value: value, onChanged: onChanged);
     }
     if (ThemeConfig.isApple) {
-      return GlassSwitch(
+      final Widget glassSwitch = GlassSwitch(
         value: value,
         // The glass switch's built-in lightImpact would stack with the
         // medium-impact tick below; the parent owns the haptic layer here.
@@ -287,6 +308,14 @@ class EHAppleSwitch extends StatelessWidget {
         activeColor: CupertinoColors.systemGreen,
         inactiveColor: CupertinoColors.systemGrey,
         thumbColor: CupertinoColors.white,
+      );
+      // [GlassSwitch] has no disabled state: it would still animate on tap.
+      return IgnorePointer(
+        ignoring: onChanged == null,
+        child: Opacity(
+          opacity: onChanged == null ? 0.45 : 1,
+          child: glassSwitch,
+        ),
       );
     }
     return Switch(value: value, onChanged: onChanged);
@@ -386,6 +415,8 @@ class EHAppleTextField extends StatelessWidget {
   final TextEditingController? controller;
   final FocusNode? focusNode;
   final TextInputType? keyboardType;
+
+  /// Only honoured by the Material branch — the glass field can't align text.
   final TextAlign textAlign;
 
   /// Only honoured by the Material branch — the glass field has no
@@ -402,7 +433,6 @@ class EHAppleTextField extends StatelessWidget {
   final bool autofocus;
   final TapRegionCallback? onTapOutside;
 
-  /// Only honoured by the Material branch — the glass field has no tap hook.
   final VoidCallback? onTap;
   final InputDecoration? decoration;
   final TextStyle? style;
@@ -414,29 +444,7 @@ class EHAppleTextField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (ThemeConfig.isApple) {
-      return GlassTextField(
-        controller: controller,
-        focusNode: focusNode,
-        keyboardType: keyboardType,
-        textInputAction: textInputAction,
-        inputFormatters: inputFormatters,
-        onSubmitted: onSubmitted,
-        obscureText: obscureText,
-        enabled: enabled,
-        minLines: minLines,
-        maxLines: maxLines ?? 1,
-        maxLength: maxLength,
-        autofocus: autofocus,
-        onTapOutside: onTapOutside,
-        textStyle: style,
-        placeholderStyle: placeholderStyle,
-        onChanged: onChanged,
-        placeholder: decoration?.labelText ?? decoration?.hintText,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        useOwnLayer:
-            context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
-            null,
-      );
+      return _EHGlassTextField(field: this);
     }
     return TextField(
       controller: controller,
@@ -461,6 +469,136 @@ class EHAppleTextField extends StatelessWidget {
       autocorrect: autocorrect,
       enableSuggestions: enableSuggestions,
     );
+  }
+}
+
+/// Glass branch of [EHAppleTextField]. Adds what [GlassTextField] lacks compared
+/// to a decorated [TextField]: the tap callback and the error text, and maps the
+/// decoration's icons and suffix text onto it.
+class _EHGlassTextField extends StatefulWidget {
+  const _EHGlassTextField({required this.field});
+
+  final EHAppleTextField field;
+
+  @override
+  State<_EHGlassTextField> createState() => _EHGlassTextFieldState();
+}
+
+class _EHGlassTextFieldState extends State<_EHGlassTextField> {
+  /// Keeps focus and selection when the error line appears or disappears.
+  final GlobalKey _fieldKey = GlobalKey();
+
+  Offset? _downPosition;
+
+  /// Set by the icons, whose own taps must not count as taps on the field.
+  /// Pointer events reach the icons before the listener around the field.
+  bool _downOnIcon = false;
+
+  void _handlePointerDown(PointerDownEvent event) {
+    _downPosition = _downOnIcon ? null : event.position;
+    _downOnIcon = false;
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    final Offset? down = _downPosition;
+    _downPosition = null;
+    if (down != null && (event.position - down).distance <= kTouchSlop) {
+      widget.field.onTap?.call();
+    }
+  }
+
+  Widget? _buildIcon(Widget? icon) {
+    if (icon == null) {
+      return null;
+    }
+    // Same tap region as the text, so tapping an icon doesn't drop the focus.
+    return TextFieldTapRegion(
+      child: Listener(
+        onPointerDown: (_) => _downOnIcon = true,
+        child: IconTheme.merge(
+          data: IconThemeData(
+            size: 18,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+          ),
+          child: icon,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final EHAppleTextField field = widget.field;
+    final InputDecoration? decoration = field.decoration;
+    final String? suffixText = decoration?.suffixText;
+    final String? errorText = decoration?.errorText;
+    final ThemeData theme = Theme.of(context);
+
+    Widget child = GlassTextField(
+      key: _fieldKey,
+      controller: field.controller,
+      focusNode: field.focusNode,
+      keyboardType: field.keyboardType,
+      textInputAction: field.textInputAction,
+      inputFormatters: field.inputFormatters,
+      onSubmitted: field.onSubmitted,
+      obscureText: field.obscureText,
+      enabled: field.enabled,
+      minLines: field.minLines,
+      maxLines: field.maxLines ?? 1,
+      maxLength: field.maxLength,
+      autofocus: field.autofocus,
+      onTapOutside: field.onTapOutside,
+      textStyle: field.style,
+      placeholderStyle: field.placeholderStyle,
+      onChanged: field.onChanged,
+      placeholder: decoration?.labelText ?? decoration?.hintText,
+      prefixIcon: _buildIcon(decoration?.prefixIcon),
+      suffixIcon: _buildIcon(
+        decoration?.suffixIcon ??
+            (suffixText == null
+                ? null
+                : Text(
+                    suffixText,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )),
+      ),
+      iconSpacing: 8,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      useOwnLayer:
+          context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>() ==
+          null,
+    );
+
+    if (field.onTap != null && field.enabled) {
+      child = Listener(
+        onPointerDown: _handlePointerDown,
+        onPointerUp: _handlePointerUp,
+        onPointerCancel: (_) => _downPosition = null,
+        child: child,
+      );
+    }
+
+    if (errorText != null) {
+      child = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          child,
+          Padding(
+            padding: const EdgeInsets.only(left: 8, top: 4),
+            child: Text(
+              errorText,
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.error),
+            ),
+          ),
+        ],
+      );
+    }
+    return child;
   }
 }
 

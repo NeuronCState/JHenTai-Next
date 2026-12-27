@@ -240,25 +240,25 @@ void main(List<String> args) async {
 /// for the light bending, and restrained specular edges (lower
 /// lightIntensity / ambientStrength) so buttons don't glow harshly.
 GlassThemeData _buildGlassTheme() {
-  // iOS is high-DPI (3x): the shader scales the edge specular by DPR, so the
-  // same settings render a much more prominent edge on iPhone than on macOS.
-  // Tone it down there while keeping the macOS look that reads well.
-  final bool isIOS = GetPlatform.isIOS;
+  // Phones are high-DPI (about 3x): the shader scales the edge specular by DPR, so the
+  // same settings render a much more prominent edge on phones than on desktop.
+  // Tone it down there while keeping the desktop look that reads well.
+  final bool isMobile = GetPlatform.isMobile;
   return GlassThemeData(
     light: GlassThemeVariant(
       settings: GlassThemeSettings(
         // Visible light fill so the button reads against the background.
-        glassColor: Color.fromRGBO(255, 255, 255, isIOS ? 0.15 : 0.28),
+        glassColor: Color.fromRGBO(255, 255, 255, isMobile ? 0.15 : 0.28),
         refractiveIndex: 1.8,
         // No full-perimeter rim (fresnel 0). A vertical light makes the
         // shader's mainLight + oppositeLight lobes land on the top AND bottom
-        // edges → two clear highlights, dim sides. iOS high-DPI gets a softer,
+        // edges → two clear highlights, dim sides. High-DPI phones get a softer,
         // dimmer lobe so the highlight reads as a faint hint, not a white ring.
         fresnelStrength: 0,
         lightAngle: 1.5708,
-        lightIntensity: isIOS ? 0.24 : 0.6,
+        lightIntensity: isMobile ? 0.24 : 0.6,
         ambientStrength: 0,
-        specularSharpness: isIOS ? GlassSpecularSharpness.soft : GlassSpecularSharpness.sharp,
+        specularSharpness: isMobile ? GlassSpecularSharpness.soft : GlassSpecularSharpness.sharp,
       ),
       // Kill the GlassGlow halo ring entirely — the full edge glow users saw
       // came from the glowOpacity=1 halo (glowRadius 20), not the fresnel.
@@ -266,13 +266,13 @@ GlassThemeData _buildGlassTheme() {
     ),
     dark: GlassThemeVariant(
       settings: GlassThemeSettings(
-        glassColor: Color.fromRGBO(255, 255, 255, isIOS ? 0.08 : 0.18),
+        glassColor: Color.fromRGBO(255, 255, 255, isMobile ? 0.08 : 0.18),
         refractiveIndex: 1.8,
         fresnelStrength: 0,
         lightAngle: 1.5708,
-        lightIntensity: isIOS ? 0.20 : 0.55,
+        lightIntensity: isMobile ? 0.20 : 0.55,
         ambientStrength: 0,
-        specularSharpness: isIOS ? GlassSpecularSharpness.soft : GlassSpecularSharpness.sharp,
+        specularSharpness: isMobile ? GlassSpecularSharpness.soft : GlassSpecularSharpness.sharp,
       ),
       glowColors: GlassGlowColors(glowOpacity: 0),
     ),

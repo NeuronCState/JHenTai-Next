@@ -53,6 +53,17 @@ class UIConfig {
   static const double liquidGlassNavBarHeight = 64;
   static const double liquidGlassNavBarMarginBottom = 8;
 
+  /// Transparent padding [GlassTabBar.bottom] keeps around its capsule.
+  static const double _liquidGlassNavBarInnerPadding = 20;
+
+  /// Distance from the screen edge to the bar. The bar doesn't avoid the system
+  /// navigation area by itself: its inner padding already clears a gesture
+  /// handle, but Android's 3-button navigation (48dp) needs a larger lift.
+  static double liquidGlassNavBarBottomMargin(BuildContext context) => max(
+    liquidGlassNavBarMarginBottom,
+    MediaQuery.paddingOf(context).bottom - _liquidGlassNavBarInnerPadding + 4,
+  );
+
   /// The floating glass capsule's footprint above the safe-area inset
   /// (bar height + bottom margin). 0 on desktop and non-Apple platforms.
   static double liquidGlassNavBarRaise(BuildContext context) {
@@ -188,6 +199,14 @@ class UIConfig {
   static Color onPrimaryColor(BuildContext context) =>
       Theme.of(context).colorScheme.onPrimary;
 
+  /// Low-emphasis text and icons. In Apple style [ColorScheme.outline] is the
+  /// separator gray (about 1.4:1 on the page background), so use the secondary
+  /// label colour there instead.
+  static Color secondaryTextColor(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return ThemeConfig.isApple ? scheme.onSurfaceVariant : scheme.outline;
+  }
+
   static Color backGroundColor(BuildContext context) =>
       Theme.of(context).colorScheme.surface;
 
@@ -309,7 +328,7 @@ class UIConfig {
       Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.2);
 
   static Color galleryCardTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
   static const double galleryCardTagsHeight = 70;
 
   static const double dashboardCardSize = 210;
@@ -347,13 +366,13 @@ class UIConfig {
   static const double loginPageTextHintSize = 13;
 
   static Color loginPageTextHintColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static Color loginPagePrefixIconColor(BuildContext context) =>
       Theme.of(context).colorScheme.onSurfaceVariant;
 
   static Color loginPageFormHintColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static Color loginPageIndicatorColor(BuildContext context) =>
       Theme.of(context).colorScheme.surface;
@@ -371,13 +390,13 @@ class UIConfig {
   static const double detailsPageUploaderTextSize = 11;
 
   static TextStyle detailsPageSubTitleTextStyle(BuildContext context) =>
-      TextStyle(fontSize: 9, color: Theme.of(context).colorScheme.outline);
+      TextStyle(fontSize: 9, color: secondaryTextColor(context));
 
   static Color detailsPageUploaderTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static Color detailsPageIconColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
   static const double detailsPageInfoIconSize = 12;
   static const double detailsPageInfoTextSize = 10;
   static const double detailsPageRatingTextSize = 12;
@@ -406,7 +425,7 @@ class UIConfig {
   static const double detailsPageCommentsWidth = 300;
 
   static Color detailsPageThumbnailIndexColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static const double detailsPageThumbnailHeight = 200;
   static const double detailsPageThumbnailWidth = 150;
@@ -453,7 +472,7 @@ class UIConfig {
   static const double downloadPageCardTextSize = 11;
 
   static Color downloadPageCardTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
   static const double downloadPageProgressIndicatorHeight = 3;
 
   static Color downloadPageProgressIndicatorColor(BuildContext context) =>
@@ -586,7 +605,7 @@ class UIConfig {
 
   /// Dashboard page
   static Color dashboardPageSeeAllTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static Color dashboardPageArrowButtonColor(BuildContext context) =>
       Theme.of(context).colorScheme.primary;
@@ -621,7 +640,7 @@ class UIConfig {
   static const double commentAuthorTextSizeInCommentPage = 13;
 
   static Color commentUnknownAuthorTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static Color commentOtherAuthorTextColor(BuildContext context) =>
       Theme.of(context).colorScheme.onSecondaryContainer;
@@ -632,7 +651,7 @@ class UIConfig {
   static const double commentTimeTextSizeInCommentPage = 10;
 
   static Color commentTimeTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
   static const double commentBodyTextSizeInDetailPage = 12;
   static const double commentBodyTextSizeInCommentPage = 12;
 
@@ -646,16 +665,12 @@ class UIConfig {
       Theme.of(context).colorScheme.error;
 
   static Color commentButtonColor(BuildContext context) =>
-      ThemeConfig.isApple
-          // outline (separator gray) is nearly invisible on the glass card;
-          // use a medium-contrast label instead.
-          ? Theme.of(context).colorScheme.onSurfaceVariant
-          : Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
   static const double commentScoreSizeInDetailPage = 10;
   static const double commentScoreSizeInCommentPage = 10;
 
   static Color commentFooterTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static const double commentLinkFontSize = 12;
   static const Color commentLinkColor = Colors.blue;
@@ -679,11 +694,11 @@ class UIConfig {
 
   /// Setting page
   static Color settingPageLayoutSelectorUnSupportColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline.withValues(alpha: 0.5);
+      secondaryTextColor(context).withValues(alpha: 0.5);
   static const double settingPageListTileSubTitleTextSize = 12;
 
   static Color settingPageListTileSubTitleColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static TextStyle settingPageListTileTrailingTextStyle(BuildContext context) =>
       TextStyle(color: onBackGroundColor(context), fontSize: 14);
@@ -735,7 +750,7 @@ class UIConfig {
 
   /// Loading state indicator
   static Color loadingStateIndicatorButtonColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   /// Download dialog
   static const double downloadDialogWidth = 230;
@@ -759,7 +774,7 @@ class UIConfig {
   static const double archiveParseSourceSelectDialogHeight = 140;
 
   static Color archiveDialogCostTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   /// tagSet dialog
   static const double tagSetDialogBodyHeight = 230;
@@ -770,7 +785,7 @@ class UIConfig {
   static const double hhDialogTextButtonWidth = 60;
 
   static Color hhDialogCostTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   /// Favorite dialog
   static const double favoriteDialogHeight = 400;
@@ -778,7 +793,7 @@ class UIConfig {
   static const double favoriteDialogTrailingTextSize = 12;
 
   static Color favoriteDialogCountTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline;
+      secondaryTextColor(context);
 
   static Color favoriteDialogTileColor(BuildContext context) =>
       Theme.of(context).colorScheme.secondaryContainer;
@@ -843,7 +858,7 @@ class UIConfig {
       Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6);
 
   static Color searchConfigDialogFieldHintTextColor(BuildContext context) =>
-      Theme.of(context).colorScheme.outline.withValues(alpha: 0.5);
+      secondaryTextColor(context).withValues(alpha: 0.5);
 
   static Color searchConfigDialogHintTextColor = Colors.grey.shade600;
 

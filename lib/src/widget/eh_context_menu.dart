@@ -75,6 +75,10 @@ Future<void> showEHContextMenu(
       actions[selected].onTap?.call();
     }
   } else if (ThemeConfig.isApple) {
+    // [showGlassActionSheet] runs onPressed *before* popping the top route, so
+    // an action that opens a dialog would have that dialog closed instead of
+    // the sheet. Only record the choice here and run it once the sheet is gone.
+    EHContextMenuAction? selected;
     await showGlassActionSheet<void>(
       context: context,
       settings: UIConfig.glassDialogSettings(context),
@@ -86,11 +90,12 @@ Future<void> showEHContextMenu(
             style: action.color == UIConfig.alertColor(context)
                 ? GlassActionSheetStyle.destructive
                 : GlassActionSheetStyle.defaultStyle,
-            onPressed: () => action.onTap?.call(),
+            onPressed: () => selected = action,
           ),
       ],
       cancelLabel: 'cancel'.tr,
     );
+    selected?.onTap?.call();
   } else {
     showCupertinoModalPopup(
       context: context,

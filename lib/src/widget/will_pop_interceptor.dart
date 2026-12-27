@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/pages/home_page.dart';
+import 'package:jhentai/src/pages/layout/mobile_v2/mobile_layout_page_v2_logic.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 
@@ -42,6 +43,9 @@ class _WillPopInterceptorState extends State<WillPopInterceptor> {
   /// system back
   Future<bool> _handlePopApp() {
     if (styleSetting.isInMobileLayout) {
+      if (_closeTransientLayer()) {
+        return Future.value(false);
+      }
       return _handleDoubleTapPopApp();
     }
 
@@ -52,6 +56,9 @@ class _WillPopInterceptorState extends State<WillPopInterceptor> {
       }
       if (Get.global(leftV2).currentState?.canPop() == true) {
         popLeftRoute();
+        return Future.value(false);
+      }
+      if (_closeTransientLayer()) {
         return Future.value(false);
       }
       return _handleDoubleTapPopApp();
@@ -71,6 +78,9 @@ class _WillPopInterceptorState extends State<WillPopInterceptor> {
 
     return _handleDoubleTapPopApp();
   }
+
+  bool _closeTransientLayer() =>
+      Get.isRegistered<MobileLayoutPageV2Logic>() && Get.find<MobileLayoutPageV2Logic>().closeTransientLayer();
 
   /// double tap back button to exit app
   Future<bool> _handleDoubleTapPopApp() {

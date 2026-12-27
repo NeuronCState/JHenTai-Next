@@ -12,12 +12,22 @@ class EHAppleContentShiftDrawer extends StatefulWidget {
     required this.content,
     this.width = 278,
     this.onOpenChanged,
+    this.gestureEnabled = true,
+    this.edgeDragWidth = double.infinity,
   });
 
   final Widget panel;
   final Widget content;
   final double width;
   final ValueChanged<bool>? onOpenChanged;
+
+  /// Whether the closed drawer can be opened with a swipe. An open drawer can
+  /// always be swiped shut.
+  final bool gestureEnabled;
+
+  /// Width of the area, measured from the left safe edge, in which the opening
+  /// swipe may start.
+  final double edgeDragWidth;
 
   @override
   State<EHAppleContentShiftDrawer> createState() =>
@@ -36,6 +46,15 @@ class EHAppleContentShiftDrawerState
   bool _lastOpen = false;
 
   bool get _isOpen => _controller.value > 0.5;
+
+  /// Whether any part of the panel is currently revealed.
+  bool get isOpen => _controller.value > 0.01;
+
+  bool _canStartDrag(Offset localPosition) =>
+      isOpen ||
+      (widget.gestureEnabled &&
+          localPosition.dx <=
+              widget.edgeDragWidth + MediaQuery.paddingOf(context).left);
 
   @override
   void initState() {
@@ -85,10 +104,9 @@ class EHAppleContentShiftDrawerState
       open();
     } else if (velocity < -300) {
       close();
-    } else if (_controller.value < 0.08) {
-      close();
     } else {
-      _controller.stop();
+      // Always settle: a half-revealed panel is neither usable nor closed.
+      _isOpen ? open() : close();
     }
   }
 
@@ -98,7 +116,7 @@ class EHAppleContentShiftDrawerState
       animation: _controller,
       builder: (context, _) {
         final double shift = _controller.value * widget.width;
-        final bool open = _controller.value > 0.01;
+        final bool open = isOpen;
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -113,7 +131,8 @@ class EHAppleContentShiftDrawerState
                       >(
                         () => _DirectionalHorizontalDragGestureRecognizer(
                           openingDirection: 1,
-                          isOpen: () => _controller.value > 0.01,
+                          isOpen: () => isOpen,
+                          canStartDrag: _canStartDrag,
                         ),
                         (recognizer) {
                           recognizer
@@ -138,7 +157,12 @@ class EHAppleContentShiftDrawerState
                             ]
                           : null,
                     ),
-                    child: widget.content,
+                    // While open, a tap on the shifted page only closes the
+                    // drawer instead of reaching the cards underneath.
+                    child: AbsorbPointer(
+                      absorbing: open,
+                      child: widget.content,
+                    ),
                   ),
                 ),
               ),
@@ -194,11 +218,17 @@ class _DirectionalHorizontalDragGestureRecognizer
   _DirectionalHorizontalDragGestureRecognizer({
     required this.openingDirection,
     required this.isOpen,
+    required this.canStartDrag,
   });
 
   final double openingDirection;
   final bool Function() isOpen;
+  final bool Function(Offset localPosition) canStartDrag;
   bool _checkedDirection = false;
+
+  @override
+  bool isPointerAllowed(PointerEvent event) =>
+      canStartDrag(event.localPosition) && super.isPointerAllowed(event);
 
   @override
   void handleEvent(PointerEvent event) {

@@ -50,6 +50,16 @@ class DashboardPageLogic extends BasePageLogic {
     super.onClose();
   }
 
+  /// Closes the Apple quick-search overlay. Returns false if it wasn't open.
+  bool closeSearchOverlay() {
+    if (!state.searchVisible.value) {
+      return false;
+    }
+    state.searchVisible.value = false;
+    state.searchFocusNode.unfocus();
+    return true;
+  }
+
   Future<void> loadRanklist() async {
     if (state.ranklistLoadingState == LoadingState.loading) {
       return;

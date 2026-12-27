@@ -49,6 +49,10 @@ class IconTextButton extends StatelessWidget {
       height: height,
       width: width,
       child: GestureDetector(
+        // The Apple branch's IconButton covers only the glass circle; make the
+        // label tappable too, as it is in Material mode.
+        behavior: ThemeConfig.isApple ? HitTestBehavior.opaque : null,
+        onTap: ThemeConfig.isApple ? onPressed : null,
         onLongPress: onLongPress,
         onSecondaryTap: onSecondaryTap,
         // Apple style: a glass circular icon button with the label beneath it.

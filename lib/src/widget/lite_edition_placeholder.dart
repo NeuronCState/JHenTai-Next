@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 
 /// Shown in place of AI settings which the Lite edition does not ship.
@@ -15,7 +16,7 @@ class LiteEditionPlaceholder extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(Icons.extension_off, size: 48, color: theme.colorScheme.outline),
+            Icon(Icons.extension_off, size: 48, color: UIConfig.secondaryTextColor(context)),
             const SizedBox(height: 16),
             Text(
               'liteEditionUnavailableTitle'.tr,
@@ -27,7 +28,7 @@ class LiteEditionPlaceholder extends StatelessWidget {
               'liteEditionUnavailableHint'.tr,
               textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.outline,
+                color: UIConfig.secondaryTextColor(context),
               ),
             ),
           ],

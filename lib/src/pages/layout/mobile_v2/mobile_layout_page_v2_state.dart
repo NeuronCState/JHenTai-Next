@@ -6,6 +6,8 @@ import 'package:jhentai/src/pages/gallery/dashboard/dashboard_page_logic.dart';
 import 'package:jhentai/src/pages/gallery/dashboard/simple/simple_dashboard_page_logic.dart';
 import 'package:jhentai/src/pages/search/mobile_v2/search_page_mobile_v2.dart';
 
+import 'package:jhentai/src/widget/eh_apple_content_shift_drawer.dart';
+
 import '../../../mixin/double_tap_to_refresh_state_mixin.dart';
 import '../../../model/tab_bar_icon.dart';
 import '../../../routes/routes.dart';
@@ -37,6 +39,10 @@ class MobileLayoutPageV2State with DoubleTapToRefreshStateMixin {
   int get selectedDrawerTabOrder => icons.where((icon) => icon.shouldRender).toList().indexWhere((icon) => icon.name == icons[selectedDrawerTabIndex].name);
 
   static GlobalKey<ScaffoldState> scaffoldKey = GlobalKey();
+
+  /// Apple mode's content-shift drawer. Hosted here so the system back button
+  /// can close it and so it survives rebuilds of the stateless layout page.
+  final GlobalKey<EHAppleContentShiftDrawerState> appleDrawerKey = GlobalKey();
 
   MobileLayoutPageV2State() {
     icons = [

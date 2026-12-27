@@ -1,10 +1,13 @@
-import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/extension/list_extension.dart';
+import 'package:jhentai/src/model/tab_bar_icon.dart';
+import 'package:jhentai/src/pages/gallery/dashboard/dashboard_page_logic.dart';
 import 'package:jhentai/src/pages/layout/mobile_v2/mobile_layout_page_v2_state.dart';
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/utils/route_util.dart';
+import 'package:jhentai/src/widget/eh_apple_content_shift_drawer.dart';
 
 import '../../../mixin/double_tap_to_refresh_logic_mixin.dart';
 import '../../../setting/preference_setting.dart';
@@ -41,6 +44,35 @@ class MobileLayoutPageV2Logic extends GetxController with DoubleTapToRefreshLogi
     super.onClose();
     hideBottomBarLister?.dispose();
     state.scrollController.dispose();
+  }
+
+  /// Closes the topmost transient layer (drawers, quick-search overlay) for the
+  /// system back button. Returns false when there was nothing to close.
+  ///
+  /// The layout's [PopScope] blocks every pop on Android, which also bypasses
+  /// the [LocalHistoryEntry] Material drawers rely on, so close them by hand.
+  bool closeTransientLayer() {
+    final ScaffoldState? scaffold = MobileLayoutPageV2State.scaffoldKey.currentState;
+    if (scaffold?.isEndDrawerOpen ?? false) {
+      scaffold!.closeEndDrawer();
+      return true;
+    }
+    if (scaffold?.isDrawerOpen ?? false) {
+      scaffold!.closeDrawer();
+      return true;
+    }
+
+    final EHAppleContentShiftDrawerState? appleDrawer = state.appleDrawerKey.currentState;
+    if (appleDrawer?.isOpen ?? false) {
+      appleDrawer!.close();
+      return true;
+    }
+
+    final bool dashboardVisible =
+        state.selectedNavigationIndex == 0 && state.icons[state.selectedDrawerTabIndex].name == TabBarIconNameEnum.home;
+    return dashboardVisible &&
+        Get.isRegistered<DashboardPageLogic>() &&
+        Get.find<DashboardPageLogic>().closeSearchOverlay();
   }
 
   void handleTapTabBarButton(int index) {
