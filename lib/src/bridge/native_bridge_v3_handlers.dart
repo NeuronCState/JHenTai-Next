@@ -7,6 +7,9 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
+import 'package:jhentai/src/network/network_route.dart';
+import 'package:jhentai/src/service/image_route_service.dart';
+import 'package:jhentai/src/service/schedule_service.dart';
 import 'package:jhentai/src/bridge/native_bridge_models.dart';
 import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/database/dao/dio_cache_dao.dart';
@@ -60,6 +63,9 @@ import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/inference/onnx_whisper_asr_service.dart';
 import 'package:jhentai/src/service/path_service.dart';
+import 'package:jhentai/src/service/proxy_core/mihomo_core.dart' show ProxyNode;
+import 'package:jhentai/src/service/proxy_core/proxy_exit_checker.dart';
+import 'package:jhentai/src/service/proxy_core/proxy_subscription_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
 import 'package:jhentai/src/service/windows_service.dart';
@@ -643,6 +649,8 @@ class NativeBridgeV3Handlers {
       'avatarImgUrl': userSetting.avatarImgUrl.value,
       'site': ehSetting.site.value,
       'cookieCount': cookieCount,
+      'dailyClaim': preferenceSetting.showDawnInfo.value,
+      'lastDailyReward': preferenceSetting.lastDawnReward.value,
     };
   }
 
@@ -1133,6 +1141,106 @@ class NativeBridgeV3Handlers {
       );
     }
     return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleNetworkGetImageRoutes() async {
+    if (ProxySubscriptionService.isSupported) {
+      await proxySubscriptionService.load();
+    }
+    return _imageRoutesState();
+  }
+
+  /// Returns at once; the native page polls the state while a task runs.
+  Map<String, dynamic> handleNetworkImageRouteAction(
+    Map<String, dynamic> args,
+  ) {
+    final ProxySubscriptionService service = proxySubscriptionService;
+    switch (args['action']) {
+      case 'import':
+        unawaited(service.importAndCheck(args['url']?.toString() ?? ''));
+      case 'check':
+        unawaited(service.check());
+      case 'remove':
+        unawaited(service.remove());
+      case 'cancel':
+        service.cancel();
+      case 'measureLocal':
+        unawaited(imageRouteService.measure());
+      case 'setConcurrency' when args['value'] is num:
+        unawaited(service.setConcurrency((args['value'] as num).toInt()));
+      default:
+        throw PlatformException(
+          code: 'INVALID_ARGUMENT',
+          message: 'Unknown image route action',
+        );
+    }
+    return _imageRoutesState();
+  }
+
+  Map<String, dynamic> _imageRoutesState() {
+    Map<String, dynamic> row(
+      String id,
+      String kind,
+      ProxyNodeResult? result, {
+      String? name,
+      required bool active,
+      required bool pending,
+      bool sameExit = false,
+    }) => <String, dynamic>{
+      'id': id,
+      'name': name,
+      'kind': kind,
+      'status': result?.status.name,
+      'latencyMs': result?.latency?.inMilliseconds,
+      'bytesPerSecond': result?.bytesPerSecond,
+      'active': active,
+      'sameExit': sameExit,
+      'pending': pending && result == null,
+    };
+    final ProxySubscriptionService service = proxySubscriptionService;
+    return <String, dynamic>{
+      'concurrency': networkSetting.routeConcurrency.value,
+      'maxConcurrency': NetworkSetting.maxRouteConcurrency,
+      'isMeasuring': imageRouteService.isMeasuring,
+      'testedAtMs': imageRouteService.testedAt?.millisecondsSinceEpoch,
+      'local': <Map<String, dynamic>>[
+        for (final NetworkRoute route in imageRouteService.localRoutes)
+          row(
+            route.id,
+            imageRouteService.isDirect(route)
+                ? 'direct'
+                : networkSetting.proxyType.value.name,
+            imageRouteService.results[route],
+            active: imageRouteService.isActive(route),
+            pending: imageRouteService.isMeasuring,
+          ),
+      ],
+      if (ProxySubscriptionService.isSupported)
+        'subscription': <String, dynamic>{
+          'phase': service.phase.name,
+          'error': service.error?.name,
+          'host': service.host,
+          'coreProgress': service.coreProgress,
+          'nodeCount': service.nodeCount,
+          'checkedCount': service.checkedCount,
+          'measuredCount': service.measuredCount,
+          'testedAtMs': service.testedAt?.millisecondsSinceEpoch,
+          'isRetesting': service.isRetesting,
+          'rows': <Map<String, dynamic>>[
+            for (final (ProxyNode node, ProxyNodeResult? result)
+                in service.rows)
+              row(
+                node.name,
+                'node',
+                result,
+                name: node.name,
+                active: result != null && service.isActive(result),
+                pending: service.isBusy,
+                sameExit: result != null && service.isSameExit(result),
+              ),
+          ],
+        },
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -4556,6 +4664,15 @@ class NativeBridgeV3Handlers {
             values['showComments'] as bool,
           );
           updatedKeys.add('showComments');
+        }
+        if (values['showDawnInfo'] is bool) {
+          await preferenceSetting.saveShowDawnInfo(
+            values['showDawnInfo'] as bool,
+          );
+          if (values['showDawnInfo'] == true) {
+            await scheduleService.checkEHEvent();
+          }
+          updatedKeys.add('showDawnInfo');
         }
         break;
 

@@ -118,6 +118,7 @@ class NativeImageResolver {
       url: url,
       path: targetPath,
       deleteOnError: true,
+      useAllRoutes: true,
     );
   }
 

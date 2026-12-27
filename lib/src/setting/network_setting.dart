@@ -47,7 +47,13 @@ class NetworkSetting
       enableSmartCache.isTrue
           ? smartCacheRetention.value
           : fallbackImageCacheExpireDuration;
-  RxBool enableDomainFronting = false.obs;
+  RxBool enableDomainFronting = true.obs;
+
+  /// How many routes carry images at once: the best tested ones of this
+  /// device's own routes and the proxy subscription. One turns this off, since
+  /// the direct route shows the device's own address.
+  RxInt routeConcurrency = 1.obs;
+  static const int maxRouteConcurrency = 4;
   Rx<JProxyType> proxyType = JProxyType.system.obs;
   RxString proxyAddress = 'localhost:1080'.obs;
   RxnString proxyUsername = RxnString();
@@ -115,6 +121,8 @@ class NetworkSetting
                 smartCacheEvictPolicy.value.index];
     enableDomainFronting.value =
         map['enableDomainFronting'] ?? enableDomainFronting.value;
+    routeConcurrency.value =
+        map['routeConcurrency'] ?? routeConcurrency.value;
     proxyType.value =
         JProxyType.values[map['proxyType'] ?? proxyType.value.index];
     proxyAddress.value = map['proxyAddress'] ?? proxyAddress.value;
@@ -133,6 +141,7 @@ class NetworkSetting
       'smartCacheMaxSizeMB': smartCacheMaxSizeMB.value,
       'smartCacheEvictPolicy': smartCacheEvictPolicy.value.index,
       'enableDomainFronting': enableDomainFronting.value,
+      'routeConcurrency': routeConcurrency.value,
       'proxyType': proxyType.value.index,
       'proxyAddress': proxyAddress.value,
       'proxyUsername': proxyUsername.value,
@@ -175,6 +184,12 @@ class NetworkSetting
   Future<void> saveEnableDomainFronting(bool enableDomainFronting) async {
     log.debug('saveEnableDomainFronting:$enableDomainFronting');
     this.enableDomainFronting.value = enableDomainFronting;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveRouteConcurrency(int value) async {
+    log.debug('saveRouteConcurrency:$value');
+    routeConcurrency.value = value.clamp(1, maxRouteConcurrency);
     await saveBeanConfig();
   }
 

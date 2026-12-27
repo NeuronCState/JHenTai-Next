@@ -42,7 +42,12 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
   Rx<SearchBehaviour> searchBehaviour = SearchBehaviour.inheritAll.obs;
   RxBool showR18GImageDirectly = false.obs;
   RxBool showUtcTime = false.obs;
+  /// Claims the daily "Dawn of a New Day" reward and shows what it gave.
   RxBool showDawnInfo = false.obs;
+
+  /// `<member id>:<UTC date>` of the last claim, and the site's message.
+  String? lastDawnKey;
+  RxnString lastDawnReward = RxnString();
   RxBool showHVInfo = false.obs;
   RxBool useBuiltInBlockedUsers = true.obs;
   Rx<DownloadPageGalleryType> defaultDownloadTab = DownloadPageGalleryType.download.obs;
@@ -92,6 +97,8 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
     launchInFullScreen.value = map['launchInFullScreen'] ?? launchInFullScreen.value;
     showUtcTime.value = map['showUtcTime'] ?? showUtcTime.value;
     showDawnInfo.value = map['showDawnInfo'] ?? showDawnInfo.value;
+    lastDawnKey = map['lastDawnKey'] ?? lastDawnKey;
+    lastDawnReward.value = map['lastDawnReward'] ?? lastDawnReward.value;
     showHVInfo.value = map['showHVInfo'] ?? showHVInfo.value;
     useBuiltInBlockedUsers.value = map['useBuiltInBlockedUsers'] ?? useBuiltInBlockedUsers.value;
     defaultDownloadTab.value = _enumAt(
@@ -136,6 +143,8 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
       'launchInFullScreen': launchInFullScreen.value,
       'showUtcTime': showUtcTime.value,
       'showDawnInfo': showDawnInfo.value,
+      'lastDawnKey': lastDawnKey,
+      'lastDawnReward': lastDawnReward.value,
       'showHVInfo': showHVInfo.value,
       'useBuiltInBlockedUsers': useBuiltInBlockedUsers.value,
       'defaultDownloadTab': defaultDownloadTab.value.index,
@@ -296,6 +305,13 @@ class PreferenceSetting with JHLifeCircleBeanWithConfigStorage implements JHLife
     await saveBeanConfig();
   }
   
+  Future<void> saveDawnClaim(String key, String? reward) async {
+    lastDawnKey = key;
+    // Null when the day was already claimed elsewhere, e.g. in a browser.
+    lastDawnReward.value = reward ?? lastDawnReward.value;
+    await saveBeanConfig();
+  }
+
   Future<void> saveShowDawnInfo(bool showDawnInfo) async {
     log.debug('saveShowDawnInfo:$showDawnInfo');
     this.showDawnInfo.value = showDawnInfo;

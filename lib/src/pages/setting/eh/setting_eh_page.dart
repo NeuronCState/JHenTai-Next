@@ -72,15 +72,27 @@ class _SettingEHPageState extends State<SettingEHPage> {
       appBar: EHAppBar(centerTitle: true, title: Text('ehSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
+          showMaterialSections: true,
           groups: [
             EHAppleSettingsGroup(
+              title: 'site'.tr,
               children: [
                 _buildSiteSegmentControl(),
                 _buildRedirect2EH(),
-                _buildProfile(),
-                _buildSiteSetting(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecAccountData'.tr,
+              children: [
                 _buildImageLimit(),
                 _buildAssets(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecSiteConfig'.tr,
+              children: [
+                _buildProfile(),
+                _buildSiteSetting(),
                 _buildMyTags(),
               ],
             ),

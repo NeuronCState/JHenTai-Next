@@ -22,8 +22,8 @@ public struct DownloadSettingsView: View {
                     Button(l10n.t("retry")) { Task { await loadDownload() } }
                 }
             }
-            Section(l10n.t("download")) {
-                #if os(macOS)
+            #if os(macOS)
+            Section(l10n.t("settingSecStorage")) {
                 Button {
                     Task {
                         do {
@@ -36,13 +36,10 @@ public struct DownloadSettingsView: View {
                 } label: {
                     LabeledContent(l10n.t("singleImageSavePath"), value: values["singleImageSavePath"]?.stringValue ?? "")
                 }
-                #endif
+            }
+            #endif
 
-                Toggle(
-                    l10n.t("downloadOriginalImageByDefault"),
-                    isOn: boolBinding("downloadOriginalImageByDefault", defaultValue: false)
-                )
-
+            Section(l10n.t("settingSecSpeed")) {
                 Stepper(
                     "\(l10n.t("downloadTaskConcurrency")): \(values["downloadTaskConcurrency"]?.intValue ?? 6)",
                     value: intBinding("downloadTaskConcurrency", defaultValue: 6),
@@ -57,6 +54,13 @@ public struct DownloadSettingsView: View {
                 Toggle(
                     l10n.t("restoreTasksAutomatically"),
                     isOn: boolBinding("restoreTasksAutomatically", defaultValue: false)
+                )
+            }
+
+            Section(l10n.t("settingSecContent")) {
+                Toggle(
+                    l10n.t("downloadOriginalImageByDefault"),
+                    isOn: boolBinding("downloadOriginalImageByDefault", defaultValue: false)
                 )
 
                 Toggle(

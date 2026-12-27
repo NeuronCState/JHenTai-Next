@@ -145,6 +145,8 @@ class NativeBridgeMethod {
   // Network & Proxy (v3)
   static const String networkGetProxyConfig = 'network.getProxyConfig';
   static const String networkSaveProxyConfig = 'network.saveProxyConfig';
+  static const String networkGetImageRoutes = 'network.getImageRoutes';
+  static const String networkImageRouteAction = 'network.imageRouteAction';
 
   // LAN Sharing (v3 + Handoff)
   static const String lanRemoteDownloadGallery = 'lan.remoteDownloadGallery';

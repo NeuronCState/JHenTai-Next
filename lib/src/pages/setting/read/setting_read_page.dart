@@ -49,9 +49,66 @@ class SettingReadPage extends StatelessWidget {
       appBar: EHAppBar(centerTitle: true, title: Text('readSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
+          showMaterialSections: true,
           safeArea: true,
           groups: [
             EHAppleSettingsGroup(
+              title: 'settingSecDirection'.tr,
+              children: [
+                if (GetPlatform.isMobile)
+                  EHAppleExpandableSwitchListTile(
+                    title: Text('enableOrientationSpecificReadDirection'.tr),
+                    subtitle: Text(
+                      'enableOrientationSpecificReadDirectionHint'.tr,
+                    ),
+                    value: readSetting
+                        .enableOrientationSpecificReadDirection.value,
+                    onChanged:
+                        readSetting.saveEnableOrientationSpecificReadDirection,
+                    children: [
+                      _buildPortraitReadDirection(),
+                      _buildLandscapeReadDirection(),
+                      if (readSetting.portraitReadDirection.value ==
+                          ReadDirection.top2bottomList)
+                        _buildPortraitImageRegionWidthRatio(context),
+                      if (readSetting.landscapeReadDirection.value ==
+                          ReadDirection.top2bottomList)
+                        _buildLandscapeImageRegionWidthRatio(context),
+                    ],
+                  ).center(),
+                if (!GetPlatform.isMobile ||
+                    readSetting.enableOrientationSpecificReadDirection.isFalse)
+                  _buildReadDirection().center(),
+                _buildAutoDetectWebtoon().center(),
+                if (GetPlatform.isMobile) _buildDeviceDirection().center(),
+                if (GetPlatform.isMobile &&
+                    readSetting
+                        .enableOrientationSpecificReadDirection.isTrue) ...[
+                  if (readSetting.portraitReadDirection.value ==
+                          ReadDirection.left2rightDoubleColumn ||
+                      readSetting.portraitReadDirection.value ==
+                          ReadDirection.right2leftDoubleColumn)
+                    _buildPortraitDisplayFirstPageAlone()
+                        .fadeIn(const Key('portraitDisplayFirstPageAlone'))
+                        .center(),
+                  if (readSetting.landscapeReadDirection.value ==
+                          ReadDirection.left2rightDoubleColumn ||
+                      readSetting.landscapeReadDirection.value ==
+                          ReadDirection.right2leftDoubleColumn)
+                    _buildLandscapeDisplayFirstPageAlone()
+                        .fadeIn(const Key('landscapeDisplayFirstPageAlone'))
+                        .center(),
+                ],
+                if (!GetPlatform.isMobile ||
+                    readSetting.enableOrientationSpecificReadDirection.isFalse)
+                  if (readSetting.isInDoubleColumnReadDirection)
+                    _buildDisplayFirstPageAlone()
+                        .fadeIn(const Key('displayFirstPageAloneGlobally'))
+                        .center(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecDisplay'.tr,
               children: [
                 if (GetPlatform.isMobile || GetPlatform.isWindows)
                   _buildEnableImmersiveMode().center(),
@@ -63,16 +120,38 @@ class SettingReadPage extends StatelessWidget {
                     onChanged: readSetting.saveEnableCustomReadBrightness,
                     children: [_buildCustomReadBrightness()],
                   ).center(),
+                _buildReaderBackground().center(),
                 _buildShowThumbnails().center(),
                 _buildShowScrollBar().center(),
                 _buildShowStatusInfo().center(),
+                _buildEnableBottomMenu().center(),
                 if (GetPlatform.isMobile)
                   _buildEnableTranslationFloatingBall().center(),
                 if (GetPlatform.isMobile)
                   _buildEnableBookmarkFloatingBall().center(),
+                if (GetPlatform.isMobile &&
+                        readSetting
+                            .enableOrientationSpecificReadDirection.isTrue
+                    ? (readSetting.portraitReadDirection.value ==
+                            ReadDirection.top2bottomList ||
+                        readSetting.landscapeReadDirection.value ==
+                            ReadDirection.top2bottomList)
+                    : readSetting.readDirection.value ==
+                        ReadDirection.top2bottomList)
+                  _buildNotchOptimization().center(),
+                if (!GetPlatform.isMobile ||
+                    readSetting.enableOrientationSpecificReadDirection.isFalse)
+                  if (readSetting.readDirection.value ==
+                      ReadDirection.top2bottomList)
+                    _buildImageRegionWidthRatio(context).center(),
+                _buildImageSpace().center(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecPaging'.tr,
+              children: [
                 if (GetPlatform.isMobile)
                   _buildEnablePageTurnByVolumeKeys().center(),
-                _buildReaderBackground().center(),
                 _buildEnablePageTurnAnime().center(),
                 if (readSetting.enablePageTurnAnime.isFalse &&
                     !readSetting.isEveryInListReadDirection)
@@ -111,65 +190,23 @@ class SettingReadPage extends StatelessWidget {
                     ),
                   ).center(),
                 _buildEnableTapDragToScaleUp().center(),
-                _buildEnableBottomMenu().center(),
-                _buildEnableAutoSwitchGallery().center(),
                 _buildTapZoneStyle(context).center(),
-                EHAppleExpandableSwitchListTile(
-                  title: Text('enableImageMaxKilobytes'.tr),
-                  value: readSetting.enableMaxImageKilobyte.value,
-                  onChanged: readSetting.saveEnableMaxImageKilobyte,
-                  children: [_buildImageMaxKilobytes(context)],
-                ).center(),
-                if (GetPlatform.isDesktop)
-                  EHAppleExpandableSwitchListTile(
-                    title: Text('useThirdPartyViewer'.tr),
-                    value: readSetting.useThirdPartyViewer.value,
-                    onChanged: readSetting.saveUseThirdPartyViewer,
-                    children: [_buildThirdPartyViewerPath()],
-                  ).center(),
                 if (GetPlatform.isDesktop)
                   _buildKeyboardShortcuts(context).center(),
-                if (GetPlatform.isMobile) _buildDeviceDirection().center(),
-                if (GetPlatform.isMobile)
-                  EHAppleExpandableSwitchListTile(
-                    title: Text('enableOrientationSpecificReadDirection'.tr),
-                    subtitle: Text(
-                      'enableOrientationSpecificReadDirectionHint'.tr,
-                    ),
-                    value: readSetting
-                        .enableOrientationSpecificReadDirection.value,
-                    onChanged:
-                        readSetting.saveEnableOrientationSpecificReadDirection,
-                    children: [
-                      _buildPortraitReadDirection(),
-                      _buildLandscapeReadDirection(),
-                      if (readSetting.portraitReadDirection.value ==
-                          ReadDirection.top2bottomList)
-                        _buildPortraitImageRegionWidthRatio(context),
-                      if (readSetting.landscapeReadDirection.value ==
-                          ReadDirection.top2bottomList)
-                        _buildLandscapeImageRegionWidthRatio(context),
-                    ],
-                  ).center(),
-                if (!GetPlatform.isMobile ||
-                    readSetting.enableOrientationSpecificReadDirection.isFalse)
-                  _buildReadDirection().center(),
-                _buildAutoDetectWebtoon().center(),
-                if (GetPlatform.isMobile &&
-                        readSetting
-                            .enableOrientationSpecificReadDirection.isTrue
-                    ? (readSetting.portraitReadDirection.value ==
-                            ReadDirection.top2bottomList ||
-                        readSetting.landscapeReadDirection.value ==
-                            ReadDirection.top2bottomList)
-                    : readSetting.readDirection.value ==
-                        ReadDirection.top2bottomList)
-                  _buildNotchOptimization().center(),
-                if (!GetPlatform.isMobile ||
-                    readSetting.enableOrientationSpecificReadDirection.isFalse)
-                  if (readSetting.readDirection.value ==
-                      ReadDirection.top2bottomList)
-                    _buildImageRegionWidthRatio(context).center(),
+                if (readSetting.isInListReadDirection)
+                  _buildAutoModeStyle()
+                      .fadeIn(const Key('autoModeStyle'))
+                      .center(),
+                if (readSetting.isInListReadDirection)
+                  _buildTurnPageMode()
+                      .fadeIn(const Key('turnPageMode'))
+                      .center(),
+                _buildEnableAutoSwitchGallery().center(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecLoading'.tr,
+              children: [
                 if (readSetting.isInListReadDirection)
                   _buildPreloadDistanceInOnlineMode(context).center(),
                 if (readSetting.isInListReadDirection)
@@ -184,39 +221,19 @@ class SettingReadPage extends StatelessWidget {
                       .center(),
                 _buildFailedImageRetryScope().center(),
                 _buildImageTimeoutRetry().center(),
-                if (GetPlatform.isMobile &&
-                    readSetting
-                        .enableOrientationSpecificReadDirection.isTrue) ...[
-                  if (readSetting.portraitReadDirection.value ==
-                          ReadDirection.left2rightDoubleColumn ||
-                      readSetting.portraitReadDirection.value ==
-                          ReadDirection.right2leftDoubleColumn)
-                    _buildPortraitDisplayFirstPageAlone()
-                        .fadeIn(const Key('portraitDisplayFirstPageAlone'))
-                        .center(),
-                  if (readSetting.landscapeReadDirection.value ==
-                          ReadDirection.left2rightDoubleColumn ||
-                      readSetting.landscapeReadDirection.value ==
-                          ReadDirection.right2leftDoubleColumn)
-                    _buildLandscapeDisplayFirstPageAlone()
-                        .fadeIn(const Key('landscapeDisplayFirstPageAlone'))
-                        .center(),
-                ],
-                if (!GetPlatform.isMobile ||
-                    readSetting.enableOrientationSpecificReadDirection.isFalse)
-                  if (readSetting.isInDoubleColumnReadDirection)
-                    _buildDisplayFirstPageAlone()
-                        .fadeIn(const Key('displayFirstPageAloneGlobally'))
-                        .center(),
-                if (readSetting.isInListReadDirection)
-                  _buildAutoModeStyle()
-                      .fadeIn(const Key('autoModeStyle'))
-                      .center(),
-                if (readSetting.isInListReadDirection)
-                  _buildTurnPageMode()
-                      .fadeIn(const Key('turnPageMode'))
-                      .center(),
-                _buildImageSpace().center(),
+                EHAppleExpandableSwitchListTile(
+                  title: Text('enableImageMaxKilobytes'.tr),
+                  value: readSetting.enableMaxImageKilobyte.value,
+                  onChanged: readSetting.saveEnableMaxImageKilobyte,
+                  children: [_buildImageMaxKilobytes(context)],
+                ).center(),
+                if (GetPlatform.isDesktop)
+                  EHAppleExpandableSwitchListTile(
+                    title: Text('useThirdPartyViewer'.tr),
+                    value: readSetting.useThirdPartyViewer.value,
+                    onChanged: readSetting.saveUseThirdPartyViewer,
+                    children: [_buildThirdPartyViewerPath()],
+                  ).center(),
               ],
             ),
           ],

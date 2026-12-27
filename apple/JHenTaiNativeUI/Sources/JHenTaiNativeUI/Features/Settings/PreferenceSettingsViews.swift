@@ -152,6 +152,12 @@ public struct PreferenceSettingsView: View {
                 }
             }
 
+            Section(l10n.t("settingSecGallery")) {
+                preferenceToggle("enableTagZHTranslation")
+                preferenceToggle("showAllGalleryTitles")
+                preferenceToggle("showComments")
+            }
+
             Section(l10n.t("blockingRules")) {
                 NavigationLink {
                     BlockingRulesView(client: client)
@@ -169,6 +175,25 @@ public struct PreferenceSettingsView: View {
             }
         }
         .task { await loadPreference() }
+    }
+
+    private func preferenceToggle(_ key: String) -> some View {
+        Toggle(
+            client.l10n.t(key),
+            isOn: Binding(
+                get: { values[key]?.boolValue ?? false },
+                set: { next in
+                    let previous = values[key]
+                    SettingsWrite.commit(
+                        client: client,
+                        apply: { values[key] = .bool(next) },
+                        restore: { values[key] = previous },
+                        save: { try await client.updateDetailedSettingsSection("preference", values: [key: .bool(next)]) }
+                    )
+                }
+            )
+        )
+        .disabled(values.isEmpty)
     }
 
     private func loadPreference() async {

@@ -36,6 +36,7 @@ import 'lan_device_trust_service.dart';
 import 'lan_sharing_runtime.dart';
 import 'log.dart';
 import 'path_service.dart';
+import 'proxy_core/proxy_subscription_service.dart';
 
 WindowService windowService = WindowService();
 
@@ -491,6 +492,7 @@ class WindowService
       return;
     }
     _quitting = true;
+    await proxySubscriptionService.shutdown();
     try {
       await windowManager.setPreventClose(false);
     } catch (_) {}

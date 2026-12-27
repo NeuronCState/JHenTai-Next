@@ -22,12 +22,17 @@ class EHAppleSettingsListView extends StatelessWidget {
     this.padding = const EdgeInsets.only(top: 16),
     this.controller,
     this.safeArea = false,
+    this.showMaterialSections = false,
   });
 
   final List<EHAppleSettingsGroup> groups;
   final EdgeInsetsGeometry padding;
   final ScrollController? controller;
   final bool safeArea;
+
+  /// Shows section titles and dividers in the Material style too, which is
+  /// otherwise one flat list.
+  final bool showMaterialSections;
 
   @override
   Widget build(BuildContext context) {
@@ -60,15 +65,17 @@ class EHAppleSettingsListView extends StatelessWidget {
         controller: controller,
         padding: padding,
         children: [
-          for (final group in groups) ...[
-            if (group.title != null)
+          for (final (int index, EHAppleSettingsGroup group)
+              in groups.indexed) ...[
+            if (showMaterialSections && index > 0) const Divider(height: 24),
+            if (showMaterialSections && group.title != null)
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 4),
                 child: Text(
                   group.title!,
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        color: Theme.of(context).colorScheme.primary,
-                      ),
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
                 ),
               ),
             ...group.children,

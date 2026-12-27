@@ -331,6 +331,8 @@ class _GalleryDownloadTaskRunner {
             url: downloadUrl,
             path: tempPath,
             receiveTimeout: 3 * 60 * 1000,
+            useAllRoutes: true,
+            onRouteSwitch: () => galleryDownloadInfo.speedComputer.resetProgress(serialNo),
             cancelToken: galleryDownloadInfo.cancelToken,
             onReceiveProgress: (int count, int total) => galleryDownloadInfo.speedComputer.updateProgress(count, total, serialNo),
           ),
@@ -353,6 +355,12 @@ class _GalleryDownloadTaskRunner {
         await _deleteTempImageFile(tempPath);
         if (e.type == DioExceptionType.cancel) {
           return;
+        }
+        final int? status = e.response?.statusCode;
+        if (status == 429 || status == 509) {
+          downloadConcurrency.rateLimited();
+        } else {
+          downloadConcurrency.failed();
         }
         log.download('Download ${gallery.title} image: $serialNo failed, try re-parse. Reason: ${e.errorMsg}. Url:$downloadUrl');
         if (_recordNetworkFailure()) {
@@ -419,6 +427,7 @@ class _GalleryDownloadTaskRunner {
       }
 
       log.download('Download ${gallery.title} image: $serialNo success');
+      downloadConcurrency.completed(await io.File(path).length());
       _resetNetworkFailures();
 
       if (await _service._updateImageStatus(

@@ -91,6 +91,8 @@ public struct NetworkSettingsView: View {
                     Button(l10n.t("retry")) { Task { await loadProxy() } }
                 }
             }
+            ImageRoutesSection(client: client)
+
             Section(l10n.t("connectivity")) {
                 NavigationLink {
                     ProxySettingsView(client: client, config: $config)
@@ -127,7 +129,6 @@ public struct NetworkSettingsView: View {
                         }
                     )
                 )
-
                 Toggle(
                     l10n.t("enableSmartCache"),
                     isOn: Binding(

@@ -33,6 +33,7 @@ import '../../../utils/byte_util.dart';
 import '../../../utils/route_util.dart';
 import '../../../utils/text_input_formatter.dart';
 import '../../../utils/toast_util.dart';
+import 'proxy/image_routes_card.dart';
 
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 class SettingNetworkPage extends StatelessWidget {
@@ -44,8 +45,14 @@ class SettingNetworkPage extends StatelessWidget {
       appBar: EHAppBar(centerTitle: true, title: Text('networkSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
+          showMaterialSections: true,
           groups: [
             EHAppleSettingsGroup(
+              title: 'routesTitle'.tr,
+              children: const [ImageRoutesCard()],
+            ),
+            EHAppleSettingsGroup(
+              title: 'networkSectionRoutes'.tr,
               children: [
                 _buildEnableDomainFronting(),
                 _buildProxyAddress(),
@@ -54,6 +61,11 @@ class SettingNetworkPage extends StatelessWidget {
                   trailing: Icon(AppIcons.chevronRight),
                   onTap: () => _showNetworkDiagnostics(context),
                 ),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'networkSectionCache'.tr,
+              children: [
                 EHAppleExpandableSwitchListTile(
                   title: Text('enableSmartCache'.tr),
                   subtitle: Text('enableSmartCacheHint'.tr),
@@ -67,6 +79,11 @@ class SettingNetworkPage extends StatelessWidget {
                     _buildMoveCacheToServer(context),
                   ],
                 ),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'networkSectionTimeout'.tr,
+              children: [
                 _buildTimeoutTile(
                     context: context,
                     title: 'connectTimeout'.tr,

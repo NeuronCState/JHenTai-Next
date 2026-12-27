@@ -32,13 +32,20 @@ class SettingPreferencePage extends StatelessWidget {
       appBar: EHAppBar(centerTitle: true, title: Text('preferenceSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
+          showMaterialSections: true,
           safeArea: true,
           groups: [
             EHAppleSettingsGroup(
+              title: 'settingSecLanguage'.tr,
               children: [
                 _buildLanguage(),
                 _buildTagTranslate(),
                 _buildTagOrderOptimization(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecNavigation'.tr,
+              children: [
                 _buildDefaultTab(),
                 _buildDefaultDownloadTab(),
                 if (styleSetting.isInV2Layout) _buildSimpleDashboardMode(),
@@ -46,31 +53,51 @@ class SettingPreferencePage extends StatelessWidget {
                 if (styleSetting.isInV2Layout ||
                     styleSetting.actualLayout == LayoutMode.desktop)
                   _buildHideScroll2TopButton(),
-                _buildPreloadGalleryCover(),
                 _buildEnableSwipeBackGesture(),
                 if (styleSetting.isInV2Layout)
                   _buildEnableLeftMenuDrawerGesture(),
-                if (styleSetting.isInV2Layout) _buildQuickSearch(),
                 if (styleSetting.isInV2Layout)
                   _buildDrawerGestureEdgeWidth(context),
+                if (styleSetting.isInV2Layout) _buildQuickSearch(),
+                if (GetPlatform.isDesktop && styleSetting.isInDesktopLayout)
+                  _buildLaunchInFullScreen(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecGallery'.tr,
+              children: [
+                _buildPreloadGalleryCover(),
                 _buildShowAllGalleryTitles(),
                 _buildShowGalleryTagVoteStatus(),
                 _buildShowComments(),
-                _buildShowAllComments(),
-                _buildEnableDefaultFavorite(),
-                _buildEnableDefaultTagSet(),
-                if (GetPlatform.isDesktop && styleSetting.isInDesktopLayout)
-                  _buildLaunchInFullScreen(),
-                _buildTagSearchConfig(),
+                if (preferenceSetting.showComments.isTrue)
+                  _buildShowAllComments(),
                 if (preferenceSetting.enableTagZHTranslation.isTrue)
                   _buildShowR18GImageDirectly()
                       .fadeIn(const Key('showR18GImageDirectly')),
                 _buildShowUtcTime(),
-                _buildShowDawnInfo(),
-                _buildShowEncounterMonster(),
-                _buildUseBuiltInBlockedUsers(),
-                _buildConfirmDestructiveActions(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecSearch'.tr,
+              children: [
+                _buildTagSearchConfig(),
+                _buildEnableDefaultFavorite(),
+                _buildEnableDefaultTagSet(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecBlocking'.tr,
+              children: [
                 _buildBlockRules(),
+                _buildUseBuiltInBlockedUsers(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecOther'.tr,
+              children: [
+                _buildShowEncounterMonster(),
+                _buildConfirmDestructiveActions(),
               ],
             ),
           ],
@@ -498,14 +525,6 @@ class SettingPreferencePage extends StatelessWidget {
       subtitle: Text('blockingRulesHint'.tr),
       trailing: Icon(AppIcons.chevronRight),
       onTap: () => toRoute(Routes.blockingRules),
-    );
-  }
-
-  Widget _buildShowDawnInfo() {
-    return EHAppleSwitchListTile(
-      title: Text('showDawnInfo'.tr),
-      value: preferenceSetting.showDawnInfo.value,
-      onChanged: preferenceSetting.saveShowDawnInfo,
     );
   }
 

@@ -67,6 +67,32 @@ public struct AccountSettingsView: View {
                 .pickerStyle(.segmented)
             }
 
+            if let status, status.hasLoggedIn {
+                Section {
+                    Toggle(
+                        isOn: Binding(
+                            get: { status.dailyClaim ?? false },
+                            set: { next in
+                                Task {
+                                    do {
+                                        _ = try await client.updateDetailedSettingsSection(
+                                            "preference",
+                                            values: ["showDawnInfo": .bool(next)]
+                                        )
+                                    } catch {
+                                        client.showLocalToast(error.localizedDescription)
+                                    }
+                                    await reload()
+                                }
+                            }
+                        )
+                    ) {
+                        Text(l10n.t("showDawnInfo"))
+                        Text(status.lastDailyReward ?? l10n.t("dailyClaimHint"))
+                    }
+                }
+            }
+
             Section(l10n.t("authentication")) {
                 Button {
                     isWebLoginPresented = true

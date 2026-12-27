@@ -69,6 +69,7 @@ class _SettingAdvancedPageState extends State<SettingAdvancedPage> {
       appBar: EHAppBar(centerTitle: true, title: Text('advancedSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
+          showMaterialSections: true,
           groups: [
             EHAppleSettingsGroup(
               title: 'experimentalFeatures'.tr,

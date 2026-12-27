@@ -16,6 +16,7 @@ import 'package:http_client_helper/http_client_helper.dart';
 
 import 'extended_network_image_provider.dart' as image_provider;
 import 'image_network_sample.dart';
+import 'image_route.dart';
 
 /// Creates a type for an overridable factory function for testing purposes.
 typedef HttpRequestFactory = DomXMLHttpRequest Function();
@@ -247,6 +248,8 @@ class ExtendedNetworkImageProvider
   static dynamic get httpClient => null;
 
   static set onNetworkSample(void Function(ImageNetworkSample)? listener) {}
+
+  static set routeSelector(ImageRoute? Function(Uri)? selector) {}
 
   static void resetSharedHttpClient() {}
 }

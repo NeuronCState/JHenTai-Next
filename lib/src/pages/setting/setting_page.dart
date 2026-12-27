@@ -68,29 +68,48 @@ class SettingPage extends StatelessWidget {
     ),
     children: [
       if (availableTag != null) _buildUpdateBanner(context, availableTag),
-      ..._settingTiles(
-        appleStyle: false,
-        isLoggedIn: isLoggedIn,
-        availableTag: availableTag,
-      ),
+      for (final (int index, List<ListTile> tiles)
+          in _settingGroups(
+            appleStyle: false,
+            isLoggedIn: isLoggedIn,
+            availableTag: availableTag,
+          ).indexed) ...[
+        if (index > 0) const Divider(height: 16),
+        ...tiles,
+      ],
     ],
   );
+
+  /// Account, appearance and reading, connection and downloads, the rest.
+  List<List<ListTile>> _settingGroups({
+    required bool appleStyle,
+    required bool isLoggedIn,
+    String? availableTag,
+  }) {
+    final List<ListTile> tiles = _settingTiles(
+      appleStyle: appleStyle,
+      isLoggedIn: isLoggedIn,
+      availableTag: availableTag,
+    );
+    final int first = isLoggedIn ? 2 : 1;
+    return <List<ListTile>>[
+      tiles.sublist(0, first),
+      tiles.sublist(first, first + 3),
+      tiles.sublist(first + 3, first + 6),
+      tiles.sublist(first + 6),
+    ];
+  }
 
   Widget _buildAppleSettings(
     BuildContext context, {
     required bool isLoggedIn,
     String? availableTag,
   }) {
-    final tiles = _settingTiles(
+    final List<List<ListTile>> groups = _settingGroups(
       appleStyle: true,
       isLoggedIn: isLoggedIn,
       availableTag: availableTag,
     );
-    final groups = <List<ListTile>>[
-      tiles.take(isLoggedIn ? 2 : 1).toList(),
-      tiles.skip(isLoggedIn ? 2 : 1).take(3).toList(),
-      tiles.skip(isLoggedIn ? 5 : 4).toList(),
-    ];
     return ListView.separated(
       padding: EdgeInsets.fromLTRB(
         14,

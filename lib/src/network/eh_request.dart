@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
-import 'package:extended_image_library/extended_image_library.dart' show ExtendedNetworkImageProvider;
+import 'package:extended_image_library/extended_image_library.dart' show ExtendedNetworkImageProvider, ImageRoute;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_socks_proxy/socks_proxy.dart';
@@ -23,6 +23,7 @@ import 'package:jhentai/src/network/eh_timeout_translator.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
 import 'package:jhentai/src/service/isolate_service.dart';
 import 'package:jhentai/src/service/path_service.dart';
+import 'package:jhentai/src/service/proxy_core/mihomo_core.dart' show ProxyLane;
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
@@ -40,7 +41,9 @@ import '../service/local_config_service.dart';
 import '../setting/network_setting.dart';
 import 'eh_cache_manager.dart';
 import 'eh_cookie_manager.dart';
+import 'fronted_certificate_verifier.dart';
 import 'gallery_network_health.dart';
+import 'network_route.dart';
 import 'system_proxy_monitor.dart';
 
 EHRequest ehRequest = EHRequest();
@@ -55,10 +58,62 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   Timer? _routePoll;
   final _pendingGalleryPages = <({Uri uri, String? cookies, int route}), Future<Response>>{};
 
-  /// Snapshot of the static host->IP table ([NetworkSetting.host2IPs]).
-  /// `networkSetting.allIPs` rebuilds a Set on every access; the underlying
-  /// table is `static const`, so it is safe to evaluate once at construction.
-  final Set<String> _allIPs = networkSetting.allIPs;
+  /// Domain-fronted connections go to these addresses without a host name.
+  final FrontedCertificateVerifier _certificateVerifier =
+      FrontedCertificateVerifier(<String, Set<String>>{
+    for (final String ip in networkSetting.allIPs)
+      ip: <String>{
+        for (final entry in NetworkSetting.host2IPs.entries)
+          if (entry.value.contains(ip)) entry.key,
+      },
+  });
+
+  late final NetworkRouteSelector _routeSelector =
+      NetworkRouteSelector(routesFor: _routesFor, isReserve: (NetworkRoute route) => _reserveRoutes.contains(route));
+  Set<NetworkRoute> _reserveRoutes = const <NetworkRoute>{};
+  Set<NetworkRoute> _unreachableRoutes = const <NetworkRoute>{};
+  Map<NetworkRoute, double> _localSpeeds = const <NetworkRoute, double>{};
+  final Map<NetworkRoute, HttpClient> _imageClients = <NetworkRoute, HttpClient>{};
+
+  /// Exits of the built-in proxy core. They only carry images, which need no
+  /// account; site pages keep to one address.
+  List<ProxyLane> _proxyLanes = const <ProxyLane>[];
+  final Map<String, DateTime> _frontingPausedUntil = <String, DateTime>{};
+
+  /// The values are measured speeds in bytes per second, if known.
+  void setProxyLanes(Map<ProxyLane, double?> lanes) {
+    _proxyLanes = List<ProxyLane>.unmodifiable(lanes.keys);
+    _resetRoutes();
+    lanes.forEach((ProxyLane lane, double? speed) {
+      if (speed != null) {
+        _routeSelector.seed(NetworkRoute.lane(lane.index), speed);
+      }
+    });
+    _localSpeeds.forEach(_routeSelector.seed);
+  }
+
+  /// This device's own routes: the configured one and, next to a proxy, the
+  /// direct one.
+  List<NetworkRoute> get localImageRoutes => <NetworkRoute>[
+        NetworkRoute.configured,
+        if (_hasSecondRoute(Uri.parse('https://hath.network/'))) NetworkRoute.direct,
+      ];
+
+  /// What a test found out about [localImageRoutes].
+  void setLocalRoutes({
+    required Set<NetworkRoute> reserves,
+    required Set<NetworkRoute> unreachable,
+    required Map<NetworkRoute, double> speeds,
+  }) {
+    _reserveRoutes = reserves;
+    _unreachableRoutes = unreachable;
+    speeds.forEach((NetworkRoute route, double speed) {
+      if (_localSpeeds[route] != speed) {
+        _routeSelector.seed(route, speed);
+      }
+    });
+    _localSpeeds = speeds;
+  }
 
   EHRequest();
 
@@ -126,9 +181,15 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
 
   static const String domainFrontingExtraKey = 'JHDF';
 
+  /// The [NetworkRoute] a request takes; absent means the configured one.
+  static const String networkRouteExtraKey = 'jhRoute';
+
   /// Marks a domain-fronted request that has already been retried once, so the
   /// error interceptor never retries more than once.
   static const String domainFrontingRetryExtraKey = 'jhRetried';
+
+  /// Longest silence on one route before the other one takes over.
+  static const Duration _routeStallTimeout = Duration(seconds: 15);
 
   @override
   List<JHLifeCircleBean> get initDependencies => super.initDependencies..addAll([networkSetting, ehSetting]);
@@ -142,7 +203,7 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
 
     systemProxyMonitor = SystemProxyMonitor(onRouteChanged: _rotateNetworkClients);
     _initProxy();
-    _dio.httpClientAdapter = _GalleryHttpAdapter();
+    _dio.httpClientAdapter = _GalleryHttpAdapter(createRouteClient);
     await systemProxyMonitor.refresh();
     _startRoutePolling();
     AppLifecycleListener(
@@ -188,10 +249,74 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   void _initProxy() {
     ExtendedNetworkImageProvider.onNetworkSample = galleryNetworkHealth.recordImage;
     SocksProxy.initProxy(
-      onCreate: (client) => client.badCertificateCallback = (_, String host, __) {
-        return _allIPs.contains(host);
+      onCreate: (client) => client.badCertificateCallback = (X509Certificate certificate, String host, __) {
+        final bool accepted = _certificateVerifier.accepts(certificate.der, host);
+        if (!accepted) {
+          log.warning('Refused certificate of $host, issuer: ${certificate.issuer}');
+        }
+        return accepted;
       },
       findProxy: findProxySettingFunc(() => systemProxyMonitor.settings),
+    );
+    ExtendedNetworkImageProvider.routeSelector = _selectImageRoute;
+  }
+
+  /// Without a proxy the configured route is already the direct one.
+  bool _hasSecondRoute(Uri uri) {
+    try {
+      final ProxyConfig? proxy = currentProxyConfig(uri);
+      return proxy != null && proxy.type != ProxyType.direct;
+    } on SocketException {
+      return false;
+    }
+  }
+
+  List<NetworkRoute> _routesFor(Uri uri, bool split) {
+    // It shows the device's own address, so only when the user asked for it.
+    final bool hasDirect = networkSetting.routeConcurrency.value > 1 && _hasSecondRoute(uri);
+    // Site pages keep to the first route, so a dead one must not be first.
+    final bool directFirst = hasDirect &&
+        _unreachableRoutes.contains(NetworkRoute.configured) &&
+        !_unreachableRoutes.contains(NetworkRoute.direct);
+    return <NetworkRoute>[
+      if (directFirst) NetworkRoute.direct,
+      NetworkRoute.configured,
+      if (hasDirect && !directFirst) NetworkRoute.direct,
+      if (split && !NetworkSetting.host2IPs.containsKey(uri.host))
+        for (final ProxyLane lane in _proxyLanes) NetworkRoute.lane(lane.index)
+      else if (!hasDirect && _proxyLanes.isNotEmpty)
+        // Always the same exit, for when the site cannot be reached otherwise.
+        NetworkRoute.lane(_proxyLanes.first.index),
+    ];
+  }
+
+  HttpClient createRouteClient(NetworkRoute route) {
+    for (final ProxyLane lane in _proxyLanes) {
+      if (route == NetworkRoute.lane(lane.index)) {
+        return lane.createClient();
+      }
+    }
+    return route == NetworkRoute.direct ? createDirectHttpClient() : HttpClient();
+  }
+
+  ImageRoute? _selectImageRoute(Uri uri) {
+    if (_routesFor(uri, true).length == 1) {
+      return null;
+    }
+    final NetworkRoute route = _routeSelector.pick(uri, split: true);
+    _routeSelector.begin(route);
+    return ImageRoute(
+      client: route == NetworkRoute.configured
+          ? null
+          : (_imageClients[route] ??= (createRouteClient(route)..autoUncompress = false)),
+      onFinished: (bool? succeeded, int bytes, Duration elapsed) {
+        _routeSelector.end(route);
+        if (succeeded == true) {
+          _routeSelector.succeeded(uri, route, bytes: bytes, elapsed: elapsed);
+        } else if (succeeded == false) {
+          _routeSelector.failed(uri, route);
+        }
+      },
     );
   }
 
@@ -204,12 +329,23 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   }
 
   void _rotateNetworkClients() {
-    final oldAdapter = _dio.httpClientAdapter;
-    _dio.httpClientAdapter = _GalleryHttpAdapter();
-    oldAdapter.close();
+    _resetRoutes();
     ExtendedNetworkImageProvider.resetSharedHttpClient();
     networkRouteGeneration.value++;
     galleryNetworkHealth.resetRoute();
+  }
+
+  /// Requests already under way finish on their old connections.
+  void _resetRoutes() {
+    final oldAdapter = _dio.httpClientAdapter;
+    _dio.httpClientAdapter = _GalleryHttpAdapter(createRouteClient);
+    oldAdapter.close();
+    for (final HttpClient client in _imageClients.values) {
+      client.close();
+    }
+    _imageClients.clear();
+    _frontingPausedUntil.clear();
+    _routeSelector.reset();
   }
 
   Future<void> _initCookieManager() async {
@@ -227,6 +363,34 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       ),
     );
     _dio.interceptors.add(_cacheManager);
+  }
+
+  bool _isFrontingPaused(String host) => _frontingPausedUntil[host]?.isAfter(DateTime.now()) ?? false;
+
+  /// Fronting is on by default, so a host whose built-in addresses or CA are
+  /// out of date must stay reachable: it is contacted normally for a while,
+  /// which reveals its name to the network but is still fully verified.
+  Future<void> _retryWithoutFronting(DioException e, ErrorInterceptorHandler handler) async {
+    final String host = e.requestOptions.extra[domainFrontingExtraKey]['host'];
+    final String ip = e.requestOptions.extra[domainFrontingExtraKey]['ip'];
+    _frontingPausedUntil[host] = DateTime.now().add(const Duration(minutes: 10));
+    log.warning('Domain fronting failed, using the normal connection: $host');
+    if (e.requestOptions.method.toUpperCase() != 'GET' || e.requestOptions.responseType == ResponseType.stream) {
+      handler.next(e);
+      return;
+    }
+    try {
+      final Response response = await _dio.fetch(e.requestOptions.copyWith(
+        path: e.requestOptions.path.replaceFirst(ip, host),
+        headers: {...e.requestOptions.headers}..removeWhere((String key, _) => key.toLowerCase() == 'host'),
+        extra: {...e.requestOptions.extra}..remove(domainFrontingExtraKey),
+      ));
+      handler.resolve(response);
+    } catch (_) {
+      // Not the fault of fronting, for example while offline.
+      _frontingPausedUntil.remove(host);
+      handler.next(e);
+    }
   }
 
   void _initDomainFronting() {
@@ -271,14 +435,15 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     /// domain fronting interceptor
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (RequestOptions options, RequestInterceptorHandler handler) {
-        if (networkSetting.enableDomainFronting.isFalse) {
+        if (networkSetting.enableDomainFronting.isFalse &&
+            options.extra[networkRouteExtraKey] != NetworkRoute.direct) {
           handler.next(options);
           return;
         }
 
         String rawPath = options.path;
         String host = options.uri.host;
-        if (!_ehIpProvider.supports(host)) {
+        if (!_ehIpProvider.supports(host) || _isFrontingPaused(host)) {
           handler.next(options);
           return;
         }
@@ -293,6 +458,12 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       onError: (DioException e, ErrorInterceptorHandler handler) async {
         if (!e.requestOptions.extra.containsKey(domainFrontingExtraKey)) {
           handler.next(e);
+          return;
+        }
+
+        // Another address would present the same certificate.
+        if (e.type == DioExceptionType.unknown && e.error is TlsException) {
+          await _retryWithoutFronting(e, handler);
           return;
         }
 
@@ -333,6 +504,10 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
             handler.resolve(response);
             return;
           } catch (retryError) {
+            if (retryError is DioException && isRouteFailure(retryError)) {
+              await _retryWithoutFronting(e, handler);
+              return;
+            }
             handler.next(retryError is DioException ? retryError : DioException(requestOptions: e.requestOptions, error: retryError));
             return;
           }
@@ -1027,9 +1202,14 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     int? receiveTimeout,
     String? range,
     bool deleteOnError = true,
+
+    /// For gallery images: spreads them over all enabled routes and moves to
+    /// another one when a route fails or stalls.
+    bool useAllRoutes = false,
+    VoidCallback? onRouteSwitch,
     HtmlParser<T>? parser,
   }) async {
-    Response response = await _dio.download(
+    Future<Response> send(NetworkRoute route, bool canFallBack) => _dio.download(
       url,
       path,
       onReceiveProgress: onReceiveProgress,
@@ -1039,9 +1219,33 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
       options: Options(
         preserveHeaderCase: preserveHeaderCase,
         headers: range == null ? null : {'Range': range},
-        receiveTimeout: Duration(milliseconds: receiveTimeout ?? 0),
+        receiveTimeout: canFallBack
+            ? _routeStallTimeout
+            : Duration(milliseconds: receiveTimeout ?? 0),
+        extra: route == NetworkRoute.configured ? null : {networkRouteExtraKey: route},
       ),
     );
+
+    final Uri uri = Uri.parse(url);
+    final Response response;
+    // Site hosts need the account's cookies and redirects; keep them simple.
+    if (useAllRoutes && !appendMode && !NetworkSetting.host2IPs.containsKey(uri.host)) {
+      response = await sendWithRouteFallback<Response>(
+        selector: _routeSelector,
+        uri: uri,
+        split: true,
+        onSwitch: onRouteSwitch,
+        send: (NetworkRoute route, bool canFallBack) async {
+          final Stopwatch watch = Stopwatch()..start();
+          final Response result = await send(route, canFallBack);
+          final int? bytes = int.tryParse(result.headers.value(HttpHeaders.contentLengthHeader) ?? '');
+          _routeSelector.succeeded(uri, route, bytes: bytes, elapsed: watch.elapsed);
+          return result;
+        },
+      );
+    } else {
+      response = await send(NetworkRoute.configured, false);
+    }
 
     if (parser == null) {
       return response as T;
@@ -1294,13 +1498,35 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     Response response;
 
     try {
-      response = await _dio.get(
+      Future<Response> send(Options? options) => _dio.get(
         url,
         queryParameters: queryParameters,
         options: options,
         cancelToken: cancelToken,
         onReceiveProgress: onReceiveProgress,
       );
+
+      final Uri? uri = Uri.tryParse(url);
+      if (uri != null && NetworkSetting.host2IPs.containsKey(uri.host)) {
+        response = await sendWithRouteFallback<Response>(
+          selector: _routeSelector,
+          uri: uri,
+          split: false,
+          send: (NetworkRoute route, _) async {
+            final Response result = await send(
+              route == NetworkRoute.configured
+                  ? options
+                  : (options ?? Options()).copyWith(
+                      extra: {...?options?.extra, networkRouteExtraKey: route},
+                    ),
+            );
+            _routeSelector.succeeded(uri, route);
+            return result;
+          },
+        );
+      } else {
+        response = await send(options);
+      }
     } on DioException catch (e) {
       throw _convertExceptionIfGalleryDeleted(e);
     }
@@ -1397,7 +1623,25 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 }
 
 class _GalleryHttpAdapter extends IOHttpClientAdapter {
+  _GalleryHttpAdapter(this._createRouteClient);
+
+  final HttpClient Function(NetworkRoute route) _createRouteClient;
+  final Map<NetworkRoute, IOHttpClientAdapter> _routes = <NetworkRoute, IOHttpClientAdapter>{};
   bool _retired = false;
+
+  Future<ResponseBody> _send(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) {
+    final Object? route = options.extra[EHRequest.networkRouteExtraKey];
+    if (route is! NetworkRoute || route == NetworkRoute.configured) {
+      return super.fetch(options, requestStream, cancelFuture);
+    }
+    final IOHttpClientAdapter adapter = _routes[route] ??=
+        IOHttpClientAdapter(createHttpClient: () => _createRouteClient(route));
+    return adapter.fetch(options, requestStream, cancelFuture);
+  }
 
   @override
   Future<ResponseBody> fetch(
@@ -1439,7 +1683,7 @@ class _GalleryHttpAdapter extends IOHttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     try {
-      return await super.fetch(options, requestStream, cancelFuture);
+      return await _send(options, requestStream, cancelFuture);
     } catch (error) {
       final cause = error is DioException ? error.error : error;
       final method = options.method.toUpperCase();
@@ -1457,13 +1701,16 @@ class _GalleryHttpAdapter extends IOHttpClientAdapter {
       if (options.cancelToken?.isCancelled ?? false) {
         throw options.cancelToken!.cancelError!;
       }
-      return super.fetch(options, null, cancelFuture);
+      return _send(options, null, cancelFuture);
     }
   }
 
   @override
   void close({bool force = false}) {
     _retired = true;
+    for (final IOHttpClientAdapter adapter in _routes.values) {
+      adapter.close(force: force);
+    }
     super.close(force: force);
   }
 }

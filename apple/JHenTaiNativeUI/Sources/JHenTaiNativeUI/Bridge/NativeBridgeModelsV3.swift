@@ -10,6 +10,8 @@ public struct AccountStatusDTO: Sendable, Equatable, Codable {
     public let avatarImgUrl: String?
     public let site: String
     public let cookieCount: Int
+    public let dailyClaim: Bool?
+    public let lastDailyReward: String?
 }
 
 public struct BridgeCookieDTO: Sendable, Equatable, Hashable, Codable, Identifiable {

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/utils/app_icons.dart';
+import 'package:jhentai/src/service/schedule_service.dart';
+import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import '../../../routes/routes.dart';
@@ -21,16 +23,23 @@ class SettingAccountPage extends StatelessWidget {
       body: Obx(
         () => EHAppleSettingsListView(
           padding: const EdgeInsets.only(top: 12),
+          showMaterialSections: true,
           groups: [
             EHAppleSettingsGroup(
+              title: 'account'.tr,
               children: [
                 if (!userSetting.hasLoggedIn()) _buildLogin(),
                 if (userSetting.hasLoggedIn()) ...[
-                  _buildLogout(context).marginOnly(bottom: 12),
+                  _buildLogout(context),
                   _buildCookiePage(),
                 ],
               ],
             ),
+            if (userSetting.hasLoggedIn())
+              EHAppleSettingsGroup(
+                title: 'settingSecPoints'.tr,
+                children: [_buildDailyClaim()],
+              ),
           ],
         ),
       ),
@@ -67,6 +76,21 @@ class SettingAccountPage extends StatelessWidget {
           }
         },
       ),
+    );
+  }
+
+  Widget _buildDailyClaim() {
+    final String? reward = preferenceSetting.lastDawnReward.value;
+    return EHAppleSwitchListTile(
+      title: Text('showDawnInfo'.tr),
+      subtitle: Text(reward ?? 'dailyClaimHint'.tr),
+      value: preferenceSetting.showDawnInfo.value,
+      onChanged: (bool value) async {
+        await preferenceSetting.saveShowDawnInfo(value);
+        if (value) {
+          await scheduleService.checkEHEvent();
+        }
+      },
     );
   }
 

@@ -28,6 +28,7 @@ import 'package:jhentai/src/model/gallery_thumbnail.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/model/jh_response/fetch_image_hashes_vo.dart';
 import 'package:jhentai/src/model/jh_response/jh_response.dart';
+import 'package:jhentai/src/network/adaptive_concurrency.dart';
 import 'package:jhentai/src/network/jh_request.dart';
 import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -153,6 +154,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
 
     _completer.complete(true);
 
+    downloadConcurrency.addListener(updateExecutor);
     _downloadSettingListener = everAll(
       [downloadSetting.downloadTaskConcurrency, downloadSetting.maximum, downloadSetting.period],
       (_) {
@@ -172,6 +174,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   void onClose() {
     super.onClose();
 
+    downloadConcurrency.removeListener(updateExecutor);
     _downloadSettingListener?.dispose();
   }
 
@@ -1152,7 +1155,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   void updateExecutor() {
-    executor.concurrency = downloadSetting.downloadTaskConcurrency.value;
+    executor.concurrency = downloadConcurrency.limit ?? downloadSetting.downloadTaskConcurrency.value;
     executor.rate = Rate(downloadSetting.maximum.value, downloadSetting.period.value);
   }
 
@@ -1161,7 +1164,7 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     log.debug('start download executor');
 
     executor = EHExecutor(
-      concurrency: downloadSetting.downloadTaskConcurrency.value,
+      concurrency: downloadConcurrency.limit ?? downloadSetting.downloadTaskConcurrency.value,
       rate: Rate(downloadSetting.maximum.value, downloadSetting.period.value),
     );
 

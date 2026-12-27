@@ -13,6 +13,7 @@ import 'package:path/path.dart';
 import 'extended_network_image_provider.dart' as image_provider;
 import 'image_network_exception.dart';
 import 'image_network_sample.dart';
+import 'image_route.dart';
 
 class ExtendedNetworkImageProvider
     extends ImageProvider<image_provider.ExtendedNetworkImageProvider>
@@ -382,7 +383,10 @@ class ExtendedNetworkImageProvider
     Uri resolved,
     void Function(ImageChunkEvent) onProgress,
   ) async {
-    final Duration timeout = timeLimit ?? const Duration(seconds: 30);
+    final ImageRoute? route = routeSelector?.call(resolved);
+    // With a second route to fall back on, a silent one is given up earlier.
+    final Duration timeout =
+        timeLimit ?? Duration(seconds: route == null ? 30 : 15);
     final int generation = _transportGeneration;
     final Stopwatch? watch = onNetworkSample == null ? null : (Stopwatch()..start());
     Duration? headersElapsed;
@@ -395,8 +399,10 @@ class ExtendedNetworkImageProvider
     Completer<Uint8List>? bodyResult;
     bool finished = false;
     bool succeeded = false;
+    final Stopwatch routeWatch = Stopwatch()..start();
     Future<Uint8List> transfer() async {
-      final Future<HttpClientRequest> opening = httpClient.getUrl(resolved);
+      final Future<HttpClientRequest> opening =
+          (route?.client ?? httpClient).getUrl(resolved);
       // A cancelled/timed-out connection may finish opening later. Close it
       // instead of leaking an orphan request outside the caller's lifetime.
       unawaited(opening.then((HttpClientRequest opened) {
@@ -500,6 +506,12 @@ class ExtendedNetworkImageProvider
           bodyResult!.completeError(StateError('Image transfer ended'));
         }
       }
+      // A server that answered with an error was still reached.
+      final bool conclusive = !cancelled &&
+          generation == _transportGeneration &&
+          (succeeded || statusCode == null || statusCode == HttpStatus.ok);
+      route?.onFinished(
+          conclusive ? succeeded : null, received, routeWatch.elapsed);
       if (!cancelled && watch != null && generation == _transportGeneration) {
         onNetworkSample?.call(ImageNetworkSample(
           origin: resolved.origin,
@@ -580,6 +592,7 @@ class ExtendedNetworkImageProvider
   static HttpClient? _sharedHttpClient;
   static int _transportGeneration = 0;
   static void Function(ImageNetworkSample)? onNetworkSample;
+  static ImageRoute? Function(Uri)? routeSelector;
 
   /// New requests use current routing while already-open responses may finish.
   static void resetSharedHttpClient() {

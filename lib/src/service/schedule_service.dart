@@ -305,13 +305,23 @@ class ScheduleService
         .then((value) => value > 0);
   }
 
+  static String dawnClaimKey(int memberId, DateTime time) =>
+      '$memberId:${time.toUtc().toIso8601String().substring(0, 10)}';
+
   Future<void> checkEHEvent() async {
     if (!userSetting.hasLoggedIn()) {
       return;
     }
 
-    if (preferenceSetting.showHVInfo.isFalse &&
-        preferenceSetting.showDawnInfo.isFalse) {
+    // The reward exists once per UTC day; a day that is done needs no request.
+    final String dawnKey = dawnClaimKey(
+      userSetting.ipbMemberId.value!,
+      DateTime.now(),
+    );
+    final bool claimDawn =
+        preferenceSetting.showDawnInfo.isTrue &&
+        preferenceSetting.lastDawnKey != dawnKey;
+    if (preferenceSetting.showHVInfo.isFalse && !claimDawn) {
       return;
     }
 
@@ -328,6 +338,9 @@ class ScheduleService
       return;
     }
 
+    if (claimDawn) {
+      await preferenceSetting.saveDawnClaim(dawnKey, eventInfo.dawnInfo);
+    }
     if (preferenceSetting.showDawnInfo.isTrue && eventInfo.dawnInfo != null) {
       log.info('Check dawn success: ${eventInfo.dawnInfo}');
       snack('dawnOfaNewDay'.tr, eventInfo.dawnInfo!, isShort: false);

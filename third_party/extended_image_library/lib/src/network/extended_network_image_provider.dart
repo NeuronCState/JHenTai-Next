@@ -4,6 +4,7 @@ import 'package:extended_image_library/src/extended_image_provider.dart';
 import 'package:flutter/painting.dart';
 import 'package:http_client_helper/http_client_helper.dart';
 import 'image_network_sample.dart';
+import 'image_route.dart';
 import 'network_image_io.dart'
     if (dart.library.js_util) 'network_image_web.dart' as network_image;
 
@@ -75,6 +76,11 @@ abstract class ExtendedNetworkImageProvider
 
   static set onNetworkSample(void Function(ImageNetworkSample)? listener) {
     network_image.ExtendedNetworkImageProvider.onNetworkSample = listener;
+  }
+
+  /// Chooses the connection for every attempt; null keeps the shared client.
+  static set routeSelector(ImageRoute? Function(Uri)? selector) {
+    network_image.ExtendedNetworkImageProvider.routeSelector = selector;
   }
 
   static void resetSharedHttpClient() =>

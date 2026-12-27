@@ -54,26 +54,48 @@ class _SettingDownloadPageState extends State<SettingDownloadPage> {
         () => EHWheelSpeedController(
           controller: scrollController,
           child: EHAppleSettingsListView(
+            showMaterialSections: true,
             controller: scrollController,
             groups: [
               EHAppleSettingsGroup(
+                title: 'settingSecStorage'.tr,
                 children: [
                   _buildDownloadPath(),
                   if (!GetPlatform.isIOS) _buildResetDownloadPath(),
                   _buildExtraGalleryScanPath(),
                   if (GetPlatform.isDesktop) _buildSingleImageSavePath(),
-                  _buildDownloadOriginalImage(),
-                  _buildDefaultGalleryGroup(context),
-                  _buildPrioritizeRecentGalleryGroups(),
-                  _buildDefaultArchiveGroup(context),
-                  _buildArchiveBotSettings(),
+                ],
+              ),
+              EHAppleSettingsGroup(
+                title: 'settingSecSpeed'.tr,
+                children: [
                   _buildDownloadConcurrency(),
                   _buildSpeedLimit(context),
                   _buildDownloadAllGalleriesOfSamePriority(),
+                ],
+              ),
+              EHAppleSettingsGroup(
+                title: 'gallery'.tr,
+                children: [
+                  _buildDownloadOriginalImage(),
+                  _buildDefaultGalleryGroup(context),
+                  _buildPrioritizeRecentGalleryGroups(),
                   _buildUseJH2UpdateGallery(),
+                ],
+              ),
+              EHAppleSettingsGroup(
+                title: 'archive'.tr,
+                children: [
+                  _buildDefaultArchiveGroup(context),
+                  _buildArchiveBotSettings(),
                   _buildArchiveDownloadIsolateCount(),
                   _buildManageArchiveDownloadConcurrency(),
                   _buildDeleteArchiveFileAfterDownload(),
+                ],
+              ),
+              EHAppleSettingsGroup(
+                title: 'settingSecRestore'.tr,
+                children: [
                   _buildRestore(),
                   _buildRestoreTasksAutomatically(),
                 ],

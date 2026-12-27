@@ -22,22 +22,34 @@ class SettingStylePage extends StatelessWidget {
       appBar: EHAppBar(centerTitle: true, title: Text('styleSetting'.tr)),
       body: Obx(
         () => EHAppleSettingsListView(
+          showMaterialSections: true,
           groups: [
             EHAppleSettingsGroup(
+              title: 'settingSecTheme'.tr,
               children: [
                 _buildBrightness(),
                 _buildThemeColor(),
                 _buildUiStyleMode(),
+                _buildLayout(context),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecList'.tr,
+              children: [
                 _buildListMode(),
                 if (styleSetting.isInWaterFlowListMode)
                   _buildCrossAxisCountInWaterFallFlow().fadeIn(),
                 _buildPageListMode(),
+                if (!styleSetting.isInWaterFlowListMode)
+                  _buildMoveCover2RightSide().fadeIn(),
+              ],
+            ),
+            EHAppleSettingsGroup(
+              title: 'settingSecColumns'.tr,
+              children: [
                 _buildCrossAxisCountInGridDownloadPageForGroup(),
                 _buildCrossAxisCountInGridDownloadPageForGallery(),
                 _buildCrossAxisCountInDetailPage(),
-                if (!styleSetting.isInWaterFlowListMode)
-                  _buildMoveCover2RightSide().fadeIn(),
-                _buildLayout(context),
               ],
             ),
           ],

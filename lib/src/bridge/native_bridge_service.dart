@@ -719,6 +719,10 @@ class NativeBridgeService {
         return v3Handlers.handleNetworkGetProxyConfig();
       case NativeBridgeMethod.networkSaveProxyConfig:
         return v3Handlers.handleNetworkSaveProxyConfig(args);
+      case NativeBridgeMethod.networkGetImageRoutes:
+        return v3Handlers.handleNetworkGetImageRoutes();
+      case NativeBridgeMethod.networkImageRouteAction:
+        return v3Handlers.handleNetworkImageRouteAction(args);
 
       // LAN Sharing (v3 + Handoff)
       case NativeBridgeMethod.lanRemoteDownloadGallery:

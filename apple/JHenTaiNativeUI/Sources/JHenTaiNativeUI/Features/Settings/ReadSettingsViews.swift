@@ -78,19 +78,31 @@ public struct ReadSettingsView: View {
                 )
             }
 
-            Section(l10n.t("readSettings")) {
+            Section(l10n.t("settingSecDisplay")) {
+                Picker(l10n.t("readerBackground"), selection: stringBinding("readerBackground", defaultValue: "black")) {
+                    ForEach(["black", "darkGrey", "white"], id: \.self) { background in
+                        Text(l10n.t("readerBackground_\(background)")).tag(background)
+                    }
+                }
+
+                Toggle(
+                    l10n.t("showThumbnails"),
+                    isOn: boolBinding("showThumbnails", defaultValue: true)
+                )
+
+                Toggle(
+                    l10n.t("showStatusInfo"),
+                    isOn: boolBinding("showStatusInfo", defaultValue: true)
+                )
+            }
+
+            Section(l10n.t("settingSecPaging")) {
                 #if os(iOS)
                 Toggle(
                     l10n.t("volumeButtonPaging"),
                     isOn: boolBinding("enablePageTurnByVolumeKeys", defaultValue: false)
                 )
                 #endif
-
-                Picker(l10n.t("readerBackground"), selection: stringBinding("readerBackground", defaultValue: "black")) {
-                    ForEach(["black", "darkGrey", "white"], id: \.self) { background in
-                        Text(l10n.t("readerBackground_\(background)")).tag(background)
-                    }
-                }
 
                 Toggle(l10n.t("enablePageTurnAnime"), isOn: boolBinding("enablePageTurnAnime", defaultValue: true))
                 if values["enablePageTurnAnime"]?.boolValue == false {
@@ -110,16 +122,6 @@ public struct ReadSettingsView: View {
                         }
                     }
                 }
-
-                Toggle(
-                    l10n.t("showThumbnails"),
-                    isOn: boolBinding("showThumbnails", defaultValue: true)
-                )
-
-                Toggle(
-                    l10n.t("showStatusInfo"),
-                    isOn: boolBinding("showStatusInfo", defaultValue: true)
-                )
 
                 Stepper(
                     "\(l10n.t("autoTurnPages")): \(String(format: "%.1fs", values["autoModeInterval"]?.doubleValue ?? 3.0))",
