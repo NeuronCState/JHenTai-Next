@@ -2,6 +2,8 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../service/log.dart';
+
 final AdaptiveConcurrency downloadConcurrency = AdaptiveConcurrency();
 
 /// Finds how many gallery images are worth downloading at once: it adds one
@@ -30,9 +32,15 @@ class AdaptiveConcurrency extends ChangeNotifier {
     _reference = null;
     _startWindow();
     _set(initial.clamp(minimum, _maximum));
+    log.info(
+      '[Concurrency] start: limit=$_limit (initial=$initial, max=$_maximum)',
+    );
   }
 
   void stop() {
+    if (_limit != null) {
+      log.info('[Concurrency] stop (was=$_limit)');
+    }
     _limit = null;
     notifyListeners();
   }
@@ -54,7 +62,9 @@ class AdaptiveConcurrency extends ChangeNotifier {
     if (limit != null) {
       _reference = null;
       _startWindow();
-      _set(max(minimum, limit ~/ 2));
+      final int next = max(minimum, limit ~/ 2);
+      log.warning('[Concurrency] rate-limited: $limit -> $next');
+      _set(next);
     }
   }
 
@@ -69,27 +79,42 @@ class AdaptiveConcurrency extends ChangeNotifier {
     if (elapsed < _window || results < _minimumResults) {
       return;
     }
+    final int completed = _completed;
+    final int failed = _failed;
     final double speed =
         _bytes * Duration.microsecondsPerSecond / elapsed.inMicroseconds;
-    final bool failing = _failed * 4 > results;
+    final bool failing = failed * 4 > results;
     _startWindow();
+
+    final String speedMbps = (speed / 1024 / 1024).toStringAsFixed(2);
+    final double? reference = _reference;
+    final String refMbps =
+        reference == null
+            ? '-'
+            : '${(reference / 1024 / 1024).toStringAsFixed(2)}MB/s';
+    int next = limit;
+    String reason = 'steady';
 
     if (failing) {
       _reference = null;
-      _set(max(minimum, limit * 3 ~/ 4));
-      return;
-    }
-    final double? reference = _reference;
-    if (reference == null || speed > reference * 1.05) {
+      next = max(minimum, limit * 3 ~/ 4);
+      reason = 'failing';
+    } else if (reference == null || speed > reference * 1.05) {
       _reference = speed;
-      _set(min(_maximum, limit + 1));
+      next = min(_maximum, limit + 1);
+      reason = 'ramp-up';
     } else if (speed < reference * 0.7) {
       _reference = speed;
-      _set(max(minimum, limit - 1));
+      next = max(minimum, limit - 1);
+      reason = 'back-off';
     } else {
       // Fades, so that a higher limit is tried again later.
       _reference = reference * 0.97;
     }
+    log.info(
+      '[Concurrency] window: elapsed=${elapsed.inMilliseconds}ms, ok=$completed, fail=$failed, speed=${speedMbps}MB/s, ref=$refMbps, limit=$limit -> $next ($reason)',
+    );
+    _set(next);
   }
 
   void _startWindow() {

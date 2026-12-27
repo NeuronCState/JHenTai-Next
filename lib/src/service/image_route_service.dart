@@ -92,6 +92,7 @@ class ImageRouteService extends ChangeNotifier
   Timer? _pending;
   int _run = 0;
   (int, int)? _concurrencyFor;
+  String? _lastPlanLog;
 
   List<NetworkRoute> get localRoutes => ehRequest.localImageRoutes;
 
@@ -189,6 +190,17 @@ class ImageRouteService extends ChangeNotifier
       _concurrencyFor = (plan.length, maximum);
       // Goes down by itself when images start failing.
       downloadConcurrency.start(maximum: maximum, initial: maximum);
+    }
+    final String planSummary =
+        'local=[${plan.local.map((NetworkRoute r) => r.id).join(', ')}], '
+        'exits=[${plan.exits.map((ProxyNodeResult e) => e.node.name).join(', ')}], '
+        'total=${plan.length}, '
+        'routeConcurrency=${networkSetting.routeConcurrency.value}, '
+        'downloadMax=$maximum, '
+        'adaptiveLimit=${downloadConcurrency.limit}';
+    if (_lastPlanLog != planSummary) {
+      _lastPlanLog = planSummary;
+      log.info('[Route] plan: $planSummary');
     }
     notifyListeners();
   }

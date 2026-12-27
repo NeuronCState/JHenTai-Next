@@ -349,6 +349,9 @@ class ProxySubscriptionService extends ChangeNotifier
       _laneNodes
         ..clear()
         ..addAll(assigned);
+      log.info(
+        '[Route] proxy lanes assigned: ${assigned.entries.map((MapEntry<int, String> e) => 'lane-${e.key}=${e.value}').join(', ')}',
+      );
       ehRequest.setProxyLanes(<ProxyLane, double?>{
         for (final ProxyLane lane in core.lanes)
           if (assigned.containsKey(lane.index))

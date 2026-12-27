@@ -1157,6 +1157,9 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
   void updateExecutor() {
     executor.concurrency = downloadConcurrency.limit ?? downloadSetting.downloadTaskConcurrency.value;
     executor.rate = Rate(downloadSetting.maximum.value, downloadSetting.period.value);
+    log.info(
+      '[Concurrency] executor concurrency: ${executor.concurrency} (adaptive=${downloadConcurrency.limit}, setting=${downloadSetting.downloadTaskConcurrency.value})',
+    );
   }
 
   /// start executor
@@ -1166,6 +1169,9 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     executor = EHExecutor(
       concurrency: downloadConcurrency.limit ?? downloadSetting.downloadTaskConcurrency.value,
       rate: Rate(downloadSetting.maximum.value, downloadSetting.period.value),
+    );
+    log.info(
+      '[Concurrency] executor started: concurrency=${executor.concurrency} (adaptive=${downloadConcurrency.limit}, setting=${downloadSetting.downloadTaskConcurrency.value})',
     );
 
     /// Resume gallery whose status is [downloading], order by insertTime

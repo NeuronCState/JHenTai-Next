@@ -313,8 +313,14 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
         _routeSelector.end(route);
         if (succeeded == true) {
           _routeSelector.succeeded(uri, route, bytes: bytes, elapsed: elapsed);
+          log.debug(
+            '[Route] image via ${route.id}: host=${uri.host}, ok=true, bytes=$bytes, elapsed=${elapsed.inMilliseconds}ms',
+          );
         } else if (succeeded == false) {
           _routeSelector.failed(uri, route);
+          log.warning(
+            '[Route] image via ${route.id}: host=${uri.host}, ok=false, bytes=$bytes, elapsed=${elapsed.inMilliseconds}ms',
+          );
         }
       },
     );
@@ -1234,12 +1240,18 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
         selector: _routeSelector,
         uri: uri,
         split: true,
-        onSwitch: onRouteSwitch,
+        onSwitch: () {
+          log.warning('[Route] download fallback switch: host=${uri.host}');
+          onRouteSwitch?.call();
+        },
         send: (NetworkRoute route, bool canFallBack) async {
           final Stopwatch watch = Stopwatch()..start();
           final Response result = await send(route, canFallBack);
           final int? bytes = int.tryParse(result.headers.value(HttpHeaders.contentLengthHeader) ?? '');
           _routeSelector.succeeded(uri, route, bytes: bytes, elapsed: watch.elapsed);
+          log.download(
+            '[Route] download via ${route.id}: host=${uri.host}, bytes=${bytes ?? -1}, elapsed=${watch.elapsedMilliseconds}ms',
+          );
           return result;
         },
       );
