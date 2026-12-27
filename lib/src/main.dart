@@ -16,6 +16,7 @@ import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/pages/home_page.dart';
 import 'package:jhentai/src/service/app_update_service.dart';
+import 'package:jhentai/src/service/app_release_update/app_release_check_service.dart';
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/built_in_blocked_user_service.dart';
@@ -78,6 +79,7 @@ List<JHLifeCircleBean> lifeCircleBeans = [
   jhRequest,
   archiveBotRequest,
   appUpdateService,
+  appReleaseCheckService,
   galleryDownloadService,
   archiveDownloadService,
   localGalleryService,

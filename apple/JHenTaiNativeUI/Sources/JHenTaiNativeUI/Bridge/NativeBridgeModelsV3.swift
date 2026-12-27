@@ -649,6 +649,25 @@ public struct ResolvedImagePageURLDTO: Sendable, Equatable, Codable {
     public let pageIndex: Int?
 }
 
+public struct AppReleaseAssetDTO: Sendable, Equatable, Codable {
+    public let name: String
+    public let sizeBytes: Int64
+    public let downloadUrl: String
+    public let downloaded: Bool
+    public let filePath: String
+}
+
+public struct AppReleaseDownloadStatusDTO: Sendable, Equatable, Codable {
+    public let phase: String
+    public let receivedBytes: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Double
+    public let error: String?
+    public let tagName: String?
+    public let assetName: String?
+    public let filePath: String?
+}
+
 public struct AppUpdateCheckResultDTO: Sendable, Equatable, Codable {
     public let ok: Bool
     public let currentVersion: String
@@ -656,4 +675,50 @@ public struct AppUpdateCheckResultDTO: Sendable, Equatable, Codable {
     public let hasUpdate: Bool
     public let releasesUrl: String
     public let error: String?
+    public let channel: String?
+    public let currentEdition: String?
+    public let releaseTitle: String?
+    public let releaseNotes: String?
+    public let publishedAt: String?
+    public let isPrerelease: Bool?
+    public let fromCache: Bool?
+    public let issuesUrl: String?
+    public let fullAsset: AppReleaseAssetDTO?
+    public let liteAsset: AppReleaseAssetDTO?
+
+    public init(
+        ok: Bool,
+        currentVersion: String,
+        latestVersion: String?,
+        hasUpdate: Bool,
+        releasesUrl: String,
+        error: String?,
+        channel: String? = nil,
+        currentEdition: String? = nil,
+        releaseTitle: String? = nil,
+        releaseNotes: String? = nil,
+        publishedAt: String? = nil,
+        isPrerelease: Bool? = nil,
+        fromCache: Bool? = nil,
+        issuesUrl: String? = nil,
+        fullAsset: AppReleaseAssetDTO? = nil,
+        liteAsset: AppReleaseAssetDTO? = nil
+    ) {
+        self.ok = ok
+        self.currentVersion = currentVersion
+        self.latestVersion = latestVersion
+        self.hasUpdate = hasUpdate
+        self.releasesUrl = releasesUrl
+        self.error = error
+        self.channel = channel
+        self.currentEdition = currentEdition
+        self.releaseTitle = releaseTitle
+        self.releaseNotes = releaseNotes
+        self.publishedAt = publishedAt
+        self.isPrerelease = isPrerelease
+        self.fromCache = fromCache
+        self.issuesUrl = issuesUrl
+        self.fullAsset = fullAsset
+        self.liteAsset = liteAsset
+    }
 }

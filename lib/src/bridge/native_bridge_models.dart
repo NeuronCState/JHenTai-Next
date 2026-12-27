@@ -47,6 +47,7 @@ class NativeBridgeMethod {
   static const String appSetThemeMode = 'app.setThemeMode';
   static const String appGetLocalizedStrings = 'app.getLocalizedStrings';
   static const String appCheckUpdate = 'app.checkUpdate';
+  static const String appReleaseDownloadAction = 'app.releaseDownloadAction';
   static const String appSaveWindowGeometry = 'app.saveWindowGeometry';
   static const String uiInvokeSnackAction = 'ui.invokeSnackAction';
 

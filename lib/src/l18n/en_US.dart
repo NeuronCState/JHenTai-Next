@@ -69,6 +69,24 @@ class en_US {
       'openReleasesPage': 'Open Releases Page',
       'lockNow': 'Lock Now',
 
+      /// in-app update release page
+      'appRelease': 'Updates',
+      'releaseNotes': 'Release Notes',
+      'downloadUpdate': 'Download Update',
+      'updateDownloadCompleted': 'Download completed',
+      'openContainingFolder': 'Open Containing Folder',
+      'noAssetForCurrentPlatform': 'No package is available for this platform',
+      'updateChannel': 'Update Channel',
+      'stableChannel': 'Stable',
+      'prereleaseChannel': 'Prerelease',
+      'editionFull': 'Full',
+      'editionLite': 'Lite',
+      'downloadCurrentRelease': 'Download This Version',
+      'feedbackIssue': 'Report Issue',
+      'viewUpdate': 'View',
+      'cachedReleaseHint': 'Showing cached release; update check failed',
+      'savedPath': 'Saved to',
+
       /// login page
       'login': 'Login',
       'notLoggedIn': 'Login',

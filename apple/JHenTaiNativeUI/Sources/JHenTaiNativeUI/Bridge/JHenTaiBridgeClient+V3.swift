@@ -688,11 +688,47 @@ public extension JHenTaiBridgeClient {
 
     // MARK: - App Update Check
 
-    func checkAppUpdate(ignoreDismiss: Bool = true) async throws -> AppUpdateCheckResultDTO {
+    func checkAppUpdate(
+        ignoreDismiss: Bool = true,
+        channel: String? = nil,
+        force: Bool = true
+    ) async throws -> AppUpdateCheckResultDTO {
+        var args: [String: any Sendable] = [
+            "ignoreDismiss": ignoreDismiss,
+            "force": force
+        ]
+        if let channel {
+            args["channel"] = channel
+        }
         let box = try await transport.invoke(
             method: "app.checkUpdate",
-            arguments: ["ignoreDismiss": ignoreDismiss]
+            arguments: args
         )
         return try box.decode(AppUpdateCheckResultDTO.self)
+    }
+
+    func releaseDownloadAction(
+        action: String,
+        tagName: String? = nil,
+        asset: AppReleaseAssetDTO? = nil,
+        filePath: String? = nil
+    ) async throws -> AppReleaseDownloadStatusDTO {
+        var args: [String: any Sendable] = ["action": action]
+        if let tagName {
+            args["tagName"] = tagName
+        }
+        if let asset {
+            args["assetName"] = asset.name
+            args["sizeBytes"] = asset.sizeBytes
+            args["downloadUrl"] = asset.downloadUrl
+        }
+        if let filePath {
+            args["filePath"] = filePath
+        }
+        let box = try await transport.invoke(
+            method: "app.releaseDownloadAction",
+            arguments: args
+        )
+        return try box.decode(AppReleaseDownloadStatusDTO.self)
     }
 }

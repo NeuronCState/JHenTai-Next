@@ -68,6 +68,24 @@ class zh_TW {
       'openReleasesPage': '前往下載頁',
       'lockNow': '立即鎖定',
 
+      /// in-app update release page
+      'appRelease': '軟體更新',
+      'releaseNotes': '更新日誌',
+      'downloadUpdate': '下載更新',
+      'updateDownloadCompleted': '下載完成',
+      'openContainingFolder': '開啟所在資料夾',
+      'noAssetForCurrentPlatform': '目前平台沒有可用的安裝套件',
+      'updateChannel': '更新通道',
+      'stableChannel': '正式版',
+      'prereleaseChannel': '預覽版',
+      'editionFull': '完整版 (Full)',
+      'editionLite': '輕量版 (Lite)',
+      'downloadCurrentRelease': '下載目前版本',
+      'feedbackIssue': '回報問題',
+      'viewUpdate': '查看',
+      'cachedReleaseHint': '目前顯示的是離線快取，檢查更新失敗',
+      'savedPath': '儲存路徑',
+
       /// login page
       'login': '登入',
       'notLoggedIn': '未登入',

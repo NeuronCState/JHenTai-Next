@@ -16,6 +16,7 @@ import 'package:jhentai/src/pages/ranklist/ranklist_page.dart';
 import 'package:jhentai/src/pages/read/read_page.dart';
 import 'package:jhentai/src/pages/search/mobile_v2/search_page_mobile_v2.dart';
 import 'package:jhentai/src/pages/search/quick_search/quick_search_page.dart';
+import 'package:jhentai/src/pages/setting/about/app_release_page.dart';
 import 'package:jhentai/src/pages/setting/about/setting_about_page.dart';
 import 'package:jhentai/src/pages/setting/account/cookie/cookie_page.dart';
 import 'package:jhentai/src/pages/setting/account/login/login_page.dart';
@@ -113,6 +114,7 @@ class Routes {
   static const String settingCloud = "/setting_cloud";
   static const String settingSecurity = "/setting_security";
   static const String settingAbout = "/setting_about";
+  static const String appRelease = "/setting_about/appRelease";
   static const String settingKeyboardShortcuts =
       "/setting_read/keyboard_shortcuts";
   static const String settingTapZoneStyle = "/setting_read/tapZoneStyle";
@@ -414,6 +416,12 @@ class Routes {
       page: () =>
           const SettingAboutPage().withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
+    ),
+    EHPage(
+      name: appRelease,
+      page: () => AppReleasePage().withEscOrFifthButton2BackRightRoute(),
+      transition: defaultTransition,
+      offAllBefore: false,
     ),
     EHPage(
       name: login,

@@ -12,6 +12,7 @@ import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
 import 'package:jhentai/src/bridge/native_image_resolver.dart';
 import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
 import 'package:jhentai/src/config/edition_config.dart';
+import 'package:jhentai/src/consts/jh_consts.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/model/gallery.dart';
@@ -24,6 +25,10 @@ import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
+import 'package:jhentai/src/service/app_release_update/app_release_check_service.dart';
+import 'package:jhentai/src/service/app_release_update/app_release_download.dart';
+import 'package:jhentai/src/service/app_release_update/github_release.dart';
+import 'package:jhentai/src/service/app_release_update/release_asset_matcher.dart';
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
@@ -36,7 +41,6 @@ import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
-import 'package:jhentai/src/service/schedule_service.dart';
 import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
 import 'package:jhentai/src/service/windows_service.dart';
@@ -544,6 +548,8 @@ class NativeBridgeService {
         return _handleGetLocalizedStrings(args);
       case NativeBridgeMethod.appCheckUpdate:
         return _handleAppCheckUpdate(args);
+      case NativeBridgeMethod.appReleaseDownloadAction:
+        return _handleAppReleaseDownloadAction(args);
       case NativeBridgeMethod.uiInvokeSnackAction:
         return _handleInvokeSnackAction(args);
 
@@ -984,17 +990,135 @@ class NativeBridgeService {
   Future<Map<String, dynamic>> _handleAppCheckUpdate(
     Map<String, dynamic> args,
   ) async {
-    final AppUpdateCheckResult result = await scheduleService.checkUpdate(
-      ignoreDismiss: args['ignoreDismiss'] != false,
+    final String? channelRaw = args['channel']?.toString();
+    final AppReleaseChannel? channelOverride =
+        channelRaw == null ? null : AppReleaseChannel.parse(channelRaw);
+    final bool force = args['force'] != false;
+    final AppReleaseCheckResult result = await appReleaseCheckService.checkNow(
+      force: force,
+      channelOverride: channelOverride,
     );
+    final GithubRelease? release = result.latestRelease;
+    final AppReleasePlatform platform = currentAppReleasePlatform();
+    final ({GithubReleaseAsset? full, GithubReleaseAsset? lite}) pair =
+        release == null
+            ? (full: null, lite: null)
+            : matchedEditionAssets(
+              release.assets,
+              platform,
+              desktopArchitecture: currentDesktopArchitecture(),
+            );
+
+    Future<Map<String, dynamic>?> encodeAsset(GithubReleaseAsset? asset) async {
+      if (asset == null || release == null) {
+        return null;
+      }
+      final bool downloaded = await isAppReleaseDownloaded(
+        release.tagName,
+        asset,
+      );
+      return <String, dynamic>{
+        'name': asset.name,
+        'sizeBytes': asset.sizeBytes,
+        'downloadUrl': asset.downloadUrl,
+        'downloaded': downloaded,
+        'filePath': appReleaseTargetFile(release.tagName, asset).path,
+      };
+    }
+
     return <String, dynamic>{
-      'ok': result.error == null,
+      'ok': result.succeeded,
       'currentVersion': result.currentVersion,
-      'latestVersion': result.latestVersion,
+      'latestVersion': release?.tagName,
       'hasUpdate': result.hasUpdate,
-      'releasesUrl': result.releasesUrl,
+      'releasesUrl':
+          release?.htmlUrl.isNotEmpty == true
+              ? release!.htmlUrl
+              : JHConsts.releasesUrl,
       'error': result.error,
+      'channel': result.channel.name,
+      'currentEdition': currentAppReleaseEdition().name,
+      'releaseTitle': release?.title,
+      'releaseNotes': release?.body,
+      'publishedAt': release?.publishedAt,
+      'isPrerelease': release?.isPrerelease,
+      'fromCache': result.fromCache,
+      'issuesUrl': appReleaseCheckService.buildFeedbackUrl(
+        releaseTag: release?.tagName,
+      ),
+      'fullAsset': await encodeAsset(pair.full),
+      'liteAsset': await encodeAsset(pair.lite),
     };
+  }
+
+  Future<Map<String, dynamic>> _handleAppReleaseDownloadAction(
+    Map<String, dynamic> args,
+  ) async {
+    final String action = args['action']?.toString() ?? 'status';
+    final String? tagName = args['tagName']?.toString();
+    final String? assetName = args['assetName']?.toString();
+    final int sizeBytes = (args['sizeBytes'] as num?)?.toInt() ?? 0;
+    final String? downloadUrl = args['downloadUrl']?.toString();
+
+    GithubReleaseAsset? asset;
+    if (assetName != null &&
+        assetName.isNotEmpty &&
+        downloadUrl != null &&
+        downloadUrl.isNotEmpty) {
+      asset = GithubReleaseAsset(
+        name: assetName,
+        sizeBytes: sizeBytes,
+        downloadUrl: downloadUrl,
+      );
+    }
+
+    switch (action) {
+      case 'start':
+        if (tagName != null && asset != null) {
+          unawaited(
+            appReleaseDownloadService.start(
+              tagName: tagName,
+              asset: asset,
+            ),
+          );
+        }
+        break;
+      case 'pause':
+        await appReleaseDownloadService.pause();
+        break;
+      case 'resume':
+        await appReleaseDownloadService.resume();
+        break;
+      case 'cancel':
+        await appReleaseDownloadService.cancel();
+        break;
+      case 'delete':
+        if (tagName != null && asset != null) {
+          await appReleaseDownloadService.deletePackage(
+            tagName: tagName,
+            asset: asset,
+          );
+        }
+        break;
+      case 'openFolder':
+        final String? filePath = args['filePath']?.toString();
+        if (filePath != null && filePath.isNotEmpty) {
+          await openContainingFolder(filePath);
+        } else if (tagName != null && asset != null) {
+          await openContainingFolder(
+            appReleaseTargetFile(tagName, asset).path,
+          );
+        }
+        break;
+      case 'status':
+      default:
+        break;
+    }
+
+    return appReleaseDownloadService.statusJson(
+      tagName: tagName,
+      assetName: assetName,
+    );
   }
 
   Map<String, dynamic> _handleInvokeSnackAction(Map<String, dynamic> args) {

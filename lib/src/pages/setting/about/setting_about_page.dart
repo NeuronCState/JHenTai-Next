@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
-import 'package:jhentai/src/service/schedule_service.dart';
-import 'package:jhentai/src/utils/toast_util.dart';
-import 'package:jhentai/src/widget/update_dialog.dart';
+import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/app_release_update/app_release_check_service.dart';
+import 'package:jhentai/src/utils/route_util.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
@@ -20,7 +20,6 @@ class _SettingAboutPageState extends State<SettingAboutPage> {
   String packageName = '';
   String version = '';
   String buildNumber = '';
-  bool _checkingUpdate = false;
   String author = 'NeuronCState (Based on JHenTai by 酱天小禽兽 / JTMonster)';
   String telegram = 'https://t.me/+PindoE9yvIpmOWI9';
   String gitRepo = 'https://github.com/NeuronCState/JHenTai-Next';
@@ -53,19 +52,47 @@ class _SettingAboutPageState extends State<SettingAboutPage> {
                       ? '1.0.0'
                       : version +
                           (buildNumber.isEmpty ? '' : '+$buildNumber'))),
+              Obx(() {
+                final String? availableTag =
+                    appReleaseCheckService.availableUpdate.value?.tagName;
+                final ColorScheme colors = Theme.of(context).colorScheme;
+                return ListTile(
+                  title: Text('checkUpdate'.tr),
+                  subtitle: Text(
+                    availableTag != null
+                        ? '${'newVersionAvailable'.tr}: $availableTag'
+                        : version.isEmpty
+                        ? ''
+                        : 'v$version',
+                    style:
+                        availableTag != null
+                            ? TextStyle(
+                              color: colors.primary,
+                              fontWeight: FontWeight.w600,
+                            )
+                            : null,
+                  ),
+                  trailing:
+                      availableTag != null
+                          ? TextButton(
+                            onPressed: () => toRoute(Routes.appRelease),
+                            child: Text('viewUpdate'.tr),
+                          )
+                          : const Icon(Icons.system_update_alt),
+                  onTap: () => toRoute(Routes.appRelease),
+                );
+              }),
               ListTile(
-                title: Text('checkUpdate'.tr),
-                subtitle: Text(
-                  _checkingUpdate ? 'checkingUpdate'.tr : version.isEmpty ? '' : 'v$version',
+                title: Text('feedbackIssue'.tr),
+                subtitle: const SelectableText(
+                  'https://github.com/NeuronCState/JHenTai-Next/issues',
                 ),
-                trailing: _checkingUpdate
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.system_update_alt),
-                onTap: _checkingUpdate ? null : _handleCheckUpdate,
+                trailing: const Icon(Icons.bug_report_outlined),
+                onTap:
+                    () => launchUrlString(
+                      appReleaseCheckService.buildFeedbackUrl(),
+                      mode: LaunchMode.externalApplication,
+                    ),
               ),
               ListTile(
                   title: Text('author'.tr), subtitle: SelectableText(author)),
@@ -92,32 +119,5 @@ class _SettingAboutPageState extends State<SettingAboutPage> {
         ],
       ),
     );
-  }
-
-  Future<void> _handleCheckUpdate() async {
-    setState(() => _checkingUpdate = true);
-    try {
-      final AppUpdateCheckResult result =
-          await scheduleService.checkUpdate(ignoreDismiss: true);
-      if (!mounted) {
-        return;
-      }
-      if (result.error != null) {
-        toast('checkUpdateFailed'.tr);
-      } else if (result.hasUpdate && result.latestVersion != null) {
-        Get.dialog(
-          UpdateDialog(
-            currentVersion: result.currentVersion,
-            latestVersion: result.latestVersion!,
-          ),
-        );
-      } else {
-        toast('alreadyLatestVersion'.tr);
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _checkingUpdate = false);
-      }
-    }
   }
 }

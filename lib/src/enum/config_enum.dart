@@ -7,6 +7,7 @@ enum ConfigEnum {
   renameGallerysPageLogicKey('renameGallerysPageLogicKey'),
   tapZoneGuideShown('tapZoneGuideShown'),
   lanFirstRunPromptShown('lanFirstRunPromptShown'),
+  appReleaseCheckState('appReleaseCheckState'),
 
   /// settings
   favoriteSetting('favoriteSetting'),

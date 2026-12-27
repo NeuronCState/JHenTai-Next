@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
+import 'package:jhentai/src/service/app_release_update/app_release_check_service.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import '../../config/ui_config.dart';
 import '../../setting/user_setting.dart';
@@ -39,9 +40,19 @@ class SettingPage extends StatelessWidget {
         // whole settings body into a no-op Obx and surfaced the red error
         // overlay.
         final bool isLoggedIn = userSetting.ipbMemberId.value != null;
+        final String? availableTag =
+            appReleaseCheckService.availableUpdate.value?.tagName;
         return ThemeConfig.isApple
-            ? _buildAppleSettings(context, isLoggedIn: isLoggedIn)
-            : _buildMaterialSettings(context, isLoggedIn: isLoggedIn);
+            ? _buildAppleSettings(
+              context,
+              isLoggedIn: isLoggedIn,
+              availableTag: availableTag,
+            )
+            : _buildMaterialSettings(
+              context,
+              isLoggedIn: isLoggedIn,
+              availableTag: availableTag,
+            );
       }),
     );
   }
@@ -49,16 +60,32 @@ class SettingPage extends StatelessWidget {
   Widget _buildMaterialSettings(
     BuildContext context, {
     required bool isLoggedIn,
+    String? availableTag,
   }) => ListView(
     padding: EdgeInsets.only(
       top: 12,
       bottom: UIConfig.liquidGlassNavContentInset(context),
     ),
-    children: _settingTiles(appleStyle: false, isLoggedIn: isLoggedIn),
+    children: [
+      if (availableTag != null) _buildUpdateBanner(context, availableTag),
+      ..._settingTiles(
+        appleStyle: false,
+        isLoggedIn: isLoggedIn,
+        availableTag: availableTag,
+      ),
+    ],
   );
 
-  Widget _buildAppleSettings(BuildContext context, {required bool isLoggedIn}) {
-    final tiles = _settingTiles(appleStyle: true, isLoggedIn: isLoggedIn);
+  Widget _buildAppleSettings(
+    BuildContext context, {
+    required bool isLoggedIn,
+    String? availableTag,
+  }) {
+    final tiles = _settingTiles(
+      appleStyle: true,
+      isLoggedIn: isLoggedIn,
+      availableTag: availableTag,
+    );
     final groups = <List<ListTile>>[
       tiles.take(isLoggedIn ? 2 : 1).toList(),
       tiles.skip(isLoggedIn ? 2 : 1).take(3).toList(),
@@ -71,22 +98,54 @@ class SettingPage extends StatelessWidget {
         14,
         24 + UIConfig.liquidGlassNavContentInset(context),
       ),
-      itemCount: groups.length,
+      itemCount: groups.length + (availableTag == null ? 0 : 1),
       separatorBuilder: (_, __) => const SizedBox(height: 16),
-      itemBuilder:
-          (_, index) => DecoratedBox(
-            decoration: BoxDecoration(
-              color: Theme.of(
-                context,
-              ).colorScheme.surfaceContainerHighest.withValues(alpha: 0.56),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: Theme.of(context).dividerColor.withValues(alpha: 0.55),
-                width: 0.5,
-              ),
+      itemBuilder: (_, index) {
+        if (availableTag != null) {
+          if (index == 0) {
+            return _buildUpdateBanner(context, availableTag);
+          }
+          index -= 1;
+        }
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            color: Theme.of(
+              context,
+            ).colorScheme.surfaceContainerHighest.withValues(alpha: 0.56),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: Theme.of(context).dividerColor.withValues(alpha: 0.55),
+              width: 0.5,
             ),
-            child: _buildAppleGroup(context, groups[index]),
           ),
+          child: _buildAppleGroup(context, groups[index]),
+        );
+      },
+    );
+  }
+
+  Widget _buildUpdateBanner(BuildContext context, String tagName) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    return Card(
+      margin: ThemeConfig.isApple
+          ? EdgeInsets.zero
+          : const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      color: colors.primaryContainer,
+      child: ListTile(
+        leading: Icon(Icons.system_update_alt, color: colors.primary),
+        title: Text(
+          '${'newVersionAvailable'.tr}: $tagName',
+          style: TextStyle(
+            color: colors.onPrimaryContainer,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        trailing: TextButton(
+          onPressed: () => toRoute(Routes.appRelease),
+          child: Text('viewUpdate'.tr),
+        ),
+        onTap: () => toRoute(Routes.appRelease),
+      ),
     );
   }
 
@@ -107,6 +166,7 @@ class SettingPage extends StatelessWidget {
   List<ListTile> _settingTiles({
     required bool appleStyle,
     required bool isLoggedIn,
+    String? availableTag,
   }) => [
     _settingTile(
       _settingIcon(Icons.account_circle, CupertinoIcons.person_crop_circle),
@@ -181,6 +241,10 @@ class SettingPage extends StatelessWidget {
       'about',
       'about',
       appleStyle,
+      subtitle:
+          availableTag == null
+              ? null
+              : '${'newVersionAvailable'.tr} · $availableTag',
     ),
   ];
 
@@ -191,10 +255,12 @@ class SettingPage extends StatelessWidget {
     IconData icon,
     String label,
     String route,
-    bool appleStyle,
-  ) => ListTile(
+    bool appleStyle, {
+    String? subtitle,
+  }) => ListTile(
     leading: Icon(icon),
     title: Text(label.tr),
+    subtitle: subtitle == null ? null : Text(subtitle),
     minVerticalPadding: appleStyle ? 10 : null,
     trailing: appleStyle ? const Icon(Icons.chevron_right, size: 19) : null,
     onTap: () => toRoute(Routes.settingPrefix + route),

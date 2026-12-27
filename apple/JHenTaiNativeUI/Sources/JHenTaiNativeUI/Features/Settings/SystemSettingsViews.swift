@@ -489,6 +489,8 @@ public struct AboutSettingsView: View {
     @State private var isCheckingUpdate = false
     @State private var updateResult: AppUpdateCheckResultDTO?
     @State private var updateErrorMessage: String?
+    @State private var selectedChannel = "stable"
+    @State private var showReleaseSheet = false
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -507,8 +509,16 @@ public struct AboutSettingsView: View {
             }
 
             Section {
+                Picker(l10n.t("updateChannel"), selection: $selectedChannel) {
+                    Text(l10n.t("stableChannel")).tag("stable")
+                    Text(l10n.t("prereleaseChannel")).tag("prerelease")
+                }
+                .onChange(of: selectedChannel) { _, next in
+                    Task { await checkForUpdates(force: false, channel: next) }
+                }
+
                 Button {
-                    Task { await checkForUpdates() }
+                    Task { await checkForUpdates(force: true, channel: selectedChannel) }
                 } label: {
                     HStack {
                         Label(
@@ -527,20 +537,47 @@ public struct AboutSettingsView: View {
                     Text(updateErrorMessage)
                         .font(.caption)
                         .foregroundStyle(.red)
-                } else if let result = updateResult {
-                    if result.hasUpdate, let latest = result.latestVersion {
-                        LabeledContent(
-                            l10n.t("availableUpdate"),
-                            value: "\(result.currentVersion) -> \(latest)"
-                        )
-                        if let url = URL(string: result.releasesUrl) {
-                            Link(destination: url) {
-                                Label(l10n.t("openReleasesPage"), systemImage: "arrow.up.right.square")
+                }
+
+                if let result = updateResult, let latest = result.latestVersion {
+                    if result.hasUpdate {
+                        Button {
+                            showReleaseSheet = true
+                        } label: {
+                            HStack {
+                                Label(
+                                    "\(l10n.t("newVersionAvailable")): \(latest)",
+                                    systemImage: "sparkles"
+                                )
+                                .foregroundStyle(.tint)
+                                Spacer()
+                                Text(l10n.t("viewUpdate"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
                             }
                         }
                     } else {
-                        Label(l10n.t("alreadyLatestVersion"), systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                        Button {
+                            showReleaseSheet = true
+                        } label: {
+                            HStack {
+                                Label(l10n.t("alreadyLatestVersion"), systemImage: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                Spacer()
+                                Text(latest)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+
+                if let issuesUrl = URL(string: updateResult?.issuesUrl ?? "https://github.com/NeuronCState/JHenTai-Next/issues") {
+                    Link(destination: issuesUrl) {
+                        Label(l10n.t("feedbackIssue"), systemImage: "exclamationmark.bubble")
                     }
                 }
             }
@@ -563,28 +600,267 @@ public struct AboutSettingsView: View {
             }
         }
         .navigationTitle(l10n.t("aboutJHenTai"))
+        .sheet(isPresented: $showReleaseSheet) {
+            if let result = updateResult {
+                AppReleaseDetailSheet(client: client, result: result)
+            }
+        }
         .task {
             if let res = try? await client.getDetailedSettingsSection("about") {
                 values = res.values
+            }
+            if updateResult == nil {
+                await checkForUpdates(force: false, channel: nil)
             }
         }
     }
 
     @MainActor
-    private func checkForUpdates() async {
+    private func checkForUpdates(force: Bool, channel: String?) async {
         guard !isCheckingUpdate else { return }
         isCheckingUpdate = true
         updateErrorMessage = nil
         defer { isCheckingUpdate = false }
 
         do {
-            let result = try await client.checkAppUpdate(ignoreDismiss: true)
+            let result = try await client.checkAppUpdate(
+                ignoreDismiss: true,
+                channel: channel,
+                force: force
+            )
             updateResult = result
-            if !result.ok {
+            if let nextChannel = result.channel, !nextChannel.isEmpty {
+                selectedChannel = nextChannel
+            }
+            if !result.ok && result.latestVersion == nil {
                 updateErrorMessage = client.t("checkUpdateFailed")
             }
         } catch {
             updateErrorMessage = client.t("checkUpdateFailed")
         }
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct AppReleaseDetailSheet: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let result: AppUpdateCheckResultDTO
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedEdition: String = "full"
+    @State private var downloadStatus: AppReleaseDownloadStatusDTO?
+    @State private var isPolling = false
+
+    private var activeAsset: AppReleaseAssetDTO? {
+        selectedEdition == "lite" ? result.liteAsset : result.fullAsset
+    }
+
+    var body: some View {
+        let l10n = client.l10n
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if result.fromCache == true && !result.ok {
+                        Label(l10n.t("cachedReleaseHint"), systemImage: "icloud.slash")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if !result.hasUpdate {
+                        Label(l10n.t("alreadyLatestVersion"), systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(result.releaseTitle ?? result.latestVersion ?? "JHenTai-Next")
+                            .font(.title2.bold())
+                        HStack(spacing: 8) {
+                            if let tag = result.latestVersion {
+                                Text(tag)
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.tint)
+                            }
+                            if let date = formattedDate(result.publishedAt) {
+                                Text("·  \(date)")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("\(l10n.t("CurrentVersion")): \(result.currentVersion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    #if os(macOS)
+                    if result.fullAsset != nil || result.liteAsset != nil {
+                        Picker("", selection: $selectedEdition) {
+                            Text(editionLabel(l10n.t("editionFull"), asset: result.fullAsset))
+                                .tag("full")
+                            Text(editionLabel(l10n.t("editionLite"), asset: result.liteAsset))
+                                .tag("lite")
+                        }
+                        .pickerStyle(.segmented)
+
+                        downloadControls(l10n: l10n)
+                    }
+                    #endif
+
+                    HStack(spacing: 12) {
+                        if let url = URL(string: result.releasesUrl) {
+                            Link(destination: url) {
+                                Label(l10n.t("openReleasesPage"), systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if let issuesUrl = URL(string: result.issuesUrl ?? "https://github.com/NeuronCState/JHenTai-Next/issues") {
+                            Link(destination: issuesUrl) {
+                                Label(l10n.t("feedbackIssue"), systemImage: "exclamationmark.bubble")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    Divider()
+
+                    Text(l10n.t("releaseNotes"))
+                        .font(.headline)
+
+                    if let notes = result.releaseNotes, !notes.isEmpty {
+                        if let attributed = try? AttributedString(
+                            markdown: notes,
+                            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                        ) {
+                            Text(attributed)
+                                .textSelection(.enabled)
+                        } else {
+                            Text(notes)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(l10n.t("appRelease"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(l10n.t("confirm")) { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 460)
+        #endif
+        .onAppear {
+            selectedEdition = result.currentEdition ?? "full"
+            Task { await refreshDownloadStatus() }
+        }
+    }
+
+    #if os(macOS)
+    @ViewBuilder
+    private func downloadControls(l10n: JHL10n) -> some View {
+        if let asset = activeAsset {
+            let phase = downloadStatus?.phase ?? (asset.downloaded ? "completed" : "idle")
+            if phase == "running" || phase == "paused" {
+                VStack(alignment: .leading, spacing: 6) {
+                    let received = downloadStatus?.receivedBytes ?? 0
+                    let total = max(downloadStatus?.totalBytes ?? asset.sizeBytes, 1)
+                    ProgressView(value: Double(received), total: Double(total))
+                    HStack {
+                        Text("\(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(phase == "running" ? l10n.t("pause") : l10n.t("resume")) {
+                            Task { await performDownloadAction(phase == "running" ? "pause" : "resume") }
+                        }
+                        Button(l10n.t("cancel")) {
+                            Task { await performDownloadAction("cancel") }
+                        }
+                    }
+                }
+            } else if phase == "completed" {
+                HStack(spacing: 10) {
+                    Label(l10n.t("updateDownloadCompleted"), systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Button(l10n.t("openContainingFolder")) {
+                        Task { await performDownloadAction("openFolder", filePath: downloadStatus?.filePath ?? asset.filePath) }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else if result.hasUpdate {
+                Button {
+                    Task { await performDownloadAction("start") }
+                } label: {
+                    Label(l10n.t("downloadUpdate"), systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button {
+                    Task { await performDownloadAction("start") }
+                } label: {
+                    Label(l10n.t("downloadCurrentRelease"), systemImage: "arrow.down.circle")
+                }
+                .buttonStyle(.bordered)
+            }
+        } else {
+            Text(l10n.t("noAssetForCurrentPlatform"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func editionLabel(_ base: String, asset: AppReleaseAssetDTO?) -> String {
+        guard let asset, asset.sizeBytes > 0 else { return base }
+        return "\(base) (\(ByteCountFormatter.string(fromByteCount: asset.sizeBytes, countStyle: .file)))"
+    }
+
+    @MainActor
+    private func performDownloadAction(_ action: String, filePath: String? = nil) async {
+        guard let tag = result.latestVersion, let asset = activeAsset else { return }
+        if let status = try? await client.releaseDownloadAction(
+            action: action,
+            tagName: tag,
+            asset: asset,
+            filePath: filePath
+        ) {
+            downloadStatus = status
+            if status.phase == "running" || status.phase == "paused" {
+                startPolling()
+            }
+        }
+    }
+
+    private func startPolling() {
+        guard !isPolling else { return }
+        isPolling = true
+        Task {
+            defer { isPolling = false }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                await refreshDownloadStatus()
+                let phase = downloadStatus?.phase
+                if phase != "running" && phase != "paused" {
+                    break
+                }
+            }
+        }
+    }
+    #endif
+
+    @MainActor
+    private func refreshDownloadStatus() async {
+        guard let tag = result.latestVersion, let asset = activeAsset else { return }
+        if let status = try? await client.releaseDownloadAction(
+            action: "status",
+            tagName: tag,
+            asset: asset
+        ) {
+            downloadStatus = status
+        }
+    }
+
+    private func formattedDate(_ iso: String?) -> String? {
+        guard let iso, iso.count >= 10 else { return nil }
+        return String(iso.prefix(10))
     }
 }

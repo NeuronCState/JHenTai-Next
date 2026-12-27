@@ -4,12 +4,8 @@ import 'dart:isolate';
 
 import 'package:dio/dio.dart';
 import 'package:drift/drift.dart';
-import 'package:flutter/scheduler.dart';
-import 'package:get/get_core/src/get_main.dart';
-import 'package:get/get_navigation/get_navigation.dart';
 import 'package:get/get_rx/get_rx.dart';
 import 'package:get/get_utils/get_utils.dart';
-import 'package:jhentai/src/bridge/native_bridge_service.dart';
 import 'package:jhentai/src/consts/jh_consts.dart';
 import 'package:jhentai/src/database/dao/archive_dao.dart';
 import 'package:jhentai/src/database/dao/gallery_dao.dart';
@@ -33,9 +29,7 @@ import '../enum/config_enum.dart';
 import '../model/archive_bot_response/archive_bot_response.dart';
 import '../model/gallery_metadata.dart';
 import '../network/archive_bot_request.dart';
-import '../setting/advanced_setting.dart';
 import '../utils/version_util.dart';
-import '../widget/update_dialog.dart';
 import 'jh_service.dart';
 import 'local_config_service.dart';
 import 'log.dart';
@@ -71,7 +65,8 @@ class ScheduleService
 
   @override
   Future<void> doAfterBeanReady() async {
-    Timer(const Duration(seconds: 3), _checkUpdate);
+    // The startup update check moved to AppReleaseCheckService, which owns
+    // the GitHub rate-limit budget and the in-app release page.
     Timer(const Duration(seconds: 10), refreshGalleryTags);
     Timer(const Duration(seconds: 10), refreshArchiveTags);
     Timer(const Duration(seconds: 5), clearOutdatedImageCache);
@@ -142,37 +137,6 @@ class ScheduleService
       hasUpdate: hasUpdate,
       releasesUrl: JHConsts.releasesUrl,
     );
-  }
-
-  Future<void> _checkUpdate() async {
-    if (advancedSetting.enableCheckUpdate.isFalse) {
-      return;
-    }
-
-    final AppUpdateCheckResult result = await checkUpdate(ignoreDismiss: false);
-    if (!result.hasUpdate || result.latestVersion == null) {
-      return;
-    }
-
-    final String currentVersion = result.currentVersion;
-    final String latestVersion = result.latestVersion!;
-
-    if (nativeBridgeService.isNativeMode || Get.context == null) {
-      snack('newVersionAvailable'.tr, '$currentVersion -> $latestVersion', isShort: false);
-      return;
-    }
-
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (nativeBridgeService.isNativeMode || Get.context == null) {
-        return;
-      }
-      Get.dialog(
-        UpdateDialog(
-          currentVersion: currentVersion,
-          latestVersion: latestVersion,
-        ),
-      );
-    });
   }
 
   Future<void> refreshGalleryTags() async {

@@ -68,6 +68,24 @@ class zh_CN {
       'openReleasesPage': '前往下载页',
       'lockNow': '立即锁定',
 
+      /// in-app update release page
+      'appRelease': '软件更新',
+      'releaseNotes': '更新日志',
+      'downloadUpdate': '下载更新',
+      'updateDownloadCompleted': '下载完成',
+      'openContainingFolder': '打开所在文件夹',
+      'noAssetForCurrentPlatform': '当前平台没有可用的安装包',
+      'updateChannel': '更新通道',
+      'stableChannel': '正式版',
+      'prereleaseChannel': '预览版',
+      'editionFull': '完整版 (Full)',
+      'editionLite': '轻量版 (Lite)',
+      'downloadCurrentRelease': '下载当前版本',
+      'feedbackIssue': '反馈问题',
+      'viewUpdate': '查看',
+      'cachedReleaseHint': '当前显示的是离线缓存，检查更新失败',
+      'savedPath': '保存路径',
+
       /// login page
       'login': '登录',
       'notLoggedIn': '未登录',
