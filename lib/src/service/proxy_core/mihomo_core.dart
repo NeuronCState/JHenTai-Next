@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../../utils/proxy_util.dart';
 import '../engine/download/download_http.dart';
 import '../engine/download/download_proxy.dart';
+import '../log.dart';
 
 enum ProxyCoreFailure { startFailed, noNodes, api }
 
@@ -71,11 +72,58 @@ const Set<String> _nonProxyTypes = <String>{
   'dns',
 };
 
+/// Parses `netstat -rn -f inet` on macOS and returns the physical default-route
+/// interface (e.g. `en1`) only when a `utun*` default route (such as
+/// Shadowrocket or another macOS VPN) is active at the same time.
+String? parsePhysicalOutboundInterface(String netstatOutput) {
+  bool hasUtunDefault = false;
+  String? physical;
+  for (final String raw in const LineSplitter().convert(netstatOutput)) {
+    final List<String> cols = raw.trim().split(RegExp(r'\s+'));
+    if (cols.length < 4 || cols.first != 'default') {
+      continue;
+    }
+    final String iface = cols[3];
+    if (iface.startsWith('utun')) {
+      hasUtunDefault = true;
+    } else if (physical == null &&
+        !iface.startsWith('lo') &&
+        !iface.startsWith('ppp') &&
+        !iface.startsWith('ipsec') &&
+        !iface.startsWith('bridge') &&
+        !iface.startsWith('awdl') &&
+        !iface.startsWith('llw')) {
+      physical = iface;
+    }
+  }
+  return hasUtunDefault ? physical : null;
+}
+
+Future<String?> detectPhysicalOutboundInterface() async {
+  if (!Platform.isMacOS) {
+    return null;
+  }
+  try {
+    final ProcessResult result = await Process.run('netstat', <String>[
+      '-rn',
+      '-f',
+      'inet',
+    ]);
+    if (result.exitCode != 0) {
+      return null;
+    }
+    return parsePhysicalOutboundInterface(result.stdout.toString());
+  } on Object {
+    return null;
+  }
+}
+
 /// The core reads YAML, of which JSON is a subset, so nothing needs escaping.
 Map<String, Object> buildMihomoConfig({
   required int controllerPort,
   required String secret,
   required List<ProxyLane> lanes,
+  String? interfaceName,
 }) => <String, Object>{
   'mode': 'rule',
   'log-level': 'silent',
@@ -85,6 +133,18 @@ Map<String, Object> buildMihomoConfig({
   'secret': secret,
   'find-process-mode': 'off',
   'geo-auto-update': false,
+  if (interfaceName != null && interfaceName.isNotEmpty) ...<String, Object>{
+    // Bind mihomo outbound sockets to the physical NIC to bypass macOS utun
+    // (e.g. Shadowrocket) and resolve real server IPs instead of Fake-IP.
+    'interface-name': interfaceName,
+    'dns': <String, Object>{
+      'enable': true,
+      'enhanced-mode': 'normal',
+      'default-nameserver': <String>['223.5.5.5', '119.29.29.29', '1.1.1.1'],
+      'nameserver': <String>['223.5.5.5', '119.29.29.29', '8.8.8.8'],
+      'proxy-server-nameserver': <String>['223.5.5.5', '119.29.29.29'],
+    },
+  },
   'profile': <String, Object>{'store-selected': false, 'store-fake-ip': false},
   'proxy-providers': <String, Object>{
     _providerName: <String, Object>{
@@ -187,6 +247,7 @@ class MihomoCore {
     ];
     final _ControllerApi api = _ControllerApi(ports.first, secret);
     Process? process;
+    final String? interfaceName = await detectPhysicalOutboundInterface();
     try {
       await File(
         p.join(runtimeDirectory.path, _subscriptionFile),
@@ -198,6 +259,7 @@ class MihomoCore {
             controllerPort: ports.first,
             secret: secret,
             lanes: lanes,
+            interfaceName: interfaceName,
           ),
         ),
         flush: true,
@@ -234,6 +296,9 @@ class MihomoCore {
         lanes,
       );
       core.nodes = await core._waitForNodes();
+      log.info(
+        '[Route] mihomo started: interface=${interfaceName ?? 'auto'}, nodes=${core.nodes.length}',
+      );
       return core;
     } on Object catch (error) {
       api.close();

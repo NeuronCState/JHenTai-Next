@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 
 import '../../network/eh_request.dart';
 import '../../setting/download_setting.dart';
+import '../../setting/eh_setting.dart';
 import '../../setting/network_setting.dart';
 import '../image_route_service.dart';
 import '../jh_service.dart';
@@ -384,9 +385,14 @@ class ProxySubscriptionService extends ChangeNotifier
       final Set<String> known = <String>{
         for (final ProxyNode node in core.nodes) node.name,
       };
+      final String targetSite =
+          ehSetting.site.value == 'EX'
+              ? 'https://exhentai.org'
+              : 'https://e-hentai.org';
       final ProxyExitChecker checker = ProxyExitChecker(
         lanes: core.lanes.sublist(maxLanes),
         select: core.select,
+        site: targetSite,
         measureSpeed: true,
       );
       _retestChecker = checker;
@@ -620,9 +626,14 @@ class ProxySubscriptionService extends ChangeNotifier
       nodeCount = nodes.length;
       checkedCount = 0;
       _enter(ProxySubscriptionPhase.checking);
+      final String targetSite =
+          ehSetting.site.value == 'EX'
+              ? 'https://exhentai.org'
+              : 'https://e-hentai.org';
       final ProxyExitChecker checker = ProxyExitChecker(
         lanes: core.lanes,
         select: core.select,
+        site: targetSite,
       );
       _checker = checker;
       await checker.run(core.nodes, (ProxyNodeResult result) {
@@ -644,6 +655,7 @@ class ProxySubscriptionService extends ChangeNotifier
         // Few at a time: they share this device's bandwidth.
         lanes: core.lanes.take(_testLanes).toList(),
         select: core.select,
+        site: targetSite,
         measureSpeed: true,
       );
       _checker = speed;

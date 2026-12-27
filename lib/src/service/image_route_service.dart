@@ -11,6 +11,7 @@ import '../network/adaptive_concurrency.dart';
 import '../network/eh_request.dart';
 import '../network/network_route.dart';
 import '../setting/download_setting.dart';
+import '../setting/eh_setting.dart';
 import '../setting/network_setting.dart';
 import 'jh_service.dart';
 import 'log.dart';
@@ -129,6 +130,7 @@ class ImageRouteService extends ChangeNotifier
       networkSetting.proxyAddress,
       networkSetting.proxyUsername,
       networkSetting.proxyPassword,
+      ehSetting.site,
     ], (_) => _onConfigMaybeChanged());
     ever(downloadSetting.downloadTaskConcurrency, (_) => update());
     ehRequest.networkRouteGeneration.addListener(_onConfigMaybeChanged);
@@ -219,6 +221,7 @@ class ImageRouteService extends ChangeNotifier
   String get _localConfigFingerprint {
     final sys = ehRequest.systemProxyMonitor.settings;
     return jsonEncode(<String, Object?>{
+      'site': ehSetting.site.value,
       'fronting': networkSetting.enableDomainFronting.value,
       'proxyType': networkSetting.proxyType.value.name,
       'proxyAddress': networkSetting.proxyAddress.value,
@@ -370,6 +373,10 @@ class ImageRouteService extends ChangeNotifier
 
   /// Like real requests: fronted first where that applies, then normally.
   Future<ProxyNodeResult> _probe(NetworkRoute route, int run) async {
+    final String targetSite =
+        ehSetting.site.value == 'EX'
+            ? 'https://exhentai.org'
+            : 'https://e-hentai.org';
     final bool fronted =
         route == NetworkRoute.direct ||
         networkSetting.enableDomainFronting.value;
@@ -378,6 +385,7 @@ class ImageRouteService extends ChangeNotifier
       final ProxyExitChecker checker = ProxyExitChecker(
         lanes: const <ProxyLane>[],
         select: (_, _) async {},
+        site: targetSite,
         measureSpeed: true,
         checkExHentai: false,
         timeout: const Duration(seconds: 6),

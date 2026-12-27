@@ -172,6 +172,37 @@ void main() {
       expect(nodes.map((ProxyNode n) => n.name), <String>['a']);
       expect(parseProviderNodes(null), isEmpty);
     });
+
+    test('detects physical outbound interface when utun default route is active', () {
+      const String withShadowrocket = '''
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#39            UCSg                utun4
+default            192.168.31.1       UGScIg                en1
+''';
+      const String normal = '''
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.31.1       UGScg                 en1
+''';
+      expect(parsePhysicalOutboundInterface(withShadowrocket), 'en1');
+      expect(parsePhysicalOutboundInterface(normal), isNull);
+
+      final Map<String, Object> config = buildMihomoConfig(
+        controllerPort: 9090,
+        secret: 's',
+        lanes: const <ProxyLane>[_lane0],
+        interfaceName: 'en1',
+      );
+      expect(config['interface-name'], 'en1');
+      final Map<String, Object> dns = config['dns']! as Map<String, Object>;
+      expect(dns['enable'], isTrue);
+      expect(dns['proxy-server-nameserver'], isNotEmpty);
+    });
   });
 
   group('exits', () {
