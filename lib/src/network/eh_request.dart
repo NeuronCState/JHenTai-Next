@@ -44,6 +44,7 @@ import 'eh_cookie_manager.dart';
 import 'fronted_certificate_verifier.dart';
 import 'gallery_network_health.dart';
 import 'network_route.dart';
+import 'physical_network.dart';
 import 'system_proxy_monitor.dart';
 
 EHRequest ehRequest = EHRequest();
@@ -249,20 +250,27 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   void _initProxy() {
     ExtendedNetworkImageProvider.onNetworkSample = galleryNetworkHealth.recordImage;
     SocksProxy.initProxy(
-      onCreate: (client) => client.badCertificateCallback = (X509Certificate certificate, String host, __) {
-        final bool accepted = _certificateVerifier.accepts(certificate.der, host);
-        if (!accepted) {
-          log.warning('Refused certificate of $host, issuer: ${certificate.issuer}');
-        }
-        return accepted;
-      },
+      onCreate: (client) => client.badCertificateCallback =
+          (X509Certificate certificate, String host, __) => _acceptsCertificate(certificate, host),
       findProxy: findProxySettingFunc(() => systemProxyMonitor.settings),
     );
     ExtendedNetworkImageProvider.routeSelector = _selectImageRoute;
   }
 
+  bool _acceptsCertificate(X509Certificate certificate, String host) {
+    final bool accepted = _certificateVerifier.accepts(certificate.der, host);
+    if (!accepted) {
+      log.warning('Refused certificate of $host, issuer: ${certificate.issuer}');
+    }
+    return accepted;
+  }
+
   /// Without a proxy the configured route is already the direct one.
   bool _hasSecondRoute(Uri uri) {
+    // A VPN takes the configured route even without any proxy.
+    if (PhysicalNetwork.isVpnActive && !shouldBypassProxy(uri)) {
+      return true;
+    }
     try {
       final ProxyConfig? proxy = currentProxyConfig(uri);
       return proxy != null && proxy.type != ProxyType.direct;
@@ -274,17 +282,25 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   List<NetworkRoute> _routesFor(Uri uri, bool split) {
     // It shows the device's own address, so only when the user asked for it.
     final bool hasDirect = networkSetting.routeConcurrency.value > 1 && _hasSecondRoute(uri);
+    final bool isSiteHost = NetworkSetting.host2IPs.containsKey(uri.host);
+    // When the fastest proxy lane beat the local routes, pin site requests to
+    // that single lane so the account keeps one stable, faster exit IP.
+    final bool pinFastestLane =
+        !split &&
+        _proxyLanes.isNotEmpty &&
+        _reserveRoutes.contains(NetworkRoute.configured);
     // Site pages keep to the first route, so a dead one must not be first.
     final bool directFirst = hasDirect &&
         _unreachableRoutes.contains(NetworkRoute.configured) &&
         !_unreachableRoutes.contains(NetworkRoute.direct);
     return <NetworkRoute>[
+      if (pinFastestLane) NetworkRoute.lane(_proxyLanes.first.index),
       if (directFirst) NetworkRoute.direct,
       NetworkRoute.configured,
       if (hasDirect && !directFirst) NetworkRoute.direct,
-      if (split && !NetworkSetting.host2IPs.containsKey(uri.host))
+      if (split && !isSiteHost)
         for (final ProxyLane lane in _proxyLanes) NetworkRoute.lane(lane.index)
-      else if (!hasDirect && _proxyLanes.isNotEmpty)
+      else if (!pinFastestLane && !hasDirect && _proxyLanes.isNotEmpty)
         // Always the same exit, for when the site cannot be reached otherwise.
         NetworkRoute.lane(_proxyLanes.first.index),
     ];
@@ -296,7 +312,11 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
         return lane.createClient();
       }
     }
-    return route == NetworkRoute.direct ? createDirectHttpClient() : HttpClient();
+    return route == NetworkRoute.direct
+        ? PhysicalNetwork.createClient(
+            onBadCertificate: (X509Certificate certificate, String host, _) => _acceptsCertificate(certificate, host),
+          )
+        : HttpClient();
   }
 
   ImageRoute? _selectImageRoute(Uri uri) {
@@ -441,8 +461,14 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     /// domain fronting interceptor
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (RequestOptions options, RequestInterceptorHandler handler) {
+        final Object? route = options.extra[networkRouteExtraKey];
+        if (route is NetworkRoute && route.id.startsWith('lane-')) {
+          // Proxy exits resolve the nearest edge themselves; do not rewrite to fronting IPs.
+          handler.next(options);
+          return;
+        }
         if (networkSetting.enableDomainFronting.isFalse &&
-            options.extra[networkRouteExtraKey] != NetworkRoute.direct) {
+            route != NetworkRoute.direct) {
           handler.next(options);
           return;
         }
