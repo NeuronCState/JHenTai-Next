@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import 'package:intl/intl.dart' show DateFormat;
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/network/network_route.dart';
+import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/service/proxy_core/mihomo_core.dart' show ProxyNode;
 import 'package:jhentai/src/service/proxy_core/proxy_exit_checker.dart';
@@ -51,7 +52,11 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
   @override
   Widget build(BuildContext context) {
     final Widget content = ListenableBuilder(
-      listenable: Listenable.merge(<Listenable>[service, imageRouteService]),
+      listenable: Listenable.merge(<Listenable>[
+        service,
+        imageRouteService,
+        accountPoolService,
+      ]),
       builder:
           (BuildContext context, _) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -83,7 +88,10 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
   }
 
   Widget _buildConcurrency(BuildContext context) {
-    final int count = networkSetting.routeConcurrency.value;
+    final int count = networkSetting.routeConcurrency.value.clamp(
+      1,
+      NetworkSetting.maxRouteConcurrency,
+    );
     return Padding(
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -126,7 +134,8 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
           name:
               imageRouteService.isDirect(route)
                   ? 'imageRouteDirect'.tr
-                  : networkSetting.proxyType.value == JProxyType.system
+                  : networkSetting.proxyType.value == JProxyType.system ||
+                      networkSetting.proxyType.value == JProxyType.direct
                   ? 'routeSystemProxy'.tr
                   : '${networkSetting.proxyType.value.name}Proxy'.tr,
           result: imageRouteService.results[route],
@@ -134,6 +143,9 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
               imageRouteService.isMeasuring &&
               imageRouteService.results[route] == null,
           active: imageRouteService.isActive(route),
+          assignedAccount: accountPoolService.assignedAccountLabelForRouteId(
+            route.id,
+          ),
         ),
       _buildFooter(
         testing: imageRouteService.isMeasuring,
@@ -178,6 +190,9 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
           pending: service.isBusy && result == null,
           active: result != null && service.isActive(result),
           sameExit: result != null && service.isSameExit(result),
+          assignedAccount: accountPoolService.assignedAccountLabelForNodeName(
+            node.name,
+          ),
         ),
       if (rows.length > collapsed)
         Align(
@@ -251,8 +266,10 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
         service.coreProgress,
         '${(service.coreProgress * 100).toStringAsFixed(0)}%',
       ),
-      ProxySubscriptionPhase.checking => _step(1, service.checkedCount),
-      ProxySubscriptionPhase.measuring => _step(2, service.measuredCount),
+      ProxySubscriptionPhase.checking when service.nodeCount > 0 => (
+        service.checkedCount / service.nodeCount,
+        '${service.checkedCount}/${service.nodeCount}',
+      ),
       _ => (null, ''),
     };
     return ListTile(
@@ -270,15 +287,6 @@ class _ImageRoutesCardState extends State<ImageRoutesCard> {
       ),
     );
   }
-
-  (double?, String) _step(int step, int done) =>
-      service.nodeCount == 0
-          ? (null, '')
-          : (
-            service.testProgress,
-            '$done/${service.nodeCount} · '
-                '${'proxySubStep'.trParams(<String, String>{'step': '$step'})}',
-          );
 
   Widget _buildFooter({
     String? source,
@@ -325,6 +333,7 @@ class _RouteRow extends StatelessWidget {
     required this.pending,
     required this.active,
     this.sameExit = false,
+    this.assignedAccount,
   });
 
   final IconData icon;
@@ -333,6 +342,7 @@ class _RouteRow extends StatelessWidget {
   final bool pending;
   final bool active;
   final bool sameExit;
+  final String? assignedAccount;
 
   @override
   Widget build(BuildContext context) {
@@ -341,7 +351,11 @@ class _RouteRow extends StatelessWidget {
     final bool failed = result != null && !result.reachesSite;
     final String? note =
         active
-            ? 'imageRouteInUse'.tr
+            ? (assignedAccount != null && assignedAccount!.isNotEmpty
+                ? '${'imageRouteInUse'.tr} · $assignedAccount'
+                : 'imageRouteInUse'.tr)
+            : assignedAccount != null && assignedAccount!.isNotEmpty
+            ? assignedAccount
             : failed
             ? 'proxySubStatus_${result.status.name}'.tr
             : sameExit

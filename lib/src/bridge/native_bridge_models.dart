@@ -130,6 +130,8 @@ class NativeBridgeMethod {
   static const String accountLoginWithCookies = 'account.loginWithCookies';
   static const String accountGetCookies = 'account.getCookies';
   static const String accountLogout = 'account.logout';
+  static const String accountGetAccountPool = 'account.getAccountPool';
+  static const String accountAccountPoolAction = 'account.accountPoolAction';
 
   // EH & Tag Sets (v3)
   static const String ehGetTagSets = 'eh.getTagSets';

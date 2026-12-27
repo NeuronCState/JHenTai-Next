@@ -554,6 +554,133 @@ public enum ReaderVisiblePageResolver {
     }
 }
 
+/// Preserves the active page and relative reading position across viewport
+/// resizes and device rotations in continuous scroll readers.
+public struct ReaderContinuousResizeAnchor: Equatable, Sendable {
+    public let pageIndex: Int
+    /// Fraction of the anchored page scrolled past the leading edge (`0 ... 0.95`)
+    /// when the page started at or before the leading edge.
+    public let leadingFraction: CGFloat?
+    /// Leading edge of the anchored page as a fraction of the viewport length
+    /// (`0 ... 0.95`) when the page started after the leading edge.
+    public let viewportFraction: CGFloat?
+    public let isAtStart: Bool
+    public let isAtEnd: Bool
+
+    public init(
+        pageIndex: Int,
+        leadingFraction: CGFloat? = nil,
+        viewportFraction: CGFloat? = nil,
+        isAtStart: Bool = false,
+        isAtEnd: Bool = false
+    ) {
+        self.pageIndex = pageIndex
+        self.leadingFraction = leadingFraction
+        self.viewportFraction = viewportFraction
+        self.isAtStart = isAtStart
+        self.isAtEnd = isAtEnd
+    }
+
+    public static func sizeChanged(from oldSize: CGSize, to newSize: CGSize, tolerance: CGFloat = 1.0) -> Bool {
+        guard oldSize.width > 1, oldSize.height > 1, newSize.width > 1, newSize.height > 1 else {
+            return false
+        }
+        return abs(newSize.width - oldSize.width) > tolerance
+            || abs(newSize.height - oldSize.height) > tolerance
+    }
+
+    /// True when an item-size change came from the viewport resizing rather than
+    /// an individual page image resolving its aspect ratio.
+    public static func shouldSkipSingleItemCompensation(
+        isViewportResizing: Bool,
+        previousCrossAxisLength: CGFloat?,
+        currentCrossAxisLength: CGFloat,
+        expectedViewportCrossAxisLength: CGFloat,
+        tolerance: CGFloat = 1.5
+    ) -> Bool {
+        if isViewportResizing { return true }
+        if let previousCrossAxisLength,
+           abs(currentCrossAxisLength - previousCrossAxisLength) > tolerance {
+            return true
+        }
+        if expectedViewportCrossAxisLength > 1,
+           abs(currentCrossAxisLength - expectedViewportCrossAxisLength) > tolerance {
+            return true
+        }
+        return false
+    }
+
+    public static func capture(
+        pageIndex: Int,
+        frame: CGRect?,
+        viewportLength: CGFloat,
+        isVertical: Bool,
+        isAtStart: Bool,
+        isAtEnd: Bool
+    ) -> ReaderContinuousResizeAnchor {
+        if isAtStart {
+            return ReaderContinuousResizeAnchor(pageIndex: pageIndex, isAtStart: true)
+        }
+        if isAtEnd {
+            return ReaderContinuousResizeAnchor(pageIndex: pageIndex, isAtEnd: true)
+        }
+        guard let frame, viewportLength > 1 else {
+            return ReaderContinuousResizeAnchor(pageIndex: pageIndex, leadingFraction: 0)
+        }
+        let minEdge = isVertical ? frame.minY : frame.minX
+        let itemLength = isVertical ? frame.height : frame.width
+        guard itemLength > 1 else {
+            return ReaderContinuousResizeAnchor(pageIndex: pageIndex, leadingFraction: 0)
+        }
+        if minEdge <= 0 {
+            let fraction = min(0.95, max(0, -minEdge / itemLength))
+            return ReaderContinuousResizeAnchor(pageIndex: pageIndex, leadingFraction: fraction)
+        }
+        let fraction = min(0.95, max(0, minEdge / viewportLength))
+        return ReaderContinuousResizeAnchor(pageIndex: pageIndex, viewportFraction: fraction)
+    }
+
+    /// Computes the clamped primary-axis scroll offset that keeps the anchored
+    /// page at the same relative position after a viewport resize.
+    /// Returns `nil` when no adjustment is needed or the delta is within tolerance.
+    public func targetOffset(
+        currentOffset: CGFloat,
+        contentLength: CGFloat,
+        viewportLength: CGFloat,
+        leadingInset: CGFloat = 0,
+        trailingInset: CGFloat = 0,
+        itemFrame: CGRect,
+        isVertical: Bool,
+        tolerance: CGFloat = 2.0
+    ) -> CGFloat? {
+        guard viewportLength > 1 else { return nil }
+        let minOffset = -leadingInset
+        let maxOffset = max(minOffset, contentLength + trailingInset - viewportLength)
+
+        let rawTarget: CGFloat
+        if isAtStart {
+            rawTarget = minOffset
+        } else if isAtEnd {
+            rawTarget = maxOffset
+        } else {
+            let currentMinEdge = isVertical ? itemFrame.minY : itemFrame.minX
+            let itemLength = isVertical ? itemFrame.height : itemFrame.width
+            let desiredMinEdge: CGFloat
+            if let leadingFraction {
+                desiredMinEdge = -leadingFraction * itemLength
+            } else if let viewportFraction {
+                desiredMinEdge = viewportFraction * viewportLength
+            } else {
+                desiredMinEdge = 0
+            }
+            rawTarget = currentOffset + (currentMinEdge - desiredMinEdge)
+        }
+
+        let clamped = min(maxOffset, max(minOffset, rawTarget))
+        return abs(clamped - currentOffset) > tolerance ? clamped : nil
+    }
+}
+
 /// Decides which pages continuous translation still tries, and when to stop.
 struct ReaderTranslationAttempts: Equatable {
     enum Verdict: Equatable {

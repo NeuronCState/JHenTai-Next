@@ -3,14 +3,35 @@ import Testing
 
 @Suite("iOS native LAN sync selection")
 struct LanSyncOptionsTests {
-    @Test("New devices omit account and app settings grants; saved grants are restored exactly")
+    @Test("New devices include syncAccountPool by default and omit loginState/appSettings; saved grants are restored")
     func savedSelection() {
         let defaults = LanSyncPermission.selection(from: nil)
+        #expect(defaults.contains(.syncAccountPool))
         #expect(!defaults.contains(.loginState))
         #expect(!defaults.contains(.applicationSettings))
         #expect(LanSyncPermission.selection(from: []) == [])
         #expect(LanSyncPermission.selection(from: ["ocrCompute", "applicationSettings"]) == [.ocrCompute, .applicationSettings])
         #expect(LanSyncPermission.selection(from: ["readProgress", "compute"]) == [.applicationHistory, .translationCompute, .ocrCompute])
+    }
+
+    @Test("Lite Edition disables all AI feature permissions while preserving non-AI sync grants")
+    func liteDisablesAiPermissions() {
+        let liteDefaults = LanSyncPermission.selection(from: nil, aiDisabled: true)
+        #expect(liteDefaults.contains(.syncAccountPool))
+        #expect(liteDefaults.contains(.downloads))
+        #expect(liteDefaults.contains(.imageCache))
+        #expect(liteDefaults.contains(.applicationHistory))
+        #expect(!liteDefaults.contains(.translationResults))
+        #expect(!liteDefaults.contains(.translationCompute))
+        #expect(!liteDefaults.contains(.ocrCompute))
+        #expect(!liteDefaults.contains(.superResolutionCompute))
+        #expect(!liteDefaults.contains(.modelManagement))
+
+        let savedWithAi = LanSyncPermission.selection(
+            from: ["downloads", "syncAccountPool", "ocrCompute", "superResolutionCompute", "modelManagement"],
+            aiDisabled: true
+        )
+        #expect(savedWithAi == [.downloads, .syncAccountPool])
     }
 
     @MainActor

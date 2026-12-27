@@ -20,6 +20,20 @@ public struct SettingsRootView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            Section(l10n.t("account")) {
+                NavigationLink {
+                    AccountSettingsView(client: client)
+                } label: {
+                    HStack {
+                        Label(l10n.t("account"), systemImage: "person.crop.circle")
+                        Spacer()
+                        Text(l10n.t("accountPool"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
             Section(l10n.t("styleAndAppearance")) {
                 NavigationLink {
                     StyleSettingsView(

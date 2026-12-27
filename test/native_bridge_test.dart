@@ -804,6 +804,76 @@ void main() {
     await Future.wait(remaining);
   });
 
+  test('online prefetch surrounds the current page and follows a jump', () async {
+    final cache = await Directory.systemTemp.createTemp('jh-reader-around');
+    addTearDown(() => cache.delete(recursive: true));
+    final lookups = <int>[];
+    final images = <int>[];
+    final blocked = <Completer<void>>[];
+    var block = false;
+    final manager = NativeReaderSessionManager(
+      bookmarkLoader: (_) async => [],
+      lanRuntime: LanSharingRuntime(imageCacheResolver: (_) async => null),
+      imageResolver: NativeImageResolver(
+        cacheDirectoryProvider: () async => cache,
+        downloadedImagePathLookup: (_, _) async => null,
+        downloadFn: (url, target, _) async {
+          images.add(int.parse(url.split('/').last.split('.').first));
+          if (block) {
+            final gate = Completer<void>();
+            blocked.add(gate);
+            await gate.future;
+          }
+          await File(target).writeAsBytes([1]);
+        },
+      ),
+      onlineImagePageLoader: (href, _) async {
+        final page = int.parse(href.split('-').last) - 1;
+        lookups.add(page);
+        return GalleryImage(url: 'https://ehgt.org/$page.jpg');
+      },
+    );
+    final opened = await manager.openSession({
+      'source': 'online', 'gid': 12, 'title': 'Gallery', 'pageCount': 100,
+      'galleryUrl': 'https://e-hentai.org/g/12/abcdef1234/', 'initialIndex': 0,
+      'pageHrefs': {for (var i = 0; i < 100; i++) '$i': 'https://e-hentai.org/s/abcdef1234/12-${i + 1}'},
+    });
+    final args = {'sessionId': opened['sessionId']};
+    addTearDown(() => manager.closeSession(args));
+    Future<void> until(bool Function() done) async {
+      for (var i = 0; i < 200 && !done(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(done(), isTrue);
+    }
+
+    await manager.prefetchPages({...args, 'pageIndices': [21, 22, 23], 'currentPage': 20});
+    await until(() => images.length == 6 && lookups.length == 12);
+    expect(images.toSet(), {17, 18, 19, 21, 22, 23});
+    // Eight pages ahead and four behind, each looked up only once.
+    expect(lookups.toSet(), {for (var i = 16; i <= 28; i++) if (i != 20) i});
+
+    // Showing a page looked up ahead only loads the image.
+    await manager.getPageImage({...args, 'pageIndex': 26});
+    expect(images.last, 26);
+    expect(lookups, hasLength(12));
+
+    // Old downloads neither hold up the new position nor pull more along.
+    block = true;
+    images.clear();
+    await manager.prefetchPages({...args, 'pageIndices': [51, 52, 53], 'currentPage': 50});
+    await until(() => images.length == 2);
+    await manager.prefetchPages({...args, 'pageIndices': [81, 82, 83], 'currentPage': 80});
+    await until(() => images.length == 4);
+    expect(images.toSet(), {51, 49, 81, 79});
+    block = false;
+    for (final gate in blocked) {
+      gate.complete();
+    }
+    await until(() => images.length == 8);
+    expect(images.skip(4).toSet(), {82, 78, 83, 77});
+  });
+
   group('LAN reader queue', () {
     const url = 'https://e-hentai.org/g/12/abcdef1234/';
     Future<(NativeReaderSessionManager, Map<String, dynamic>)> open({

@@ -30,6 +30,7 @@ import 'package:jhentai/src/service/app_release_update/app_release_download.dart
 import 'package:jhentai/src/service/app_release_update/github_release.dart';
 import 'package:jhentai/src/service/app_release_update/release_asset_matcher.dart';
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
+import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/history_service.dart';
@@ -695,6 +696,10 @@ class NativeBridgeService {
         return v3Handlers.handleAccountGetCookies();
       case NativeBridgeMethod.accountLogout:
         return v3Handlers.handleAccountLogout();
+      case NativeBridgeMethod.accountGetAccountPool:
+        return v3Handlers.handleAccountGetAccountPool();
+      case NativeBridgeMethod.accountAccountPoolAction:
+        return v3Handlers.handleAccountAccountPoolAction(args);
 
       // EH & Tag Sets (v3)
       case NativeBridgeMethod.ehGetTagSets:
@@ -1447,6 +1452,9 @@ class NativeBridgeService {
     final Map<String, dynamic> map =
         galleryDetailToBridgeMap(parsed.galleryDetails);
     map['favoriteTagNames'] = List<String>.from(favoriteSetting.favoriteTagNames);
+    map['totalAvailableCredits'] = accountPoolService.totalAvailableCredits;
+    map['totalAvailableGp'] = accountPoolService.totalAvailableGp;
+    map['preferredArchiveAccount'] = accountPoolService.preferredArchiveAccount;
     return map;
   }
 
@@ -1837,7 +1845,9 @@ class NativeBridgeService {
         message: 'Archive Bot is not configured',
       );
     }
-    if (!useArchiveBot && !userSetting.hasLoggedIn()) {
+    if (!useArchiveBot &&
+        !userSetting.hasLoggedIn() &&
+        accountPoolService.pickArchiveSlot() == null) {
       throw PlatformException(
         code: 'AUTH_REQUIRED',
         message: 'Login required for official archive download',

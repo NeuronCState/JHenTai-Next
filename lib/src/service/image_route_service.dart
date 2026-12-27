@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import '../network/adaptive_concurrency.dart';
 import '../network/eh_request.dart';
 import '../network/network_route.dart';
+import '../network/physical_network.dart';
 import '../setting/download_setting.dart';
 import '../setting/eh_setting.dart';
 import '../setting/network_setting.dart';
@@ -35,17 +36,14 @@ class ImageRoutePlan {
 }
 
 /// Ranks this device's own routes together with the subscription's exits and
-/// keeps the [count] fastest that work and have different addresses. A route
-/// of [local] without a result was not tested yet and gets a chance.
+/// keeps the [count] fastest that work. Two of them never share an address, so
+/// one whose address is unknown or was not tested yet is only used alone, when
+/// there is nothing better.
 ImageRoutePlan planImageRoutes({
   required Map<NetworkRoute, ProxyNodeResult?> local,
   required List<ProxyNodeResult> exits,
   required int count,
 }) {
-  final Set<NetworkRoute> chosenLocal = <NetworkRoute>{
-    for (final MapEntry<NetworkRoute, ProxyNodeResult?> entry in local.entries)
-      if (entry.value == null) entry.key,
-  };
   final List<(NetworkRoute?, ProxyNodeResult)> ranked =
       <(NetworkRoute?, ProxyNodeResult)>[
         for (final MapEntry<NetworkRoute, ProxyNodeResult?> entry
@@ -57,19 +55,34 @@ ImageRoutePlan planImageRoutes({
       ]..sort((a, b) => compareExits(a.$2, b.$2));
 
   final Set<String> seen = <String>{};
+  final Set<NetworkRoute> chosenLocal = <NetworkRoute>{};
   final List<ProxyNodeResult> chosenExits = <ProxyNodeResult>[];
   for (final (NetworkRoute? route, ProxyNodeResult result) in ranked) {
     if (chosenLocal.length + chosenExits.length >= count) {
       break;
     }
     final String? ip = result.exitIp;
-    if (ip != null && !seen.add(exitKey(ip))) {
+    if (ip == null || !seen.add(exitKey(ip))) {
       continue;
     }
     if (route == null) {
       chosenExits.add(result);
     } else {
       chosenLocal.add(route);
+    }
+  }
+  if (chosenLocal.isEmpty && chosenExits.isEmpty) {
+    final NetworkRoute? fallback =
+        ranked
+            .map(((NetworkRoute?, ProxyNodeResult) entry) => entry.$1)
+            .nonNulls
+            .firstOrNull ??
+        local.entries
+            .where((entry) => entry.value == null)
+            .firstOrNull
+            ?.key;
+    if (fallback != null) {
+      chosenLocal.add(fallback);
     }
   }
   return ImageRoutePlan(local: chosenLocal, exits: chosenExits);
@@ -80,7 +93,7 @@ ImageRoutePlan planImageRoutes({
 class ImageRouteService extends ChangeNotifier
     with JHLifeCircleBeanErrorCatch
     implements JHLifeCircleBean {
-  static const Duration retestInterval = Duration(hours: 1);
+  static const Duration retestInterval = Duration(hours: 2);
 
   Map<NetworkRoute, ProxyNodeResult> results =
       const <NetworkRoute, ProxyNodeResult>{};
@@ -133,12 +146,18 @@ class ImageRouteService extends ChangeNotifier
       ehSetting.site,
     ], (_) => _onConfigMaybeChanged());
     ever(downloadSetting.downloadTaskConcurrency, (_) => update());
-    ehRequest.networkRouteGeneration.addListener(_onConfigMaybeChanged);
+    ehRequest.networkRouteGeneration.addListener(() {
+      _onConfigMaybeChanged();
+      unawaited(_checkNetwork());
+    });
+    if (networkSetting.routeConcurrency.value > 1) {
+      await PhysicalNetwork.refresh();
+    }
     _lastFingerprint = _localConfigFingerprint;
     await _loadLocalResults();
     update();
     // Checked often, so that a device waking from sleep catches up soon.
-    Timer.periodic(const Duration(minutes: 5), (_) => _measureIfDue());
+    Timer.periodic(const Duration(minutes: 5), (_) => _checkNetwork());
     _measureIfDue();
   }
 
@@ -150,6 +169,15 @@ class ImageRouteService extends ChangeNotifier
 
   void refresh() {
     update();
+    unawaited(_checkNetwork());
+  }
+
+  /// A VPN can come and go without any setting of the system changing.
+  Future<void> _checkNetwork() async {
+    if (networkSetting.routeConcurrency.value > 1) {
+      await PhysicalNetwork.refresh();
+      _onConfigMaybeChanged();
+    }
     _measureIfDue();
   }
 
@@ -221,12 +249,15 @@ class ImageRouteService extends ChangeNotifier
   String get _localConfigFingerprint {
     final sys = ehRequest.systemProxyMonitor.settings;
     return jsonEncode(<String, Object?>{
+      // Raised when results of an older version mean something else.
+      'version': 2,
       'site': ehSetting.site.value,
       'fronting': networkSetting.enableDomainFronting.value,
       'proxyType': networkSetting.proxyType.value.name,
       'proxyAddress': networkSetting.proxyAddress.value,
       'proxyUsername': networkSetting.proxyUsername.value,
       'proxyPassword': networkSetting.proxyPassword.value,
+      'vpn': PhysicalNetwork.isVpnActive,
       'sysHttp': sys?.http,
       'sysHttps': sys?.https,
       'sysSocks': sys?.socks,
@@ -380,20 +411,23 @@ class ImageRouteService extends ChangeNotifier
     final bool fronted =
         route == NetworkRoute.direct ||
         networkSetting.enableDomainFronting.value;
+    if (route == NetworkRoute.direct) {
+      await PhysicalNetwork.refresh();
+    }
     late ProxyNodeResult result;
-    for (final bool useFronting in <bool>[if (fronted) true, false]) {
+    for (final int? address in <int?>[if (fronted) ...<int>[0, 1], null]) {
       final ProxyExitChecker checker = ProxyExitChecker(
         lanes: const <ProxyLane>[],
         select: (_, _) async {},
         site: targetSite,
         measureSpeed: true,
         checkExHentai: false,
-        timeout: const Duration(seconds: 6),
+        timeout: const Duration(seconds: 10),
         addresses: <String, String>{
-          if (useFronting)
+          if (address != null)
             for (final MapEntry<String, List<String>> entry
                 in NetworkSetting.host2IPs.entries)
-              entry.key: entry.value.first,
+              entry.key: entry.value[address],
         },
       );
       _checker = checker;

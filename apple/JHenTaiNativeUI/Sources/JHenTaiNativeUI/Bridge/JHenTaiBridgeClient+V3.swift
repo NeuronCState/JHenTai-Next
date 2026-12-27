@@ -33,6 +33,41 @@ public extension JHenTaiBridgeClient {
         return try box.decode(SimpleOKResponse.self)
     }
 
+    func getAccountPool() async throws -> AccountPoolSnapshotDTO {
+        let box = try await transport.invoke(method: "account.getAccountPool", arguments: [:])
+        return try box.decode(AccountPoolSnapshotDTO.self)
+    }
+
+    @discardableResult
+    func accountPoolAction(
+        _ action: String,
+        id: String? = nil,
+        enabled: Bool? = nil,
+        force: Bool? = nil,
+        cookies: [BridgeCookieDTO]? = nil,
+        cookieHeader: String? = nil,
+        userName: String? = nil
+    ) async throws -> AccountPoolSnapshotDTO {
+        var args: [String: any Sendable] = ["action": action]
+        if let id { args["id"] = id }
+        if let enabled { args["enabled"] = enabled }
+        if let force { args["force"] = force }
+        if let cookies {
+            let serialized: [[String: any Sendable]] = cookies.map { c in
+                var map: [String: any Sendable] = ["name": c.name, "value": c.value]
+                if let domain = c.domain { map["domain"] = domain }
+                if let path = c.path { map["path"] = path }
+                return map
+            }
+            args["cookies"] = serialized
+        } else if let cookieHeader {
+            args["cookies"] = cookieHeader
+        }
+        if let userName, !userName.isEmpty { args["userName"] = userName }
+        let box = try await transport.invoke(method: "account.accountPoolAction", arguments: args)
+        return try box.decode(AccountPoolSnapshotDTO.self)
+    }
+
     // MARK: - EH & Tag Sets v3 RPCs
 
     func getTagSets(tagSetNo: Int? = nil) async throws -> TagSetsResponse {
@@ -258,7 +293,8 @@ public extension JHenTaiBridgeClient {
         shareReadProgress: Bool? = nil,
         deviceName: String? = nil,
         shareSuperResolutionCompute: Bool? = nil,
-        shareModelManagement: Bool? = nil
+        shareModelManagement: Bool? = nil,
+        shareAccountPool: Bool? = nil
     ) async throws -> LanUpdateConfigResponse {
         var args: [String: any Sendable] = [:]
         if let hostRoleEnabled { args["hostRoleEnabled"] = hostRoleEnabled }
@@ -276,6 +312,7 @@ public extension JHenTaiBridgeClient {
         if let deviceName { args["deviceName"] = deviceName }
         if let shareSuperResolutionCompute { args["shareSuperResolutionCompute"] = shareSuperResolutionCompute }
         if let shareModelManagement { args["shareModelManagement"] = shareModelManagement }
+        if let shareAccountPool { args["shareAccountPool"] = shareAccountPool }
         let box = try await transport.invoke(method: "lan.updateConfig", arguments: args)
         let resp = try box.decode(LanUpdateConfigResponse.self)
         if let updated = resp.status {

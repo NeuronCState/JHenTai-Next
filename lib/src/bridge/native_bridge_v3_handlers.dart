@@ -7,7 +7,9 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
+import 'package:jhentai/src/consts/eh_consts.dart';
 import 'package:jhentai/src/network/network_route.dart';
+import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/service/schedule_service.dart';
 import 'package:jhentai/src/bridge/native_bridge_models.dart';
@@ -63,7 +65,8 @@ import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/inference/onnx_whisper_asr_service.dart';
 import 'package:jhentai/src/service/path_service.dart';
-import 'package:jhentai/src/service/proxy_core/mihomo_core.dart' show ProxyNode;
+import 'package:jhentai/src/service/proxy_core/mihomo_core.dart'
+    show ProxyLane, ProxyNode;
 import 'package:jhentai/src/service/proxy_core/proxy_exit_checker.dart';
 import 'package:jhentai/src/service/proxy_core/proxy_subscription_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
@@ -465,6 +468,7 @@ class NativeBridgeV3Handlers {
   bool _shareSuperResolutionCompute = true;
   bool _shareModelManagement = false;
   bool _shareLoginState = false;
+  bool _shareAccountPool = true;
   bool _shareApplicationHistory = true;
   bool _shareApplicationSettings = true;
 
@@ -525,6 +529,9 @@ class NativeBridgeV3Handlers {
         if (map['shareLoginState'] is bool) {
           _shareLoginState = map['shareLoginState'] as bool;
         }
+        if (map['shareAccountPool'] is bool) {
+          _shareAccountPool = map['shareAccountPool'] as bool;
+        }
         if (map['shareApplicationHistory'] is bool) {
           _shareApplicationHistory = map['shareApplicationHistory'] as bool;
         } else if (map['shareReadProgress'] is bool) {
@@ -553,6 +560,7 @@ class NativeBridgeV3Handlers {
           'shareSuperResolutionCompute': _shareSuperResolutionCompute,
           'shareModelManagement': _shareModelManagement,
           'shareLoginState': _shareLoginState,
+          'shareAccountPool': _shareAccountPool,
           'shareApplicationHistory': _shareApplicationHistory,
           'shareApplicationSettings': _shareApplicationSettings,
           'computeWorkerEnabled': _shareTranslationCompute || _shareOcrCompute,
@@ -771,7 +779,207 @@ class NativeBridgeV3Handlers {
 
   Future<Map<String, dynamic>> handleAccountLogout() async {
     await ehRequest.requestLogout();
+    accountPoolService.rebindRoutes();
     return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleAccountGetAccountPool() async {
+    await accountPoolService.load();
+    accountPoolService.rebindRoutes();
+    return accountPoolService.toBridgeState();
+  }
+
+  Future<Map<String, dynamic>> handleAccountAccountPoolAction(
+    Map<String, dynamic> args,
+  ) async {
+    await accountPoolService.load();
+    final String action = args['action']?.toString().trim() ?? '';
+    log.info('[AccountPool] bridge action: $action');
+
+    try {
+      switch (action) {
+        case 'addByCookies':
+          final AccountPoolSlot added = await accountPoolService
+              .addAccountByCookies(
+                args['cookies'],
+                userName: args['userName']?.toString(),
+              );
+          return <String, dynamic>{
+            'ok': true,
+            'addedId': added.id,
+            'slotNumber': added.slotNumber,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'remove':
+          final String id = args['id']?.toString().trim() ?? '';
+          if (id.isEmpty) {
+            throw PlatformException(
+              code: 'INVALID_ARGS',
+              message: 'remove requires id',
+            );
+          }
+          await accountPoolService.removeAccount(id);
+          return <String, dynamic>{
+            'ok': true,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'setEnabled':
+          final String id = args['id']?.toString().trim() ?? '';
+          final Object? enabledRaw = args['enabled'];
+          if (id.isEmpty || enabledRaw is! bool) {
+            throw PlatformException(
+              code: 'INVALID_ARGS',
+              message: 'setEnabled requires id and bool enabled',
+            );
+          }
+          await accountPoolService.setAccountEnabled(id, enabledRaw);
+          return <String, dynamic>{
+            'ok': true,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'setAutoExchange':
+          final String id = args['id']?.toString().trim() ?? '';
+          final Object? enabledRaw = args['enabled'];
+          if (id.isEmpty || enabledRaw is! bool) {
+            throw PlatformException(
+              code: 'INVALID_ARGS',
+              message: 'setAutoExchange requires id and bool enabled',
+            );
+          }
+          await accountPoolService.setAutoExchangeCreditsToGp(id, enabledRaw);
+          return <String, dynamic>{
+            'ok': true,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'exchangeCreditsToGp':
+          final String id = args['id']?.toString().trim() ?? '';
+          if (id.isEmpty) {
+            throw PlatformException(
+              code: 'INVALID_ARGS',
+              message: 'exchangeCreditsToGp requires id',
+            );
+          }
+          final GpExchangeResult result = await accountPoolService
+              .exchangeCreditsToGp(id, force: args['force'] == true);
+          return <String, dynamic>{
+            'ok': true,
+            'exchanged': result.exchanged,
+            'boughtKgp': result.boughtKgp,
+            'askPricePerKgp': result.askPricePerKgp,
+            'creditsAfter': result.creditsAfter,
+            'gpAfter': result.gpAfter,
+            'message': result.message,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'claimDaily':
+          final String? id = args['id']?.toString().trim();
+          final bool force = args['force'] == true;
+          if (id != null && id.isNotEmpty) {
+            await accountPoolService.claimDailyBonus(id, force: force);
+          } else {
+            await accountPoolService.claimDailyBonusAll(force: force);
+          }
+          return <String, dynamic>{
+            'ok': true,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'refresh':
+          final String? id = args['id']?.toString().trim();
+          if (id != null && id.isNotEmpty) {
+            await accountPoolService.refreshAccount(id);
+          } else {
+            await accountPoolService.refreshAll();
+          }
+          return <String, dynamic>{
+            'ok': true,
+            ...accountPoolService.toBridgeState(),
+          };
+        case 'openWebViewLogin':
+          // Native WebView cookie handoff: if cookies are provided, add the
+          // account directly; otherwise return login URL metadata so the
+          // native shell can open an isolated WebView session.
+          if (args['cookies'] != null) {
+            final AccountPoolSlot added = await accountPoolService
+                .addAccountByCookies(
+                  args['cookies'],
+                  userName: args['userName']?.toString(),
+                );
+            return <String, dynamic>{
+              'ok': true,
+              'addedId': added.id,
+              'slotNumber': added.slotNumber,
+              ...accountPoolService.toBridgeState(),
+            };
+          }
+          final Set<String> occupiedRouteIds = <String>{
+            for (final AccountPoolSlot slot in accountPoolService.slots)
+              if (slot.enabled && slot.boundRouteId != null)
+                slot.boundRouteId!,
+          };
+          final ProxyLane? loginLane = proxySubscriptionService.pickLiveLane(
+            occupiedRouteIds: occupiedRouteIds,
+          );
+          final JProxyType configuredType = networkSetting.proxyType.value;
+          String? configuredHost;
+          int? configuredPort;
+          if (configuredType == JProxyType.http ||
+              configuredType == JProxyType.socks5) {
+            final String rawAddr = networkSetting.proxyAddress.value.trim();
+            final int colonIdx = rawAddr.lastIndexOf(':');
+            if (colonIdx > 0 && colonIdx < rawAddr.length - 1) {
+              String hostPart = rawAddr.substring(0, colonIdx).trim();
+              if (hostPart.startsWith('[') && hostPart.endsWith(']')) {
+                hostPart = hostPart.substring(1, hostPart.length - 1);
+              }
+              final int? portPart = int.tryParse(
+                rawAddr.substring(colonIdx + 1).trim(),
+              );
+              if (hostPart.isNotEmpty &&
+                  portPart != null &&
+                  portPart > 0 &&
+                  portPart <= 65535) {
+                configuredHost = hostPart;
+                configuredPort = portPart;
+              }
+            }
+          }
+          final String? configuredUser = networkSetting.proxyUsername.value;
+          final String? configuredPass = networkSetting.proxyPassword.value;
+          return <String, dynamic>{
+            'ok': true,
+            'loginUrl': EHConsts.ELogin,
+            'targetHosts': const <String>[
+              'e-hentai.org',
+              'exhentai.org',
+              'forums.e-hentai.org',
+            ],
+            'configuredProxyType': configuredType.name,
+            if (configuredHost != null &&
+                configuredPort != null) ...<String, dynamic>{
+              'configuredProxyHost': configuredHost,
+              'configuredProxyPort': configuredPort,
+              if (configuredUser != null && configuredUser.isNotEmpty)
+                'configuredProxyUsername': configuredUser,
+              if (configuredPass != null && configuredPass.isNotEmpty)
+                'configuredProxyPassword': configuredPass,
+            },
+            if (loginLane != null) ...<String, dynamic>{
+              'proxyHost': '127.0.0.1',
+              'proxyPort': loginLane.port,
+              'proxyUsername': loginLane.username,
+              'proxyPassword': loginLane.password,
+            },
+            ...accountPoolService.toBridgeState(),
+          };
+        default:
+          throw PlatformException(
+            code: 'INVALID_ARGUMENT',
+            message: 'Unknown account pool action: $action',
+          );
+      }
+    } on AccountPoolException catch (e) {
+      throw PlatformException(code: e.code.toUpperCase(), message: e.message);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1155,6 +1363,7 @@ class NativeBridgeV3Handlers {
     Map<String, dynamic> args,
   ) {
     final ProxySubscriptionService service = proxySubscriptionService;
+    log.info('[Route] action: ${args['action']}');
     switch (args['action']) {
       case 'import':
         unawaited(service.importAndCheck(args['url']?.toString() ?? ''));
@@ -1186,6 +1395,7 @@ class NativeBridgeV3Handlers {
       required bool active,
       required bool pending,
       bool sameExit = false,
+      AccountPoolSlot? assignedSlot,
     }) => <String, dynamic>{
       'id': id,
       'name': name,
@@ -1196,6 +1406,8 @@ class NativeBridgeV3Handlers {
       'active': active,
       'sameExit': sameExit,
       'pending': pending && result == null,
+      'assignedAccount': assignedSlot?.displayLabel,
+      'assignedSlotNumber': assignedSlot?.slotNumber,
     };
     final ProxySubscriptionService service = proxySubscriptionService;
     return <String, dynamic>{
@@ -1209,10 +1421,16 @@ class NativeBridgeV3Handlers {
             route.id,
             imageRouteService.isDirect(route)
                 ? 'direct'
+                // Next to a direct route this is the way through a VPN.
+                : networkSetting.proxyType.value == JProxyType.direct
+                ? JProxyType.system.name
                 : networkSetting.proxyType.value.name,
             imageRouteService.results[route],
             active: imageRouteService.isActive(route),
             pending: imageRouteService.isMeasuring,
+            assignedSlot: accountPoolService.assignedAccountForRouteId(
+              route.id,
+            ),
           ),
       ],
       if (ProxySubscriptionService.isSupported)
@@ -1224,7 +1442,6 @@ class NativeBridgeV3Handlers {
           'coreProgress': service.coreProgress,
           'nodeCount': service.nodeCount,
           'checkedCount': service.checkedCount,
-          'measuredCount': service.measuredCount,
           'testedAtMs': service.testedAt?.millisecondsSinceEpoch,
           'isRetesting': service.isRetesting,
           'rows': <Map<String, dynamic>>[
@@ -1238,6 +1455,17 @@ class NativeBridgeV3Handlers {
                 active: result != null && service.isActive(result),
                 pending: service.isBusy,
                 sameExit: result != null && service.isSameExit(result),
+                assignedSlot: () {
+                  final int? laneIdx = service.laneIndexForNode(node.name);
+                  if (laneIdx != null) {
+                    return accountPoolService.assignedAccountForRouteId(
+                      'lane-$laneIdx',
+                    );
+                  }
+                  return accountPoolService.assignedAccountForNodeName(
+                    node.name,
+                  );
+                }(),
               ),
           ],
         },
@@ -1266,6 +1494,7 @@ class NativeBridgeV3Handlers {
           LanSharePermission.superResolutionCompute,
         if (_shareModelManagement) LanSharePermission.modelManagement,
         if (_shareLoginState) LanSharePermission.loginState,
+        if (_shareAccountPool) LanSharePermission.syncAccountPool,
         if (_shareApplicationHistory) LanSharePermission.applicationHistory,
         if (_shareApplicationSettings) LanSharePermission.applicationSettings,
       };
@@ -1300,6 +1529,9 @@ class NativeBridgeV3Handlers {
           break;
         case 'loginState':
           result.add(LanSharePermission.loginState);
+          break;
+        case 'syncAccountPool':
+          result.add(LanSharePermission.syncAccountPool);
           break;
         case 'readProgress':
         case 'applicationHistory':
@@ -1652,6 +1884,7 @@ class NativeBridgeV3Handlers {
                 'trusted': trust.trustedDevices.any(
                   (d) => d.deviceId == peer.deviceId,
                 ),
+                'isLiteEdition': peer.isLiteEdition,
                 'galleryCount': null,
               },
             )
@@ -1675,6 +1908,7 @@ class NativeBridgeV3Handlers {
                 'sentBytes': trust.sentBytesFor(d.deviceId),
                 'receivedBytes': trust.receivedBytesFor(d.deviceId),
                 'transferredBytes': trust.transferredBytesFor(d.deviceId),
+                'isLiteEdition': d.isLiteEdition,
               },
             )
             .toList();
@@ -1700,6 +1934,7 @@ class NativeBridgeV3Handlers {
                 'deviceId': req.peer.deviceId,
                 'deviceName': req.peer.displayName,
                 'host': req.peer.host,
+                'isLiteEdition': req.peer.isLiteEdition,
                 'permissions': const <String>[
                   'downloads',
                   'imageCache',
@@ -1707,6 +1942,7 @@ class NativeBridgeV3Handlers {
                   'translationCompute',
                   'ocrCompute',
                   'loginState',
+                  'syncAccountPool',
                   'applicationHistory',
                   'applicationSettings',
                 ],
@@ -1721,6 +1957,7 @@ class NativeBridgeV3Handlers {
           'deviceId': pairing.peer.deviceId,
           'deviceName': pairing.peer.displayName,
           'host': pairing.peer.host,
+          'isLiteEdition': pairing.peer.isLiteEdition,
           if (pairing.verificationCode != null)
             'verificationCode': pairing.verificationCode,
           'legacy': pairing.legacy,
@@ -1760,6 +1997,9 @@ class NativeBridgeV3Handlers {
       'shareSuperResolutionCompute': _shareSuperResolutionCompute,
       'shareModelManagement': _shareModelManagement,
       'shareLoginState': _shareLoginState,
+      'shareAccountPool': _shareAccountPool,
+      'localIsLite': isLiteEdition,
+      'anyConnectedPeerIsLite': trust.hasConnectedLitePeer,
       'shareApplicationHistory': _shareApplicationHistory,
       'shareApplicationSettings': _shareApplicationSettings,
       'shareReadProgress': _shareApplicationHistory,
@@ -1864,6 +2104,7 @@ class NativeBridgeV3Handlers {
                 'sentBytes': trust.sentBytesFor(d.deviceId),
                 'receivedBytes': trust.receivedBytesFor(d.deviceId),
                 'transferredBytes': trust.transferredBytesFor(d.deviceId),
+                'isLiteEdition': d.isLiteEdition,
               },
             )
             .toList();
@@ -2060,6 +2301,10 @@ class NativeBridgeV3Handlers {
     }
     if (args['shareLoginState'] is bool) {
       _shareLoginState = args['shareLoginState'] as bool;
+      lanPrefsChanged = true;
+    }
+    if (args['shareAccountPool'] is bool) {
+      _shareAccountPool = args['shareAccountPool'] as bool;
       lanPrefsChanged = true;
     }
     if (args['shareApplicationHistory'] is bool) {

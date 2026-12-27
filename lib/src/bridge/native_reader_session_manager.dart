@@ -113,6 +113,15 @@ class NativeReaderSession {
   final Map<int, Future<void>> thumbnailRequests = {};
   final pendingPrefetchPages = <int, bool>{};
   final activePrefetchPages = <int>{};
+
+  /// The page the online prefetches are arranged around.
+  int? prefetchCenter;
+
+  /// Pages whose image address is fetched ahead, nearest first.
+  final List<int> pendingAddressPages = <int>[];
+  final Map<int, ({Future<GalleryImage> image, DateTime at})> pageAddresses =
+      <int, ({Future<GalleryImage> image, DateTime at})>{};
+  int activeAddressRequests = 0;
   int thumbnailsPerPage = 40;
   /// Page on screen, from openSession and saveProgress; orders translation jobs.
   int currentPageIndex = 0;
@@ -147,6 +156,23 @@ void _logTranslationFailure(String message, Object error, StackTrace stack) {
 /// Manages headless Dart reader sessions backing the native SwiftUI Reader.
 class NativeReaderSessionManager {
   static const int _maxConcurrentPrefetches = 2;
+
+  /// After a jump the running prefetches of the old position still finish, so
+  /// the new one gets slots of its own, up to this many in total.
+  static const int _maxPrefetchesAfterJump = 4;
+
+  /// How far pages are loaded and only looked up around the current one.
+  static const int _prefetchRadius = 3;
+  static const int _addressesAhead = 8;
+  static const int _addressesBehind = 4;
+  static const int _maxConcurrentAddresses = 2;
+
+  /// The addresses expire on the server.
+  static const Duration _addressLifetime = Duration(minutes: 10);
+
+  /// After a failure, for example a rate limit, nothing is looked up ahead.
+  static const Duration _addressPause = Duration(minutes: 1);
+  DateTime? _addressesPausedUntil;
   final NativeImageResolver _imageResolver;
   final LanSharingRuntime? _lanRuntime;
   LanSharingRuntime get _runtime => _lanRuntime ?? lanSharingRuntime;
@@ -1579,12 +1605,18 @@ class NativeReaderSessionManager {
         final GalleryImage parsedImage;
         final NativeImageResolveResult result;
         try {
-          parsedImage = await _fetchOnlinePage(
+          final Future<GalleryImage>? ahead = _takePageAddress(
+            session,
+            pageIndex,
+          );
+          parsedImage = await (attemptForceRefresh || ahead == null
+              ? _fetchOnlinePage(
             href,
             forceRefresh: attemptForceRefresh,
             reloadKey:
                 attemptForceRefresh ? session.lastReloadKeys[pageIndex] : null,
-          );
+          )
+              : ahead);
           if (!_isOpen(session)) {
             throw PlatformException(code: 'SESSION_NOT_FOUND');
           }
@@ -1785,8 +1817,19 @@ class NativeReaderSessionManager {
     }
 
     final bool preferSuperRes = args['preferSuperResolution'] == true;
+    final int? currentPage = (args['currentPage'] as num?)?.toInt();
+    final bool aroundCurrent =
+        session.source == 'online' && currentPage != null && !preferSuperRes;
     final requested = <int>{};
-    for (final Object? raw in rawIndices) {
+    for (final Object? raw in <Object?>[
+      // Nearest first, in both directions.
+      if (aroundCurrent)
+        for (int d = 1; d <= _prefetchRadius; d++) ...<int>[
+          currentPage + d,
+          currentPage - d,
+        ],
+      ...rawIndices,
+    ]) {
       if (raw is! num) {
         continue;
       }
@@ -1809,11 +1852,14 @@ class NativeReaderSessionManager {
                       !session.memoryPageBytes.containsKey(index))))
             MapEntry(index, preferSuperRes),
       ]);
-    final int? currentPage = (args['currentPage'] as num?)?.toInt();
     if (session.source == 'lan' && currentPage != null) {
       _cancelDistantLanPrefetches(session, currentPage, requested);
     }
+    session.prefetchCenter = aroundCurrent ? currentPage : null;
     _drainPrefetchPages(session);
+    if (aroundCurrent) {
+      _planPageAddresses(session, currentPage);
+    }
     return <String, dynamic>{'scheduled': requested.length};
   }
 
@@ -1837,9 +1883,114 @@ class NativeReaderSessionManager {
     }
   }
 
+  /// Looks up the image addresses of the pages around [currentPage], so that
+  /// only the image itself is left to load when they are shown.
+  void _planPageAddresses(NativeReaderSession session, int currentPage) {
+    session.pendingAddressPages.clear();
+    if (readSetting.preloadPageCount.value <= 0 ||
+        lanSharingRuntime.isMobileZeroStorageActive ||
+        _hasLanImageHost) {
+      return;
+    }
+    session.pageAddresses.removeWhere(
+      (_, address) => DateTime.now().difference(address.at) > _addressLifetime,
+    );
+    for (int d = 1; d <= _addressesAhead; d++) {
+      for (final int page in <int>[
+        currentPage + d,
+        if (d <= _addressesBehind) currentPage - d,
+      ]) {
+        if (page >= 0 && page < session.totalPages) {
+          session.pendingAddressPages.add(page);
+        }
+      }
+    }
+    _drainPageAddresses(session);
+  }
+
+  void _drainPageAddresses(NativeReaderSession session) {
+    while (_isOpen(session) &&
+        session.activeAddressRequests < _maxConcurrentAddresses &&
+        session.pendingAddressPages.isNotEmpty) {
+      if (_addressesPausedUntil?.isAfter(DateTime.now()) ?? false) {
+        session.pendingAddressPages.clear();
+        return;
+      }
+      final int page = session.pendingAddressPages.removeAt(0);
+      session.activeAddressRequests++;
+      unawaited(
+        _lookUpPageAddress(session, page)
+            .catchError((Object error) {
+              _addressesPausedUntil = DateTime.now().add(_addressPause);
+              log.debug('Looking up a page ahead failed: ${error.runtimeType}');
+            })
+            .whenComplete(() {
+              session.activeAddressRequests--;
+              _drainPageAddresses(session);
+            }),
+      );
+    }
+  }
+
+  Future<void> _lookUpPageAddress(NativeReaderSession session, int page) async {
+    bool isKnown() =>
+        !_isOpen(session) ||
+        session.onlineImages.containsKey(page) ||
+        session.onlineImageRequests.containsKey(page) ||
+        session.pageAddresses.containsKey(page);
+    if (isKnown()) {
+      return;
+    }
+    final String href = await _resolveOnlinePageHref(session, page);
+    if (await _runtime.lookupLocalCachedImage(href) != null || isKnown()) {
+      return;
+    }
+    final Future<GalleryImage> image = _fetchOnlinePage(
+      href,
+      forceRefresh: false,
+    );
+    session.pageAddresses[page] = (image: image, at: DateTime.now());
+    try {
+      await image;
+    } on Object {
+      session.pageAddresses.remove(page);
+      rethrow;
+    }
+  }
+
+  /// The address looked up ahead, also while that is still under way.
+  Future<GalleryImage>? _takePageAddress(NativeReaderSession session, int page) {
+    final address = session.pageAddresses.remove(page);
+    return address == null ||
+            DateTime.now().difference(address.at) > _addressLifetime
+        ? null
+        : address.image;
+  }
+
+  bool get _hasLanImageHost =>
+      advancedSetting.enableLanSharing.value &&
+      !advancedSetting.lanServerMode.value &&
+      _runtime.trustService.connectedOffloadPeer(
+            permissions: {LanSharePermission.imageCache},
+          ) !=
+          null;
+
+  bool _hasPrefetchSlot(NativeReaderSession session) {
+    final Set<int> active = session.activePrefetchPages;
+    final int? center = session.prefetchCenter;
+    final int nearby =
+        center == null
+            ? active.length
+            : active
+                .where((int page) => (page - center).abs() <= _prefetchRadius)
+                .length;
+    return nearby < _maxConcurrentPrefetches &&
+        active.length < _maxPrefetchesAfterJump;
+  }
+
   void _drainPrefetchPages(NativeReaderSession session) {
     while (_isOpen(session) &&
-        session.activePrefetchPages.length < _maxConcurrentPrefetches &&
+        _hasPrefetchSlot(session) &&
         session.pendingPrefetchPages.isNotEmpty) {
       final index = session.pendingPrefetchPages.keys.first;
       final preferSuperRes = session.pendingPrefetchPages.remove(index)!;

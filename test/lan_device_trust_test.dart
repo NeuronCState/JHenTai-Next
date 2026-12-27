@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/l18n/en_US.dart';
 import 'package:jhentai/src/bridge/native_bridge_v3_handlers.dart';
@@ -1097,6 +1098,91 @@ void main() {
       }
     },
   );
+
+  test(
+    'syncAccountPool pulls and pushes account pool when granted, skips when denied',
+    () async {
+      final List<Map<String, dynamic>> remotePool = <Map<String, dynamic>>[
+        <String, dynamic>{'slotNumber': 2, 'ipbMemberId': 2002},
+      ];
+      final List<Map<String, dynamic>> localPool = <Map<String, dynamic>>[
+        <String, dynamic>{'slotNumber': 3, 'ipbMemberId': 3003},
+      ];
+      final List<List<Map<String, dynamic>>> importedBatches = [];
+      final _AccountPoolSession session = _AccountPoolSession(
+        remotePool: remotePool,
+      );
+      final LanDeviceTrustService service = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        connector: _UnifiedStateConnector(session),
+        exportAccountPoolForLan: () async => localPool,
+        importAccountPoolFromLan: (entries) async {
+          importedBatches.add(entries);
+          return entries.length;
+        },
+        secureRandom: Random(9),
+      );
+      await service.doInitBean();
+      await service.completePairing(
+        peer: _peer(),
+        remoteAccessToken: _remoteToken,
+        permissions: const {LanSharePermission.syncAccountPool},
+      );
+      await service.handlePeerDiscovered(_peer());
+      for (int index = 0; index < 10; index++) {
+        await _flushMicrotasks();
+      }
+      expect(session.accountPoolRequests, 1);
+      expect(importedBatches.length, 1);
+      expect(importedBatches.single.single['ipbMemberId'], 2002);
+      expect(session.pushedPools.length, 1);
+      expect(session.pushedPools.single.single['ipbMemberId'], 3003);
+    },
+  );
+
+  test(
+    'isAiFeatureDisabledForPeer is true when either local or peer is Lite Edition',
+    () async {
+      final LanDeviceTrustService service = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        secureRandom: Random(10),
+      );
+      await service.doInitBean();
+      await service.completePairing(
+        peer: _peer(),
+        remoteAccessToken: _remoteToken,
+        permissions: const {LanSharePermission.syncAccountPool},
+      );
+      debugLiteEditionOverride = false;
+      try {
+        expect(service.isPeerLite(_peerId), isFalse);
+        expect(service.isAiFeatureDisabledForPeer(_peerId), isFalse);
+
+        // Peer is Lite -> AI features disabled
+        service.recordPeerEdition(_peerId, isLiteEdition: true);
+        expect(service.isPeerLite(_peerId), isTrue);
+        expect(service.deviceById(_peerId)!.isLiteEdition, isTrue);
+        expect(service.isAiFeatureDisabledForPeer(_peerId), isTrue);
+
+        // Peer is Full, local is Lite -> AI features still disabled
+        service.recordPeerEdition(_peerId, isLiteEdition: false);
+        expect(service.isPeerLite(_peerId), isFalse);
+        debugLiteEditionOverride = true;
+        expect(service.isAiFeatureDisabledForPeer(_peerId), isTrue);
+
+        // Verify AI feature classification
+        expect(LanSharePermission.translationCompute.isAiFeature, isTrue);
+        expect(LanSharePermission.ocrCompute.isAiFeature, isTrue);
+        expect(LanSharePermission.superResolutionCompute.isAiFeature, isTrue);
+        expect(LanSharePermission.modelManagement.isAiFeature, isTrue);
+        expect(LanSharePermission.translationResults.isAiFeature, isTrue);
+        expect(LanSharePermission.syncAccountPool.isAiFeature, isFalse);
+        expect(LanSharePermission.downloads.isAiFeature, isFalse);
+      } finally {
+        debugLiteEditionOverride = null;
+      }
+    },
+  );
 }
 
 TrustedLanDevice _device() {
@@ -1564,5 +1650,26 @@ class _ReviewedSyncSession extends _UnifiedStateSession
   Future<LanApplicationSettingsPayload?> requestApplicationSettings() async {
     settingsRequests++;
     return null;
+  }
+}
+
+class _AccountPoolSession extends _UnifiedStateSession
+    implements LanAccountPoolSession {
+  final List<Map<String, dynamic>>? remotePool;
+  int accountPoolRequests = 0;
+  final List<List<Map<String, dynamic>>> pushedPools = [];
+
+  _AccountPoolSession({this.remotePool});
+
+  @override
+  Future<List<Map<String, dynamic>>?> requestAccountPool() async {
+    accountPoolRequests++;
+    return remotePool;
+  }
+
+  @override
+  Future<bool> pushAccountPool(List<Map<String, dynamic>> entries) async {
+    pushedPools.add(entries);
+    return true;
   }
 }

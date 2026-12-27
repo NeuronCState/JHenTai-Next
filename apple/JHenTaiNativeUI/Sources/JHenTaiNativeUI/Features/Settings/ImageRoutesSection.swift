@@ -16,6 +16,8 @@ struct ImageRoutesDTO: Sendable, Equatable, Codable {
         var active: Bool
         var sameExit: Bool
         var pending: Bool
+        var assignedAccount: String?
+        var assignedSlotNumber: Int?
     }
 
     struct Subscription: Sendable, Equatable, Codable {
@@ -26,7 +28,6 @@ struct ImageRoutesDTO: Sendable, Equatable, Codable {
         var coreProgress: Double = 0
         var nodeCount = 0
         var checkedCount = 0
-        var measuredCount = 0
         var testedAtMs: Int?
         var isRetesting = false
         var rows: [Row] = []
@@ -35,7 +36,7 @@ struct ImageRoutesDTO: Sendable, Equatable, Codable {
     }
 
     var concurrency = 1
-    var maxConcurrency = 4
+    var maxConcurrency = 8
     var isMeasuring = false
     var testedAtMs: Int?
     var local: [Row] = []
@@ -173,7 +174,11 @@ struct ImageRoutesSection: View {
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
-                .onSubmit { submitLink(hasSub: hasSub) }
+                .onSubmit {
+                    // macOS may also submit when the field loses focus, which
+                    // must not start the check of a saved link over again.
+                    if !hasSub { submitLink(hasSub: false) }
+                }
                 Button(l10n.t(hasSub ? "reload" : "proxySubscriptionImport")) {
                     submitLink(hasSub: hasSub)
                 }
@@ -197,12 +202,8 @@ struct ImageRoutesSection: View {
             value = subscription.coreProgress
             detail = "\(Int(subscription.coreProgress * 100))%"
         case "checking" where total > 0:
-            // Both steps share one bar, so that it never starts over.
-            value = Double(subscription.checkedCount) / total / 2
-            detail = "\(subscription.checkedCount)/\(subscription.nodeCount) · \(stepText(1))"
-        case "measuring" where total > 0:
-            value = (1 + Double(subscription.measuredCount) / total) / 2
-            detail = "\(subscription.measuredCount)/\(subscription.nodeCount) · \(stepText(2))"
+            value = Double(subscription.checkedCount) / total
+            detail = "\(subscription.checkedCount)/\(subscription.nodeCount)"
         default:
             break
         }
@@ -219,10 +220,6 @@ struct ImageRoutesSection: View {
                 Task { await perform("cancel") }
             }
         }
-    }
-
-    private func stepText(_ step: Int) -> String {
-        client.l10n.t("proxySubStep").replacingOccurrences(of: "@step", with: "\(step)")
     }
 
     /// Name on the left, latency and speed in columns on the right.
@@ -323,8 +320,16 @@ struct ImageRoutesSection: View {
 
     private func rowNote(_ row: ImageRoutesDTO.Row) -> String? {
         let l10n = client.l10n
-        if row.active { return l10n.t("imageRouteInUse") }
+        if row.active {
+            if let assigned = row.assignedAccount, !assigned.isEmpty {
+                return "\(l10n.t("imageRouteInUse")) · \(assigned)"
+            }
+            return l10n.t("imageRouteInUse")
+        }
         if isFailed(row), let status = row.status { return l10n.t("proxySubStatus_\(status)") }
+        if let assigned = row.assignedAccount, !assigned.isEmpty {
+            return assigned
+        }
         return row.sameExit ? l10n.t("routesSameExit") : nil
     }
 

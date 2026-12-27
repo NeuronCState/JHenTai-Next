@@ -74,6 +74,7 @@ public struct NetworkSettingsView: View {
     @ObservedObject var navModel: JHenTaiNavigationModel
 
     @State private var config = NetworkProxyConfigDTO(smartCacheMaxSizeMB: 0)
+    @State private var accountPool: AccountPoolSnapshotDTO?
     @State private var isLoading = true
     @State private var loadError: String?
 
@@ -85,6 +86,22 @@ public struct NetworkSettingsView: View {
     public var body: some View {
         let l10n = client.l10n
         JHSettingsForm {
+            Section {
+                NavigationLink {
+                    AccountSettingsView(client: client)
+                } label: {
+                    HStack {
+                        Label(l10n.t("accountPool"), systemImage: "person.2.circle")
+                        Spacer()
+                        if let pool = accountPool {
+                            Text("\(pool.activeCount)/\(pool.totalCount)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
             if let loadError {
                 Section {
                     Text(loadError).foregroundStyle(.red)
@@ -100,7 +117,7 @@ public struct NetworkSettingsView: View {
                     HStack {
                         Label(l10n.t("proxy"), systemImage: "network.badge.shield.half.filled")
                         Spacer()
-                        Text(config.proxyType)
+                        Text(proxyTypeName)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -212,6 +229,14 @@ public struct NetworkSettingsView: View {
         .task { await loadProxy() }
     }
 
+    private var proxyTypeName: String {
+        switch config.proxyType {
+        case "system": client.l10n.t("themeSystem")
+        case "direct": client.l10n.t("proxyDirect")
+        default: config.proxyType.uppercased()
+        }
+    }
+
     private func loadProxy() async {
         isLoading = true
         defer { isLoading = false }
@@ -220,6 +245,9 @@ public struct NetworkSettingsView: View {
             loadError = nil
         } catch {
             loadError = error.localizedDescription
+        }
+        if let loadedPool = try? await client.getAccountPool() {
+            accountPool = loadedPool
         }
     }
 }
@@ -245,16 +273,25 @@ public struct ProxySettingsView: View {
                     Text("SOCKS4").tag("socks4")
                     Text(l10n.t("proxyDirect")).tag("direct")
                 }
+                #if os(macOS)
+                // Subscriptions need the proxy core, which only runs here.
+                Text(l10n.t("proxySettingHint"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                #endif
             }
 
-            Section(l10n.t("server")) {
-                TextField(l10n.t("proxyAddressHint"), text: $config.proxyAddress)
-                    .jhURLInput()
-                TextField(l10n.t("usernameOptional"), text: $username)
-                SecureField(
-                    config.hasProxyPassword ? l10n.t("passwordSavedHint") : l10n.t("passwordOptional"),
-                    text: $password
-                )
+            // The system proxy and a direct connection have no address.
+            if !["system", "direct"].contains(config.proxyType) {
+                Section(l10n.t("server")) {
+                    TextField(l10n.t("proxyAddressHint"), text: $config.proxyAddress)
+                        .jhURLInput()
+                    TextField(l10n.t("usernameOptional"), text: $username)
+                    SecureField(
+                        config.hasProxyPassword ? l10n.t("passwordSavedHint") : l10n.t("passwordOptional"),
+                        text: $password
+                    )
+                }
             }
 
             Section {
@@ -280,7 +317,10 @@ public struct ProxySettingsView: View {
             }
         }
         .navigationTitle(l10n.t("proxy"))
-        .onAppear {
+        .task {
+            if let loaded = try? await client.getProxyConfig() {
+                config = loaded
+            }
             username = config.proxyUsername ?? ""
         }
     }
@@ -509,6 +549,8 @@ public struct LanSharingSettingsView: View {
                 }
 
                 Section(l10n.t("lanHostSettings")) {
+                    // A Lite peer is limited in its own permissions, not here for everyone.
+        let aiDisabled = status.localIsLite ?? client.isLiteEdition
                     Toggle(
                         l10n.t("enableLanSharing"),
                         isOn: Binding(
@@ -553,40 +595,59 @@ public struct LanSharingSettingsView: View {
                     Toggle(
                         l10n.t("lanShareTranslationResults"),
                         isOn: Binding(
-                            get: { status.shareTranslationResults ?? false },
+                            get: { aiDisabled ? false : (status.shareTranslationResults ?? false) },
                             set: { next in Task { await updateConfig(shareTranslationResults: next) } }
                         )
                     )
+                    .disabled(aiDisabled)
 
                     Toggle(
                         l10n.t("lanShareTranslationCompute"),
                         isOn: Binding(
-                            get: { status.shareTranslationCompute ?? (status.computeWorkerEnabled ?? false) },
+                            get: { aiDisabled ? false : (status.shareTranslationCompute ?? (status.computeWorkerEnabled ?? false)) },
                             set: { next in Task { await updateConfig(shareTranslationCompute: next) } }
                         )
                     )
+                    .disabled(aiDisabled)
 
                     Toggle(
                         l10n.t("lanShareSuperResolutionCompute"),
                         isOn: Binding(
-                            get: { status.shareSuperResolutionCompute ?? false },
+                            get: { aiDisabled ? false : (status.shareSuperResolutionCompute ?? false) },
                             set: { next in Task { await updateConfig(shareSuperResolutionCompute: next) } }
                         )
                     )
+                    .disabled(aiDisabled)
 
                     Toggle(
                         l10n.t("lanShareModelManagement"),
                         isOn: Binding(
-                            get: { status.shareModelManagement ?? false },
+                            get: { aiDisabled ? false : (status.shareModelManagement ?? false) },
                             set: { next in Task { await updateConfig(shareModelManagement: next) } }
                         )
                     )
+                    .disabled(aiDisabled)
 
                     Toggle(
                         l10n.t("lanShareOcrCompute"),
                         isOn: Binding(
-                            get: { status.shareOcrCompute ?? (status.computeWorkerEnabled ?? false) },
+                            get: { aiDisabled ? false : (status.shareOcrCompute ?? (status.computeWorkerEnabled ?? false)) },
                             set: { next in Task { await updateConfig(shareOcrCompute: next) } }
+                        )
+                    )
+                    .disabled(aiDisabled)
+
+                    if aiDisabled {
+                        Text(l10n.t("lanAiDisabledLiteHint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Toggle(
+                        l10n.t("lanShareAccountPool"),
+                        isOn: Binding(
+                            get: { status.shareAccountPool ?? true },
+                            set: { next in Task { await updateConfig(shareAccountPool: next) } }
                         )
                     )
 
@@ -1245,23 +1306,36 @@ public struct LanSharingSettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+        // A Lite peer is limited in its own permissions, not here for everyone.
+        let aiDisabled = status.localIsLite ?? client.isLiteEdition
         configToggle("lanShareDownloads", status.shareDownloads ?? true) { await updateConfig(shareDownloads: $0) }
         configToggle("lanShareImageCache", status.shareImageCache ?? true) { await updateConfig(shareImageCache: $0) }
-        configToggle("lanShareTranslationResults", status.shareTranslationResults ?? false) {
+        configToggle("lanShareTranslationResults", aiDisabled ? false : (status.shareTranslationResults ?? false)) {
             await updateConfig(shareTranslationResults: $0)
         }
-        configToggle("lanShareTranslationCompute", status.shareTranslationCompute ?? (status.computeWorkerEnabled ?? false)) {
+        .disabled(aiDisabled)
+        configToggle("lanShareTranslationCompute", aiDisabled ? false : (status.shareTranslationCompute ?? (status.computeWorkerEnabled ?? false))) {
             await updateConfig(shareTranslationCompute: $0)
         }
-        configToggle("lanShareOcrCompute", status.shareOcrCompute ?? (status.computeWorkerEnabled ?? false)) {
+        .disabled(aiDisabled)
+        configToggle("lanShareOcrCompute", aiDisabled ? false : (status.shareOcrCompute ?? (status.computeWorkerEnabled ?? false))) {
             await updateConfig(shareOcrCompute: $0)
         }
-        configToggle("lanShareSuperResolutionCompute", status.shareSuperResolutionCompute ?? false) {
+        .disabled(aiDisabled)
+        configToggle("lanShareSuperResolutionCompute", aiDisabled ? false : (status.shareSuperResolutionCompute ?? false)) {
             await updateConfig(shareSuperResolutionCompute: $0)
         }
-        configToggle("lanShareModelManagement", status.shareModelManagement ?? false) {
+        .disabled(aiDisabled)
+        configToggle("lanShareModelManagement", aiDisabled ? false : (status.shareModelManagement ?? false)) {
             await updateConfig(shareModelManagement: $0)
         }
+        .disabled(aiDisabled)
+        if aiDisabled {
+            Text(l10n.t("lanAiDisabledLiteHint"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        configToggle("lanShareAccountPool", status.shareAccountPool ?? true) { await updateConfig(shareAccountPool: $0) }
         configToggle("lanShareLoginState", status.shareLoginState ?? false) { await updateConfig(shareLoginState: $0) }
         configToggle("lanShareApplicationHistory", status.shareApplicationHistory ?? (status.shareReadProgress ?? true)) {
             await updateConfig(shareApplicationHistory: $0)
@@ -1488,7 +1562,8 @@ public struct LanSharingSettingsView: View {
         shareApplicationHistory: Bool? = nil,
         shareApplicationSettings: Bool? = nil,
         shareSuperResolutionCompute: Bool? = nil,
-        shareModelManagement: Bool? = nil
+        shareModelManagement: Bool? = nil,
+        shareAccountPool: Bool? = nil
     ) async {
         do {
             let res = try await client.updateLanConfig(
@@ -1503,7 +1578,8 @@ public struct LanSharingSettingsView: View {
                 shareApplicationHistory: shareApplicationHistory,
                 shareApplicationSettings: shareApplicationSettings,
                 shareSuperResolutionCompute: shareSuperResolutionCompute,
-                shareModelManagement: shareModelManagement
+                shareModelManagement: shareModelManagement,
+                shareAccountPool: shareAccountPool
             )
             if let updated = res.status {
                 status = updated
@@ -1547,7 +1623,12 @@ public struct LanTrustPermissionSheet: View {
     @State private var permLoginState = false
     @State private var permApplicationHistory = true
     @State private var permApplicationSettings = false
+    @State private var permSyncAccountPool = true
     @State private var isSubmitting = false
+
+    private var aiDisabled: Bool {
+        client.isLiteEdition || peer.isLiteEdition == true
+    }
 
     public init(client: JHenTaiBridgeClient, peer: LanPeerDTO, onTrusted: @escaping () -> Void) {
         self.client = client
@@ -1562,14 +1643,25 @@ public struct LanTrustPermissionSheet: View {
                 Section(peer.name) {
                     Toggle(l10n.t("lanPermDownloads"), isOn: $permDownloads)
                     Toggle(l10n.t("lanPermImageCache"), isOn: $permImageCache)
-                    Toggle(l10n.t("lanPermTranslationResults"), isOn: $permTranslationResults)
-                    Toggle(l10n.t("lanPermTranslationCompute"), isOn: $permTranslationCompute)
-                    Toggle(l10n.t("lanPermOcrCompute"), isOn: $permOcrCompute)
-                    Toggle(l10n.t("lanPermSuperResolutionCompute"), isOn: $permSuperResolutionCompute)
-                    Toggle(l10n.t("lanPermModelManagement"), isOn: $permModelManagement)
+                    Toggle(l10n.t("lanPermTranslationResults"), isOn: aiDisabled ? .constant(false) : $permTranslationResults)
+                        .disabled(aiDisabled)
+                    Toggle(l10n.t("lanPermTranslationCompute"), isOn: aiDisabled ? .constant(false) : $permTranslationCompute)
+                        .disabled(aiDisabled)
+                    Toggle(l10n.t("lanPermOcrCompute"), isOn: aiDisabled ? .constant(false) : $permOcrCompute)
+                        .disabled(aiDisabled)
+                    Toggle(l10n.t("lanPermSuperResolutionCompute"), isOn: aiDisabled ? .constant(false) : $permSuperResolutionCompute)
+                        .disabled(aiDisabled)
+                    Toggle(l10n.t("lanPermModelManagement"), isOn: aiDisabled ? .constant(false) : $permModelManagement)
+                        .disabled(aiDisabled)
+                    if aiDisabled {
+                        Text(l10n.t("lanAiDisabledLiteHint"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Toggle(l10n.t("lanPermLoginState"), isOn: $permLoginState)
                     Toggle(l10n.t("lanPermApplicationHistory"), isOn: $permApplicationHistory)
                     Toggle(l10n.t("lanPermApplicationSettings"), isOn: $permApplicationSettings)
+                    Toggle(l10n.t("lanPermSyncAccountPool"), isOn: $permSyncAccountPool)
                 }
             }
             .navigationTitle(l10n.t("lanTrustPermissionsTitle"))
@@ -1596,14 +1688,17 @@ public struct LanTrustPermissionSheet: View {
         var perms: [String] = []
         if permDownloads { perms.append("downloads") }
         if permImageCache { perms.append("imageCache") }
-        if permTranslationResults { perms.append("translationResults") }
-        if permTranslationCompute { perms.append("translationCompute") }
-        if permOcrCompute { perms.append("ocrCompute") }
-        if permSuperResolutionCompute { perms.append("superResolutionCompute") }
-        if permModelManagement { perms.append("modelManagement") }
+        if !aiDisabled {
+            if permTranslationResults { perms.append("translationResults") }
+            if permTranslationCompute { perms.append("translationCompute") }
+            if permOcrCompute { perms.append("ocrCompute") }
+            if permSuperResolutionCompute { perms.append("superResolutionCompute") }
+            if permModelManagement { perms.append("modelManagement") }
+        }
         if permLoginState { perms.append("loginState") }
         if permApplicationHistory { perms.append("applicationHistory") }
         if permApplicationSettings { perms.append("applicationSettings") }
+        if permSyncAccountPool { perms.append("syncAccountPool") }
 
         do {
             _ = try await client.trustLanPeer(

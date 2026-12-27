@@ -19,6 +19,20 @@ enum LanSharePermission {
 
   /// Downloading, deleting and selecting this device's AI models.
   modelManagement,
+
+  /// Syncing the multi-account pool over the encrypted LAN channel.
+  syncAccountPool;
+
+  /// Whether this capability requires bundled AI runtimes (unavailable when
+  /// either the local device or the peer is running Lite Edition).
+  bool get isAiFeature => switch (this) {
+    LanSharePermission.translationResults ||
+    LanSharePermission.translationCompute ||
+    LanSharePermission.ocrCompute ||
+    LanSharePermission.superResolutionCompute ||
+    LanSharePermission.modelManagement => true,
+    _ => false,
+  };
 }
 
 enum LanPeerConnectionState {
@@ -61,6 +75,9 @@ class TrustedLanDevice {
   /// plaintext (secure pairing or a completed rotation).
   final bool tokenProtected;
 
+  /// Whether the peer is running Lite Edition (no bundled AI runtimes).
+  final bool isLiteEdition;
+
   const TrustedLanDevice({
     required this.deviceId,
     required this.displayName,
@@ -75,6 +92,7 @@ class TrustedLanDevice {
     this.protocolVersion = 1,
     this.securePairing = false,
     this.tokenProtected = false,
+    this.isLiteEdition = false,
   });
 
   TrustedLanDevice copyWith({
@@ -89,6 +107,7 @@ class TrustedLanDevice {
     int? protocolVersion,
     bool? securePairing,
     bool? tokenProtected,
+    bool? isLiteEdition,
   }) {
     return TrustedLanDevice(
       deviceId: deviceId,
@@ -105,6 +124,7 @@ class TrustedLanDevice {
       protocolVersion: protocolVersion ?? this.protocolVersion,
       securePairing: securePairing ?? this.securePairing,
       tokenProtected: tokenProtected ?? this.tokenProtected,
+      isLiteEdition: isLiteEdition ?? this.isLiteEdition,
     );
   }
 
@@ -125,6 +145,7 @@ class TrustedLanDevice {
     'protocolVersion': protocolVersion,
     if (securePairing) 'securePairing': true,
     if (tokenProtected) 'tokenProtected': true,
+    if (isLiteEdition) 'isLiteEdition': true,
   };
 
   factory TrustedLanDevice.fromJson(Map<String, dynamic> json) {
@@ -177,6 +198,7 @@ class TrustedLanDevice {
       protocolVersion: json['protocolVersion'] as int? ?? 1,
       securePairing: json['securePairing'] == true,
       tokenProtected: json['tokenProtected'] == true,
+      isLiteEdition: json['isLiteEdition'] == true,
     );
   }
 
@@ -208,6 +230,9 @@ class LanDiscoveredPeer {
   /// make this device stricter.
   final Set<String> capabilities;
 
+  /// Whether the peer advertises Lite Edition over mDNS.
+  final bool isLiteEdition;
+
   const LanDiscoveredPeer({
     required this.deviceId,
     required this.displayName,
@@ -218,6 +243,7 @@ class LanDiscoveredPeer {
     required this.identityFingerprint,
     this.protocolVersion = 2,
     this.capabilities = const <String>{},
+    this.isLiteEdition = false,
   });
 }
 

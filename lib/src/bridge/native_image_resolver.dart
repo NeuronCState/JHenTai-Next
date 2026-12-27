@@ -119,6 +119,7 @@ class NativeImageResolver {
       path: targetPath,
       deleteOnError: true,
       useAllRoutes: true,
+      hedgeAfter: const Duration(milliseconds: 2500),
     );
   }
 

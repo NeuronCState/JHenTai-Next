@@ -578,6 +578,9 @@ public struct GalleryDetailDTO: Sendable, Equatable, Codable {
     public let thumbnails: [ThumbnailDTO]
     public let comments: [CommentDTO]
     public let favoriteTagNames: [String]?
+    public var totalAvailableCredits: Int? = nil
+    public var totalAvailableGp: Int? = nil
+    public var preferredArchiveAccount: String? = nil
 }
 
 public struct FetchThumbnailsResponse: Sendable, Equatable, Codable {

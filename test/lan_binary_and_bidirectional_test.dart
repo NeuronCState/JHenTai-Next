@@ -448,4 +448,86 @@ void main() {
       }
     },
   );
+
+  test(
+    'bidirectional encrypted session syncs account pool when syncAccountPool is granted',
+    () async {
+      final bool prevEnableLan = advancedSetting.enableLanSharing.value;
+      final List<Map<String, dynamic>> hostImported = [];
+      final List<Map<String, dynamic>> mobileImported = [];
+      final LanDeviceTrustService hostTrust = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        exportAccountPoolForLan:
+            () async => <Map<String, dynamic>>[
+              <String, dynamic>{'slotNumber': 2, 'ipbMemberId': 2222},
+            ],
+        importAccountPoolFromLan: (entries) async {
+          hostImported.addAll(entries);
+          return entries.length;
+        },
+        secureRandom: Random(21),
+        registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
+      );
+      final LanDeviceTrustService mobileTrust = LanDeviceTrustService(
+        repository: _MemoryTrustRepository(),
+        exportAccountPoolForLan:
+            () async => <Map<String, dynamic>>[
+              <String, dynamic>{'slotNumber': 3, 'ipbMemberId': 3333},
+            ],
+        importAccountPoolFromLan: (entries) async {
+          mobileImported.addAll(entries);
+          return entries.length;
+        },
+        secureRandom: Random(22),
+        registerWithGet: false,
+        pairingConfirmationPresenter: (_) async => true,
+      );
+      await hostTrust.doInitBean();
+      await mobileTrust.doInitBean();
+      final LanSharingRuntime hostRuntime = LanSharingRuntime(
+        trustService: hostTrust,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(23),
+      );
+      final LanSharingRuntime mobileRuntime = LanSharingRuntime(
+        trustService: mobileTrust,
+        useServiceDiscovery: false,
+        bindAddress: InternetAddress.loopbackIPv4,
+        secureRandom: Random(24),
+      );
+      await hostRuntime.doInitBean();
+      await mobileRuntime.doInitBean();
+
+      try {
+        advancedSetting.enableLanSharing.value = true;
+        await hostTrust.handlePeerDiscovered(
+          _peerFor(mobileTrust, mobileRuntime.serverPort!),
+        );
+        final Future<LanPairingAcceptance> pairing = hostTrust
+            .trustDiscoveredDevice(
+              deviceId: mobileTrust.localDeviceId,
+              permissions: const {LanSharePermission.syncAccountPool},
+            );
+        await _waitUntil(() => mobileTrust.incomingPairingRequests.isNotEmpty);
+        await mobileTrust.acceptIncomingPairing(
+          deviceId: hostTrust.localDeviceId,
+          permissions: const {LanSharePermission.syncAccountPool},
+        );
+        await pairing;
+        await _waitUntil(
+          () => hostImported.isNotEmpty && mobileImported.isNotEmpty,
+        );
+        expect(hostImported.any((e) => e['ipbMemberId'] == 3333), isTrue);
+        expect(mobileImported.any((e) => e['ipbMemberId'] == 2222), isTrue);
+      } finally {
+        await hostRuntime.stop();
+        await mobileRuntime.stop();
+        hostTrust.onClose();
+        mobileTrust.onClose();
+        advancedSetting.enableLanSharing.value = prevEnableLan;
+      }
+    },
+  );
 }

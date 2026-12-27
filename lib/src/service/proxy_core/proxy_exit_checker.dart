@@ -68,6 +68,15 @@ class ProxyNodeResult {
 
   /// Null when it was not measured or the test file was not reachable.
   final double? bytesPerSecond;
+
+  ProxyNodeResult withSpeed(double? speed) => ProxyNodeResult(
+    node: node,
+    status: status,
+    exitIp: exitIp,
+    latency: latency,
+    exReachable: exReachable,
+    bytesPerSecond: speed,
+  );
 }
 
 /// Latency and speed in one number: the time one typical image would take.
@@ -143,6 +152,8 @@ class ProxyExitChecker {
     this.fallbackTrace = 'https://www.cloudflare.com/cdn-cgi/trace',
     this.speedUrl =
         'https://speed.cloudflare.com/__down?bytes=$speedTestBytes',
+    this.fallbackSpeedUrl =
+        'https://fastly.jsdelivr.net/gh/EhTagTranslation/DatabaseReleases/db.html.json',
     this.measureSpeed = false,
     this.checkExHentai = true,
     this.addresses = const <String, String>{},
@@ -150,9 +161,15 @@ class ProxyExitChecker {
   }) : _clientFactory = clientFactory ?? ((ProxyLane l) => l.createClient());
 
   static const int speedTestBytes = 1000000;
-  static const Duration _speedTestLimit = Duration(seconds: 3);
+  static const Duration _speedTestLimit = Duration(seconds: 2);
   static const int _minSpeedSample = 32 * 1024;
   static const int _maxBodyBytes = 64 * 1024;
+
+  /// Downloads of all checkers together: they share this device's bandwidth,
+  /// so many more at once would only measure each other.
+  static const int _maxDownloads = 6;
+  static int _freeSpeedSlots = _maxDownloads;
+  static final Queue<Completer<void>> _speedQueue = Queue<Completer<void>>();
 
   final List<ProxyLane> lanes;
   final ProxySelectFn select;
@@ -161,6 +178,9 @@ class ProxyExitChecker {
   final String exSite;
   final String fallbackTrace;
   final String speedUrl;
+
+  /// Used where [speedUrl] refuses the address or gives nothing.
+  final String fallbackSpeedUrl;
   final bool measureSpeed;
   final bool checkExHentai;
 
@@ -171,26 +191,84 @@ class ProxyExitChecker {
   final Set<HttpClient> _clients = <HttpClient>{};
   bool _cancelled = false;
 
-  /// Each lane tests one node at a time.
+  /// Completed whenever a node has answered or failed.
+  Completer<void> _changed = Completer<void>();
+
+  /// Finds out on all lanes at once which nodes answer and how fast. Lanes that
+  /// run out of nodes then measure speeds, the quickest nodes first: downloads
+  /// would otherwise hold up, and distort, the latency tests.
+  ///
+  /// [onResult] gets every node once, when it is done. [onReached] gets a node
+  /// that answered and still waits for its speed.
   Future<void> run(
     List<ProxyNode> nodes,
-    void Function(ProxyNodeResult result) onResult,
-  ) async {
+    void Function(ProxyNodeResult result) onResult, {
+    void Function(ProxyNodeResult result)? onReached,
+  }) async {
     final Queue<ProxyNode> queue = Queue<ProxyNode>.of(nodes);
-    await Future.wait<void>(<Future<void>>[
-      for (final ProxyLane lane in lanes)
-        () async {
-          while (queue.isNotEmpty && !_cancelled) {
-            final ProxyNodeResult result = await _check(
-              lane,
-              queue.removeFirst(),
-            );
-            if (!_cancelled) {
-              onResult(result);
-            }
+    final List<ProxyNodeResult> waiting = <ProxyNodeResult>[];
+    int reaching = 0;
+    int measuring = 0;
+    Future<void> work(ProxyLane lane) async {
+      while (queue.isNotEmpty && !_cancelled) {
+        final ProxyNode node = queue.removeFirst();
+        reaching++;
+        final ProxyNodeResult result = await _onLane(
+          lane,
+          node,
+          (HttpClient client) => _reach(node, client),
+          orElse: ProxyNodeResult(
+            node: node,
+            status: ProxyNodeStatus.unreachable,
+          ),
+        );
+        reaching--;
+        if (_cancelled) {
+          return;
+        }
+        if (measureSpeed && result.reachesSite) {
+          waiting.add(result);
+          onReached?.call(result);
+        } else {
+          onResult(result);
+        }
+        _wake();
+      }
+      if (!measureSpeed || measuring >= _maxDownloads) {
+        return;
+      }
+      measuring++;
+      while (!_cancelled) {
+        if (waiting.isEmpty) {
+          if (reaching == 0) {
+            return;
           }
-        }(),
+          await _changed.future;
+          continue;
+        }
+        waiting.sort(compareExits);
+        final ProxyNodeResult reached = waiting.removeAt(0);
+        final double? speed = await _onLane<double?>(
+          lane,
+          reached.node,
+          _queuedSpeed,
+          orElse: null,
+        );
+        if (!_cancelled) {
+          onResult(reached.withSpeed(speed));
+        }
+      }
+    }
+
+    await Future.wait<void>(<Future<void>>[
+      for (final ProxyLane lane in lanes) work(lane),
     ]);
+  }
+
+  void _wake() {
+    final Completer<void> changed = _changed;
+    _changed = Completer<void>();
+    changed.complete();
   }
 
   void cancel() {
@@ -198,20 +276,46 @@ class ProxyExitChecker {
     for (final HttpClient client in _clients.toList()) {
       client.close(force: true);
     }
+    _wake();
   }
 
-  Future<ProxyNodeResult> _check(ProxyLane lane, ProxyNode node) async {
+  Future<T> _onLane<T>(
+    ProxyLane lane,
+    ProxyNode node,
+    Future<T> Function(HttpClient client) action, {
+    required T orElse,
+  }) async {
     try {
       await select(lane, node);
     } on Object {
-      return ProxyNodeResult(node: node, status: ProxyNodeStatus.unreachable);
+      return orElse;
     }
-    return probe(node, _clientFactory(lane));
+    return _using(_clientFactory(lane), action);
+  }
+
+  Future<T> _using<T>(
+    HttpClient client,
+    Future<T> Function(HttpClient client) action,
+  ) async {
+    _clients.add(client);
+    try {
+      return await action(client);
+    } finally {
+      _clients.remove(client);
+      client.close(force: true);
+    }
   }
 
   /// Tests one route; closes [client].
-  Future<ProxyNodeResult> probe(ProxyNode node, HttpClient client) async {
-    _clients.add(client);
+  Future<ProxyNodeResult> probe(ProxyNode node, HttpClient client) =>
+      _using(client, (HttpClient client) async {
+        final ProxyNodeResult result = await _reach(node, client);
+        return measureSpeed && result.reachesSite
+            ? result.withSpeed(await _queuedSpeed(client))
+            : result;
+      });
+
+  Future<ProxyNodeResult> _reach(ProxyNode node, HttpClient client) async {
     try {
       final Stopwatch watch = Stopwatch()..start();
       final ({int status, String body}) home = await _get(client, '$site/');
@@ -241,16 +345,9 @@ class ProxyExitChecker {
         exitIp: ip,
         latency: latency,
         exReachable: exReachable,
-        bytesPerSecond:
-            measureSpeed && (ip != null || node.type == 'local')
-                ? await _speed(client)
-                : null,
       );
     } on Object {
       return ProxyNodeResult(node: node, status: ProxyNodeStatus.unreachable);
-    } finally {
-      _clients.remove(client);
-      client.close(force: true);
     }
   }
 
@@ -263,8 +360,35 @@ class ProxyExitChecker {
     }
   }
 
+  Future<double?> _queuedSpeed(HttpClient client) async {
+    if (_freeSpeedSlots > 0) {
+      _freeSpeedSlots--;
+    } else {
+      final Completer<void> turn = Completer<void>();
+      _speedQueue.add(turn);
+      await turn.future;
+    }
+    try {
+      for (final String url in <String>[speedUrl, fallbackSpeedUrl]) {
+        if (_cancelled) {
+          return null;
+        }
+        if (await _speed(client, url) case final double speed) {
+          return speed;
+        }
+      }
+      return null;
+    } finally {
+      if (_speedQueue.isEmpty) {
+        _freeSpeedSlots++;
+      } else {
+        _speedQueue.removeFirst().complete();
+      }
+    }
+  }
+
   /// Slow exits are cut off by time, so a test never lasts long.
-  Future<double?> _speed(HttpClient client) async {
+  Future<double?> _speed(HttpClient client, String url) async {
     final Stopwatch watch = Stopwatch()..start();
     int received = 0;
     final Duration connectLimit =
@@ -273,8 +397,10 @@ class ProxyExitChecker {
             : const Duration(seconds: 5);
     try {
       final HttpClientRequest request = await client
-          .getUrl(Uri.parse(speedUrl))
+          .getUrl(Uri.parse(url))
           .timeout(connectLimit);
+      // Unpacked bytes would look faster than they arrived.
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
       final HttpClientResponse response = await request.close().timeout(
         connectLimit,
       );
@@ -284,14 +410,18 @@ class ProxyExitChecker {
       watch.reset();
       await for (final List<int> chunk in response.timeout(_speedTestLimit)) {
         received += chunk.length;
-        if (watch.elapsed >= _speedTestLimit) {
+        if (received >= speedTestBytes || watch.elapsed >= _speedTestLimit) {
           break;
         }
       }
     } on Object {
       // What arrived before a stall still says something.
     }
-    return received < _minSpeedSample || _cancelled
+    // A small sample only counts when it is small because the exit is slow.
+    final bool enough =
+        received >= _minSpeedSample ||
+        (received > 0 && watch.elapsed >= _speedTestLimit);
+    return !enough || _cancelled
         ? null
         : received * Duration.microsecondsPerSecond / max(1, watch.elapsedMicroseconds);
   }

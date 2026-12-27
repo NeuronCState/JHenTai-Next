@@ -19,6 +19,7 @@ public struct UserProfileSheetView: View {
     @State private var isCookieImportPresented = false
     @State private var rawCookieInput = ""
     @State private var sheetError: String?
+    @State private var poolRefreshToken = UUID()
 
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
         self.client = client
@@ -156,6 +157,14 @@ public struct UserProfileSheetView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .padding(.top, 4)
+                    }
+
+                    NavigationLink {
+                        AccountSettingsView(client: client)
+                    } label: {
+                        Label(client.t("accountPool"), systemImage: "person.2.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal, 20)
@@ -347,6 +356,8 @@ public struct UserProfileSheetView: View {
                     }
                 }
             }
+
+            AccountPoolSectionView(client: client, refreshToken: poolRefreshToken)
 
             Section(client.t("lanHandoffAndSharing")) {
                 let l10n = client.l10n
@@ -618,6 +629,7 @@ public struct UserProfileSheetView: View {
         }
         await client.refreshLanStatus()
         lanStatus = client.cachedLanStatus
+        poolRefreshToken = UUID()
     }
 
     private func activeLanScopes(_ lan: LanStatusDTO?, l10n: JHL10n) -> [String] {

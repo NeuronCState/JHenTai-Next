@@ -45,6 +45,225 @@ public struct SimpleOKResponse: Sendable, Equatable, Codable {
     public let ok: Bool
 }
 
+public struct AccountPoolSlotDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let slotNumber: Int
+    public let id: String
+    public let isPrimary: Bool
+    public let userName: String?
+    public let ipbMemberId: Int?
+    public let hasIgneous: Bool
+    public let enabled: Bool
+    public let status: String
+    public let credits: Int?
+    public let gp: Int?
+    public let imageLimitUsed: Int?
+    public let imageLimitMax: Int?
+    public let lastClaimUtcDay: String?
+    public let lastClaimInfo: String?
+    public let boundRouteId: String?
+    public let boundNodeName: String?
+    public let boundExitIp: String?
+    public let cooldownUntilMs: Int?
+    public let autoExchangeCreditsToGp: Bool
+
+    public init(
+        slotNumber: Int,
+        id: String,
+        isPrimary: Bool = false,
+        userName: String? = nil,
+        ipbMemberId: Int? = nil,
+        hasIgneous: Bool = false,
+        enabled: Bool = true,
+        status: String = "active",
+        credits: Int? = nil,
+        gp: Int? = nil,
+        imageLimitUsed: Int? = nil,
+        imageLimitMax: Int? = nil,
+        lastClaimUtcDay: String? = nil,
+        lastClaimInfo: String? = nil,
+        boundRouteId: String? = nil,
+        boundNodeName: String? = nil,
+        boundExitIp: String? = nil,
+        cooldownUntilMs: Int? = nil,
+        autoExchangeCreditsToGp: Bool = false
+    ) {
+        self.slotNumber = slotNumber
+        self.id = id
+        self.isPrimary = isPrimary
+        self.userName = userName
+        self.ipbMemberId = ipbMemberId
+        self.hasIgneous = hasIgneous
+        self.enabled = enabled
+        self.status = status
+        self.credits = credits
+        self.gp = gp
+        self.imageLimitUsed = imageLimitUsed
+        self.imageLimitMax = imageLimitMax
+        self.lastClaimUtcDay = lastClaimUtcDay
+        self.lastClaimInfo = lastClaimInfo
+        self.boundRouteId = boundRouteId
+        self.boundNodeName = boundNodeName
+        self.boundExitIp = boundExitIp
+        self.cooldownUntilMs = cooldownUntilMs
+        self.autoExchangeCreditsToGp = autoExchangeCreditsToGp
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slotNumber = try c.decode(Int.self, forKey: .slotNumber)
+        id = try c.decode(String.self, forKey: .id)
+        isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        userName = try c.decodeIfPresent(String.self, forKey: .userName)
+        ipbMemberId = try c.decodeIfPresent(Int.self, forKey: .ipbMemberId)
+        hasIgneous = try c.decodeIfPresent(Bool.self, forKey: .hasIgneous) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
+        credits = try c.decodeIfPresent(Int.self, forKey: .credits)
+        gp = try c.decodeIfPresent(Int.self, forKey: .gp)
+        imageLimitUsed = try c.decodeIfPresent(Int.self, forKey: .imageLimitUsed)
+        imageLimitMax = try c.decodeIfPresent(Int.self, forKey: .imageLimitMax)
+        lastClaimUtcDay = try c.decodeIfPresent(String.self, forKey: .lastClaimUtcDay)
+        lastClaimInfo = try c.decodeIfPresent(String.self, forKey: .lastClaimInfo)
+        boundRouteId = try c.decodeIfPresent(String.self, forKey: .boundRouteId)
+        boundNodeName = try c.decodeIfPresent(String.self, forKey: .boundNodeName)
+        boundExitIp = try c.decodeIfPresent(String.self, forKey: .boundExitIp)
+        cooldownUntilMs = try c.decodeIfPresent(Int.self, forKey: .cooldownUntilMs)
+        autoExchangeCreditsToGp = try c.decodeIfPresent(Bool.self, forKey: .autoExchangeCreditsToGp) ?? false
+    }
+}
+
+public struct AccountPoolSnapshotDTO: Sendable, Equatable, Codable {
+    public let ok: Bool?
+    public let maxAccounts: Int
+    public let totalCount: Int
+    public let enabledCount: Int
+    public let activeCount: Int
+    public let accounts: [AccountPoolSlotDTO]
+    public let addedId: String?
+    public let slotNumber: Int?
+    public let loginUrl: String?
+    public let targetHosts: [String]?
+    public let proxyHost: String?
+    public let proxyPort: Int?
+    public let proxyUsername: String?
+    public let proxyPassword: String?
+    public let configuredProxyType: String?
+    public let configuredProxyHost: String?
+    public let configuredProxyPort: Int?
+    public let configuredProxyUsername: String?
+    public let configuredProxyPassword: String?
+    public let totalAvailableCredits: Int?
+    public let totalAvailableGp: Int?
+    public let preferredArchiveAccount: String?
+    public let exchanged: Bool?
+    public let boughtKgp: Int?
+    public let askPricePerKgp: Int?
+    public let creditsAfter: Int?
+    public let gpAfter: Int?
+    public let message: String?
+
+    public static let empty = AccountPoolSnapshotDTO(
+        maxAccounts: 8,
+        totalCount: 0,
+        enabledCount: 0,
+        activeCount: 0,
+        accounts: []
+    )
+
+    public init(
+        ok: Bool? = nil,
+        maxAccounts: Int = 8,
+        totalCount: Int = 0,
+        enabledCount: Int = 0,
+        activeCount: Int = 0,
+        accounts: [AccountPoolSlotDTO] = [],
+        addedId: String? = nil,
+        slotNumber: Int? = nil,
+        loginUrl: String? = nil,
+        targetHosts: [String]? = nil,
+        proxyHost: String? = nil,
+        proxyPort: Int? = nil,
+        proxyUsername: String? = nil,
+        proxyPassword: String? = nil,
+        configuredProxyType: String? = nil,
+        configuredProxyHost: String? = nil,
+        configuredProxyPort: Int? = nil,
+        configuredProxyUsername: String? = nil,
+        configuredProxyPassword: String? = nil,
+        totalAvailableCredits: Int? = nil,
+        totalAvailableGp: Int? = nil,
+        preferredArchiveAccount: String? = nil,
+        exchanged: Bool? = nil,
+        boughtKgp: Int? = nil,
+        askPricePerKgp: Int? = nil,
+        creditsAfter: Int? = nil,
+        gpAfter: Int? = nil,
+        message: String? = nil
+    ) {
+        self.ok = ok
+        self.maxAccounts = maxAccounts
+        self.totalCount = totalCount
+        self.enabledCount = enabledCount
+        self.activeCount = activeCount
+        self.accounts = accounts
+        self.addedId = addedId
+        self.slotNumber = slotNumber
+        self.loginUrl = loginUrl
+        self.targetHosts = targetHosts
+        self.proxyHost = proxyHost
+        self.proxyPort = proxyPort
+        self.proxyUsername = proxyUsername
+        self.proxyPassword = proxyPassword
+        self.configuredProxyType = configuredProxyType
+        self.configuredProxyHost = configuredProxyHost
+        self.configuredProxyPort = configuredProxyPort
+        self.configuredProxyUsername = configuredProxyUsername
+        self.configuredProxyPassword = configuredProxyPassword
+        self.totalAvailableCredits = totalAvailableCredits
+        self.totalAvailableGp = totalAvailableGp
+        self.preferredArchiveAccount = preferredArchiveAccount
+        self.exchanged = exchanged
+        self.boughtKgp = boughtKgp
+        self.askPricePerKgp = askPricePerKgp
+        self.creditsAfter = creditsAfter
+        self.gpAfter = gpAfter
+        self.message = message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        maxAccounts = try c.decodeIfPresent(Int.self, forKey: .maxAccounts) ?? 8
+        let decodedAccounts = try c.decodeIfPresent([AccountPoolSlotDTO].self, forKey: .accounts) ?? []
+        accounts = decodedAccounts
+        totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? decodedAccounts.count
+        enabledCount = try c.decodeIfPresent(Int.self, forKey: .enabledCount) ?? decodedAccounts.filter(\.enabled).count
+        activeCount = try c.decodeIfPresent(Int.self, forKey: .activeCount) ?? decodedAccounts.filter { $0.status == "active" }.count
+        addedId = try c.decodeIfPresent(String.self, forKey: .addedId)
+        slotNumber = try c.decodeIfPresent(Int.self, forKey: .slotNumber)
+        loginUrl = try c.decodeIfPresent(String.self, forKey: .loginUrl)
+        targetHosts = try c.decodeIfPresent([String].self, forKey: .targetHosts)
+        proxyHost = try c.decodeIfPresent(String.self, forKey: .proxyHost)
+        proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort)
+        proxyUsername = try c.decodeIfPresent(String.self, forKey: .proxyUsername)
+        proxyPassword = try c.decodeIfPresent(String.self, forKey: .proxyPassword)
+        configuredProxyType = try c.decodeIfPresent(String.self, forKey: .configuredProxyType)
+        configuredProxyHost = try c.decodeIfPresent(String.self, forKey: .configuredProxyHost)
+        configuredProxyPort = try c.decodeIfPresent(Int.self, forKey: .configuredProxyPort)
+        configuredProxyUsername = try c.decodeIfPresent(String.self, forKey: .configuredProxyUsername)
+        configuredProxyPassword = try c.decodeIfPresent(String.self, forKey: .configuredProxyPassword)
+        totalAvailableCredits = try c.decodeIfPresent(Int.self, forKey: .totalAvailableCredits)
+        totalAvailableGp = try c.decodeIfPresent(Int.self, forKey: .totalAvailableGp)
+        preferredArchiveAccount = try c.decodeIfPresent(String.self, forKey: .preferredArchiveAccount)
+        exchanged = try c.decodeIfPresent(Bool.self, forKey: .exchanged)
+        boughtKgp = try c.decodeIfPresent(Int.self, forKey: .boughtKgp)
+        askPricePerKgp = try c.decodeIfPresent(Int.self, forKey: .askPricePerKgp)
+        creditsAfter = try c.decodeIfPresent(Int.self, forKey: .creditsAfter)
+        gpAfter = try c.decodeIfPresent(Int.self, forKey: .gpAfter)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
 // MARK: - EH & Tag Sets v3 DTOs
 
 public struct TagSetEntryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
@@ -142,6 +361,7 @@ public struct LanPeerDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
     public let port: Int
     public let trusted: Bool
     public let galleryCount: Int?
+    public var isLiteEdition: Bool? = nil
 
     public var id: String { peerId }
 }
@@ -160,6 +380,7 @@ public struct LanTrustedDeviceDTO: Sendable, Equatable, Hashable, Codable, Ident
     /// `LanConnectionIssue` name, only while something is wrong.
     public var issue: String? = nil
     public var lastConnectedAt: String? = nil
+    public var isLiteEdition: Bool? = nil
 
     public var id: String { deviceId }
 }
@@ -230,6 +451,7 @@ public struct LanPairingRequestDTO: Sendable, Equatable, Hashable, Codable, Iden
     /// Short authentication code; absent for legacy plaintext pairing.
     public var verificationCode: String? = nil
     public var legacy: Bool? = nil
+    public var isLiteEdition: Bool? = nil
 
     public var id: String { requestId }
     public var isOutgoing: Bool { direction == "outgoing" }
@@ -308,6 +530,9 @@ public struct LanStatusDTO: Sendable, Equatable, Codable {
     public let shareSuperResolutionCompute: Bool?
     public let shareModelManagement: Bool?
     public let shareReadProgress: Bool?
+    public var shareAccountPool: Bool? = nil
+    public var localIsLite: Bool? = nil
+    public var anyConnectedPeerIsLite: Bool? = nil
     public let peers: [LanPeerDTO]
     public let trustedDevices: [LanTrustedDeviceDTO]
     public let connectedPeerCount: Int?

@@ -5,6 +5,7 @@ import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:jhentai/src/widget/eh_codex_style_dropdown.dart';
 
+import '../../../../service/proxy_core/proxy_subscription_service.dart';
 import '../../../../setting/network_setting.dart';
 
 import 'package:jhentai/src/widget/eh_app_bar.dart';
@@ -60,6 +61,8 @@ class _SettingProxyPageState extends State<SettingProxyPage> {
                   _buildProxyUsername(),
                   _buildProxyPassword(),
                 ],
+                if (ProxySubscriptionService.isSupported)
+                  ListTile(subtitle: Text('proxySettingHint'.tr)),
               ],
             ),
           ],

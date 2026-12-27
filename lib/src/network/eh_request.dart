@@ -21,6 +21,7 @@ import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/network/eh_ip_provider.dart';
 import 'package:jhentai/src/network/eh_timeout_translator.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
+import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/service/isolate_service.dart';
 import 'package:jhentai/src/service/path_service.dart';
 import 'package:jhentai/src/service/proxy_core/mihomo_core.dart' show ProxyLane;
@@ -44,6 +45,7 @@ import 'eh_cookie_manager.dart';
 import 'fronted_certificate_verifier.dart';
 import 'gallery_network_health.dart';
 import 'network_route.dart';
+import 'route_race.dart';
 import 'physical_network.dart';
 import 'system_proxy_monitor.dart';
 
@@ -58,6 +60,7 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   final ValueNotifier<int> networkRouteGeneration = ValueNotifier<int>(0);
   Timer? _routePoll;
   final _pendingGalleryPages = <({Uri uri, String? cookies, int route}), Future<Response>>{};
+  final Map<String, String> _archiveUrlAccountIds = <String, String>{};
 
   /// Domain-fronted connections go to these addresses without a host name.
   final FrontedCertificateVerifier _certificateVerifier =
@@ -185,6 +188,9 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   /// The [NetworkRoute] a request takes; absent means the configured one.
   static const String networkRouteExtraKey = 'jhRoute';
 
+  /// Optional [AccountCookieContext] for per-slot cookie isolation.
+  static const String accountSlotExtraKey = EHCookieManager.accountSlotExtraKey;
+
   /// Marks a domain-fronted request that has already been retried once, so the
   /// error interceptor never retries more than once.
   static const String domainFrontingRetryExtraKey = 'jhRetried';
@@ -283,6 +289,12 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     // It shows the device's own address, so only when the user asked for it.
     final bool hasDirect = networkSetting.routeConcurrency.value > 1 && _hasSecondRoute(uri);
     final bool isSiteHost = NetworkSetting.host2IPs.containsKey(uri.host);
+    // Never through the exit of another account.
+    if (isSiteHost) {
+      if (accountPoolService.primarySiteRoutes case final List<NetworkRoute> own) {
+        return own;
+      }
+    }
     // When the fastest proxy lane beat the local routes, pin site requests to
     // that single lane so the account keeps one stable, faster exit IP.
     final bool pinFastestLane =
@@ -312,6 +324,10 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
         return lane.createClient();
       }
     }
+    if (route != NetworkRoute.direct && route != NetworkRoute.configured) {
+      // Going on would show the address of another account.
+      throw SocketException('Route ${route.id} is gone');
+    }
     return route == NetworkRoute.direct
         ? PhysicalNetwork.createClient(
             onBadCertificate: (X509Certificate certificate, String host, _) => _acceptsCertificate(certificate, host),
@@ -320,7 +336,8 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   }
 
   ImageRoute? _selectImageRoute(Uri uri) {
-    if (_routesFor(uri, true).length == 1) {
+    final List<NetworkRoute> routes = _routesFor(uri, true);
+    if (routes.length == 1 && routes.single == NetworkRoute.configured) {
       return null;
     }
     final NetworkRoute route = _routeSelector.pick(uri, split: true);
@@ -423,6 +440,14 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (RequestOptions options, RequestInterceptorHandler handler) {
         options.extra['_logStartMs'] = DateTime.now().millisecondsSinceEpoch;
+        if (!options.extra.containsKey(networkRouteExtraKey) &&
+            NetworkSetting.host2IPs.containsKey(options.uri.host)) {
+          // For example posts, which do not choose a route themselves.
+          final NetworkRoute? own = accountPoolService.primarySiteRoutes?.first;
+          if (own != null) {
+            options.extra[networkRouteExtraKey] = own;
+          }
+        }
         log.debug('[HTTP] -> ${options.method} ${_sanitizeLogUri(options.uri)}');
         handler.next(options);
       },
@@ -1039,19 +1064,196 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     bool alreadyProbed = false,
     required HtmlParser<T> parser,
   }) async {
-    Response response = await _getWithErrorHandler(
+    final Uri? uri = Uri.tryParse(href);
+    final bool isImagePageOnSite =
+        uri != null &&
+        NetworkSetting.host2IPs.containsKey(uri.host) &&
+        uri.path.startsWith('/s/');
+
+    Future<Response> sendAsPrimary() => _getWithErrorHandler(
       href,
       queryParameters: {
         if (reloadKey != null) 'nl': reloadKey,
       },
       cancelToken: cancelToken,
       options: _cacheOptions(
-        useCacheIfAvailable ? CacheOptions.cacheOptionsIgnoreParams : CacheOptions.noCacheOptionsIgnoreParams,
+        useCacheIfAvailable
+            ? CacheOptions.cacheOptionsIgnoreParams
+            : CacheOptions.noCacheOptionsIgnoreParams,
         alreadyProbed: alreadyProbed,
       ),
     );
-    return _parseResponse(response, parser);
+
+    // Without another account that can help, the primary keeps its usual way
+    // of moving on to other routes.
+    if (!isImagePageOnSite ||
+        !accountPoolService.hasUsableWorker(requireEx: uri.host == 'exhentai.org')) {
+      return _parseResponse(await sendAsPrimary(), parser);
+    }
+
+    // A saved page costs no account anything.
+    if (useCacheIfAvailable &&
+        !alreadyProbed &&
+        await hasCachedImagePage(href, reloadKey: reloadKey)) {
+      final Response cached = await sendAsPrimary();
+      if (!_isLimitPage(cached)) {
+        return _parseResponse(cached, parser);
+      }
+      await _forgetResponse(cached);
+    }
+
+    final bool requireEx = uri.host == 'exhentai.org';
+    final Set<String> failedAccountIds = <String>{};
+    Object? lastError;
+
+    while (true) {
+      final AccountLease? lease = accountPoolService.acquireSlot(
+        requireEx: requireEx,
+        excludeAccountIds: failedAccountIds,
+      );
+      if (lease == null) {
+        // After connection failures the primary may still have other routes.
+        if (lastError != null &&
+            !(accountPoolService.isPrimaryLoggedIn &&
+                lastError is DioException &&
+                isRouteFailure(lastError))) {
+          throw lastError;
+        }
+        return _parseResponse(await sendAsPrimary(), parser);
+      }
+
+      try {
+        final Options reqOptions = _cacheOptions(
+          CacheOptions.noCacheOptionsIgnoreParams,
+          alreadyProbed: false,
+        );
+        final Map<String, dynamic> extra = Map<String, dynamic>.from(
+          reqOptions.extra ?? const <String, dynamic>{},
+        );
+        extra[networkRouteExtraKey] = lease.boundRoute;
+        if (lease.cookieContext != null) {
+          extra[accountSlotExtraKey] = lease.cookieContext;
+        }
+        reqOptions.extra = extra;
+
+        final Stopwatch watch = Stopwatch()..start();
+        final Response response = await _getWithErrorHandler(
+          href,
+          queryParameters: {
+            if (reloadKey != null) 'nl': reloadKey,
+          },
+          cancelToken: cancelToken,
+          options: reqOptions,
+        );
+        if (_isLimitPage(response)) {
+          // Saved, it would count against the next account as well.
+          await _forgetResponse(response);
+          throw EHSiteException(
+            type: EHSiteExceptionType.exceedLimit,
+            message: 'exceedImageLimits'.tr,
+          );
+        }
+        accountPoolService.reportSlotSuccess(
+          lease.accountId,
+          elapsed: watch.elapsed,
+        );
+        return await _parseResponse(response, parser);
+      } on EHSiteException catch (e) {
+        final AccountFailureKind? failureKind = _classifySiteFailure(e);
+        if (failureKind == null) {
+          rethrow;
+        }
+        await accountPoolService.reportSlotFailure(
+          lease.accountId,
+          failureKind,
+        );
+        failedAccountIds.add(lease.accountId);
+        lastError = e;
+      } on DioException catch (e) {
+        if (e.response?.statusCode == 429) {
+          await accountPoolService.reportSlotFailure(
+            lease.accountId,
+            AccountFailureKind.rateLimit429,
+          );
+          failedAccountIds.add(lease.accountId);
+          lastError = e;
+        } else if (isRouteFailure(e)) {
+          accountPoolService.reportSlotTransientError(lease.accountId);
+          failedAccountIds.add(lease.accountId);
+          lastError = e;
+        } else {
+          rethrow;
+        }
+      } finally {
+        accountPoolService.releaseSlot(lease);
+      }
+    }
   }
+
+  /// Sends an isolated GET request pinned to [route] with ONLY [cookieContext]'s
+  /// cookies. Used by [AccountPoolService] for daily bonus claims and
+  /// Credits/GP refreshes without ever hopping IPs or touching primary cookies.
+  Future<Response<dynamic>> requestWithAccountSlot({
+    required String url,
+    required AccountCookieContext cookieContext,
+    required NetworkRoute route,
+    CancelToken? cancelToken,
+  }) async {
+    final Options options = CacheOptions.noCacheOptions.toOptions();
+    options.extra = <String, dynamic>{
+      ...?options.extra,
+      networkRouteExtraKey: route,
+      accountSlotExtraKey: cookieContext,
+    };
+    return _dio.get(
+      url,
+      options: options,
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// Sends an isolated form-urlencoded POST pinned to [route] with ONLY
+  /// [cookieContext]'s cookies. Used by [AccountPoolService] for Credits -> GP
+  /// exchange without ever hopping IPs or touching primary cookies.
+  Future<Response<dynamic>> requestPostWithAccountSlot({
+    required String url,
+    required Map<String, dynamic> data,
+    required AccountCookieContext cookieContext,
+    required NetworkRoute route,
+    CancelToken? cancelToken,
+  }) async {
+    final Options options = CacheOptions.noCacheOptions.toOptions();
+    options.contentType = Headers.formUrlEncodedContentType;
+    options.extra = <String, dynamic>{
+      ...?options.extra,
+      networkRouteExtraKey: route,
+      accountSlotExtraKey: cookieContext,
+    };
+    return _dio.post(
+      url,
+      data: data,
+      options: options,
+      cancelToken: cancelToken,
+    );
+  }
+
+  bool _isLimitPage(Response response) =>
+      response.data is String && (response.data as String).contains('509.gif');
+
+  /// Removes a response from the page cache. It is kept under the address
+  /// before any parameters were dropped and before domain fronting.
+  Future<void> _forgetResponse(Response response) => removeCacheByUrl(
+    (response.requestOptions.extra[EHCacheManager.realUriExtraKey] ??
+            response.requestOptions.uri)
+        .toString(),
+  );
+
+  AccountFailureKind? _classifySiteFailure(EHSiteException e) => switch (e.type) {
+    EHSiteExceptionType.exceedLimit => AccountFailureKind.limit509,
+    EHSiteExceptionType.banned => AccountFailureKind.banned,
+    EHSiteExceptionType.blankBody => AccountFailureKind.blankPage,
+    _ => null,
+  };
 
   Future<T> requestTorrentPage<T>(int gid, String token, HtmlParser<T> parser) async {
     Response response = await _getWithErrorHandler(
@@ -1238,51 +1440,142 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     /// For gallery images: spreads them over all enabled routes and moves to
     /// another one when a route fails or stalls.
     bool useAllRoutes = false,
+
+    /// With [useAllRoutes], when to ask a second route as well while the first
+    /// has not answered.
+    Duration? hedgeAfter,
     VoidCallback? onRouteSwitch,
     HtmlParser<T>? parser,
   }) async {
-    Future<Response> send(NetworkRoute route, bool canFallBack) => _dio.download(
-      url,
-      path,
-      onReceiveProgress: onReceiveProgress,
-      shouldAppendFile: appendMode,
-      cancelToken: cancelToken,
-      deleteOnError: deleteOnError,
-      options: Options(
-        preserveHeaderCase: preserveHeaderCase,
-        headers: range == null ? null : {'Range': range},
-        receiveTimeout: canFallBack
-            ? _routeStallTimeout
-            : Duration(milliseconds: receiveTimeout ?? 0),
-        extra: route == NetworkRoute.configured ? null : {networkRouteExtraKey: route},
-      ),
-    );
+    /// Without a [route] the usual one of the primary is taken.
+    Future<Response> send(
+      NetworkRoute? route,
+      bool canFallBack, {
+      AccountCookieContext? cookieContext,
+      RouteAttempt? attempt,
+      String? targetPath,
+    }) {
+      final Map<String, dynamic> extra = <String, dynamic>{
+        if (route != null) networkRouteExtraKey: route,
+        if (cookieContext != null) accountSlotExtraKey: cookieContext,
+      };
+      return _dio.download(
+        url,
+        targetPath ?? path,
+        onReceiveProgress: attempt?.onProgress ?? onReceiveProgress,
+        shouldAppendFile: appendMode,
+        cancelToken: attempt?.cancelToken ?? cancelToken,
+        deleteOnError: attempt != null || deleteOnError,
+        options: Options(
+          preserveHeaderCase: preserveHeaderCase,
+          headers: range == null ? null : {'Range': range},
+          receiveTimeout: canFallBack
+              ? _routeStallTimeout
+              : Duration(milliseconds: receiveTimeout ?? 0),
+          extra: extra.isEmpty ? null : extra,
+        ),
+      );
+    }
 
     final Uri uri = Uri.parse(url);
+    final bool isSiteHost = NetworkSetting.host2IPs.containsKey(uri.host);
     final Response response;
-    // Site hosts need the account's cookies and redirects; keep them simple.
-    if (useAllRoutes && !appendMode && !NetworkSetting.host2IPs.containsKey(uri.host)) {
-      response = await sendWithRouteFallback<Response>(
+    // Site hosts need the account's cookies and redirects; route through the
+    // account pool (pinned 1-to-1 to the slot's bound route) when available.
+    final bool requireEx = uri.host == 'exhentai.org';
+    if (isSiteHost &&
+        useAllRoutes &&
+        !appendMode &&
+        accountPoolService.hasUsableWorker(requireEx: requireEx)) {
+      final Set<String> failedAccountIds = <String>{};
+      Object? lastError;
+      Response? downloaded;
+      while (downloaded == null) {
+        final AccountLease? lease = accountPoolService.acquireSlot(
+          requireEx: requireEx,
+          excludeAccountIds: failedAccountIds,
+        );
+        if (lease == null) {
+          if (lastError != null) {
+            throw lastError;
+          }
+          downloaded = await send(null, false);
+          break;
+        }
+        try {
+          downloaded = await send(
+            lease.boundRoute,
+            false,
+            cookieContext: lease.cookieContext,
+          );
+        } on DioException catch (e) {
+          final int? status = e.response?.statusCode;
+          if (status == 429) {
+            await accountPoolService.reportSlotFailure(
+              lease.accountId,
+              AccountFailureKind.rateLimit429,
+            );
+            failedAccountIds.add(lease.accountId);
+            lastError = e;
+          } else if (status == 509) {
+            await accountPoolService.reportSlotFailure(
+              lease.accountId,
+              AccountFailureKind.limit509,
+            );
+            failedAccountIds.add(lease.accountId);
+            lastError = e;
+          } else if (isRouteFailure(e)) {
+            accountPoolService.reportSlotTransientError(lease.accountId);
+            failedAccountIds.add(lease.accountId);
+            lastError = e;
+          } else {
+            rethrow;
+          }
+        } finally {
+          accountPoolService.releaseSlot(lease);
+        }
+      }
+      response = downloaded;
+    } else if (useAllRoutes && !appendMode && !isSiteHost) {
+      response = await RouteRace<Response>(
         selector: _routeSelector,
         uri: uri,
-        split: true,
-        onSwitch: () {
+        hedgeAfter: hedgeAfter,
+        cancelToken: cancelToken,
+        onProgress: onReceiveProgress,
+        onRestart: () {
           log.warning('[Route] download fallback switch: host=${uri.host}');
           onRouteSwitch?.call();
         },
-        send: (NetworkRoute route, bool canFallBack) async {
+        onSecondRoute: (NetworkRoute slow) => log.download(
+          '[Route] ${slow.id} is slow, asking another route too: host=${uri.host}',
+        ),
+        send: (RouteAttempt attempt) async {
+          // Each attempt has a file of its own until one of them is complete.
+          final String partPath = '$path.route${attempt.index}';
           final Stopwatch watch = Stopwatch()..start();
-          final Response result = await send(route, canFallBack);
+          final Response result = await send(
+            attempt.route,
+            attempt.canFallBack,
+            attempt: attempt,
+            targetPath: partPath,
+          );
+          final File part = File(partPath);
+          if (!attempt.claim()) {
+            await part.delete().catchError((_) => part);
+            return result;
+          }
+          await part.rename(path);
           final int? bytes = int.tryParse(result.headers.value(HttpHeaders.contentLengthHeader) ?? '');
-          _routeSelector.succeeded(uri, route, bytes: bytes, elapsed: watch.elapsed);
+          _routeSelector.succeeded(uri, attempt.route, bytes: bytes, elapsed: watch.elapsed);
           log.download(
-            '[Route] download via ${route.id}: host=${uri.host}, bytes=${bytes ?? -1}, elapsed=${watch.elapsedMilliseconds}ms',
+            '[Route] download via ${attempt.route.id}: host=${uri.host}, bytes=${bytes ?? -1}, elapsed=${watch.elapsedMilliseconds}ms',
           );
           return result;
         },
-      );
+      ).run();
     } else {
-      response = await send(NetworkRoute.configured, false);
+      response = await send(null, false);
     }
 
     if (parser == null) {
@@ -1413,30 +1706,147 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     CancelToken? cancelToken,
     HtmlParser<T>? parser,
   }) async {
-    Response response = await _postWithErrorHandler(
-      url,
-      data: {
-        'dltype': isOriginal ? 'org' : 'res',
-        'dlcheck': isOriginal ? 'Download Original Archive' : 'Download Resample Archive',
-      },
-      options: Options(
-        contentType: Headers.formUrlEncodedContentType,
-      ),
-      cancelToken: cancelToken,
-    );
+    final Map<String, dynamic> payload = <String, dynamic>{
+      'dltype': isOriginal ? 'org' : 'res',
+      'dlcheck':
+          isOriginal
+              ? 'Download Original Archive'
+              : 'Download Resample Archive',
+    };
 
-    return _parseResponse(response, parser);
+    // Prefer account pool workers first (falling back to next worker -> primary)
+    // whenever any enabled pool account is available.
+    final Uri? uri = Uri.tryParse(url);
+    final bool requireEx = uri?.host == 'exhentai.org';
+    final String? pinnedAccountId = _archiveUrlAccountIds[url];
+    final bool usePool =
+        accountPoolService.totalCount > 1 ||
+        accountPoolService.pickArchiveSlot(requireEx: requireEx) != null;
+
+    if (!usePool) {
+      Response response = await _postWithErrorHandler(
+        url,
+        data: payload,
+        options: Options(contentType: Headers.formUrlEncodedContentType),
+        cancelToken: cancelToken,
+      );
+      return _parseResponse(response, parser);
+    }
+
+    final Set<String> triedAccountIds = <String>{};
+    Response? lastInsufficientResponse;
+    Object? lastError;
+
+    while (true) {
+      AccountLease? lease;
+      if (pinnedAccountId != null && !triedAccountIds.contains(pinnedAccountId)) {
+        lease = accountPoolService.acquireSlotById(pinnedAccountId);
+      }
+      lease ??= accountPoolService.acquireArchiveSlot(
+        requireEx: requireEx,
+        excludeAccountIds: triedAccountIds,
+      );
+      if (lease == null) {
+        if (lastInsufficientResponse != null) {
+          return _parseResponse(lastInsufficientResponse, parser);
+        }
+        if (lastError != null) {
+          throw lastError;
+        }
+        Response response = await _postWithErrorHandler(
+          url,
+          data: payload,
+          options: Options(contentType: Headers.formUrlEncodedContentType),
+          cancelToken: cancelToken,
+        );
+        return _parseResponse(response, parser);
+      }
+
+      try {
+        final Map<String, dynamic> extra = <String, dynamic>{
+          networkRouteExtraKey: lease.boundRoute,
+          if (lease.cookieContext != null)
+            accountSlotExtraKey: lease.cookieContext,
+        };
+        final Response response = await _postWithErrorHandler(
+          url,
+          data: payload,
+          options: Options(
+            contentType: Headers.formUrlEncodedContentType,
+            extra: extra,
+          ),
+          cancelToken: cancelToken,
+        );
+        final String body =
+            response.data is String ? response.data as String : '';
+        if (body.startsWith(
+          'You do not have enough funds to download this archive.',
+        )) {
+          lastInsufficientResponse = response;
+          triedAccountIds.add(lease.accountId);
+          continue;
+        }
+        _archiveUrlAccountIds[url] = lease.accountId;
+        return await _parseResponse(response, parser);
+      } on EHSiteException catch (e) {
+        final AccountFailureKind? kind = _classifySiteFailure(e);
+        if (kind == null) {
+          rethrow;
+        }
+        await accountPoolService.reportSlotFailure(lease.accountId, kind);
+        triedAccountIds.add(lease.accountId);
+        lastError = e;
+      } on DioException catch (e) {
+        if (e.response?.statusCode == 429) {
+          await accountPoolService.reportSlotFailure(
+            lease.accountId,
+            AccountFailureKind.rateLimit429,
+          );
+          triedAccountIds.add(lease.accountId);
+          lastError = e;
+        } else {
+          rethrow;
+        }
+      } finally {
+        accountPoolService.releaseSlot(lease);
+      }
+    }
   }
 
-  Future<T> requestCancelArchive<T>({required String url, CancelToken? cancelToken, HtmlParser<T>? parser}) async {
-    Response response = await _postWithErrorHandler(
-      url,
-      cancelToken: cancelToken,
-      options: Options(contentType: Headers.formUrlEncodedContentType),
-      data: {'invalidate_sessions': 1},
-    );
-
-    return _parseResponse(response, parser);
+  Future<T> requestCancelArchive<T>({
+    required String url,
+    CancelToken? cancelToken,
+    HtmlParser<T>? parser,
+  }) async {
+    final String? pinnedAccountId = _archiveUrlAccountIds.remove(url);
+    final AccountLease? lease =
+        pinnedAccountId != null
+            ? accountPoolService.acquireSlotById(pinnedAccountId)
+            : null;
+    try {
+      final Map<String, dynamic>? extra =
+          lease == null
+              ? null
+              : <String, dynamic>{
+                networkRouteExtraKey: lease.boundRoute,
+                if (lease.cookieContext != null)
+                  accountSlotExtraKey: lease.cookieContext,
+              };
+      Response response = await _postWithErrorHandler(
+        url,
+        cancelToken: cancelToken,
+        options: Options(
+          contentType: Headers.formUrlEncodedContentType,
+          extra: extra,
+        ),
+        data: {'invalidate_sessions': 1},
+      );
+      return await _parseResponse(response, parser);
+    } finally {
+      if (lease != null) {
+        accountPoolService.releaseSlot(lease);
+      }
+    }
   }
 
   Future<T> requestHHDownload<T>({
@@ -1545,18 +1955,20 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
       );
 
       final Uri? uri = Uri.tryParse(url);
-      if (uri != null && NetworkSetting.host2IPs.containsKey(uri.host)) {
+      final bool hasPinnedRoute =
+          options?.extra?.containsKey(networkRouteExtraKey) == true;
+      if (!hasPinnedRoute &&
+          uri != null &&
+          NetworkSetting.host2IPs.containsKey(uri.host)) {
         response = await sendWithRouteFallback<Response>(
           selector: _routeSelector,
           uri: uri,
           split: false,
           send: (NetworkRoute route, _) async {
             final Response result = await send(
-              route == NetworkRoute.configured
-                  ? options
-                  : (options ?? Options()).copyWith(
-                      extra: {...?options?.extra, networkRouteExtraKey: route},
-                    ),
+              (options ?? Options()).copyWith(
+                extra: {...?options?.extra, networkRouteExtraKey: route},
+              ),
             );
             _routeSelector.succeeded(uri, route);
             return result;
@@ -1572,7 +1984,8 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     try {
       _emitEHExceptionIfFailed(response);
     } on EHSiteException catch (_) {
-      removeCacheByUrl(response.requestOptions.uri.toString());
+      // Otherwise another account could read the same refusal from the cache.
+      await _forgetResponse(response);
       rethrow;
     }
 

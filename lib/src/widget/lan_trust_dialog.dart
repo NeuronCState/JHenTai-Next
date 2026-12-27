@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
@@ -72,9 +73,20 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
     LanSharePermission.translationResults,
     LanSharePermission.applicationHistory,
     LanSharePermission.superResolutionCompute,
+    LanSharePermission.syncAccountPool,
   };
   bool _autoConnect = true;
   bool _acceptLegacy = false;
+
+  bool get _aiDisabled => isLiteEdition || widget.peer.isLiteEdition;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_aiDisabled) {
+      _permissions.removeWhere((permission) => permission.isAiFeature);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -122,23 +134,42 @@ class _LanTrustDialogState extends State<LanTrustDialog> {
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 12),
-            ...LanSharePermission.values.map(
-              (permission) => CheckboxListTile(
+            ...LanSharePermission.values.map((permission) {
+              final bool disabled = _aiDisabled && permission.isAiFeature;
+              return CheckboxListTile(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
-                title: Text('lanPermission_${permission.name}'.tr),
-                value: _permissions.contains(permission),
-                onChanged: (selected) {
-                  setState(() {
-                    if (selected == true) {
-                      _permissions.add(permission);
-                    } else {
-                      _permissions.remove(permission);
-                    }
-                  });
-                },
-              ),
-            ),
+                title: Text(
+                  'lanPermission_${permission.name}'.tr,
+                  style:
+                      disabled
+                          ? TextStyle(color: Theme.of(context).disabledColor)
+                          : null,
+                ),
+                subtitle:
+                    disabled
+                        ? Text(
+                          'lanAiDisabledLiteHint'.tr,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context).disabledColor,
+                          ),
+                        )
+                        : null,
+                value: disabled ? false : _permissions.contains(permission),
+                onChanged:
+                    disabled
+                        ? null
+                        : (selected) {
+                          setState(() {
+                            if (selected == true) {
+                              _permissions.add(permission);
+                            } else {
+                              _permissions.remove(permission);
+                            }
+                          });
+                        },
+              );
+            }),
             EHAppleSwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: Text('lanAutoConnect'.tr),

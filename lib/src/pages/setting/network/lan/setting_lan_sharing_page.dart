@@ -894,25 +894,46 @@ class _TrustedDeviceTile extends StatelessWidget {
                 style: Theme.of(context).textTheme.bodySmall,
               ),
             ),
-            ...LanSharePermission.values.map(
-              (permission) => EHAppleSwitchListTile(
-                title: Text('lanPermission_${permission.name}'.tr),
-                value: device.permissions.contains(permission),
-                onChanged: (value) {
-                  final Set<LanSharePermission> updated =
-                      Set<LanSharePermission>.from(device.permissions);
-                  if (value) {
-                    updated.add(permission);
-                  } else {
-                    updated.remove(permission);
-                  }
-                  lanDeviceTrustService.setPermissions(
-                    device.deviceId,
-                    updated,
-                  );
-                },
-              ),
-            ),
+            ...LanSharePermission.values.map((permission) {
+              final bool aiDisabled = lanDeviceTrustService
+                  .isAiFeatureDisabledForPeer(device.deviceId);
+              final bool disabled = aiDisabled && permission.isAiFeature;
+              return EHAppleSwitchListTile(
+                title: Text(
+                  'lanPermission_${permission.name}'.tr,
+                  style:
+                      disabled
+                          ? TextStyle(color: Theme.of(context).disabledColor)
+                          : null,
+                ),
+                subtitle:
+                    disabled
+                        ? Text(
+                          'lanAiDisabledLiteHint'.tr,
+                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: Theme.of(context).disabledColor,
+                          ),
+                        )
+                        : null,
+                value: disabled ? false : device.permissions.contains(permission),
+                onChanged:
+                    disabled
+                        ? null
+                        : (value) {
+                          final Set<LanSharePermission> updated =
+                              Set<LanSharePermission>.from(device.permissions);
+                          if (value) {
+                            updated.add(permission);
+                          } else {
+                            updated.remove(permission);
+                          }
+                          lanDeviceTrustService.setPermissions(
+                            device.deviceId,
+                            updated,
+                          );
+                        },
+              );
+            }),
             ListTile(
               title: Text(
                 'lanRevokeTrust'.tr,

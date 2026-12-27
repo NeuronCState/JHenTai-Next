@@ -8,8 +8,9 @@ public enum JHLanguage: String, Sendable, Equatable {
     case en
     case ko
     case pt
+    case ru
 
-    /// Resolves language from Dart's `bootstrap.locale` (e.g. `"zh_CN"`, `"ko_KR"`, `"pt_BR"`)
+    /// Resolves language from Dart's `bootstrap.locale` (e.g. `"zh_CN"`, `"ko_KR"`, `"pt_BR"`, `"ru_RU"`)
     /// with fallback to `Locale.current`.
     public static func resolve(from localeIdentifier: String?) -> JHLanguage {
         let raw = (localeIdentifier?.isEmpty == false ? localeIdentifier! : Locale.current.identifier)
@@ -26,6 +27,9 @@ public enum JHLanguage: String, Sendable, Equatable {
         }
         if raw.hasPrefix("pt") {
             return .pt
+        }
+        if raw.hasPrefix("ru") {
+            return .ru
         }
         return .en
     }
@@ -68,6 +72,8 @@ public struct JHL10n: Sendable, Equatable {
             if let value = Self.korean[key], !value.isEmpty { return value }
         case .pt:
             if let value = Self.portuguese[key], !value.isEmpty { return value }
+        case .ru:
+            if let value = Self.russian[key], !value.isEmpty { return value }
         default:
             break
         }
@@ -76,7 +82,7 @@ public struct JHL10n: Sendable, Equatable {
             case .zhHans: return entry.zhHans
             case .zhHant: return entry.zhHant
             case .en: return entry.en
-            case .ko, .pt: return entry.en
+            case .ko, .pt, .ru: return entry.en
             }
         }
         return key
@@ -1107,8 +1113,11 @@ public struct JHL10n: Sendable, Equatable {
         "bookmarksLoadFailed": Entry(zhHans: "书签加载失败", zhHant: "書籤載入失敗", en: "Could not load bookmarks"),
         "lanPermSuperResolutionCompute": Entry(zhHans: "超分辨率算力", zhHant: "超解析度算力", en: "Super Resolution Compute"),
         "lanPermModelManagement": Entry(zhHans: "模型管理", zhHant: "模型管理", en: "Model Management"),
+        "lanPermSyncAccountPool": Entry(zhHans: "同步账号池", zhHant: "同步帳號池", en: "Sync Account Pool"),
         "lanShareSuperResolutionCompute": Entry(zhHans: "提供超分辨率算力", zhHant: "提供超解析度算力", en: "Share Super Resolution Compute"),
         "lanShareModelManagement": Entry(zhHans: "允许管理本机模型", zhHant: "允許管理本機模型", en: "Allow Managing Models"),
+        "lanShareAccountPool": Entry(zhHans: "同步账号池", zhHant: "同步帳號池", en: "Sync Account Pool"),
+        "lanAiDisabledLiteHint": Entry(zhHans: "当前设备或对端为 Lite 版，AI 协同功能已禁用", zhHant: "目前裝置或對端為 Lite 版，AI 協同功能已停用", en: "AI features are disabled because this device or the peer is running Lite Edition"),
         "lanMigrationPending": Entry(zhHans: "已迁移 {moved} 个；{pending} 个仍在主机上下载中，本地副本已保留，稍后再次运行即可完成。", zhHant: "已移轉 {moved} 個；{pending} 個仍在主機上下載中，本機副本已保留，稍後再次執行即可完成。", en: "Moved {moved}; {pending} still downloading on the host. Local copies are kept; run this again later to finish."),
         "bridgeErrorLiteEdition": Entry(zhHans: "精简版不包含此功能。", zhHant: "精簡版不包含此功能。", en: "This is not included in the Lite edition."),
         "bridgeErrorLanHostRequired": Entry(zhHans: "需要先连接局域网主机。", zhHant: "需要先連線區域網路主機。", en: "Connect to a LAN host first."),
@@ -1116,6 +1125,41 @@ public struct JHL10n: Sendable, Equatable {
         "bridgeErrorInvalidArgs": Entry(zhHans: "请求参数无效。", zhHant: "要求參數無效。", en: "The request was invalid."),
         "bridgeErrorUnsupported": Entry(zhHans: "此设备不支持该操作。", zhHant: "此裝置不支援該操作。", en: "This is not supported on this device."),
         "bridgeErrorNotConfigured": Entry(zhHans: "尚未完成配置。", zhHant: "尚未完成設定。", en: "This has not been set up yet."),
+        "accountPool": Entry(zhHans: "多账号池", zhHant: "多帳號池", en: "Account Pool"),
+        "accountPoolPrimaryBadge": Entry(zhHans: "主账号", zhHant: "主帳號", en: "Primary"),
+        "accountPoolAddByWebView": Entry(zhHans: "通过 WebView 登录添加", zhHant: "透過 WebView 登入新增", en: "Add via WebView Login"),
+        "accountPoolAddByCookie": Entry(zhHans: "通过粘贴 Cookie 添加", zhHant: "透過貼上 Cookie 新增", en: "Add by Pasting Cookies"),
+        "accountPoolWebLoginTitle": Entry(zhHans: "添加账号池账号", zhHant: "新增帳號池帳號", en: "Add Pool Account"),
+        "accountPoolWebLoginBanner": Entry(zhHans: "此窗口使用独立临时会话，不会影响当前主账号的登录状态。登录成功后将自动读取 Cookie 并加入账号池。", zhHant: "此視窗使用獨立暫存工作階段，不會影響目前主帳號的登入狀態。登入成功後將自動讀取 Cookie 並加入帳號池。", en: "This window uses an isolated non-persistent session and will not affect your primary account. Cookies are captured automatically after login."),
+        "accountPoolLimitReached": Entry(zhHans: "已达账号池上限（最多 8 个账号）", zhHant: "已達帳號池上限（最多 8 個帳號）", en: "Account pool limit reached (up to 8 accounts)"),
+        "accountPoolEmpty": Entry(zhHans: "暂无账号池账号", zhHant: "尚無帳號池帳號", en: "No pool accounts yet"),
+        "accountPoolEmptyHint": Entry(zhHans: "最多支持 8 个账号（含主账号），每个账号独立绑定最优线路并自动每日签到。", zhHant: "最多支援 8 個帳號（含主帳號），每個帳號獨立綁定最佳線路並自動每日簽到。", en: "Supports up to 8 accounts (including primary). Each account binds to its own optimal route and claims daily bonuses automatically."),
+        "accountPoolCredits": Entry(zhHans: "积分", zhHant: "積分", en: "Credits"),
+        "accountPoolGP": Entry(zhHans: "GP", zhHant: "GP", en: "GP"),
+        "accountPoolImageLimit": Entry(zhHans: "配额", zhHant: "配額", en: "Limit"),
+        "accountPoolClaimDaily": Entry(zhHans: "每日签到", zhHant: "每日簽到", en: "Daily Claim"),
+        "accountPoolClaimAll": Entry(zhHans: "全部签到", zhHant: "全部簽到", en: "Claim All"),
+        "accountPoolRefreshAll": Entry(zhHans: "刷新全部", zhHant: "重新整理全部", en: "Refresh All"),
+        "accountPoolBoundRoute": Entry(zhHans: "绑定线路", zhHant: "綁定線路", en: "Route"),
+        "accountPoolNoRoute": Entry(zhHans: "未分配独立线路", zhHant: "未分配獨立線路", en: "No dedicated route"),
+        "accountPoolRemoveConfirm": Entry(zhHans: "移除后其余账号的固定编号保持不变。确定移除该账号吗？", zhHant: "移除後其餘帳號的固定編號維持不變。確定移除該帳號嗎？", en: "Remaining accounts keep their fixed slot numbers. Remove this account from the pool?"),
+        "accountPoolAdded": Entry(zhHans: "已添加到账号池", zhHant: "已新增至帳號池", en: "Added to account pool"),
+        "accountPoolRemoved": Entry(zhHans: "已从账号池移除", zhHant: "已從帳號池移除", en: "Removed from account pool"),
+        "accountPoolClaimed": Entry(zhHans: "每日签到已完成", zhHant: "每日簽到已完成", en: "Daily bonus checked"),
+        "accountPoolStatusActive": Entry(zhHans: "就绪", zhHant: "就緒", en: "Active"),
+        "accountPoolStatusDisabled": Entry(zhHans: "已禁用", zhHant: "已停用", en: "Disabled"),
+        "accountPoolStatusCooldown": Entry(zhHans: "冷却中", zhHant: "冷卻中", en: "Cooldown"),
+        "accountPoolStatusBanned": Entry(zhHans: "受限/509", zhHant: "受限/509", en: "Limited / 509"),
+        "accountPoolStatusAuthExpired": Entry(zhHans: "登录已过期", zhHant: "登入已過期", en: "Auth Expired"),
+        "accountPoolStatusNoRoute": Entry(zhHans: "无可用线路", zhHant: "無可用線路", en: "No Route"),
+        "accountPoolCookieHint": Entry(zhHans: "粘贴包含 ipb_member_id 与 ipb_pass_hash（可选 igneous、sk）的 Cookie 字符串", zhHant: "貼上包含 ipb_member_id 與 ipb_pass_hash（可選 igneous、sk）的 Cookie 字串", en: "Paste a Cookie string containing ipb_member_id and ipb_pass_hash (optional: igneous, sk)"),
+        "accountPoolAddAction": Entry(zhHans: "添加到账号池", zhHant: "新增至帳號池", en: "Add to Pool"),
+        "accountPoolRetryWithBuiltinProxy": Entry(zhHans: "使用内置代理重试", zhHant: "使用內建代理重試", en: "Retry via Built-in Proxy"),
+        "accountPoolAutoExchange": Entry(zhHans: "自动将 Credits 换为 GP", zhHant: "自動將 Credits 換為 GP", en: "Auto-exchange Credits to GP"),
+        "accountPoolExchangeNow": Entry(zhHans: "换 GP", zhHant: "換 GP", en: "Exchange GP"),
+        "accountPoolExchanged": Entry(zhHans: "Credits 兑换 GP 完成", zhHant: "Credits 兌換 GP 完成", en: "Credits exchanged to GP"),
+        "accountPoolTotalSpendable": Entry(zhHans: "当前可花费总额", zhHant: "目前可花費總額", en: "Total Spendable"),
+        "accountPoolPreferredArchiveAccount": Entry(zhHans: "优先使用账号", zhHant: "優先使用帳號", en: "Preferred Account"),
     ]
 
     // Korean and Brazilian Portuguese. Dart locale strings are copied when the key exists;
@@ -1998,6 +2042,44 @@ public struct JHL10n: Sendable, Equatable {
         "lanVoiceHostOnly": "음성 모델은 LAN 호스트가 필요합니다",
         "uploadLogsDone": "로그를 업로드했습니다",
         "uploadLogsToLan": "로그 업로드",
+        "lanPermSyncAccountPool": "계정 풀 동기화",
+        "lanShareAccountPool": "계정 풀 동기화",
+        "lanAiDisabledLiteHint": "현재 기기 또는 상대 기기가 Lite 버전이므로 AI 협업 기능이 비활성화되었습니다",
+        "accountPool": "멀티 계정 풀",
+        "accountPoolPrimaryBadge": "기본 계정",
+        "accountPoolAddByWebView": "WebView 로그인으로 추가",
+        "accountPoolAddByCookie": "쿠키 붙여넣기로 추가",
+        "accountPoolWebLoginTitle": "계정 풀에 계정 추가",
+        "accountPoolWebLoginBanner": "이 창은 격리된 임시 세션을 사용하며 기본 계정 로그인 상태에 영향을 주지 않습니다. 로그인 후 쿠키가 자동으로 저장됩니다.",
+        "accountPoolLimitReached": "계정 풀 한도에 도달했습니다 (최대 8개)",
+        "accountPoolEmpty": "등록된 계정 풀 계정이 없습니다",
+        "accountPoolEmptyHint": "기본 계정 포함 최대 8개까지 지원하며, 각 계정은 독립 프록시 경로에 바인딩되고 매일 자동 출석합니다.",
+        "accountPoolCredits": "크레딧",
+        "accountPoolGP": "GP",
+        "accountPoolImageLimit": "할당량",
+        "accountPoolClaimDaily": "일일 출석",
+        "accountPoolClaimAll": "모두 출석",
+        "accountPoolRefreshAll": "모두 새로고침",
+        "accountPoolBoundRoute": "바인딩 경로",
+        "accountPoolNoRoute": "할당된 전용 경로 없음",
+        "accountPoolRemoveConfirm": "제거해도 다른 계정의 고정 슬롯 번호는 변경되지 않습니다. 이 계정을 제거할까요?",
+        "accountPoolAdded": "계정 풀에 추가되었습니다",
+        "accountPoolRemoved": "계정 풀에서 제거되었습니다",
+        "accountPoolClaimed": "일일 보너스 확인 완료",
+        "accountPoolStatusActive": "사용 가능",
+        "accountPoolStatusDisabled": "비활성화됨",
+        "accountPoolStatusCooldown": "쿨다운 중",
+        "accountPoolStatusBanned": "제한/509",
+        "accountPoolStatusAuthExpired": "인증 만료",
+        "accountPoolStatusNoRoute": "경로 없음",
+        "accountPoolCookieHint": "ipb_member_id 및 ipb_pass_hash(선택: igneous, sk)가 포함된 쿠키 문자열을 붙여넣으세요",
+        "accountPoolAddAction": "계정 풀에 추가",
+        "accountPoolRetryWithBuiltinProxy": "내장 프록시로 재시도",
+        "accountPoolAutoExchange": "Credits를 GP로 자동 교환",
+        "accountPoolExchangeNow": "GP 교환",
+        "accountPoolExchanged": "Credits를 GP로 교환했습니다",
+        "accountPoolTotalSpendable": "사용 가능 총액",
+        "accountPoolPreferredArchiveAccount": "우선 사용 계정",
     ]
     private static let portuguese: [String: String] = [
         "translationDownloadAction": "Baixar",
@@ -2877,6 +2959,85 @@ public struct JHL10n: Sendable, Equatable {
         "lanVoiceHostOnly": "Modelos de voz exigem um host na LAN",
         "uploadLogsDone": "Registros enviados",
         "uploadLogsToLan": "Enviar registros",
+        "lanPermSyncAccountPool": "Sincronizar pool de contas",
+        "lanShareAccountPool": "Sincronizar pool de contas",
+        "lanAiDisabledLiteHint": "Os recursos de IA estão desativados porque este dispositivo ou o par usa a edição Lite",
+        "accountPool": "Pool de contas",
+        "accountPoolPrimaryBadge": "Principal",
+        "accountPoolAddByWebView": "Adicionar via login WebView",
+        "accountPoolAddByCookie": "Adicionar colando Cookies",
+        "accountPoolWebLoginTitle": "Adicionar conta ao pool",
+        "accountPoolWebLoginBanner": "Esta janela usa uma sessão isolada e não afeta sua conta principal. Os cookies são capturados automaticamente após o login.",
+        "accountPoolLimitReached": "Limite do pool atingido (máximo de 8 contas)",
+        "accountPoolEmpty": "Nenhuma conta no pool",
+        "accountPoolEmptyHint": "Suporta até 8 contas (incluindo a principal). Cada conta usa uma rota dedicada e faz check-in diário automático.",
+        "accountPoolCredits": "Créditos",
+        "accountPoolGP": "GP",
+        "accountPoolImageLimit": "Limite",
+        "accountPoolClaimDaily": "Check-in diário",
+        "accountPoolClaimAll": "Resgatar tudo",
+        "accountPoolRefreshAll": "Atualizar tudo",
+        "accountPoolBoundRoute": "Rota vinculada",
+        "accountPoolNoRoute": "Sem rota dedicada",
+        "accountPoolRemoveConfirm": "As demais contas manterão seus números fixos. Remover esta conta do pool?",
+        "accountPoolAdded": "Adicionada ao pool de contas",
+        "accountPoolRemoved": "Removida do pool de contas",
+        "accountPoolClaimed": "Bônus diário verificado",
+        "accountPoolStatusActive": "Ativa",
+        "accountPoolStatusDisabled": "Desativada",
+        "accountPoolStatusCooldown": "Em espera",
+        "accountPoolStatusBanned": "Limitada / 509",
+        "accountPoolStatusAuthExpired": "Sessão expirada",
+        "accountPoolStatusNoRoute": "Sem rota",
+        "accountPoolCookieHint": "Cole a string de Cookie com ipb_member_id e ipb_pass_hash (opcional: igneous, sk)",
+        "accountPoolAddAction": "Adicionar ao pool",
+        "accountPoolRetryWithBuiltinProxy": "Tentar via proxy integrado",
+        "accountPoolAutoExchange": "Converter Credits em GP automaticamente",
+        "accountPoolExchangeNow": "Trocar GP",
+        "accountPoolExchanged": "Credits convertidos em GP",
+        "accountPoolTotalSpendable": "Saldo total disponível",
+        "accountPoolPreferredArchiveAccount": "Conta preferencial",
+    ]
+
+    private static let russian: [String: String] = [
+        "lanPermSyncAccountPool": "Синхронизация пула аккаунтов",
+        "lanShareAccountPool": "Синхронизация пула аккаунтов",
+        "lanAiDisabledLiteHint": "Функции ИИ отключены, так как это устройство или собеседник использует Lite-версию",
+        "accountPool": "Пул аккаунтов",
+        "accountPoolPrimaryBadge": "Основной",
+        "accountPoolAddByWebView": "Добавить через WebView",
+        "accountPoolAddByCookie": "Добавить через Cookie",
+        "accountPoolWebLoginTitle": "Добавить аккаунт в пул",
+        "accountPoolWebLoginBanner": "Окно использует изолированную временную сессию и не затрагивает основной аккаунт. Cookie сохранятся автоматически после входа.",
+        "accountPoolLimitReached": "Достигнут лимит пула (максимум 8 аккаунтов)",
+        "accountPoolEmpty": "В пуле пока нет аккаунтов",
+        "accountPoolEmptyHint": "До 8 аккаунтов (включая основной). Каждый аккаунт привязан к отдельному маршруту и автоматически собирает ежедневный бонус.",
+        "accountPoolCredits": "Кредиты",
+        "accountPoolGP": "GP",
+        "accountPoolImageLimit": "Лимит",
+        "accountPoolClaimDaily": "Ежедневный бонус",
+        "accountPoolClaimAll": "Собрать все",
+        "accountPoolRefreshAll": "Обновить все",
+        "accountPoolBoundRoute": "Маршрут",
+        "accountPoolNoRoute": "Нет выделенного маршрута",
+        "accountPoolRemoveConfirm": "Фиксированные номера остальных аккаунтов не изменятся. Удалить этот аккаунт из пула?",
+        "accountPoolAdded": "Добавлено в пул аккаунтов",
+        "accountPoolRemoved": "Удалено из пула аккаунтов",
+        "accountPoolClaimed": "Ежедневный бонус проверен",
+        "accountPoolStatusActive": "Активен",
+        "accountPoolStatusDisabled": "Отключён",
+        "accountPoolStatusCooldown": "Ожидание",
+        "accountPoolStatusBanned": "Ограничен / 509",
+        "accountPoolStatusAuthExpired": "Сессия истекла",
+        "accountPoolStatusNoRoute": "Нет маршрута",
+        "accountPoolCookieHint": "Вставьте строку Cookie с ipb_member_id и ipb_pass_hash (опционально: igneous, sk)",
+        "accountPoolAddAction": "Добавить в пул",
+        "accountPoolRetryWithBuiltinProxy": "Повторить через встроенный прокси",
+        "accountPoolAutoExchange": "Автообмен Credits в GP",
+        "accountPoolExchangeNow": "Обменять GP",
+        "accountPoolExchanged": "Credits обменены на GP",
+        "accountPoolTotalSpendable": "Доступно к трате",
+        "accountPoolPreferredArchiveAccount": "Приоритетный аккаунт",
     ]
 
     public func downloadStatus(_ raw: String) -> String {

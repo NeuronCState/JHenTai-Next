@@ -53,7 +53,8 @@ class NetworkSetting
   /// device's own routes and the proxy subscription. One turns this off, since
   /// the direct route shows the device's own address.
   RxInt routeConcurrency = 1.obs;
-  static const int maxRouteConcurrency = 4;
+  static const int maxLaneConcurrency = 8;
+  static const int maxRouteConcurrency = 8;
   Rx<JProxyType> proxyType = JProxyType.system.obs;
   RxString proxyAddress = 'localhost:1080'.obs;
   RxnString proxyUsername = RxnString();
@@ -119,8 +120,12 @@ class NetworkSetting
             ? SmartCacheEvictPolicy.addedDate
             : SmartCacheEvictPolicy.values[map['smartCacheEvictPolicy'] ??
                 smartCacheEvictPolicy.value.index];
+    // It used to be off by default and was saved like that. Turned on once;
+    // switching it off afterwards is respected.
     enableDomainFronting.value =
-        map['enableDomainFronting'] ?? enableDomainFronting.value;
+        map['frontingOnByDefault'] == true
+            ? (map['enableDomainFronting'] ?? true)
+            : true;
     routeConcurrency.value =
         map['routeConcurrency'] ?? routeConcurrency.value;
     proxyType.value =
@@ -141,6 +146,7 @@ class NetworkSetting
       'smartCacheMaxSizeMB': smartCacheMaxSizeMB.value,
       'smartCacheEvictPolicy': smartCacheEvictPolicy.value.index,
       'enableDomainFronting': enableDomainFronting.value,
+      'frontingOnByDefault': true,
       'routeConcurrency': routeConcurrency.value,
       'proxyType': proxyType.value.index,
       'proxyAddress': proxyAddress.value,

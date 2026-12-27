@@ -3,16 +3,36 @@ import SwiftUI
 enum LanSyncPermission: String, CaseIterable, Identifiable, Sendable {
     case downloads, imageCache, translationResults, translationCompute, ocrCompute
     case loginState, applicationHistory, applicationSettings
-    case superResolutionCompute, modelManagement
+    case superResolutionCompute, modelManagement, syncAccountPool
 
     var id: String { rawValue }
     var titleKey: String { "lanPerm" + rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
 
-    static func selection(from saved: [String]?) -> Set<Self> {
-        guard let saved else { return [.downloads, .imageCache, .applicationHistory, .superResolutionCompute] }
-        var result = Set(saved.compactMap(Self.init(rawValue:)))
-        if saved.contains("readProgress") { result.insert(.applicationHistory) }
-        if saved.contains("compute") { result.formUnion([.translationCompute, .ocrCompute]) }
+    /// Whether this capability requires bundled AI runtimes (unavailable when
+    /// either the local device or the peer is running Lite Edition).
+    var isAiFeature: Bool {
+        switch self {
+        case .translationResults, .translationCompute, .ocrCompute,
+             .superResolutionCompute, .modelManagement:
+            return true
+        case .downloads, .imageCache, .loginState, .applicationHistory,
+             .applicationSettings, .syncAccountPool:
+            return false
+        }
+    }
+
+    static func selection(from saved: [String]?, aiDisabled: Bool = false) -> Set<Self> {
+        var result: Set<Self>
+        if let saved {
+            result = Set(saved.compactMap(Self.init(rawValue:)))
+            if saved.contains("readProgress") { result.insert(.applicationHistory) }
+            if saved.contains("compute") { result.formUnion([.translationCompute, .ocrCompute]) }
+        } else {
+            result = [.downloads, .imageCache, .applicationHistory, .superResolutionCompute, .syncAccountPool]
+        }
+        if aiDisabled {
+            result = result.filter { !$0.isAiFeature }
+        }
         return result
     }
 
@@ -36,13 +56,17 @@ struct LanSyncOptionsSheet: View {
     @State private var acceptLegacy = false
 
     private var needsLegacyConsent: Bool { request?.isLegacy == true && !acceptLegacy }
+    private var aiDisabled: Bool {
+        client.isLiteEdition || peer?.isLiteEdition == true || request?.isLiteEdition == true
+    }
 
     init(client: JHenTaiBridgeClient, peer: LanPeerDTO, savedPermissions: [String]?, onConnected: @escaping ([String]) -> Void) {
         self.client = client
         self.peer = peer
         self.request = nil
         self.onConnected = onConnected
-        _selection = State(initialValue: LanSyncPermission.selection(from: savedPermissions))
+        let disabled = client.isLiteEdition || peer.isLiteEdition == true
+        _selection = State(initialValue: LanSyncPermission.selection(from: savedPermissions, aiDisabled: disabled))
     }
 
     init(client: JHenTaiBridgeClient, request: LanPairingRequestDTO, onConnected: @escaping ([String]) -> Void) {
@@ -51,7 +75,8 @@ struct LanSyncOptionsSheet: View {
         self.request = request
         self.onConnected = onConnected
         // A request lists available capabilities, not the user's consent.
-        _selection = State(initialValue: LanSyncPermission.selection(from: nil))
+        let disabled = client.isLiteEdition || request.isLiteEdition == true
+        _selection = State(initialValue: LanSyncPermission.selection(from: nil, aiDisabled: disabled))
     }
 
     var body: some View {
@@ -82,18 +107,27 @@ struct LanSyncOptionsSheet: View {
                 }
                 Section {
                     ForEach(LanSyncPermission.allCases) { permission in
+                        let isDisabled = aiDisabled && permission.isAiFeature
                         Toggle(client.t(permission.titleKey), isOn: Binding(
-                            get: { selection.contains(permission) },
+                            get: { isDisabled ? false : selection.contains(permission) },
                             set: { enabled in
+                                guard !isDisabled else { return }
                                 if enabled { selection.insert(permission) }
                                 else { selection.remove(permission) }
                             }
                         ))
+                        .disabled(isDisabled)
                     }
                 } header: {
                     Text(client.t("lanSyncOptionsTitle"))
                 } footer: {
-                    Text(client.t("lanSyncOptionsHint"))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(client.t("lanSyncOptionsHint"))
+                        if aiDisabled {
+                            Text(client.t("lanAiDisabledLiteHint"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 if let errorMessage {
                     Section {
@@ -143,7 +177,8 @@ struct LanSyncOptionsSheet: View {
         guard !selection.isEmpty, !isSubmitting, !needsLegacyConsent else { return }
         isSubmitting = true
         defer { isSubmitting = false }
-        let permissions = LanSyncPermission.keys(for: selection)
+        let effectiveSelection = aiDisabled ? selection.filter { !$0.isAiFeature } : selection
+        let permissions = LanSyncPermission.keys(for: effectiveSelection)
         do {
             if let request {
                 let result = try await client.respondLanPairingRequest(requestId: request.requestId, approve: true, permissions: permissions, reviewSyncOptions: true, acceptInsecureLegacy: request.isLegacy && acceptLegacy)

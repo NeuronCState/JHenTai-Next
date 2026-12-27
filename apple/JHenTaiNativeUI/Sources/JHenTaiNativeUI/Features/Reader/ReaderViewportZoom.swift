@@ -122,6 +122,19 @@ public final class ReaderViewportZoomController {
         }
     }
 
+    public func updateViewportSize(_ newSize: CGSize) {
+        guard viewportSize != newSize else { return }
+        viewportSize = newSize
+        let clamped = ReaderViewportZoomMath.clampedOffset(
+            offset,
+            scale: scale,
+            viewportSize: newSize
+        )
+        if offset != clamped {
+            offset = clamped
+        }
+    }
+
     public func reset(animated: Bool = true) {
         if animated {
             withAnimation(.spring(duration: 0.22)) {
@@ -308,14 +321,10 @@ struct ReaderViewportZoomContainer<Content: View>: View {
                         : nil
                 )
                 .onAppear {
-                    if controller.viewportSize != size {
-                        controller.viewportSize = size
-                    }
+                    controller.updateViewportSize(size)
                 }
                 .onChange(of: size) { _, newSize in
-                    if controller.viewportSize != newSize {
-                        controller.viewportSize = newSize
-                    }
+                    controller.updateViewportSize(newSize)
                 }
                 .onChange(of: isPinching) { _, active in
                     if !active, pinchStart != nil {

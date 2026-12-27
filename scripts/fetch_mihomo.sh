@@ -53,6 +53,18 @@ case "${OS}-${ARCH}" in
 esac
 
 mkdir -p "$DEST_DIR"
+
+# The GPL asks for its text and a way to the source next to the binary.
+cp "$(dirname "$0")/licenses/mihomo-LICENSE.txt" "${DEST_DIR}/mihomo-LICENSE.txt"
+cat > "${DEST_DIR}/mihomo-SOURCE.txt" <<EOF
+This package contains an unmodified copy of mihomo ${VERSION}, a separate
+program that JHenTai-Next starts on demand. It is licensed under the GNU
+General Public License v3.0, see mihomo-LICENSE.txt.
+
+Source code: https://github.com/MetaCubeX/mihomo/tree/${VERSION}
+Archive:     https://github.com/MetaCubeX/mihomo/archive/refs/tags/${VERSION}.tar.gz
+EOF
+
 OUT_PATH="${DEST_DIR}/${OUT_NAME}"
 if [[ -f "$OUT_PATH" ]]; then
   echo "==> [mihomo] already present at ${OUT_PATH}"

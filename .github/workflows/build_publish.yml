@@ -296,6 +296,9 @@ jobs:
             & "$env:ProgramFiles\Git\bin\bash.exe" scripts/bundle_ffmpeg.sh "$env:FFMPEG_BINARY" ($DestDir -replace '\\', '/')
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          # Proxy core, Full only (Lite downloads it on demand)
+          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/fetch_mihomo.sh windows x64 ($DestDir -replace '\\', '/')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows.zip
       # Build Windows .zip (Lite: zero-native AI stubs)
       - name: Build Windows Lite
@@ -341,6 +344,8 @@ jobs:
           mkdir -p usr/share/applications
           mkdir -p usr/share/icons/hicolor/512x512/apps
           cp -r ../${{ steps.get_version.outputs.arch }}/release/bundle/* opt/jhentai
+          # Proxy core, Full only (Lite downloads it on demand)
+          bash ../../../scripts/fetch_mihomo.sh linux ${{ steps.get_version.outputs.arch }} opt/jhentai
           cp -r ../../../linux/assets/DEBIAN .
           chmod 0755 DEBIAN/postinst
           chmod 0755 DEBIAN/postrm
@@ -401,6 +406,8 @@ jobs:
           
           mkdir AppDir
           cp -r x64/release/bundle/* AppDir
+          # Proxy core, Full only (Lite downloads it on demand)
+          bash ../../scripts/fetch_mihomo.sh linux x64 AppDir
           mkdir -p AppDir/usr/share/icons/hicolor/512x512/apps/
           mkdir -p AppDir/usr/share/applications
           cp ../../linux/assets/top.jtmonster.jhentai.desktop AppDir/usr/share/applications

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' show AppExitResponse;
 
@@ -10,6 +9,8 @@ import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:path/path.dart' as p;
 
 import '../../network/eh_request.dart';
+import '../../network/network_route.dart';
+import '../../network/physical_network.dart';
 import '../../setting/download_setting.dart';
 import '../../setting/eh_setting.dart';
 import '../../setting/network_setting.dart';
@@ -25,7 +26,7 @@ import 'proxy_exit_checker.dart';
 final ProxySubscriptionService proxySubscriptionService =
     ProxySubscriptionService();
 
-enum ProxySubscriptionPhase { idle, importing, downloadingCore, starting, checking, measuring }
+enum ProxySubscriptionPhase { idle, importing, downloadingCore, starting, checking }
 
 /// The names double as translation keys: `proxySubError_<name>`.
 enum ProxySubscriptionError {
@@ -59,14 +60,18 @@ class ProxySubscriptionService extends ChangeNotifier
   static const String _urlKey = 'subscription-url';
   static const String _contentKey = 'subscription-content';
   static const String _exitNodesKey = 'exit-nodes';
-  static const int maxLanes = NetworkSetting.maxRouteConcurrency;
+  static const int maxLanes = NetworkSetting.maxLaneConcurrency;
 
   /// Lanes that only test, so a test never touches a running download.
   static const int _testLanes = 2;
-  static const Duration retestInterval = Duration(hours: 1);
+  static const Duration retestInterval = Duration(hours: 2);
 
-  /// Bounds the traffic of one speed test to about 32 MB.
-  static const int _maxTestedExits = 32;
+  /// Nodes whose latency is tested at once. Fewer of them download at once, see
+  /// [ProxyExitChecker].
+  static const int _checkLanes = 32;
+
+  /// An interrupted check continues from its results when it is repeated soon.
+  static const Duration _resumeLimit = Duration(minutes: 10);
   static const int _maxSubscriptionBytes = 10 * 1024 * 1024;
 
   /// Providers pick the format by client name; this one yields Clash nodes.
@@ -98,7 +103,8 @@ class ProxySubscriptionService extends ChangeNotifier
   String? subscriptionUrl;
   double coreProgress = 0;
   int nodeCount = 0;
-  int measuredCount = 0;
+
+  /// Nodes that are done, including their speed.
   int checkedCount = 0;
 
   /// All nodes of the subscription, known as soon as it was parsed.
@@ -133,20 +139,7 @@ class ProxySubscriptionService extends ChangeNotifier
     ];
   }
 
-  /// Progress over both steps of a check, so that it never starts over.
-  /// Null while there is nothing to count.
-  double? get testProgress {
-    if (!_isTesting || nodeCount == 0) {
-      return null;
-    }
-    return phase == ProxySubscriptionPhase.checking
-        ? min(1, checkedCount / nodeCount) / 2
-        : (1 + min(1, measuredCount / nodeCount)) / 2;
-  }
-
-  bool get _isTesting =>
-      phase == ProxySubscriptionPhase.checking ||
-      phase == ProxySubscriptionPhase.measuring;
+  bool get _isTesting => phase == ProxySubscriptionPhase.checking;
 
   /// Whether a better node leaves through the same address.
   bool isSameExit(ProxyNodeResult result) {
@@ -169,13 +162,99 @@ class ProxySubscriptionService extends ChangeNotifier
 
   bool _cancelled = false;
   ProxyExitChecker? _checker;
+  ({List<ProxyNodeResult> results, DateTime at})? _unfinished;
   HttpClient? _importClient;
 
   MihomoCore? _laneCore;
+
+  /// Lets the direct route past a VPN on Windows and Linux.
+  MihomoCore? _directCore;
+  String? _directInterface;
+  Future<void> _directQueue = Future<void>.value();
   bool _shutDown = false;
 
   /// Exits that downloads are using right now.
   int get activeLanes => _laneNodes.length;
+
+  /// Read-only map of active lane index (`0..maxLanes-1`) to proxy node name.
+  Map<int, String> get laneNodes => Map<int, String>.unmodifiable(_laneNodes);
+
+  /// Returns the lane index (`0..maxLanes-1`) currently assigned to [nodeName],
+  /// or `null` if the node is not active on any lane.
+  int? laneIndexForNode(String nodeName) {
+    for (final MapEntry<int, String> entry in _laneNodes.entries) {
+      if (entry.value == nodeName) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  /// Active proxy lanes sorted by lane index, paired with their node metadata
+  /// and measured exit IP.
+  List<
+    ({
+      NetworkRoute route,
+      String nodeName,
+      String? exitIp,
+      double? bytesPerSecond,
+    })
+  >
+  get activeLaneRoutes {
+    if (_laneNodes.isEmpty) {
+      return const <
+        ({
+          NetworkRoute route,
+          String nodeName,
+          String? exitIp,
+          double? bytesPerSecond,
+        })
+      >[];
+    }
+    final Map<String, ProxyNodeResult> byName = <String, ProxyNodeResult>{
+      for (final ProxyNodeResult exit in exits) exit.node.name: exit,
+    };
+    final List<int> indices = _laneNodes.keys.toList()..sort();
+    return <
+      ({
+        NetworkRoute route,
+        String nodeName,
+        String? exitIp,
+        double? bytesPerSecond,
+      })
+    >[
+      for (final int index in indices)
+        (
+          route: NetworkRoute.lane(index),
+          nodeName: _laneNodes[index]!,
+          exitIp: byName[_laneNodes[index]!]?.exitIp,
+          bytesPerSecond: byName[_laneNodes[index]!]?.bytesPerSecond,
+        ),
+    ];
+  }
+
+  /// Returns a live [ProxyLane] suitable for isolated WebView login, preferring
+  /// an active lane whose routeId (`lane-<index>`) is not in
+  /// [occupiedRouteIds], falling back to the first active lane, or `null` if
+  /// the lane core is not running.
+  ProxyLane? pickLiveLane({Set<String> occupiedRouteIds = const <String>{}}) {
+    final MihomoCore? core = _laneCore;
+    if (core == null || !core.isRunning || _laneNodes.isEmpty) {
+      return null;
+    }
+    final List<int> indices = _laneNodes.keys.toList()..sort();
+    for (final int idx in indices) {
+      if (idx < core.lanes.length && !occupiedRouteIds.contains('lane-$idx')) {
+        return core.lanes[idx];
+      }
+    }
+    for (final int idx in indices) {
+      if (idx < core.lanes.length) {
+        return core.lanes[idx];
+      }
+    }
+    return null;
+  }
 
   bool isActive(ProxyNodeResult exit) =>
       _laneNodes.containsValue(exit.node.name);
@@ -197,8 +276,70 @@ class ProxySubscriptionService extends ChangeNotifier
         imageRouteService,
       ]);
 
+  Directory get _directDirectory =>
+      Directory(p.join(_dataDirectory.path, 'proxy-core', 'run-direct'));
+
   @override
-  Future<void> doInitBean() async {}
+  Future<void> doInitBean() async {
+    if (Platform.isWindows || Platform.isLinux) {
+      // A core that survived a crash of the app.
+      await MihomoCore.reclaim(_directDirectory);
+      PhysicalNetwork.openTunnel = _openDirectTunnel;
+    }
+  }
+
+  /// One at a time: two cores starting in one directory would stop each other.
+  Future<T> _queueDirect<T>(Future<T> Function() action) {
+    final Future<T> result = _directQueue.then((_) => action());
+    _directQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<ProxyLane?> _openDirectTunnel(String interfaceName) =>
+      _queueDirect(() => _openDirect(interfaceName));
+
+  Future<void> _closeDirectTunnel() => _queueDirect(_closeDirect);
+
+  /// Null while the core is not installed.
+  Future<ProxyLane?> _openDirect(String interfaceName) async {
+    final MihomoCore? current = _directCore;
+    if (current != null &&
+        current.isRunning &&
+        _directInterface == interfaceName) {
+      return current.lanes.first;
+    }
+    await _closeDirect();
+    final File? executable = await _store.resolveInstalledExecutable();
+    if (executable == null || _shutDown) {
+      return null;
+    }
+    try {
+      final MihomoCore core = await MihomoCore.startDirect(
+        executable: executable,
+        runtimeDirectory: _directDirectory,
+        interfaceName: interfaceName,
+      );
+      if (_shutDown) {
+        await core.stop();
+        return null;
+      }
+      _directCore = core;
+      _directInterface = interfaceName;
+      return core.lanes.first;
+    } on Object catch (e) {
+      log.warning('Open the direct route failed: ${e.runtimeType}');
+      return null;
+    }
+  }
+
+  Future<void> _closeDirect() async {
+    final MihomoCore? core = _directCore;
+    if (core != null) {
+      _directCore = null;
+      PhysicalNetwork.reset();
+      await core.stop();
+    }
+  }
 
   @override
   Future<void> doAfterBeanReady() async {
@@ -229,7 +370,10 @@ class ProxySubscriptionService extends ChangeNotifier
     _shutDown = true;
     cancel();
     try {
-      await _stopLanes().timeout(const Duration(seconds: 3));
+      await Future.wait<void>(<Future<void>>[
+        _stopLanes(),
+        _closeDirectTunnel(),
+      ]).timeout(const Duration(seconds: 3));
     } on Object catch (e) {
       log.warning('Stop proxy core failed: ${e.runtimeType}');
     }
@@ -241,6 +385,9 @@ class ProxySubscriptionService extends ChangeNotifier
   /// The core only runs while its exits may be used.
   Future<void> setConcurrency(int value) async {
     await networkSetting.saveRouteConcurrency(value);
+    if (value == 1) {
+      await _closeDirectTunnel();
+    }
     if (!_wantsLanes) {
       await _stopLanes();
     } else if (_laneCore == null) {
@@ -371,6 +518,8 @@ class ProxySubscriptionService extends ChangeNotifier
           if (assigned.containsKey(lane.index))
             lane: wanted[assigned[lane.index]]!.bytesPerSecond,
       });
+      // The accounts are bound to these lanes.
+      notifyListeners();
     });
     // A failure belongs to its caller, not to the next change.
     _applying = next.then<void>((_) {}, onError: (Object _) {});
@@ -486,6 +635,7 @@ class ProxySubscriptionService extends ChangeNotifier
     _laneNodes.clear();
     imageRouteService.setExits(const <ProxyNodeResult>[]);
     ehRequest.setProxyLanes(const <ProxyLane, double?>{});
+    notifyListeners();
     await core.stop();
   }
 
@@ -512,6 +662,10 @@ class ProxySubscriptionService extends ChangeNotifier
   /// Saves the link only after its content has been downloaded, then tests the
   /// nodes and starts using the best ones.
   Future<void> importAndCheck(String input) async {
+    if (isBusy) {
+      log.info('Proxy import ignored: a task is running');
+      return;
+    }
     final String trimmed = input.trim();
     if ((trimmed.isEmpty || trimmed == subscriptionUrl?.trim()) &&
         hasSubscription) {
@@ -545,6 +699,7 @@ class ProxySubscriptionService extends ChangeNotifier
     await _stopLanes();
     await _save(uri, content);
     // The nodes of another subscription mean nothing here.
+    _unfinished = null;
     await _vault.delete(_exitNodesKey);
     nodes = const <ProxyNode>[];
     results = const <ProxyNodeResult>[];
@@ -563,6 +718,7 @@ class ProxySubscriptionService extends ChangeNotifier
       throw const _Failure(ProxySubscriptionError.storageFailed);
     }
     host = null;
+    _unfinished = null;
     subscriptionUrl = null;
     nodeCount = 0;
     nodes = const <ProxyNode>[];
@@ -654,99 +810,115 @@ class ProxySubscriptionService extends ChangeNotifier
         executable: executable,
         runtimeDirectory: _runtimeDirectory,
         subscription: content,
+        laneCount: _checkLanes,
       );
       try {
         _throwIfCancelled();
         nodes = core.nodes;
         nodeCount = nodes.length;
-        checkedCount = 0;
+        final Set<String> names = <String>{
+          for (final ProxyNode node in nodes) node.name,
+        };
+        final ({List<ProxyNodeResult> results, DateTime at})? unfinished =
+            _unfinished;
+        results = <ProxyNodeResult>[
+          if (unfinished != null &&
+              DateTime.now().difference(unfinished.at) < _resumeLimit)
+            for (final ProxyNodeResult result in unfinished.results)
+              if (names.contains(result.node.name)) result,
+        ];
+        checkedCount = results.length;
+        log.info(
+          'Proxy check started: $nodeCount nodes, $checkedCount already done',
+        );
         _enter(ProxySubscriptionPhase.checking);
-        final String targetSite =
-            ehSetting.site.value == 'EX'
-                ? 'https://exhentai.org'
-                : 'https://e-hentai.org';
+        bool latenciesLogged = false;
+        final Set<String> done = <String>{
+          for (final ProxyNodeResult result in results) result.node.name,
+        };
         final ProxyExitChecker checker = ProxyExitChecker(
           lanes: core.lanes,
           select: core.select,
-          site: targetSite,
+          site:
+              ehSetting.site.value == 'EX'
+                  ? 'https://exhentai.org'
+                  : 'https://e-hentai.org',
+          measureSpeed: true,
+          timeout: const Duration(seconds: 8),
         );
-        _checker = checker;
-        await checker.run(core.nodes, (ProxyNodeResult result) {
-          results = <ProxyNodeResult>[...results, result];
-          checkedCount = results.length;
+        final Stopwatch watch = Stopwatch()..start();
+        void show(ProxyNodeResult result) {
+          results = <ProxyNodeResult>[
+            for (final ProxyNodeResult other in results)
+              if (other.node.name != result.node.name) other,
+            result,
+          ];
+          if (results.length == nodeCount && !latenciesLogged) {
+            latenciesLogged = true;
+            log.info('Proxy latencies known after ${watch.elapsed.inSeconds}s');
+          }
           notifyListeners();
-        });
-        _throwIfCancelled();
-        if (!core.isRunning) {
-          throw const _Failure(ProxySubscriptionError.coreStopped);
         }
 
-        // Speed only matters for exits that can be used, one node each.
-        final List<ProxyNodeResult> found = distinctExits(results);
-        final List<ProxyNodeResult> measured = <ProxyNodeResult>[];
-        nodeCount = min(found.length, _maxTestedExits);
-        measuredCount = 0;
-        _enter(ProxySubscriptionPhase.measuring);
-        final ProxyExitChecker speed = ProxyExitChecker(
-          // Few at a time: they share this device's bandwidth.
-          lanes: core.lanes.take(_testLanes).toList(),
-          select: core.select,
-          site: targetSite,
-          measureSpeed: true,
-        );
-        _checker = speed;
-        await speed.run(
+        _checker = checker;
+        await checker.run(
           <ProxyNode>[
-            for (final ProxyNodeResult exit in found.take(_maxTestedExits))
-              exit.node,
+            for (final ProxyNode node in nodes)
+              if (!done.contains(node.name)) node,
           ],
           (ProxyNodeResult result) {
-            measured.add(result);
-            results = <ProxyNodeResult>[
-              for (final ProxyNodeResult old in results)
-                old.node.name == result.node.name ? result : old,
-            ];
-            measuredCount = measured.length;
-            notifyListeners();
+            done.add(result.node.name);
+            checkedCount = done.length;
+            show(result);
           },
+          onReached: show,
         );
-        if (_cancelled || !core.isRunning) {
-          // A dead core makes every node look unreachable: trust only successes.
-          final List<ProxyNodeResult> partial = partialExits(
-            found: found,
-            measured: <ProxyNodeResult>[
-              for (final ProxyNodeResult result in measured)
-                if (core.isRunning || result.reachesSite) result,
-            ],
-          );
-          if (partial.isEmpty && exits.isNotEmpty) {
-            restorePrevious();
-          } else {
-            exits = partial;
-            // Without a time the next periodic test measures all of them.
-            testedAt = null;
-            await _saveExits();
-          }
-          log.info(
-            'Proxy speed test ended early: ${measured.length}/$nodeCount measured, '
-            'kept ${exits.length} exits',
-          );
-        }
-        _throwIfCancelled();
-        if (!core.isRunning) {
-          throw const _Failure(ProxySubscriptionError.coreStopped);
-        }
-        final List<ProxyNodeResult> nextExits = distinctExits(measured);
-        if (nextExits.isEmpty && exits.isNotEmpty) {
+
+        final bool complete = !_cancelled && core.isRunning;
+        // A stopped core makes nodes look unreachable: trust only successes.
+        final List<ProxyNodeResult> reached = <ProxyNodeResult>[
+          for (final ProxyNodeResult result in results)
+            if (result.reachesSite) result,
+        ];
+        _unfinished =
+            complete
+                ? null
+                : (
+                  results: <ProxyNodeResult>[
+                    for (final ProxyNodeResult result in reached)
+                      if (done.contains(result.node.name)) result,
+                  ],
+                  at: DateTime.now(),
+                );
+        final Set<String> tested = <String>{
+          for (final ProxyNodeResult result in complete ? results : reached)
+            result.node.name,
+        };
+        final List<ProxyNodeResult> next = distinctExits(<ProxyNodeResult>[
+          ...reached,
+          if (!complete)
+            for (final ProxyNodeResult exit in exits)
+              if (!tested.contains(exit.node.name)) exit,
+        ]);
+        log.info(
+          'Proxy check ${complete ? 'finished' : 'interrupted'}: '
+          '$checkedCount/$nodeCount nodes, ${reached.length} reached, '
+          '${reached.where((ProxyNodeResult r) => r.bytesPerSecond != null).length} with speed, '
+          '${next.length} exits, ${watch.elapsed.inSeconds}s',
+        );
+        if (next.isEmpty && exits.isNotEmpty) {
           log.warning('Proxy check reached no exit, keeping previous exits');
           restorePrevious();
         } else {
-          exits = nextExits;
-          testedAt = DateTime.now();
-          log.info(
-            'Proxy check finished: ${results.length} nodes, ${exits.length} exits',
-          );
+          restored = true;
+          exits = next;
+          // Without a time the next periodic test measures all of them.
+          testedAt = complete ? DateTime.now() : null;
           await _saveExits();
+        }
+        _throwIfCancelled();
+        if (!core.isRunning) {
+          throw const _Failure(ProxySubscriptionError.coreStopped);
         }
       } finally {
         _checker = null;
@@ -805,7 +977,7 @@ class ProxySubscriptionService extends ChangeNotifier
   }
 
   String get _progressSummary =>
-      'phase=${phase.name}, checked=$checkedCount, measured=$measuredCount, '
+      'phase=${phase.name}, checked=$checkedCount, '
       'total=$nodeCount';
 
   void _enter(ProxySubscriptionPhase next) {
@@ -830,10 +1002,11 @@ class ProxySubscriptionService extends ChangeNotifier
     host = uri.host;
   }
 
-  /// Uses the app's current network route.
+  /// Leaves through this device's own network, past any proxy or VPN.
   Future<String> _fetch(Uri uri) async {
+    await PhysicalNetwork.refresh();
     final HttpClient client =
-        HttpClient()
+        PhysicalNetwork.createClient()
           ..connectionTimeout = const Duration(seconds: 15)
           ..userAgent = _userAgent;
     _importClient = client;

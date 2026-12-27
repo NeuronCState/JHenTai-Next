@@ -13,6 +13,7 @@ import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/database/dao/dio_cache_dao.dart';
 import 'package:jhentai/src/network/eh_request.dart';
 import 'package:jhentai/src/network/gallery_network_health.dart';
+import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/log.dart';
@@ -47,6 +48,10 @@ class SettingNetworkPage extends StatelessWidget {
         () => EHAppleSettingsListView(
           showMaterialSections: true,
           groups: [
+            EHAppleSettingsGroup(
+              title: 'accountPool'.tr,
+              children: [_buildAccountPoolEntry()],
+            ),
             EHAppleSettingsGroup(
               title: 'routesTitle'.tr,
               children: const [ImageRoutesCard()],
@@ -99,6 +104,25 @@ class SettingNetworkPage extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildAccountPoolEntry() {
+    return ListenableBuilder(
+      listenable: accountPoolService,
+      builder: (BuildContext context, _) {
+        final int active = accountPoolService.activeCount;
+        final int total = accountPoolService.totalCount;
+        return ListTile(
+          leading: const Icon(Icons.group_outlined),
+          title: Text('accountPool'.tr),
+          subtitle: Text(
+            '$active/$total ${'accountPoolStatus_active'.tr} · ${'accountPoolSlotCount'.trParams(<String, String>{'current': '$total', 'max': '${AccountPoolService.maxTotalAccounts}'})}',
+          ),
+          trailing: Icon(AppIcons.chevronRight).marginOnly(right: 4),
+          onTap: () => toRoute(Routes.settingAccount),
+        );
+      },
     );
   }
 

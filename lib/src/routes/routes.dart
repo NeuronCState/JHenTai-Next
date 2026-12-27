@@ -18,6 +18,7 @@ import 'package:jhentai/src/pages/search/mobile_v2/search_page_mobile_v2.dart';
 import 'package:jhentai/src/pages/search/quick_search/quick_search_page.dart';
 import 'package:jhentai/src/pages/setting/about/app_release_page.dart';
 import 'package:jhentai/src/pages/setting/about/setting_about_page.dart';
+import 'package:jhentai/src/pages/setting/account/account_pool_webview_login_page.dart';
 import 'package:jhentai/src/pages/setting/account/cookie/cookie_page.dart';
 import 'package:jhentai/src/pages/setting/account/login/login_page.dart';
 import 'package:jhentai/src/pages/setting/advanced/setting_advanced_page.dart';
@@ -121,6 +122,7 @@ class Routes {
 
   static const String login = "/setting_account/login";
   static const String cookie = "/setting_account/cookie";
+  static const String accountPoolWebviewLogin = "/setting_account/pool_login";
 
   static const String themeColor = "/setting_style/themeColor";
   static const String pageListStyle = "/setting_style/pageListStyle";
@@ -432,6 +434,13 @@ class Routes {
     EHPage(
       name: cookie,
       page: () => const CookiePage().withEscOrFifthButton2BackRightRoute(),
+      transition: defaultTransition,
+      offAllBefore: false,
+    ),
+    EHPage(
+      name: accountPoolWebviewLogin,
+      page: () => const AccountPoolWebviewLoginPage()
+          .withEscOrFifthButton2BackRightRoute(),
       transition: defaultTransition,
       offAllBefore: false,
     ),

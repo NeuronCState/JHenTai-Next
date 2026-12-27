@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 
 import '../enum/config_enum.dart';
+import '../service/account_pool/account_pool_models.dart';
 import '../service/local_config_service.dart';
 import '../setting/network_setting.dart';
 import '../utils/cookie_util.dart';
@@ -14,6 +15,10 @@ import '../utils/cookie_util.dart';
 final Set<String> cachedAllHostAndIPs = networkSetting.allHostAndIPs;
 
 class EHCookieManager extends Interceptor {
+  /// Optional [AccountCookieContext] carried in `RequestOptions.extra` to
+  /// isolate a pool worker account's cookies from the primary cookie jar.
+  static const String accountSlotExtraKey = 'jhAccountSlot';
+
   final LocalConfigService localConfigService;
 
   List<Cookie> cookies = [Cookie('nw', '1'), Cookie('datatags', '1')];
@@ -47,7 +52,14 @@ class EHCookieManager extends Interceptor {
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     try {
       if (cachedAllHostAndIPs.contains(options.uri.host)) {
-        options.headers[HttpHeaders.cookieHeader] = CookieUtil.parse2String(cookies);
+        final Object? slotCtx = options.extra[accountSlotExtraKey];
+        if (slotCtx is AccountCookieContext && !slotCtx.isPrimary) {
+          options.headers[HttpHeaders.cookieHeader] =
+              CookieUtil.parse2String(slotCtx.readCookies());
+        } else {
+          options.headers[HttpHeaders.cookieHeader] =
+              CookieUtil.parse2String(cookies);
+        }
       }
       handler.next(options);
     } on Exception catch (e, stackTrace) {
@@ -57,9 +69,12 @@ class EHCookieManager extends Interceptor {
   }
 
   @override
-  void onResponse(Response response, ResponseInterceptorHandler handler) {
+  Future<void> onResponse(
+    Response response,
+    ResponseInterceptorHandler handler,
+  ) async {
     try {
-      _saveEHCookies(response);
+      await _saveEHCookies(response);
       handler.next(response);
     } on Exception catch (e, s) {
       final err = DioException(requestOptions: response.requestOptions, error: e, stackTrace: s);
@@ -87,8 +102,25 @@ class EHCookieManager extends Interceptor {
     }
 
     if (cachedAllHostAndIPs.contains(response.requestOptions.uri.host)) {
-      List<Cookie> cookies = cookieStrs.map(Cookie.fromSetCookieValue).map((cookie) => Cookie(cookie.name, cookie.value)).toList();
-      await storeEHCookies(cookies);
+      List<Cookie> parsedCookies =
+          cookieStrs
+              .map(Cookie.fromSetCookieValue)
+              .map((cookie) => Cookie(cookie.name, cookie.value))
+              .toList();
+
+      final Object? slotCtx = response.requestOptions.extra[accountSlotExtraKey];
+      if (slotCtx is AccountCookieContext && !slotCtx.isPrimary) {
+        parsedCookies.removeWhere((cookie) => cookie.name == '__utmp');
+        parsedCookies.removeWhere(
+          (cookie) => cookie.name == 'igneous' && cookie.value == 'mystery',
+        );
+        if (parsedCookies.isNotEmpty) {
+          await slotCtx.onSetCookies(parsedCookies);
+        }
+        return;
+      }
+
+      await storeEHCookies(parsedCookies);
     }
   }
 }

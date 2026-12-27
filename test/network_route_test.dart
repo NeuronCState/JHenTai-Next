@@ -1,12 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/network/physical_network.dart';
 import 'package:jhentai/src/network/adaptive_concurrency.dart';
 import 'package:jhentai/src/network/fronted_certificate_verifier.dart';
 import 'package:jhentai/src/network/network_route.dart';
+import 'package:jhentai/src/network/route_race.dart';
 import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/service/proxy_core/mihomo_core.dart';
 import 'package:jhentai/src/service/proxy_core/proxy_exit_checker.dart';
@@ -68,6 +72,17 @@ DioException _error(DioExceptionType type, {Object? cause}) => DioException(
 );
 
 void main() {
+  test('reads only addresses from a DNS answer', () {
+    expect(
+      parseDnsAnswer(
+        '{"Status":0,"Answer":[{"type":5,"data":"cdn.example."},'
+        '{"type":1,"data":"203.0.113.7"},{"type":28,"data":"2001:db8::1"}]}',
+      ).map((InternetAddress a) => a.address),
+      <String>['203.0.113.7'],
+    );
+    expect(parseDnsAnswer('{"Status":3}'), isEmpty);
+  });
+
   group('fronted certificate', () {
     test('accepts the real RSA and ECDSA certificates for their hosts', () {
       for (final String host in <String>['exhentai.org', 's.exhentai.org']) {
@@ -346,7 +361,7 @@ void main() {
   group('route plan', () {
     ProxyNodeResult result(
       String name,
-      String ip, {
+      String? ip, {
       double? speed,
       ProxyNodeStatus status = ProxyNodeStatus.usable,
     }) => ProxyNodeResult(
@@ -391,14 +406,48 @@ void main() {
       expect(plan.exits, hasLength(3));
     });
 
-    test('gives untested local routes a chance', () {
-      final ImageRoutePlan plan = planImageRoutes(
-        local: <NetworkRoute, ProxyNodeResult?>{NetworkRoute.configured: null},
+    test('never uses a route next to others without knowing its address', () {
+      ImageRoutePlan planFor(
+        ProxyNodeResult? configured,
+        ProxyNodeResult? direct,
+        List<ProxyNodeResult> exits,
+      ) => planImageRoutes(
+        local: <NetworkRoute, ProxyNodeResult?>{
+          NetworkRoute.configured: configured,
+          NetworkRoute.direct: direct,
+        },
         exits: exits,
-        count: 2,
+        count: 4,
+      );
+      final ProxyNodeResult unknown = result(
+        'u',
+        null,
+        speed: 9000,
+        status: ProxyNodeStatus.unknownExit,
+      );
+
+      ImageRoutePlan plan = planFor(unknown, null, exits);
+      expect(plan.local, isEmpty);
+      expect(plan.exits, hasLength(3));
+
+      // Nothing better: exactly one of them, never both.
+      plan = planFor(null, null, const <ProxyNodeResult>[]);
+      expect(plan.local, <NetworkRoute>{NetworkRoute.configured});
+      plan = planFor(null, unknown, const <ProxyNodeResult>[]);
+      expect(plan.local, <NetworkRoute>{NetworkRoute.direct});
+    });
+
+    test('uses one address once, whether local or a node', () {
+      final ImageRoutePlan plan = planImageRoutes(
+        local: <NetworkRoute, ProxyNodeResult?>{
+          NetworkRoute.configured: result('p', '203.0.113.1', speed: 2000),
+          NetworkRoute.direct: result('d', '203.0.113.1', speed: 50),
+        },
+        exits: exits,
+        count: 4,
       );
       expect(plan.local, <NetworkRoute>{NetworkRoute.configured});
-      expect(plan.exits.single.node.name, 'a');
+      expect(plan.exits.map((e) => e.node.name), <String>['b', 'c']);
     });
   });
 
@@ -470,5 +519,171 @@ void main() {
     final NetworkSetting restored =
         NetworkSetting()..applyBeanConfig(setting.toConfigString());
     expect(restored.routeConcurrency.value, 3);
+  });
+
+  test('fronting is turned on once for older settings, then left alone', () {
+    final NetworkSetting setting = NetworkSetting();
+    final Map<String, dynamic> old =
+        jsonDecode(setting.toConfigString()) as Map<String, dynamic>
+          ..['enableDomainFronting'] = false
+          ..remove('frontingOnByDefault');
+    setting.applyBeanConfig(jsonEncode(old));
+    expect(setting.enableDomainFronting.value, isTrue);
+
+    setting.enableDomainFronting.value = false;
+    final NetworkSetting restored =
+        NetworkSetting()..applyBeanConfig(setting.toConfigString());
+    expect(restored.enableDomainFronting.value, isFalse);
+  });
+
+  group('route race', () {
+    final Uri node = Uri.parse('https://node.hath.network/image');
+    const Duration hedge = Duration(milliseconds: 2500);
+    late List<RouteAttempt> attempts;
+    late List<Completer<String>> answers;
+    late NetworkRouteSelector selector;
+    int restarts = 0;
+
+    RouteRace<String> race({Duration? hedgeAfter, CancelToken? token}) {
+      attempts = <RouteAttempt>[];
+      answers = <Completer<String>>[];
+      restarts = 0;
+      selector = NetworkRouteSelector(
+        routesFor:
+            (_, __) => <NetworkRoute>[
+              for (int i = 0; i < 4; i++) NetworkRoute.lane(i),
+            ],
+      );
+      return RouteRace<String>(
+        selector: selector,
+        uri: node,
+        hedgeAfter: hedgeAfter,
+        cancelToken: token,
+        onRestart: () => restarts++,
+        send: (RouteAttempt attempt) {
+          attempts.add(attempt);
+          final Completer<String> answer = Completer<String>();
+          answers.add(answer);
+          attempt.cancelToken.whenCancel.then((DioException error) {
+            if (!answer.isCompleted) {
+              answer.completeError(error);
+            }
+          });
+          return answer.future;
+        },
+      );
+    }
+
+    test('asks a second route when the first is silent', () {
+      fakeAsync((FakeAsync clock) {
+        String? result;
+        race(hedgeAfter: hedge).run().then((String v) => result = v);
+        clock.elapse(const Duration(seconds: 2));
+        expect(attempts, hasLength(1));
+        clock.elapse(const Duration(seconds: 1));
+        expect(attempts, hasLength(2));
+        expect(attempts[1].route, isNot(attempts[0].route));
+
+        // The first to answer goes on alone.
+        attempts[1].onProgress(1000, 2000);
+        clock.flushMicrotasks();
+        expect(attempts[0].cancelToken.isCancelled, isTrue);
+        answers[1].complete('second');
+        clock.flushMicrotasks();
+        expect(result, 'second');
+        clock.elapse(const Duration(minutes: 1));
+        expect(attempts, hasLength(2));
+      });
+    });
+
+    test('leaves an answering route alone', () {
+      fakeAsync((FakeAsync clock) {
+        race(hedgeAfter: hedge).run().ignore();
+        attempts[0].onProgress(500 * 1000, 900 * 1000);
+        clock.elapse(const Duration(seconds: 4));
+        expect(attempts, hasLength(1));
+        answers[0].complete('first');
+        clock.flushMicrotasks();
+        expect(clock.pendingTimers, isEmpty);
+      });
+    });
+
+    test('replaces a crawling transfer, whichever is done first wins', () {
+      fakeAsync((FakeAsync clock) {
+        String? result;
+        race().run().then((String v) => result = v);
+        attempts[0].onProgress(100 * 1000, 3000 * 1000);
+        clock.elapse(const Duration(seconds: 6));
+        expect(attempts, hasLength(2));
+        attempts[1].onProgress(1000, 3000 * 1000);
+        expect(attempts[0].cancelToken.isCancelled, isFalse);
+        answers[1].complete('second');
+        clock.flushMicrotasks();
+        expect(result, 'second');
+        expect(attempts[0].cancelToken.isCancelled, isTrue);
+      });
+    });
+
+    test('does not replace a slow transfer that is almost done', () {
+      fakeAsync((FakeAsync clock) {
+        race().run().ignore();
+        attempts[0].onProgress(100 * 1000, 150 * 1000);
+        clock.elapse(const Duration(seconds: 6));
+        expect(attempts, hasLength(1));
+        answers[0].complete('first');
+        clock.flushMicrotasks();
+      });
+    });
+
+    test('moves on after failures, up to three routes', () {
+      fakeAsync((FakeAsync clock) {
+        Object? error;
+        race().run().then<void>((_) {}, onError: (Object e) => error = e);
+        for (int i = 0; i < 3; i++) {
+          expect(attempts, hasLength(i + 1));
+          expect(error, isNull);
+          answers[i].completeError(_error(DioExceptionType.connectionTimeout));
+          clock.flushMicrotasks();
+        }
+        expect(attempts, hasLength(3));
+        expect(restarts, 2);
+        expect(error, isA<DioException>());
+      });
+    });
+
+    test('an answered refusal ends it, and so does cancelling', () {
+      fakeAsync((FakeAsync clock) {
+        Object? error;
+        race(
+          hedgeAfter: hedge,
+        ).run().then<void>((_) {}, onError: (Object e) => error = e);
+        clock.elapse(const Duration(seconds: 3));
+        answers[0].completeError(_error(DioExceptionType.badResponse));
+        clock.flushMicrotasks();
+        expect((error! as DioException).type, DioExceptionType.badResponse);
+        expect(attempts[1].cancelToken.isCancelled, isTrue);
+
+        error = null;
+        final CancelToken token = CancelToken();
+        race(
+          token: token,
+        ).run().then<void>((_) {}, onError: (Object e) => error = e);
+        token.cancel();
+        clock.flushMicrotasks();
+        expect((error! as DioException).type, DioExceptionType.cancel);
+        expect(attempts, hasLength(1));
+      });
+    });
+
+    test('only one attempt can claim the result', () {
+      fakeAsync((FakeAsync clock) {
+        race(hedgeAfter: hedge).run().ignore();
+        clock.elapse(const Duration(seconds: 3));
+        expect(attempts[1].claim(), isTrue);
+        expect(attempts[0].claim(), isFalse);
+        answers[1].complete('second');
+        clock.flushMicrotasks();
+      });
+    });
   });
 }

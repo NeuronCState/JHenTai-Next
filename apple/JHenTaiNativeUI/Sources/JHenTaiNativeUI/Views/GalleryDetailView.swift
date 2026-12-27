@@ -90,6 +90,7 @@ public struct GalleryDetailView: View {
         case favoritePicker
         case rating
         case coverViewer
+        case archive
 
         var id: String { rawValue }
     }
@@ -255,6 +256,17 @@ public struct GalleryDetailView: View {
                     url: detail?.coverUrl ?? gallery.coverUrl,
                     localPath: gallery.coverPath,
                     galleryId: gallery.gid
+                )
+            case .archive:
+                ArchiveDownloadOptionsSheet(
+                    client: client,
+                    initialTotalCredits: detail?.totalAvailableCredits,
+                    initialTotalGp: detail?.totalAvailableGp,
+                    initialPreferredAccount: detail?.preferredArchiveAccount,
+                    onSelect: { isOriginal, useArchiveBot in
+                        activeSheet = nil
+                        Task { await triggerArchiveDownload(isOriginal: isOriginal, useArchiveBot: useArchiveBot) }
+                    }
                 )
             }
         }
@@ -560,22 +572,8 @@ public struct GalleryDetailView: View {
                     let hideLocalArchive = false
                     #endif
                     if !hideLocalArchive {
-                    Menu {
-                        Button {
-                            Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: false) }
-                        } label: {
-                            Label(client.t("downloadArchiveOriginal"), systemImage: "archivebox.fill")
-                        }
-                        Button {
-                            Task { await triggerArchiveDownload(isOriginal: false, useArchiveBot: false) }
-                        } label: {
-                            Label(client.t("downloadArchiveResample"), systemImage: "archivebox")
-                        }
-                        Button {
-                            Task { await triggerArchiveDownload(isOriginal: true, useArchiveBot: true) }
-                        } label: {
-                            Label(client.t("downloadArchiveBot"), systemImage: "bolt.circle")
-                        }
+                    Button {
+                        activeSheet = .archive
                     } label: {
                         Image(systemName: "archivebox")
                             .font(.body.weight(.semibold))
@@ -583,9 +581,7 @@ public struct GalleryDetailView: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
-                    .menuStyle(.button)
                     .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
                     .glassEffect(.regular.interactive(), in: Circle())
                     .glassEffectID("archive", in: detailGlassNamespace)
                     .glassEffectTransition(.matchedGeometry)
@@ -1576,6 +1572,85 @@ public struct CommentsSheetView: View {
             }
         } catch {
             client.showLocalToast("\(client.t("voteFailed")): \(error.localizedDescription)")
+        }
+    }
+}
+
+/// Native Archive download confirmation & options sheet displaying total spendable
+/// Credits & GP across the Account Pool and which account slot will be used first.
+@available(iOS 26.0, macOS 26.0, *)
+private struct ArchiveDownloadOptionsSheet: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let initialTotalCredits: Int?
+    let initialTotalGp: Int?
+    let initialPreferredAccount: String?
+    let onSelect: (Bool, Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pool: AccountPoolSnapshotDTO?
+
+    private var totalCredits: Int? {
+        pool?.totalAvailableCredits ?? initialTotalCredits
+    }
+
+    private var totalGp: Int? {
+        pool?.totalAvailableGp ?? initialTotalGp
+    }
+
+    private var preferredAccount: String? {
+        pool?.preferredArchiveAccount ?? initialPreferredAccount
+    }
+
+    var body: some View {
+        let l10n = client.l10n
+        NavigationStack {
+            JHSettingsForm {
+                Section(l10n.t("accountPool")) {
+                    LabeledContent(l10n.t("accountPoolTotalSpendable")) {
+                        Text("\(totalCredits.map { $0.formatted() } ?? "—") \(l10n.t("accountPoolCredits")) · \(totalGp.map { $0.formatted() } ?? "—") \(l10n.t("accountPoolGP"))")
+                            .font(.subheadline.monospacedDigit())
+                    }
+                    if let preferred = preferredAccount, !preferred.isEmpty {
+                        LabeledContent(l10n.t("accountPoolPreferredArchiveAccount"), value: preferred)
+                    }
+                }
+
+                Section(l10n.t("archive")) {
+                    Button {
+                        onSelect(true, false)
+                    } label: {
+                        Label(l10n.t("downloadArchiveOriginal"), systemImage: "archivebox.fill")
+                    }
+
+                    Button {
+                        onSelect(false, false)
+                    } label: {
+                        Label(l10n.t("downloadArchiveResample"), systemImage: "archivebox")
+                    }
+
+                    Button {
+                        onSelect(true, true)
+                    } label: {
+                        Label(l10n.t("downloadArchiveBot"), systemImage: "bolt.circle")
+                    }
+                }
+            }
+            .navigationTitle(l10n.t("archive"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(l10n.t("cancel")) { dismiss() }
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium])
+        .task {
+            if let loaded = try? await client.getAccountPool() {
+                pool = loaded
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart' show sha256;
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
 import 'package:jhentai/src/model/lan_unified_state.dart';
@@ -15,6 +16,7 @@ import 'package:jhentai/src/setting/user_setting.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/lan_trust_dialog.dart';
 
+import 'account_pool/account_pool_service.dart';
 import 'jh_service.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_transfer_rate.dart';
@@ -153,6 +155,15 @@ abstract interface class LanUnifiedStateSession {
 
 abstract interface class LanApplicationSettingsSession {
   Future<LanApplicationSettingsPayload?> requestApplicationSettings();
+}
+
+/// Optional v2 capability surface for syncing the multi-account pool over
+/// the authenticated encrypted LAN channel.
+abstract interface class LanAccountPoolSession {
+  Future<List<Map<String, dynamic>>?> requestAccountPool();
+
+  Future<bool> pushAccountPool(List<Map<String, dynamic>> entries) async =>
+      false;
 }
 
 class LanSharedTranslationResult {
@@ -401,6 +412,10 @@ class LanDeviceTrustService extends GetxController
 
   final LanTrustRepository? _repositoryOverride;
   final LanUnifiedStateService? _unifiedStateOverride;
+  final Future<List<Map<String, dynamic>>> Function()?
+  _exportAccountPoolOverride;
+  final Future<int> Function(List<Map<String, dynamic>> entries)?
+  _importAccountPoolOverride;
   final bool _registerWithGet;
   LanPeerConnector? _connector;
   LanPeerPairer? _pairer;
@@ -419,6 +434,7 @@ class LanDeviceTrustService extends GetxController
   final Map<String, LanDiscoveredPeer> _discoveredPeers = {};
   final Map<String, DateTime> _discoveredAt = {};
   final Set<String> _lostPeerIds = <String>{};
+  final Map<String, bool> _peerLiteEditions = <String, bool>{};
 
   /// Last successful endpoints per trusted device, most recent first.
   final Map<String, List<LanEndpoint>> _endpoints = {};
@@ -501,6 +517,9 @@ class LanDeviceTrustService extends GetxController
     LanPeerConnector? connector,
     LanPeerPairer? pairer,
     LanUnifiedStateService? unifiedState,
+    Future<List<Map<String, dynamic>>> Function()? exportAccountPoolForLan,
+    Future<int> Function(List<Map<String, dynamic>> entries)?
+    importAccountPoolFromLan,
     Random? secureRandom,
     LanTimerScheduler? timerScheduler,
     DateTime Function()? clock,
@@ -515,6 +534,8 @@ class LanDeviceTrustService extends GetxController
     bool registerWithGet = true,
   }) : _repositoryOverride = repository,
        _unifiedStateOverride = unifiedState,
+       _exportAccountPoolOverride = exportAccountPoolForLan,
+       _importAccountPoolOverride = importAccountPoolFromLan,
        _registerWithGet = registerWithGet,
        _connector = connector,
        _pairer = pairer,
@@ -1330,6 +1351,78 @@ class LanDeviceTrustService extends GetxController
     return null;
   }
 
+  /// Exports local account pool entries for authenticated LAN sync.
+  /// Never logs cookies or secrets.
+  Future<List<Map<String, dynamic>>> exportAccountPoolForLan() async {
+    final override = _exportAccountPoolOverride;
+    if (override != null) {
+      return override();
+    }
+    return accountPoolService.exportPoolForLan();
+  }
+
+  /// Imports account pool entries received over an authenticated LAN channel.
+  /// Never logs cookies or secrets.
+  Future<int> importAccountPoolFromLan(
+    List<Map<String, dynamic>> entries,
+  ) async {
+    final override = _importAccountPoolOverride;
+    if (override != null) {
+      return override(entries);
+    }
+    return accountPoolService.importPoolFromLan(entries);
+  }
+
+  Future<List<Map<String, dynamic>>?> requestAccountPool({
+    String? sourceDeviceId,
+  }) async {
+    final List<LanPeerSession> entries = _sessions.entries
+        .where((entry) => sourceDeviceId == null || entry.key == sourceDeviceId)
+        .where(
+          (entry) => allowsSync(entry.key, LanSharePermission.syncAccountPool),
+        )
+        .map((entry) => entry.value)
+        .toList(growable: false);
+    for (final LanPeerSession session in entries) {
+      if (session is! LanAccountPoolSession) {
+        continue;
+      }
+      try {
+        final LanAccountPoolSession poolSession =
+            session as LanAccountPoolSession;
+        final List<Map<String, dynamic>>? poolEntries = await poolSession
+            .requestAccountPool()
+            .timeout(peerRequestTimeout, onTimeout: () => null);
+        if (poolEntries != null) {
+          return poolEntries;
+        }
+      } on Object catch (error) {
+        _logSyncWarning('LAN account-pool request failed: ${error.runtimeType}');
+      }
+    }
+    return null;
+  }
+
+  Future<bool> pushAccountPoolToPeer(
+    String deviceId,
+    List<Map<String, dynamic>> entries,
+  ) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session is! LanAccountPoolSession) {
+      return false;
+    }
+    try {
+      final LanAccountPoolSession poolSession =
+          session as LanAccountPoolSession;
+      return await poolSession
+          .pushAccountPool(entries)
+          .timeout(peerRequestTimeout, onTimeout: () => false);
+    } on Object catch (error) {
+      _logSyncWarning('LAN account-pool push failed: ${error.runtimeType}');
+      return false;
+    }
+  }
+
   /// Merges the downloaded-gallery lists from every connected trusted peer.
   /// A peer only appears here if it granted us the `downloads` permission.
   Future<List<LanSharedGallerySummary>> listDownloadedGalleries({
@@ -1723,6 +1816,43 @@ class LanDeviceTrustService extends GetxController
         connectionFor(device.deviceId).state ==
         LanPeerConnectionState.connected,
   );
+
+  /// Records whether [deviceId] is running Lite Edition (from signed hello
+  /// handshake or mDNS discovery).
+  void recordPeerEdition(String deviceId, {required bool isLiteEdition}) {
+    final bool previous = _peerLiteEditions[deviceId] ?? false;
+    _peerLiteEditions[deviceId] = isLiteEdition;
+    final TrustedLanDevice? existing = deviceById(deviceId);
+    if (existing != null && existing.isLiteEdition != isLiteEdition) {
+      final TrustedLanDevice updated = existing.copyWith(
+        isLiteEdition: isLiteEdition,
+      );
+      _replaceDevice(updated);
+      unawaited(_repository.updateDevice(updated));
+    } else if (previous != isLiteEdition) {
+      update([devicesChangedId, discoveredDevicesChangedId]);
+    }
+  }
+
+  /// Whether [deviceId] is known to be running Lite Edition.
+  bool isPeerLite(String deviceId) =>
+      _peerLiteEditions[deviceId] ??
+      _discoveredPeers[deviceId]?.isLiteEdition ??
+      deviceById(deviceId)?.isLiteEdition ??
+      false;
+
+  /// Whether any currently connected trusted peer is running Lite Edition.
+  bool get hasConnectedLitePeer => trustedDevices.any(
+    (TrustedLanDevice device) =>
+        connectionFor(device.deviceId).state ==
+            LanPeerConnectionState.connected &&
+        isPeerLite(device.deviceId),
+  );
+
+  /// Whether LAN AI feature options must be disabled because either this
+  /// device or [deviceId] is running Lite Edition.
+  bool isAiFeatureDisabledForPeer(String? deviceId) =>
+      isLiteEdition || (deviceId != null && isPeerLite(deviceId));
 
   /// Pushes one cache file to the preferred server (or any connected peer).
   /// Returns whether at least one host stored it.
@@ -2584,11 +2714,13 @@ class LanDeviceTrustService extends GetxController
     }
 
     final DateTime now = _now;
+    _peerLiteEditions[peer.deviceId] = peer.isLiteEdition;
     final TrustedLanDevice seen = device.copyWith(
       displayName:
           peer.displayName.trim().isEmpty
               ? device.displayName
               : peer.displayName.trim(),
+      isLiteEdition: peer.isLiteEdition,
       lastSeenAt: now,
       protocolVersion: peer.protocolVersion,
       securePairing:
@@ -2955,6 +3087,7 @@ class LanDeviceTrustService extends GetxController
     LanSharePermission.loginState,
     LanSharePermission.applicationHistory,
     LanSharePermission.applicationSettings,
+    LanSharePermission.syncAccountPool,
   };
 
   /// Reviews an untrusted discovered device with the global trust dialog, so
@@ -3261,12 +3394,13 @@ class LanDeviceTrustService extends GetxController
   /// other.
   Future<void> _syncUnifiedStateFrom(String deviceId) async {
     final LanPeerSession? session = _sessions[deviceId];
-    if (session is! LanUnifiedStateSession) {
+    if (session == null) {
       return;
     }
     final LanUnifiedStateService unifiedState =
         _unifiedStateOverride ?? lanUnifiedStateService;
-    if (allowsSync(deviceId, LanSharePermission.loginState)) {
+    if (session is LanUnifiedStateSession &&
+        allowsSync(deviceId, LanSharePermission.loginState)) {
       if (!userSetting.hasLoggedIn()) {
         try {
           final LanLoginStateSnapshot? snapshot = await requestLoginState(
@@ -3356,6 +3490,41 @@ class LanDeviceTrustService extends GetxController
         }
       } on Object catch (error) {
         _logSyncWarning('LAN application-settings sync failed: $error');
+      }
+    }
+    if (allowsSync(deviceId, LanSharePermission.syncAccountPool)) {
+      try {
+        final List<Map<String, dynamic>>? remoteEntries =
+            await requestAccountPool(sourceDeviceId: deviceId);
+        if (remoteEntries != null && remoteEntries.isNotEmpty) {
+          final int imported = await importAccountPoolFromLan(remoteEntries);
+          _logSyncInfo(
+            'LAN account-pool sync: imported $imported accounts from $deviceId',
+          );
+        }
+      } on Object catch (error) {
+        _logSyncWarning(
+          'LAN account-pool pull failed: ${error.runtimeType}',
+        );
+      }
+      try {
+        final List<Map<String, dynamic>> localEntries =
+            await exportAccountPoolForLan();
+        if (localEntries.isNotEmpty) {
+          final bool pushed = await pushAccountPoolToPeer(
+            deviceId,
+            localEntries,
+          );
+          _logSyncInfo(
+            pushed
+                ? 'LAN account-pool sync: pushed ${localEntries.length} accounts to $deviceId'
+                : 'LAN account-pool sync: push to $deviceId not supported',
+          );
+        }
+      } on Object catch (error) {
+        _logSyncWarning(
+          'LAN account-pool push failed: ${error.runtimeType}',
+        );
       }
     }
   }

@@ -291,7 +291,7 @@ public struct GalleryListView: View {
                 scrollTracker.pendingOffset = nil
                 lastLoadedFilterKey = filterKey
             }
-            await loadInitial(useCacheIfAvailable: source != .favorite && source != .history)
+            await loadInitial(useCacheIfAvailable: source != .history)
         }
     }
 

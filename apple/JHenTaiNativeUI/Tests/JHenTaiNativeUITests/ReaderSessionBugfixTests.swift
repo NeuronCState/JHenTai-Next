@@ -558,4 +558,150 @@ struct ReaderSessionBugfixTests {
         #expect(attempts.record(page: 7, translated: false, error: "OCR_FAILED") == .repeatedFailure)
         #expect(attempts.settledPages == [0, 2, 3, 5, 6, 7])
     }
+
+    @Test("Continuous resize anchor detects viewport size changes and skips cross-axis compensation")
+    func continuousResizeDetectionAndCompensationGuard() {
+        #expect(!ReaderContinuousResizeAnchor.sizeChanged(
+            from: .zero, to: CGSize(width: 800, height: 600)
+        ))
+        #expect(!ReaderContinuousResizeAnchor.sizeChanged(
+            from: CGSize(width: 800, height: 600), to: CGSize(width: 800.5, height: 600.4)
+        ))
+        #expect(ReaderContinuousResizeAnchor.sizeChanged(
+            from: CGSize(width: 393, height: 852), to: CGSize(width: 852, height: 393)
+        ))
+        #expect(ReaderContinuousResizeAnchor.sizeChanged(
+            from: CGSize(width: 800, height: 600), to: CGSize(width: 1000, height: 600)
+        ))
+
+        // Active resize always skips single-item compensation.
+        #expect(ReaderContinuousResizeAnchor.shouldSkipSingleItemCompensation(
+            isViewportResizing: true,
+            previousCrossAxisLength: 800,
+            currentCrossAxisLength: 800,
+            expectedViewportCrossAxisLength: 800
+        ))
+        // Cross-axis changed (width grew in vertical mode) -> resize, not image aspect ratio change.
+        #expect(ReaderContinuousResizeAnchor.shouldSkipSingleItemCompensation(
+            isViewportResizing: false,
+            previousCrossAxisLength: 800,
+            currentCrossAxisLength: 1000,
+            expectedViewportCrossAxisLength: 1000
+        ))
+        // Stale frame whose width does not yet match viewport width.
+        #expect(ReaderContinuousResizeAnchor.shouldSkipSingleItemCompensation(
+            isViewportResizing: false,
+            previousCrossAxisLength: 800,
+            currentCrossAxisLength: 800,
+            expectedViewportCrossAxisLength: 1000
+        ))
+        // Genuine single-item aspect ratio change at constant viewport width still compensates.
+        #expect(!ReaderContinuousResizeAnchor.shouldSkipSingleItemCompensation(
+            isViewportResizing: false,
+            previousCrossAxisLength: 800,
+            currentCrossAxisLength: 800,
+            expectedViewportCrossAxisLength: 800
+        ))
+    }
+
+    @Test("Continuous resize anchor preserves relative page position across vertical and horizontal resizes")
+    func continuousResizeAnchorRestoresRelativePosition() {
+        // Vertical: page 9 scrolled 30% past top (minY = -300, height = 1000).
+        let verticalAnchor = ReaderContinuousResizeAnchor.capture(
+            pageIndex: 9,
+            frame: CGRect(x: 0, y: -300, width: 600, height: 1000),
+            viewportLength: 800,
+            isVertical: true,
+            isAtStart: false,
+            isAtEnd: false
+        )
+        #expect(verticalAnchor.pageIndex == 9)
+        #expect(abs((verticalAnchor.leadingFraction ?? -1) - 0.3) < 0.001)
+
+        // After doubling width, page 9 height doubles to 2000; stale offset leaves it at minY = +200.
+        // Desired minY = -0.3 * 2000 = -600 -> delta = +800 -> target = 9000 + 800 = 9800.
+        let verticalTarget = verticalAnchor.targetOffset(
+            currentOffset: 9000,
+            contentLength: 30000,
+            viewportLength: 800,
+            itemFrame: CGRect(x: 0, y: 200, width: 1200, height: 2000),
+            isVertical: true
+        )
+        #expect(verticalTarget == 9800)
+
+        // When already aligned within tolerance, no redundant scroll adjustment is issued.
+        #expect(verticalAnchor.targetOffset(
+            currentOffset: 9800,
+            contentLength: 30000,
+            viewportLength: 800,
+            itemFrame: CGRect(x: 0, y: -601, width: 1200, height: 2000),
+            isVertical: true
+        ) == nil)
+
+        // Horizontal LTR: page 4 begins 25% into the viewport (minX = 200 in 800pt wide viewport).
+        let horizontalAnchor = ReaderContinuousResizeAnchor.capture(
+            pageIndex: 4,
+            frame: CGRect(x: 200, y: 0, width: 500, height: 700),
+            viewportLength: 800,
+            isVertical: false,
+            isAtStart: false,
+            isAtEnd: false
+        )
+        #expect(abs((horizontalAnchor.viewportFraction ?? -1) - 0.25) < 0.001)
+
+        // Resized to 1200pt wide: desired minX = 0.25 * 1200 = 300.
+        // Item drifted to minX = 100 -> delta = -200 -> target = 2000 - 200 = 1800.
+        let horizontalTarget = horizontalAnchor.targetOffset(
+            currentOffset: 2000,
+            contentLength: 10000,
+            viewportLength: 1200,
+            itemFrame: CGRect(x: 100, y: 0, width: 650, height: 900),
+            isVertical: false
+        )
+        #expect(horizontalTarget == 1800)
+
+        // Start and end boundaries clamp cleanly even when content fits in the resized viewport.
+        let startAnchor = ReaderContinuousResizeAnchor.capture(
+            pageIndex: 0, frame: nil, viewportLength: 800, isVertical: true, isAtStart: true, isAtEnd: false
+        )
+        #expect(startAnchor.targetOffset(
+            currentOffset: 120,
+            contentLength: 2000,
+            viewportLength: 800,
+            leadingInset: 50,
+            itemFrame: .zero,
+            isVertical: true
+        ) == -50)
+
+        let endAnchor = ReaderContinuousResizeAnchor.capture(
+            pageIndex: 5, frame: nil, viewportLength: 800, isVertical: true, isAtStart: false, isAtEnd: true
+        )
+        #expect(endAnchor.targetOffset(
+            currentOffset: 1000,
+            contentLength: 2500,
+            viewportLength: 800,
+            itemFrame: .zero,
+            isVertical: true
+        ) == 1700)
+        #expect(endAnchor.targetOffset(
+            currentOffset: 100,
+            contentLength: 600,
+            viewportLength: 800,
+            itemFrame: .zero,
+            isVertical: true
+        ) == 0)
+    }
+
+    @MainActor
+    @Test("Viewport zoom controller clamps offset when window shrinks or rotates")
+    func viewportZoomClampsOffsetOnResize() {
+        let controller = ReaderViewportZoomController()
+        controller.updateViewportSize(CGSize(width: 1000, height: 800))
+        controller.scale = 2.0
+        controller.offset = CGSize(width: 480, height: 380)
+
+        controller.updateViewportSize(CGSize(width: 400, height: 600))
+        #expect(controller.viewportSize == CGSize(width: 400, height: 600))
+        #expect(controller.offset == CGSize(width: 200, height: 300))
+    }
 }

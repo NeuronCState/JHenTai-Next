@@ -17,6 +17,7 @@ import 'package:flutter/foundation.dart' show VoidCallback, visibleForTesting;
 import 'package:flutter/widgets.dart'
     show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 import 'package:get/get.dart' show RxInterface, Worker, everAll;
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/model/image_translation.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
@@ -2430,6 +2431,7 @@ class LanSharingRuntime
         'name': trustService.localDisplayName,
         'pk': trustService.localIdentityPublicKey,
         'fp': trustService.localIdentityFingerprint,
+        if (isLiteEdition) 'lite': '1',
         // Kept short: Android rejects TXT entries of 255 bytes or more, and
         // the session capabilities are negotiated in `hello` anyway.
         'caps': <String>[
@@ -2588,6 +2590,7 @@ class LanSharingRuntime
               .split(',')
               .where((String capability) => capability.isNotEmpty)
               .toSet(),
+      isLiteEdition: service.attributes['lite'] == '1',
     );
   }
 
@@ -3065,6 +3068,7 @@ class LanSharingRuntime
         'ephemeralPublicKey': _encodeBytes(ephemeralPublic.bytes),
         'nonce': _randomBase64Url(32),
         'capabilities': _sessionCapabilities,
+        'isLiteEdition': isLiteEdition,
       };
       final List<int> clientSignature = await trustService.signChallenge(
         utf8.encode(LanProtocolV2.canonicalJson(clientHello)),
@@ -3098,6 +3102,10 @@ class LanSharingRuntime
       )) {
         throw const FormatException('LAN v2 server hello signature invalid');
       }
+      trustService.recordPeerEdition(
+        peer.deviceId,
+        isLiteEdition: serverHello['isLiteEdition'] == true,
+      );
       final List<int> clientNonce = _decodeBytes(
         clientHello['nonce'] as String,
       );
@@ -3730,6 +3738,7 @@ class LanSharingRuntime
               .whereType<String>(),
           _sessionCapabilities,
         ),
+        'isLiteEdition': isLiteEdition,
       };
       final List<int> serverSignature = await trustService.signChallenge(
         utf8.encode(LanProtocolV2.canonicalJson(serverHello)),
@@ -3796,6 +3805,10 @@ class LanSharingRuntime
         'type': 'auth_ack',
         'capabilities': serverHello['capabilities'],
       });
+      trustService.recordPeerEdition(
+        deviceId,
+        isLiteEdition: clientHello['isLiteEdition'] == true,
+      );
       trustService.registerInboundSession(deviceId);
       inboundRegistered = true;
       final int listenPort = (auth['serverPort'] as num?)?.toInt() ?? 0;
@@ -4081,6 +4094,10 @@ class LanSharingRuntime
         await _handleV2UploadLogs(channel, deviceId, requestId, message);
       } else if (operation == 'push_login_state') {
         await _handleV2PushLoginState(channel, deviceId, requestId, message);
+      } else if (operation == 'account_pool') {
+        await _handleV2AccountPool(channel, deviceId, requestId);
+      } else if (operation == 'push_account_pool') {
+        await _handleV2PushAccountPool(channel, deviceId, requestId, message);
       } else if (operation == 'translation_result') {
         await _handleV2TranslationResult(
           channel,
@@ -5088,6 +5105,106 @@ class LanSharingRuntime
         'type': 'response',
         'id': requestId,
         'op': 'push_login_state',
+        'ok': false,
+        'error': 'import_failed',
+      });
+    }
+  }
+
+  Future<void> _handleV2AccountPool(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null ||
+        !device.permissions.contains(LanSharePermission.syncAccountPool)) {
+      log.warning(
+        'LAN account_pool denied for $deviceId '
+        '(permission_denied, device=${device != null})',
+      );
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'account_pool',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    try {
+      final List<Map<String, dynamic>> entries =
+          await trustService.exportAccountPoolForLan();
+      log.info(
+        'LAN account_pool served to $deviceId: ${entries.length} accounts',
+      );
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'account_pool',
+        'ok': true,
+        'data': <String, dynamic>{'entries': entries},
+      });
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'account_pool',
+        'ok': false,
+        'error': 'export_failed',
+      });
+    }
+  }
+
+  Future<void> _handleV2PushAccountPool(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null ||
+        !device.permissions.contains(LanSharePermission.syncAccountPool)) {
+      log.warning(
+        'LAN push_account_pool denied for $deviceId '
+        '(permission_denied, device=${device != null})',
+      );
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'push_account_pool',
+        'ok': false,
+        'error': 'permission_denied',
+      });
+      return;
+    }
+    try {
+      final Map<String, dynamic> params = Map<String, dynamic>.from(
+        request['params'] as Map? ?? const <String, dynamic>{},
+      );
+      final List<Map<String, dynamic>> entries =
+          (params['entries'] as List? ?? const <dynamic>[])
+              .whereType<Map>()
+              .map((Map item) => Map<String, dynamic>.from(item))
+              .toList(growable: false);
+      final int imported = await trustService.importAccountPoolFromLan(entries);
+      log.info(
+        'LAN push_account_pool from $deviceId: imported $imported accounts',
+      );
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'push_account_pool',
+        'ok': true,
+        'data': <String, dynamic>{'imported': imported},
+      });
+    } on Object catch (error) {
+      _logV2HandlerFailure(error);
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'push_account_pool',
         'ok': false,
         'error': 'import_failed',
       });
@@ -7351,6 +7468,7 @@ class _WebSocketLanPeerSession
         LanIndexedCacheSession,
         LanUnifiedStateSession,
         LanApplicationSettingsSession,
+        LanAccountPoolSession,
         LanTranslationResultsSession,
         LanComputeArtifactSession,
         LanComputeSession,
@@ -7382,6 +7500,8 @@ class _WebSocketLanPeerSession
   final LanPendingRequestRegistry<LanUnifiedStatePayload?> _pendingUnifiedState;
   final LanPendingRequestRegistry<LanApplicationSettingsPayload?>
       _pendingApplicationSettings;
+  final LanPendingRequestRegistry<List<Map<String, dynamic>>?>
+      _pendingAccountPools;
   final LanPendingRequestRegistry<LanSharedTranslationResult?>
       _pendingTranslationResults;
   final LanPendingRequestRegistry<List<int>?> _pendingComputeArtifacts;
@@ -7493,6 +7613,11 @@ class _WebSocketLanPeerSession
            ),
        _pendingApplicationSettings =
            LanPendingRequestRegistry<LanApplicationSettingsPayload?>(
+             timerScheduler: timerScheduler,
+             timeout: LanSharingRuntime.pendingRequestTimeout,
+           ),
+       _pendingAccountPools =
+           LanPendingRequestRegistry<List<Map<String, dynamic>>?>(
              timerScheduler: timerScheduler,
              timeout: LanSharingRuntime.pendingRequestTimeout,
            ),
@@ -7668,6 +7793,7 @@ class _WebSocketLanPeerSession
       _pendingStreamUrls.completeAll(null);
       _pendingUnifiedState.completeAll(null);
       _pendingApplicationSettings.completeAll(null);
+      _pendingAccountPools.completeAll(null);
       _pendingTranslationResults.completeAll(null);
       _pendingComputeArtifacts.completeAll(null);
       _pendingRemoteModels.completeAll(null);
@@ -8609,6 +8735,50 @@ class _WebSocketLanPeerSession
   }
 
   @override
+  Future<List<Map<String, dynamic>>?> requestAccountPool() {
+    if (_secureSession == null ||
+        !_capabilities.contains(LanProtocolV2.accountPoolCapability)) {
+      return Future<List<Map<String, dynamic>>?>.value();
+    }
+    final String id = 'p${++_nextRequestId}';
+    final Future<List<Map<String, dynamic>>?> future = _pendingAccountPools
+        .register(id, timeoutValue: null);
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'account_pool',
+        'params': const <String, dynamic>{},
+      },
+      onError: () => _pendingAccountPools.complete(id, null),
+    );
+    return future;
+  }
+
+  @override
+  Future<bool> pushAccountPool(List<Map<String, dynamic>> entries) {
+    if (_secureSession == null ||
+        !_capabilities.contains(LanProtocolV2.accountPoolCapability)) {
+      return Future<bool>.value(false);
+    }
+    final String id = 'p${++_nextRequestId}';
+    final Future<bool> future = _pendingDownloads.register(
+      id,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'push_account_pool',
+        'params': <String, dynamic>{'entries': entries},
+      },
+      onError: () => _pendingDownloads.complete(id, false),
+    );
+    return future;
+  }
+
+  @override
   Future<LanApplicationSettingsPayload?> requestApplicationSettings() {
     if (_secureSession == null ||
         !_capabilities.contains('applicationSettingsV1')) {
@@ -8891,6 +9061,8 @@ class _WebSocketLanPeerSession
         _pendingUnifiedState.complete(id, null);
       } else if (op == 'application_settings') {
         _pendingApplicationSettings.complete(id, null);
+      } else if (op == 'account_pool') {
+        _pendingAccountPools.complete(id, null);
       } else if (op == 'translation_result') {
         _pendingTranslationResults.complete(id, null);
       } else if (op == 'compute_get_artifact') {
@@ -8919,6 +9091,7 @@ class _WebSocketLanPeerSession
       } else if (op == 'download_gallery' ||
           op == 'push_history' ||
           op == 'push_login_state' ||
+          op == 'push_account_pool' ||
           op == 'download_ai_model' ||
           op == 'delete_ai_model' ||
           op == 'select_ai_model') {
@@ -8963,6 +9136,19 @@ class _WebSocketLanPeerSession
             )
             : null,
       );
+    } else if (op == 'account_pool') {
+      final Map<String, dynamic>? data =
+          message['data'] is Map
+              ? Map<String, dynamic>.from(message['data'] as Map)
+              : null;
+      final List<Map<String, dynamic>>? entries =
+          data?['entries'] is List
+              ? (data!['entries'] as List)
+                  .whereType<Map>()
+                  .map((Map item) => Map<String, dynamic>.from(item))
+                  .toList(growable: false)
+              : null;
+      _pendingAccountPools.complete(id, entries);
     } else if (op == 'translation_result') {
       final Map<String, dynamic>? data =
           message['data'] is Map
@@ -9119,6 +9305,7 @@ class _WebSocketLanPeerSession
     } else if (op == 'download_gallery' ||
         op == 'push_history' ||
         op == 'push_login_state' ||
+        op == 'push_account_pool' ||
         op == 'download_ai_model' ||
         op == 'delete_ai_model' ||
         op == 'select_ai_model') {

@@ -388,6 +388,7 @@ public struct ReaderView: View {
                         }
                     }
                     .onChange(of: activeMode) { _, _ in
+                        scrollTracker.suppressPagedSelection()
                         resetViewportZoom(animated: false)
                     }
                 }
@@ -578,6 +579,7 @@ public struct ReaderView: View {
         .animation(.easeInOut(duration: 0.2), value: isHUDVisible)
         #if os(macOS)
         .focusable()
+        .focusEffectDisabled()
         .focused($keyboardFocused)
         .onKeyPress(.leftArrow) {
             guard enableKeyboardNavigation, !isClientLocked else { return .ignored }
@@ -717,8 +719,11 @@ public struct ReaderView: View {
         .onAppear {
             volumeKeyContext.duo = duo
         }
-        .onChange(of: duo) { _, metrics in
+        .onChange(of: duo) { oldMetrics, metrics in
             volumeKeyContext.duo = metrics
+            if ReaderContinuousResizeAnchor.sizeChanged(from: oldMetrics.viewportSize, to: metrics.viewportSize) {
+                scrollTracker.suppressPagedSelection()
+            }
             guard hasLoadedSessionSettings, !suppressReadSettingPersistence else { return }
             normalizeCurrentPageIfNeeded()
         }
@@ -732,6 +737,7 @@ public struct ReaderView: View {
             speechPlayer.stop()
             Task { _ = try? await client.stopSpeech() }
             verticalJumpTask?.cancel()
+            scrollTracker.reset()
             pageWarmingTask?.cancel()
             pageWarmingTask = nil
             thumbnailWarmingTask?.cancel()
@@ -831,6 +837,7 @@ public struct ReaderView: View {
             normalizeCurrentPageIfNeeded()
         }
         .onChange(of: displayFirstPageAlone) { _, enabled in
+            scrollTracker.suppressPagedSelection()
             if !suppressReadSettingPersistence {
                 normalizeCurrentPageIfNeeded()
             }
@@ -889,7 +896,8 @@ public struct ReaderView: View {
             TabView(selection: Binding(
                 get: { spreadIndex },
                 set: { next in
-                    guard spreads.indices.contains(next),
+                    guard Date() >= scrollTracker.pagedSelectionSuppressUntil,
+                          spreads.indices.contains(next),
                           let leadPage = spreads[next].min(),
                           !spreads[next].contains(currentPage) else { return }
                     currentPage = leadPage
@@ -1007,9 +1015,30 @@ public struct ReaderView: View {
                                 )
                             } action: { frame in
                                 let previousHeight = scrollTracker.itemLengths[index]
+                                let previousCrossWidth = scrollTracker.itemCrossLengths[index]
                                 scrollTracker.itemLengths[index] = frame.height
+                                scrollTracker.itemCrossLengths[index] = frame.width
                                 scrollTracker.frames[index] = frame
-                                if let previousHeight,
+                                let skipCompensation = ReaderContinuousResizeAnchor.shouldSkipSingleItemCompensation(
+                                    isViewportResizing: scrollTracker.isViewportResizing,
+                                    previousCrossAxisLength: previousCrossWidth,
+                                    currentCrossAxisLength: frame.width,
+                                    expectedViewportCrossAxisLength: viewportWidth
+                                )
+                                if scrollTracker.isViewportResizing,
+                                   let anchor = scrollTracker.resizeAnchor,
+                                   index == anchor.pageIndex,
+                                   abs(frame.width - viewportWidth) <= 2.5 {
+                                    restoreContinuousResizeAnchor(
+                                        proxy: proxy,
+                                        isVertical: true,
+                                        allowProxyFallbackOnStaleFrame: false
+                                    )
+                                    publishContinuousVisiblePages()
+                                    return
+                                }
+                                if !skipCompensation,
+                                   let previousHeight,
                                    index < currentPage,
                                    pendingVerticalJump == nil,
                                    scrollTracker.scrollPhase != .interacting,
@@ -1031,7 +1060,7 @@ public struct ReaderView: View {
                                         return
                                     }
                                 }
-                                if pendingVerticalJump != nil {
+                                if pendingVerticalJump != nil, !scrollTracker.isViewportResizing {
                                     reconcileContinuousCurrentPage()
                                     publishContinuousVisiblePages()
                                 }
@@ -1045,6 +1074,7 @@ public struct ReaderView: View {
                                 cancelOffscreenPageLoad(index)
                                 scrollTracker.frames.removeValue(forKey: index)
                                 scrollTracker.itemLengths.removeValue(forKey: index)
+                                scrollTracker.itemCrossLengths.removeValue(forKey: index)
                                 publishContinuousVisiblePages()
                             }
                         }
@@ -1056,6 +1086,7 @@ public struct ReaderView: View {
                     scrollTracker.scrollPhase = newPhase
                     if newPhase == .interacting {
                         scrollTracker.pendingTargetOffsetY = nil
+                        scrollTracker.clearResizeLock()
                     }
                 }
                 .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
@@ -1069,6 +1100,18 @@ public struct ReaderView: View {
                         contentInsets: geo.contentInsets
                     )
                 } action: { _, snapshot in
+                    let previousGeometry = scrollTracker.geometry
+                    let containerChanged = previousGeometry.map {
+                        ReaderContinuousResizeAnchor.sizeChanged(from: $0.containerSize, to: snapshot.containerSize)
+                    } ?? false
+                    if containerChanged, let previousGeometry {
+                        handleContinuousViewportResize(
+                            oldSize: previousGeometry.containerSize,
+                            newSize: snapshot.containerSize,
+                            proxy: proxy,
+                            isVertical: true
+                        )
+                    }
                     let offsetMoved: Bool = {
                         guard let last = scrollTracker.lastObservedOffset else { return false }
                         return abs(snapshot.contentOffset.y - last.y) > 0.5
@@ -1080,16 +1123,27 @@ public struct ReaderView: View {
                         scrollTracker.pendingTargetOffsetY = nil
                     }
                     guard continuousScrollArmed else { return }
-                    if pendingVerticalJump != nil
+                    if !scrollTracker.isViewportResizing,
+                       scrollTracker.resizeAnchor == nil,
+                       (pendingVerticalJump != nil
                         || ((offsetMoved || scrollTracker.scrollPhase.isScrolling)
-                            && Date() >= scrollTracker.suppressReconcileUntil) {
+                            && Date() >= scrollTracker.suppressReconcileUntil)) {
                         reconcileContinuousCurrentPage()
                     }
                     publishContinuousVisiblePages()
                 }
+                .onChange(of: viewportProxy.size) { oldSize, newSize in
+                    handleContinuousViewportResize(
+                        oldSize: oldSize,
+                        newSize: newSize,
+                        proxy: proxy,
+                        isVertical: true
+                    )
+                }
                 .scrollEdgeEffectHidden(true, for: [.top, .bottom])
                 .onAppear {
                     continuousScrollArmed = false
+                    scrollTracker.lastViewportSize = viewportProxy.size
                     if currentPage > 0 {
                         armContinuousJump(to: currentPage)
                     }
@@ -1134,9 +1188,30 @@ public struct ReaderView: View {
                                 )
                             } action: { frame in
                                 let previousWidth = scrollTracker.itemLengths[index]
+                                let previousCrossHeight = scrollTracker.itemCrossLengths[index]
                                 scrollTracker.itemLengths[index] = frame.width
+                                scrollTracker.itemCrossLengths[index] = frame.height
                                 scrollTracker.frames[index] = frame
-                                if !activeMode.isRTL,
+                                let skipCompensation = ReaderContinuousResizeAnchor.shouldSkipSingleItemCompensation(
+                                    isViewportResizing: scrollTracker.isViewportResizing,
+                                    previousCrossAxisLength: previousCrossHeight,
+                                    currentCrossAxisLength: frame.height,
+                                    expectedViewportCrossAxisLength: viewportHeight
+                                )
+                                if scrollTracker.isViewportResizing,
+                                   let anchor = scrollTracker.resizeAnchor,
+                                   index == anchor.pageIndex,
+                                   abs(frame.height - viewportHeight) <= 2.5 {
+                                    restoreContinuousResizeAnchor(
+                                        proxy: proxy,
+                                        isVertical: false,
+                                        allowProxyFallbackOnStaleFrame: false
+                                    )
+                                    publishContinuousVisiblePages()
+                                    return
+                                }
+                                if !skipCompensation,
+                                   !activeMode.isRTL,
                                    let previousWidth,
                                    index < currentPage,
                                    pendingVerticalJump == nil,
@@ -1159,7 +1234,7 @@ public struct ReaderView: View {
                                         return
                                     }
                                 }
-                                if pendingVerticalJump != nil {
+                                if pendingVerticalJump != nil, !scrollTracker.isViewportResizing {
                                     reconcileContinuousCurrentPage()
                                     publishContinuousVisiblePages()
                                 }
@@ -1173,6 +1248,7 @@ public struct ReaderView: View {
                                 cancelOffscreenPageLoad(index)
                                 scrollTracker.frames.removeValue(forKey: index)
                                 scrollTracker.itemLengths.removeValue(forKey: index)
+                                scrollTracker.itemCrossLengths.removeValue(forKey: index)
                                 publishContinuousVisiblePages()
                             }
                         }
@@ -1184,6 +1260,7 @@ public struct ReaderView: View {
                     scrollTracker.scrollPhase = newPhase
                     if newPhase == .interacting {
                         scrollTracker.pendingTargetOffsetX = nil
+                        scrollTracker.clearResizeLock()
                     }
                 }
                 .onScrollGeometryChange(for: ScrollGeometrySnapshot.self) { geo in
@@ -1197,6 +1274,18 @@ public struct ReaderView: View {
                         contentInsets: geo.contentInsets
                     )
                 } action: { _, snapshot in
+                    let previousGeometry = scrollTracker.geometry
+                    let containerChanged = previousGeometry.map {
+                        ReaderContinuousResizeAnchor.sizeChanged(from: $0.containerSize, to: snapshot.containerSize)
+                    } ?? false
+                    if containerChanged, let previousGeometry {
+                        handleContinuousViewportResize(
+                            oldSize: previousGeometry.containerSize,
+                            newSize: snapshot.containerSize,
+                            proxy: proxy,
+                            isVertical: false
+                        )
+                    }
                     let offsetMoved: Bool = {
                         guard let last = scrollTracker.lastObservedOffset else { return false }
                         return abs(snapshot.contentOffset.x - last.x) > 0.5
@@ -1208,17 +1297,28 @@ public struct ReaderView: View {
                         scrollTracker.pendingTargetOffsetX = nil
                     }
                     guard continuousScrollArmed else { return }
-                    if pendingVerticalJump != nil
+                    if !scrollTracker.isViewportResizing,
+                       scrollTracker.resizeAnchor == nil,
+                       (pendingVerticalJump != nil
                         || ((offsetMoved || scrollTracker.scrollPhase.isScrolling)
-                            && Date() >= scrollTracker.suppressReconcileUntil) {
+                            && Date() >= scrollTracker.suppressReconcileUntil)) {
                         reconcileContinuousCurrentPage()
                     }
                     publishContinuousVisiblePages()
+                }
+                .onChange(of: viewportProxy.size) { oldSize, newSize in
+                    handleContinuousViewportResize(
+                        oldSize: oldSize,
+                        newSize: newSize,
+                        proxy: proxy,
+                        isVertical: false
+                    )
                 }
                 .environment(\.layoutDirection, activeMode.isRTL ? .rightToLeft : .leftToRight)
                 .scrollEdgeEffectHidden(true, for: [.leading, .trailing, .top, .bottom])
                 .onAppear {
                     continuousScrollArmed = false
+                    scrollTracker.lastViewportSize = viewportProxy.size
                     if currentPage > 0 {
                         armContinuousJump(to: currentPage)
                     }
@@ -1877,48 +1977,193 @@ public struct ReaderView: View {
         }
     }
 
+    private func isContinuousFramesAtStart(snapshot: ScrollGeometrySnapshot, isVertical: Bool) -> Bool {
+        let viewportLength = max(1, isVertical ? snapshot.containerSize.height : snapshot.containerSize.width)
+        guard let firstFrame = scrollTracker.frames[0] else { return false }
+        if isVertical {
+            return firstFrame.minY >= snapshot.contentInsets.top - 2
+                && firstFrame.minY <= snapshot.contentInsets.top + 4
+        } else if activeMode.isRTL {
+            let trailingEdge = viewportLength - snapshot.contentInsets.trailing
+            return firstFrame.maxX >= trailingEdge - 4 && firstFrame.maxX <= trailingEdge + 2
+        } else {
+            return firstFrame.minX >= snapshot.contentInsets.leading - 2
+                && firstFrame.minX <= snapshot.contentInsets.leading + 4
+        }
+    }
+
+    private func isContinuousFramesAtEnd(snapshot: ScrollGeometrySnapshot, isVertical: Bool) -> Bool {
+        guard totalPages > 1,
+              let lastFrame = scrollTracker.frames[totalPages - 1] else {
+            return false
+        }
+        let viewportLength = max(1, isVertical ? snapshot.containerSize.height : snapshot.containerSize.width)
+        let contentLength = isVertical ? snapshot.contentSize.height : snapshot.contentSize.width
+        guard contentLength > viewportLength + 4 else { return false }
+        if isVertical {
+            let bottomEdge = viewportLength - snapshot.contentInsets.bottom
+            return lastFrame.maxY <= bottomEdge + 2 && lastFrame.maxY >= bottomEdge - 4
+        } else if activeMode.isRTL {
+            return lastFrame.minX >= snapshot.contentInsets.leading - 2
+                && lastFrame.minX <= snapshot.contentInsets.leading + 4
+        } else {
+            let trailingEdge = viewportLength - snapshot.contentInsets.trailing
+            return lastFrame.maxX <= trailingEdge + 2 && lastFrame.maxX >= trailingEdge - 4
+        }
+    }
+
+    private func handleContinuousViewportResize(
+        oldSize: CGSize,
+        newSize: CGSize,
+        proxy: ScrollViewProxy,
+        isVertical: Bool
+    ) {
+        let previousSize = scrollTracker.lastViewportSize ?? oldSize
+        guard ReaderContinuousResizeAnchor.sizeChanged(from: previousSize, to: newSize) else {
+            if scrollTracker.lastViewportSize == nil, newSize.width > 1, newSize.height > 1 {
+                scrollTracker.lastViewportSize = newSize
+            }
+            return
+        }
+        scrollTracker.lastViewportSize = newSize
+        guard continuousScrollArmed,
+              let snapshot = scrollTracker.geometry,
+              !scrollTracker.frames.isEmpty else {
+            return
+        }
+        if scrollTracker.resizeAnchor == nil {
+            let anchorPage = max(0, min(totalPages - 1, pendingVerticalJump ?? currentPage))
+            let viewportLength = max(1, isVertical ? snapshot.containerSize.height : snapshot.containerSize.width)
+            scrollTracker.resizeAnchor = ReaderContinuousResizeAnchor.capture(
+                pageIndex: anchorPage,
+                frame: scrollTracker.frames[anchorPage],
+                viewportLength: viewportLength,
+                isVertical: isVertical,
+                isAtStart: isContinuousFramesAtStart(snapshot: snapshot, isVertical: isVertical),
+                isAtEnd: isContinuousFramesAtEnd(snapshot: snapshot, isVertical: isVertical)
+            )
+        }
+        scrollTracker.isViewportResizing = true
+        scrollTracker.pendingTargetOffsetY = nil
+        scrollTracker.pendingTargetOffsetX = nil
+        scrollTracker.suppressReconcileUntil = Date().addingTimeInterval(0.45)
+
+        scrollTracker.resizeSettleTask?.cancel()
+        scrollTracker.resizeSettleTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, scrollTracker.isViewportResizing else { return }
+            restoreContinuousResizeAnchor(
+                proxy: proxy,
+                isVertical: isVertical,
+                allowProxyFallbackOnStaleFrame: false
+            )
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            restoreContinuousResizeAnchor(
+                proxy: proxy,
+                isVertical: isVertical,
+                allowProxyFallbackOnStaleFrame: true
+            )
+            scrollTracker.isViewportResizing = false
+            scrollTracker.resizeAnchor = nil
+            scrollTracker.suppressReconcileUntil = Date().addingTimeInterval(0.15)
+            scrollTracker.resizeSettleTask = nil
+        }
+    }
+
+    private func restoreContinuousResizeAnchor(
+        proxy: ScrollViewProxy,
+        isVertical: Bool,
+        allowProxyFallbackOnStaleFrame: Bool
+    ) {
+        guard let anchor = scrollTracker.resizeAnchor,
+              anchor.pageIndex >= 0,
+              anchor.pageIndex < totalPages else {
+            return
+        }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+
+        if !isVertical && activeMode.isRTL {
+            let unit: UnitPoint = anchor.isAtStart ? .trailing : (anchor.isAtEnd ? .leading : .center)
+            withTransaction(tx) {
+                proxy.scrollTo(anchor.pageIndex, anchor: unit)
+            }
+            return
+        }
+
+        guard let snapshot = scrollTracker.geometry,
+              let itemFrame = scrollTracker.frames[anchor.pageIndex] else {
+            let unit: UnitPoint = isVertical
+                ? (anchor.isAtStart ? .top : (anchor.isAtEnd ? .bottom : .top))
+                : (anchor.isAtStart ? .leading : (anchor.isAtEnd ? .trailing : .center))
+            withTransaction(tx) {
+                proxy.scrollTo(anchor.pageIndex, anchor: unit)
+            }
+            return
+        }
+
+        if let expected = scrollTracker.lastViewportSize {
+            let crossMatches = isVertical
+                ? abs(itemFrame.width - expected.width) <= 2.5
+                : abs(itemFrame.height - expected.height) <= 2.5
+            if !crossMatches {
+                if allowProxyFallbackOnStaleFrame {
+                    let unit: UnitPoint = isVertical
+                        ? (anchor.isAtStart ? .top : (anchor.isAtEnd ? .bottom : .top))
+                        : (anchor.isAtStart ? .leading : (anchor.isAtEnd ? .trailing : .center))
+                    withTransaction(tx) {
+                        proxy.scrollTo(anchor.pageIndex, anchor: unit)
+                    }
+                }
+                return
+            }
+        }
+
+        let currentOffset = isVertical ? snapshot.contentOffset.y : snapshot.contentOffset.x
+        if !allowProxyFallbackOnStaleFrame {
+            let pendingTarget = isVertical ? scrollTracker.pendingTargetOffsetY : scrollTracker.pendingTargetOffsetX
+            if let pendingTarget, abs(currentOffset - pendingTarget) > 2 {
+                return
+            }
+        }
+
+        let targetOffset = anchor.targetOffset(
+            currentOffset: currentOffset,
+            contentLength: isVertical ? snapshot.contentSize.height : snapshot.contentSize.width,
+            viewportLength: isVertical ? snapshot.containerSize.height : snapshot.containerSize.width,
+            leadingInset: isVertical ? snapshot.contentInsets.top : snapshot.contentInsets.leading,
+            trailingInset: isVertical ? snapshot.contentInsets.bottom : snapshot.contentInsets.trailing,
+            itemFrame: itemFrame,
+            isVertical: isVertical
+        )
+        guard let targetOffset else { return }
+
+        scrollTracker.suppressReconcileUntil = Date().addingTimeInterval(0.25)
+        withTransaction(tx) {
+            if isVertical {
+                scrollTracker.pendingTargetOffsetY = targetOffset
+                verticalScrollPosition.scrollTo(y: targetOffset)
+            } else {
+                scrollTracker.pendingTargetOffsetX = targetOffset
+                horizontalScrollPosition.scrollTo(x: targetOffset)
+            }
+        }
+    }
+
     private func reconcileContinuousCurrentPage() {
         guard activeMode == .vertical || activeMode.isHorizontalContinuous,
               !isScrubbingSlider,
+              !scrollTracker.isViewportResizing,
+              scrollTracker.resizeAnchor == nil,
               let snapshot = scrollTracker.geometry,
               !scrollTracker.frames.isEmpty else {
             return
         }
         let isVertical = activeMode == .vertical
         let viewportLength = max(1, isVertical ? snapshot.containerSize.height : snapshot.containerSize.width)
-
-        let isAtStart: Bool = {
-            guard let firstFrame = scrollTracker.frames[0] else { return false }
-            if isVertical {
-                return firstFrame.minY >= snapshot.contentInsets.top - 2
-                    && firstFrame.minY <= snapshot.contentInsets.top + 4
-            } else if activeMode.isRTL {
-                let trailingEdge = viewportLength - snapshot.contentInsets.trailing
-                return firstFrame.maxX >= trailingEdge - 4 && firstFrame.maxX <= trailingEdge + 2
-            } else {
-                return firstFrame.minX >= snapshot.contentInsets.leading - 2
-                    && firstFrame.minX <= snapshot.contentInsets.leading + 4
-            }
-        }()
-
-        let isAtEnd: Bool = {
-            guard totalPages > 1,
-                  let lastFrame = scrollTracker.frames[totalPages - 1] else {
-                return false
-            }
-            let contentLength = isVertical ? snapshot.contentSize.height : snapshot.contentSize.width
-            guard contentLength > viewportLength + 4 else { return false }
-            if isVertical {
-                let bottomEdge = viewportLength - snapshot.contentInsets.bottom
-                return lastFrame.maxY <= bottomEdge + 2 && lastFrame.maxY >= bottomEdge - 4
-            } else if activeMode.isRTL {
-                return lastFrame.minX >= snapshot.contentInsets.leading - 2
-                    && lastFrame.minX <= snapshot.contentInsets.leading + 4
-            } else {
-                let trailingEdge = viewportLength - snapshot.contentInsets.trailing
-                return lastFrame.maxX <= trailingEdge + 2 && lastFrame.maxX >= trailingEdge - 4
-            }
-        }()
+        let isAtStart = isContinuousFramesAtStart(snapshot: snapshot, isVertical: isVertical)
+        let isAtEnd = isContinuousFramesAtEnd(snapshot: snapshot, isVertical: isVertical)
 
         guard let resolved = ReaderVisiblePageResolver.dominantPage(
             frames: scrollTracker.frames,
@@ -3596,6 +3841,7 @@ private struct ScrollGeometrySnapshot: Equatable, Sendable {
 private final class ContinuousScrollTracker {
     var frames: [Int: CGRect] = [:]
     var itemLengths: [Int: CGFloat] = [:]
+    var itemCrossLengths: [Int: CGFloat] = [:]
     var geometry: ScrollGeometrySnapshot?
     var scrollPhase: ScrollPhase = .idle
     var suppressReconcileUntil: Date = .distantPast
@@ -3603,10 +3849,28 @@ private final class ContinuousScrollTracker {
     var pendingTargetOffsetY: CGFloat?
     var pendingTargetOffsetX: CGFloat?
     var publishedVisiblePages: [Int] = []
+    var lastViewportSize: CGSize?
+    var resizeAnchor: ReaderContinuousResizeAnchor?
+    var isViewportResizing: Bool = false
+    var resizeSettleTask: Task<Void, Never>?
+    var pagedSelectionSuppressUntil: Date = .distantPast
+
+    func suppressPagedSelection(duration: TimeInterval = 0.4) {
+        pagedSelectionSuppressUntil = Date().addingTimeInterval(duration)
+    }
+
+    func clearResizeLock() {
+        resizeSettleTask?.cancel()
+        resizeSettleTask = nil
+        isViewportResizing = false
+        resizeAnchor = nil
+        suppressReconcileUntil = .distantPast
+    }
 
     func reset() {
         frames.removeAll()
         itemLengths.removeAll()
+        itemCrossLengths.removeAll()
         geometry = nil
         scrollPhase = .idle
         suppressReconcileUntil = .distantPast
@@ -3614,6 +3878,8 @@ private final class ContinuousScrollTracker {
         pendingTargetOffsetY = nil
         pendingTargetOffsetX = nil
         publishedVisiblePages.removeAll()
+        lastViewportSize = nil
+        clearResizeLock()
     }
 }
 

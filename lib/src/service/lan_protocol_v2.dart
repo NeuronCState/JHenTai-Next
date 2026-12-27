@@ -45,6 +45,9 @@ class LanProtocolV2 {
   /// The peer answers `rotate_token` / `commit_token` requests.
   static const String tokenRotationCapability = 'tokenRotationV1';
 
+  /// The peer answers `account_pool` / `push_account_pool` requests.
+  static const String accountPoolCapability = 'accountPoolV1';
+
   static const String cipherSuite = 'X25519-HKDF-SHA256-XChaCha20-Poly1305';
 
   static const List<String> capabilities = <String>[
@@ -59,6 +62,7 @@ class LanProtocolV2 {
     'applicationSettingsV1',
     'indexedCacheUploadV1',
     'translationResultsV1',
+    accountPoolCapability,
     binaryFramesCapability,
     bidirectionalCapability,
     binaryImageCapability,

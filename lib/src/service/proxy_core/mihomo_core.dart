@@ -9,6 +9,9 @@ import '../../utils/proxy_util.dart';
 import '../engine/download/download_http.dart';
 import '../engine/download/download_proxy.dart';
 import '../log.dart';
+import 'outbound_interface.dart';
+
+export 'outbound_interface.dart';
 
 enum ProxyCoreFailure { startFailed, noNodes, api }
 
@@ -72,58 +75,14 @@ const Set<String> _nonProxyTypes = <String>{
   'dns',
 };
 
-/// Parses `netstat -rn -f inet` on macOS and returns the physical default-route
-/// interface (e.g. `en1`) only when a `utun*` default route (such as
-/// Shadowrocket or another macOS VPN) is active at the same time.
-String? parsePhysicalOutboundInterface(String netstatOutput) {
-  bool hasUtunDefault = false;
-  String? physical;
-  for (final String raw in const LineSplitter().convert(netstatOutput)) {
-    final List<String> cols = raw.trim().split(RegExp(r'\s+'));
-    if (cols.length < 4 || cols.first != 'default') {
-      continue;
-    }
-    final String iface = cols[3];
-    if (iface.startsWith('utun')) {
-      hasUtunDefault = true;
-    } else if (physical == null &&
-        !iface.startsWith('lo') &&
-        !iface.startsWith('ppp') &&
-        !iface.startsWith('ipsec') &&
-        !iface.startsWith('bridge') &&
-        !iface.startsWith('awdl') &&
-        !iface.startsWith('llw')) {
-      physical = iface;
-    }
-  }
-  return hasUtunDefault ? physical : null;
-}
-
-Future<String?> detectPhysicalOutboundInterface() async {
-  if (!Platform.isMacOS) {
-    return null;
-  }
-  try {
-    final ProcessResult result = await Process.run('netstat', <String>[
-      '-rn',
-      '-f',
-      'inet',
-    ]);
-    if (result.exitCode != 0) {
-      return null;
-    }
-    return parsePhysicalOutboundInterface(result.stdout.toString());
-  } on Object {
-    return null;
-  }
-}
-
 /// The core reads YAML, of which JSON is a subset, so nothing needs escaping.
+/// With [directOnly] there are no nodes: lanes leave through [interfaceName].
 Map<String, Object> buildMihomoConfig({
   required int controllerPort,
   required String secret,
   required List<ProxyLane> lanes,
   String? interfaceName,
+  bool directOnly = false,
 }) => <String, Object>{
   'mode': 'rule',
   'log-level': 'silent',
@@ -141,26 +100,32 @@ Map<String, Object> buildMihomoConfig({
       'enable': true,
       'enhanced-mode': 'normal',
       'default-nameserver': <String>['223.5.5.5', '119.29.29.29', '1.1.1.1'],
-      'nameserver': <String>['223.5.5.5', '119.29.29.29', '8.8.8.8'],
+      'nameserver': <String>[
+        // Encrypted: plain answers for these sites may be forged on the way.
+        'https://223.5.5.5/dns-query',
+        'https://1.12.12.12/dns-query',
+      ],
       'proxy-server-nameserver': <String>['223.5.5.5', '119.29.29.29'],
     },
   },
   'profile': <String, Object>{'store-selected': false, 'store-fake-ip': false},
-  'proxy-providers': <String, Object>{
-    _providerName: <String, Object>{
-      'type': 'file',
-      'path': './$_subscriptionFile',
-      'health-check': <String, Object>{'enable': false},
-    },
-  },
-  'proxy-groups': <Object>[
-    for (final ProxyLane lane in lanes)
-      <String, Object>{
-        'name': lane.group,
-        'type': 'select',
-        'use': <String>[_providerName],
+  if (!directOnly) ...<String, Object>{
+    'proxy-providers': <String, Object>{
+      _providerName: <String, Object>{
+        'type': 'file',
+        'path': './$_subscriptionFile',
+        'health-check': <String, Object>{'enable': false},
       },
-  ],
+    },
+    'proxy-groups': <Object>[
+      for (final ProxyLane lane in lanes)
+        <String, Object>{
+          'name': lane.group,
+          'type': 'select',
+          'use': <String>[_providerName],
+        },
+    ],
+  },
   'listeners': <Object>[
     for (final ProxyLane lane in lanes)
       <String, Object>{
@@ -169,7 +134,7 @@ Map<String, Object> buildMihomoConfig({
         'listen': '127.0.0.1',
         'port': lane.port,
         'udp': false,
-        'proxy': lane.group,
+        'proxy': directOnly ? 'DIRECT' : lane.group,
         'users': <Object>[
           <String, Object>{
             'username': lane.username,
@@ -221,6 +186,34 @@ class MihomoCore {
     required Directory runtimeDirectory,
     required String subscription,
     int laneCount = 4,
+  }) async => _start(
+    executable: executable,
+    runtimeDirectory: runtimeDirectory,
+    subscription: subscription,
+    laneCount: laneCount,
+    interfaceName: await detectPhysicalOutboundInterface(),
+  );
+
+  /// A core without nodes, whose only lane goes past a VPN by leaving through
+  /// [interfaceName].
+  static Future<MihomoCore> startDirect({
+    required File executable,
+    required Directory runtimeDirectory,
+    required String interfaceName,
+  }) => _start(
+    executable: executable,
+    runtimeDirectory: runtimeDirectory,
+    subscription: null,
+    laneCount: 1,
+    interfaceName: interfaceName,
+  );
+
+  static Future<MihomoCore> _start({
+    required File executable,
+    required Directory runtimeDirectory,
+    required String? subscription,
+    required int laneCount,
+    required String? interfaceName,
   }) async {
     await reclaim(runtimeDirectory);
     await runtimeDirectory.create(recursive: true);
@@ -247,11 +240,12 @@ class MihomoCore {
     ];
     final _ControllerApi api = _ControllerApi(ports.first, secret);
     Process? process;
-    final String? interfaceName = await detectPhysicalOutboundInterface();
     try {
-      await File(
-        p.join(runtimeDirectory.path, _subscriptionFile),
-      ).writeAsString(subscription, flush: true);
+      if (subscription != null) {
+        await File(
+          p.join(runtimeDirectory.path, _subscriptionFile),
+        ).writeAsString(subscription, flush: true);
+      }
       final File config = File(p.join(runtimeDirectory.path, 'config.yaml'));
       await config.writeAsString(
         jsonEncode(
@@ -260,6 +254,7 @@ class MihomoCore {
             secret: secret,
             lanes: lanes,
             interfaceName: interfaceName,
+            directOnly: subscription == null,
           ),
         ),
         flush: true,
@@ -295,7 +290,11 @@ class MihomoCore {
         runtimeDirectory,
         lanes,
       );
-      core.nodes = await core._waitForNodes();
+      if (subscription == null) {
+        await core._waitForAnswer();
+      } else {
+        core.nodes = await core._waitForNodes();
+      }
       log.info(
         '[Route] mihomo started: interface=${interfaceName ?? 'auto'}, nodes=${core.nodes.length}',
       );
@@ -349,6 +348,19 @@ class MihomoCore {
     _api.close();
     await _terminate(_process);
     await _deleteQuietly(_directory);
+  }
+
+  Future<void> _waitForAnswer() async {
+    final Stopwatch total = Stopwatch()..start();
+    while (total.elapsed < const Duration(seconds: 10) && !_exited) {
+      try {
+        await _api.get(<String>['version']);
+        return;
+      } on Object {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+    throw const ProxyCoreException(ProxyCoreFailure.startFailed);
   }
 
   Future<List<ProxyNode>> _waitForNodes() async {

@@ -3,11 +3,13 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:intl/intl.dart' show NumberFormat;
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/extension/dio_exception_extension.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/model/gallery_archive.dart';
 import 'package:jhentai/src/routes/routes.dart';
+import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
 import 'package:jhentai/src/widget/eh_apple_button.dart';
 import 'package:jhentai/src/utils/route_util.dart';
@@ -47,6 +49,8 @@ class EHArchiveDialog extends StatefulWidget {
 }
 
 class _EHArchiveDialogState extends State<EHArchiveDialog> {
+  static final NumberFormat _numberFormat = NumberFormat.decimalPattern();
+
   late String group;
   late List<String> candidates;
   late GalleryArchive archive;
@@ -78,8 +82,10 @@ class _EHArchiveDialogState extends State<EHArchiveDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: Text('chooseArchive'.tr),
-      content: SizedBox(
-        height: UIConfig.archiveDialogBodyHeight,
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(
+          minHeight: UIConfig.archiveDialogBodyHeight,
+        ),
         child: LoadingStateIndicator(
           loadingState: loadingState,
           errorTapCallback: _getArchiveInfo,
@@ -97,9 +103,68 @@ class _EHArchiveDialogState extends State<EHArchiveDialog> {
         _buildSourceSelector().marginOnly(top: 12),
         if (!useBot && archive.creditCount != null && archive.gpCount != null)
           EHAsset(gpCount: archive.gpCount!, creditCount: archive.creditCount!).marginOnly(top: 12),
+        if (!useBot) _buildAccountPoolSummary().marginOnly(top: 8),
         if (useBot) _buildBalance().marginOnly(top: 12),
-        Expanded(child: _buildButtons().marginOnly(top: 12)),
+        _buildButtons().marginOnly(top: 12),
       ],
+    );
+  }
+
+  Widget _buildAccountPoolSummary() {
+    return ListenableBuilder(
+      listenable: accountPoolService,
+      builder: (BuildContext context, _) {
+        if (accountPoolService.slots.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final ThemeData theme = Theme.of(context);
+        final int totalCredits = accountPoolService.totalAvailableCredits;
+        final int totalGp = accountPoolService.totalAvailableGp;
+        final AccountPoolSlot? preferred = accountPoolService.pickArchiveSlot();
+        final String? preferredLabel =
+            preferred?.displayLabel ??
+            accountPoolService.preferredArchiveAccount;
+
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surfaceContainerHighest.withValues(
+              alpha: 0.6,
+            ),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'accountPoolTotalSpendable'.trParams(<String, String>{
+                  'credits': _numberFormat.format(totalCredits),
+                  'gp': _numberFormat.format(totalGp),
+                }),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures(),
+                  ],
+                ),
+              ),
+              if (preferredLabel != null && preferredLabel.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                Text(
+                  'accountPoolPreferredArchive'.trParams(<String, String>{
+                    'account': preferredLabel,
+                  }),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.primary,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 

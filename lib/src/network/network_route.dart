@@ -155,6 +155,18 @@ class NetworkRouteSelector {
     }
   }
 
+  /// Another route had to help out. It stays in use, only less often.
+  void slower(Uri uri, NetworkRoute route) {
+    for (final _RouteHistory history in <_RouteHistory>[
+      _overallOf(route),
+      _historyOf(uri, route),
+    ]) {
+      if (history.bytesPerSecond case final double speed) {
+        history.bytesPerSecond = speed * 0.7;
+      }
+    }
+  }
+
   void failed(Uri uri, NetworkRoute route) {
     _historyOf(uri, route)
       ..pausedUntil = _now().add(_originPause)

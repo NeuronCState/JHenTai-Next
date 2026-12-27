@@ -202,10 +202,6 @@ HttpClient createLanHttpClient({
     ..idleTimeout = const Duration(seconds: 15);
 }
 
-/// Skips the configured proxy but keeps the app's certificate checks.
-HttpClient createDirectHttpClient() =>
-    HttpClient()..findProxy = ((_) => 'DIRECT');
-
 bool shouldBypassProxy(Uri uri) {
   String host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
   final int zone = host.indexOf('%');

@@ -173,6 +173,51 @@ void main() {
       expect(parseProviderNodes(null), isEmpty);
     });
 
+    test('finds the physical interface behind a VPN on Linux', () {
+      String? find(String used) => parseLinuxOutboundInterface(
+        used: '1.1.1.1 dev $used table 2022 src 198.18.0.1 uid 1000 \n cache',
+        defaults:
+            'default dev tun0 scope link\n'
+            'default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n'
+            'default via 192.168.1.1 dev eth0 proto dhcp metric 100\n',
+        isTunnel: (String name) => name.startsWith('tun'),
+      );
+      expect(find('tun1'), 'eth0');
+      expect(find('eth0'), isNull);
+    });
+
+    test('finds the physical interface behind a VPN on Windows', () {
+      String? find(int used, List<int> physical) =>
+          parseWindowsOutboundInterface(
+            '\uFEFF${jsonEncode(<String, Object>{
+              'used': used,
+              'physical': physical,
+              'routes': <Object>[
+                <String, Object>{'index': 40, 'name': 'Meta', 'metric': 0},
+                <String, Object>{'index': 9, 'name': 'WLAN', 'metric': 50},
+                <String, Object>{'index': 7, 'name': '以太网', 'metric': 25},
+              ],
+            })}\r\n',
+          );
+      expect(find(40, <int>[7, 9]), '以太网');
+      expect(find(7, <int>[7, 9]), isNull);
+      // Hyper-V: the virtual switch has the route, the adapter has none.
+      expect(find(40, <int>[12]), isNull);
+    });
+
+    test('a direct core has no nodes and is bound to the interface', () {
+      final Map<String, Object> config = buildMihomoConfig(
+        controllerPort: 1,
+        secret: 's',
+        lanes: const <ProxyLane>[_lane0],
+        interfaceName: 'eth0',
+        directOnly: true,
+      );
+      expect(config['interface-name'], 'eth0');
+      expect(config.containsKey('proxy-providers'), isFalse);
+      expect(((config['listeners']! as List).single as Map)['proxy'], 'DIRECT');
+    });
+
     test('detects physical outbound interface when utun default route is active', () {
       const String withShadowrocket = '''
 Routing tables
@@ -233,33 +278,6 @@ default            192.168.31.1       UGScg                 en1
     });
   });
 
-  test('a speed test that ended early keeps what it did not get to', () {
-    final List<ProxyNodeResult> exits = partialExits(
-      found: <ProxyNodeResult>[
-        _usable('failed', '203.0.113.1', 10),
-        _usable('waiting', '203.0.113.2', 20),
-        _usable('measured', '203.0.113.3', 30),
-      ],
-      measured: <ProxyNodeResult>[
-        ProxyNodeResult(
-          node: _node('failed'),
-          status: ProxyNodeStatus.unreachable,
-        ),
-        ProxyNodeResult(
-          node: _node('measured'),
-          status: ProxyNodeStatus.usable,
-          exitIp: '203.0.113.3',
-          latency: const Duration(milliseconds: 30),
-          bytesPerSecond: 1000,
-        ),
-      ],
-    );
-    expect(exits.map((ProxyNodeResult r) => r.node.name), <String>[
-      'measured',
-      'waiting',
-    ]);
-  });
-
   group('ranking', () {
     ProxyNodeResult result(String name, {double? speed, int ms = 100}) =>
         ProxyNodeResult(
@@ -316,7 +334,11 @@ default            192.168.31.1       UGScg                 en1
       server.listen((HttpRequest request) async {
         expect(request.headers.value(HttpHeaders.cookieHeader), isNull);
         final HttpResponse response = request.response;
-        if (request.uri.path == '/speed') {
+        if (request.uri.path == '/backup') {
+          response.add(List<int>.filled(200000, 1));
+        } else if (request.uri.path == '/speed' && mode == 'refused') {
+          response.statusCode = HttpStatus.forbidden;
+        } else if (request.uri.path == '/speed') {
           response.add(List<int>.filled(mode == 'tiny' ? 10 : 200000, 1));
         } else if (request.uri.path == '/cdn-cgi/trace') {
           response.write(mode == 'noTrace' ? '<html>' : 'ip=203.0.113.7\n');
@@ -350,6 +372,7 @@ default            192.168.31.1       UGScg                 en1
         exSite: local,
         fallbackTrace: '$local/cdn-cgi/trace',
         speedUrl: '$local/speed',
+        fallbackSpeedUrl: mode == 'refused' ? '$local/backup' : '$local/speed',
         measureSpeed: speed,
         timeout: const Duration(seconds: 3),
       ).run(<ProxyNode>[
@@ -377,6 +400,15 @@ default            192.168.31.1       UGScg                 en1
       expect((await check(speed: true)).single.bytesPerSecond, greaterThan(0));
       mode = 'tiny';
       expect((await check(speed: true)).single.bytesPerSecond, isNull);
+      mode = 'refused';
+      expect((await check(speed: true)).single.bytesPerSecond, greaterThan(0));
+      // More nodes than downloads at once: all of them get their turn.
+      expect(
+        (await check(nodes: 6, speed: true)).every(
+          (ProxyNodeResult r) => r.bytesPerSecond != null,
+        ),
+        isTrue,
+      );
     });
 
     test('contacts a fronted host at its fixed address', () async {
@@ -390,6 +422,71 @@ default            192.168.31.1       UGScg                 en1
         timeout: const Duration(seconds: 3),
       ).probe(_node('local'), HttpClient());
       expect(result.status, ProxyNodeStatus.usable);
+    });
+
+    test('latencies are all known before speeds, tested side by side', () async {
+      int open = 0;
+      int most = 0;
+      final HttpServer slow = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => slow.close(force: true));
+      slow.listen((HttpRequest request) async {
+        if (request.uri.path == '/') {
+          most = ++open > most ? open : most;
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          open--;
+        } else if (request.uri.path == '/speed') {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          request.response.add(List<int>.filled(64 * 1024, 0));
+        } else {
+          request.response.write('ip=203.0.113.7');
+        }
+        await request.response.close();
+      });
+      final String url = 'http://127.0.0.1:${slow.port}';
+      final List<String> events = <String>[];
+      await ProxyExitChecker(
+        lanes: List<ProxyLane>.filled(16, _lane0),
+        select: (_, _) async {},
+        clientFactory: (_) => HttpClient(),
+        site: url,
+        exSite: url,
+        speedUrl: '$url/speed',
+        fallbackSpeedUrl: '$url/speed',
+        measureSpeed: true,
+      ).run(
+        <ProxyNode>[for (int i = 0; i < 16; i++) _node('n$i')],
+        (ProxyNodeResult r) {
+          expect(r.bytesPerSecond, isNotNull);
+          events.add('done');
+        },
+        onReached: (_) => events.add('reached'),
+      );
+      expect(most, greaterThan(8));
+      expect(events.take(16), everyElement('reached'));
+      expect(events.skip(16), List<String>.filled(16, 'done'));
+    });
+
+    test('cancelling ends lanes that wait for work', () async {
+      final ProxyExitChecker checker = ProxyExitChecker(
+        lanes: const <ProxyLane>[_lane0, _lane1],
+        select: (_, ProxyNode node) =>
+            node.name == 'stuck'
+                ? Future<void>.delayed(const Duration(milliseconds: 300))
+                : Future<void>.error('gone'),
+        measureSpeed: true,
+      );
+      final List<ProxyNodeResult> results = <ProxyNodeResult>[];
+      final Future<void> run = checker.run(<ProxyNode>[
+        _node('stuck'),
+        _node('gone'),
+      ], results.add);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      checker.cancel();
+      await run.timeout(const Duration(seconds: 5));
+      expect(results.single.node.name, 'gone');
     });
 
     test('separates blocked, unknown and unreachable exits', () async {
