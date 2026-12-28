@@ -2772,13 +2772,46 @@ class ReadPageLogic extends GetxController
     BuildContext context,
     int generation,
   ) async {
-    for (int orderPosition = 0; orderPosition < order.length; orderPosition++) {
-      final int index = order[orderPosition];
-      if (imageTranslationService.isCancelRequested) {
-        _cancelRemainingBatchPages(order, orderPosition, generation);
-        break;
+    if (order.isEmpty) {
+      return;
+    }
+    // Pipeline OCR(n+1) || LLM(n) || Repair(n-1) to eliminate idle gaps
+    // between stages on desktop multi-page/continuous translation.
+    Future<RecognizedImage?>? nextOcr = _safeRecognize(order[0], context);
+    Future<void>? pendingRepair;
+    try {
+      for (int orderPosition = 0; orderPosition < order.length; orderPosition++) {
+        final int index = order[orderPosition];
+        if (imageTranslationService.isCancelRequested) {
+          _cancelRemainingBatchPages(order, orderPosition, generation);
+          break;
+        }
+        final RecognizedImage? recognized = await nextOcr!;
+        nextOcr =
+            (orderPosition + 1 < order.length &&
+                    !imageTranslationService.isCancelRequested)
+                ? _safeRecognize(order[orderPosition + 1], context)
+                : null;
+        if (imageTranslationService.isCancelRequested) {
+          _cancelRemainingBatchPages(order, orderPosition, generation);
+          break;
+        }
+        final ({Future<void>? repair}) result =
+            await _translateRecognizedPageAndStartRepair(
+              index,
+              context,
+              generation,
+              recognized,
+            );
+        if (pendingRepair != null) {
+          await pendingRepair;
+        }
+        pendingRepair = result.repair;
       }
-      await _translatePageIndividually(index, context, generation);
+    } finally {
+      if (pendingRepair != null) {
+        await pendingRepair;
+      }
     }
   }
 
@@ -2791,13 +2824,32 @@ class ReadPageLogic extends GetxController
     int generation,
   ) async {
     final RecognizedImage? recognized = await _safeRecognize(index, context);
+    final ({Future<void>? repair}) result =
+        await _translateRecognizedPageAndStartRepair(
+          index,
+          context,
+          generation,
+          recognized,
+        );
+    if (result.repair != null) {
+      await result.repair;
+    }
+  }
+
+  Future<({Future<void>? repair})> _translateRecognizedPageAndStartRepair(
+    int index,
+    BuildContext context,
+    int generation,
+    RecognizedImage? recognized,
+  ) async {
     final ImageTranslationRequest? request =
         state.imageTranslationRequests[index];
     final String cacheKey = request?.cacheKey ?? _batchPageKey(index);
+    Future<void>? repairFuture;
     if (recognized != null) {
       try {
         await layoutLogic.translateRecognizedImage(index, context, recognized);
-        await layoutLogic.repairTranslatedImage(index);
+        repairFuture = layoutLogic.repairTranslatedImage(index);
       } catch (e, stack) {
         log.warning('Image translation failed for page $index: $e');
         log.trace(stack);
@@ -2811,7 +2863,7 @@ class ReadPageLogic extends GetxController
         cacheKey,
       );
       if (result.status == ImageTranslationStatus.success) {
-        await layoutLogic.repairTranslatedImage(index);
+        repairFuture = layoutLogic.repairTranslatedImage(index);
       }
       if (!result.isTerminal) {
         imageTranslationService.markOcrError(
@@ -2821,6 +2873,51 @@ class ReadPageLogic extends GetxController
       }
     }
     imageTranslationService.recordBatchResult(cacheKey, generation: generation);
+    return (repair: repairFuture);
+  }
+
+  Future<({List<ContextTranslationPage> pages, int processedCount})>
+  _recognizeBatchPages(
+    List<int> indices,
+    BuildContext context,
+    int generation,
+  ) async {
+    final List<ContextTranslationPage> pages = <ContextTranslationPage>[];
+    int processedCount = 0;
+    for (final int index in indices) {
+      if (imageTranslationService.isCancelRequested) {
+        break;
+      }
+      final RecognizedImage? recognized = await _safeRecognize(index, context);
+      final ImageTranslationRequest? request =
+          state.imageTranslationRequests[index];
+      final String cacheKey = request?.cacheKey ?? _batchPageKey(index);
+      if (recognized == null || request == null) {
+        final ImageTranslationResult result =
+            imageTranslationService.resultFor(cacheKey);
+        if (!result.isTerminal) {
+          imageTranslationService.markOcrError(
+            cacheKey,
+            'TRANSLATION_TASK_FAILED',
+          );
+        }
+        imageTranslationService.recordBatchResult(
+          cacheKey,
+          generation: generation,
+        );
+        processedCount++;
+        continue;
+      }
+      pages.add(
+        ContextTranslationPage.fromRecognizedImage(
+          pageId: 'page-$index',
+          request: request,
+          recognized: recognized,
+        ),
+      );
+      processedCount++;
+    }
+    return (pages: pages, processedCount: processedCount);
   }
 
   Future<void> _translatePagesWithContext(
@@ -2833,115 +2930,114 @@ class ReadPageLogic extends GetxController
       order,
       contextSize,
     );
+    if (batches.isEmpty) {
+      return;
+    }
     int processed = 0;
-    for (final List<int> indices in batches) {
-      if (imageTranslationService.isCancelRequested) {
-        _cancelRemainingBatchPages(order, processed, generation);
-        return;
-      }
-      final List<ContextTranslationPage> pages = <ContextTranslationPage>[];
-      for (final int index in indices) {
+    Future<({List<ContextTranslationPage> pages, int processedCount})>?
+    nextBatchOcr = _recognizeBatchPages(batches[0], context, generation);
+    Future<void>? pendingRepair;
+    try {
+      for (int batchIndex = 0; batchIndex < batches.length; batchIndex++) {
         if (imageTranslationService.isCancelRequested) {
           _cancelRemainingBatchPages(order, processed, generation);
           return;
         }
-        final RecognizedImage? recognized = await _safeRecognize(
-          index,
-          context,
-        );
-        final ImageTranslationRequest? request =
-            state.imageTranslationRequests[index];
-        final String cacheKey = request?.cacheKey ?? _batchPageKey(index);
-        if (recognized == null || request == null) {
-          final ImageTranslationResult result =
-              imageTranslationService.resultFor(cacheKey);
-          if (!result.isTerminal) {
-            imageTranslationService.markOcrError(
-              cacheKey,
-              'TRANSLATION_TASK_FAILED',
-            );
-          }
-          imageTranslationService.recordBatchResult(
-            cacheKey,
-            generation: generation,
-          );
-          processed++;
+        final ({List<ContextTranslationPage> pages, int processedCount})
+        recognizedBatch = await nextBatchOcr!;
+        processed += recognizedBatch.processedCount;
+        if (imageTranslationService.isCancelRequested) {
+          _cancelRemainingBatchPages(order, processed, generation);
+          return;
+        }
+        // Prefetch the next batch's OCR while the current batch runs LLM.
+        nextBatchOcr =
+            (batchIndex + 1 < batches.length &&
+                    !imageTranslationService.isCancelRequested)
+                ? _recognizeBatchPages(
+                  batches[batchIndex + 1],
+                  context,
+                  generation,
+                )
+                : null;
+        final List<ContextTranslationPage> pages = recognizedBatch.pages;
+        if (pages.isEmpty) {
           continue;
         }
-        pages.add(
-          ContextTranslationPage.fromRecognizedImage(
-            pageId: 'page-$index',
-            request: request,
-            recognized: recognized,
+        final String modelVersion =
+            switch (imageTranslationSetting.translatorEngine.value) {
+          ImageTranslationEngine.api =>
+            imageTranslationSetting.translatorModel.value,
+          ImageTranslationEngine.localGguf =>
+            imageTranslationSetting.localModelId.value,
+          ImageTranslationEngine.appleOnDevice => 'apple-on-device',
+        };
+        final ContextTranslationBatchOutcome outcome =
+            await _contextTranslationService.translateBatch(
+          ContextTranslationBatch(
+            pages: pages,
+            batchSize: contextSize,
+            modelVersion: modelVersion,
+            // Context prompt v2 is paired with the bubble-aware single-page
+            // contract; do not hydrate pages generated by the old line prompt.
+            promptVersion: 2,
+            targetLanguage: imageTranslationSetting.targetLanguage.value,
+            ocrConfiguration: <String, dynamic>{
+              'engine': imageTranslationSetting.ocrEngine.value.name,
+              'onnxModel': imageTranslationSetting.onnxModelId.value,
+              'appleLanguage':
+                  imageTranslationSetting.appleLiveTextLanguage.value,
+            },
+            configuration: <String, dynamic>{
+              'provider': imageTranslationSetting.translatorProvider.value.name,
+              'thinking': imageTranslationSetting.enableThinking.value,
+              'mergeTextBlocks': imageTranslationSetting.autoMergeText.value,
+            },
           ),
+          batchGeneration: generation,
         );
-        processed++;
-      }
-      if (pages.isEmpty) {
-        continue;
-      }
-      final String modelVersion =
-          switch (imageTranslationSetting.translatorEngine.value) {
-        ImageTranslationEngine.api =>
-          imageTranslationSetting.translatorModel.value,
-        ImageTranslationEngine.localGguf =>
-          imageTranslationSetting.localModelId.value,
-        ImageTranslationEngine.appleOnDevice => 'apple-on-device',
-      };
-      final ContextTranslationBatchOutcome outcome =
-          await _contextTranslationService.translateBatch(
-        ContextTranslationBatch(
-          pages: pages,
-          batchSize: contextSize,
-          modelVersion: modelVersion,
-          // Context prompt v2 is paired with the bubble-aware single-page
-          // contract; do not hydrate pages generated by the old line prompt.
-          promptVersion: 2,
-          targetLanguage: imageTranslationSetting.targetLanguage.value,
-          ocrConfiguration: <String, dynamic>{
-            'engine': imageTranslationSetting.ocrEngine.value.name,
-            'onnxModel': imageTranslationSetting.onnxModelId.value,
-            'appleLanguage':
-                imageTranslationSetting.appleLiveTextLanguage.value,
-          },
-          configuration: <String, dynamic>{
-            'provider': imageTranslationSetting.translatorProvider.value.name,
-            'thinking': imageTranslationSetting.enableThinking.value,
-            'mergeTextBlocks': imageTranslationSetting.autoMergeText.value,
-          },
-        ),
-        batchGeneration: generation,
-      );
-      for (final ContextTranslationPage page in pages) {
-        final int? index = int.tryParse(page.pageId.substring('page-'.length));
-        if (index != null) {
-          await layoutLogic.repairTranslatedImage(index);
+        if (pendingRepair != null) {
+          await pendingRepair;
         }
+        final List<int> repairIndices = <int>[
+          for (final ContextTranslationPage page in pages)
+            if (int.tryParse(page.pageId.substring('page-'.length)) != null)
+              int.parse(page.pageId.substring('page-'.length)),
+        ];
+        pendingRepair = Future<void>(() async {
+          for (final int index in repairIndices) {
+            await layoutLogic.repairTranslatedImage(index);
+          }
+        });
+        // A page the context pipeline failed (engine error, truncated structured
+        // response, or line-ID mismatch) falls back to the per-page flow, which
+        // only needs the plain numbered-line format. A multi-page context batch
+        // must not fail every page just because the model cannot follow the
+        // structured-ID contract.
+        for (final ContextTranslationPageOutcome pageOutcome in outcome.pages) {
+          if (pageOutcome.status == ContextTranslationPageStatus.success ||
+              pageOutcome.status == ContextTranslationPageStatus.cached ||
+              pageOutcome.status == ContextTranslationPageStatus.canceled) {
+            continue;
+          }
+          final int? index = int.tryParse(
+            pageOutcome.pageId.substring('page-'.length),
+          );
+          if (index == null) {
+            continue;
+          }
+          if (imageTranslationService.isCancelRequested) {
+            _cancelRemainingBatchPages(order, processed, generation);
+            return;
+          }
+          await _translatePageIndividually(index, context, generation);
+        }
+        layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
       }
-      // A page the context pipeline failed (engine error, truncated structured
-      // response, or line-ID mismatch) falls back to the per-page flow, which
-      // only needs the plain numbered-line format. A multi-page context batch
-      // must not fail every page just because the model cannot follow the
-      // structured-ID contract.
-      for (final ContextTranslationPageOutcome pageOutcome in outcome.pages) {
-        if (pageOutcome.status == ContextTranslationPageStatus.success ||
-            pageOutcome.status == ContextTranslationPageStatus.cached ||
-            pageOutcome.status == ContextTranslationPageStatus.canceled) {
-          continue;
-        }
-        final int? index = int.tryParse(
-          pageOutcome.pageId.substring('page-'.length),
-        );
-        if (index == null) {
-          continue;
-        }
-        if (imageTranslationService.isCancelRequested) {
-          _cancelRemainingBatchPages(order, processed, generation);
-          return;
-        }
-        await _translatePageIndividually(index, context, generation);
+    } finally {
+      if (pendingRepair != null) {
+        await pendingRepair;
       }
-      layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
     }
   }
 

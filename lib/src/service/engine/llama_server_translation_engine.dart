@@ -7,8 +7,8 @@ import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
 
 import 'bundled_runtime_locator.dart';
-import 'engine_contract.dart';
 import 'context_translation_contract.dart';
+import 'engine_contract.dart';
 import 'gguf_model_store.dart';
 import 'llama_runtime_store.dart';
 import 'local_translation_prompt.dart';
@@ -19,6 +19,75 @@ List<String> parseLlamaDevices(String output) => RegExp(
   r'^\s+([A-Za-z]+\d*):\s',
   multiLine: true,
 ).allMatches(output).map((RegExpMatch m) => m.group(1)!).toList();
+
+/// Recommended concurrent request slots for desktop `llama-server`.
+int recommendedLlamaServerParallelSlots({int? processorCount}) {
+  final int cores = processorCount ?? Platform.numberOfProcessors;
+  return cores >= 8 ? 4 : 2;
+}
+
+/// Builds `llama-server` CLI launch arguments. When [optimized] is true,
+/// enables GPU offload, Flash Attention, Q8_0 KV cache quantization, larger
+/// prompt/micro batches, and continuous batching. Omits `-ngl 99` when
+/// [deviceArguments] explicitly targets CPU (`--device none` or `-ngl 0`).
+List<String> buildLlamaServerLaunchArguments({
+  required String modelPath,
+  required int port,
+  String? mmprojPath,
+  int? parallelSlots,
+  bool optimized = true,
+  List<String> deviceArguments = const <String>[],
+}) {
+  final int slots = (parallelSlots ?? recommendedLlamaServerParallelSlots())
+      .clamp(1, 8);
+  final bool isCpuOnly = _isCpuDeviceArgs(deviceArguments);
+  final List<String> args = <String>[
+    '-m',
+    modelPath,
+    '--host',
+    '127.0.0.1',
+    '--port',
+    '$port',
+  ];
+  if (optimized) {
+    if (!isCpuOnly) {
+      args.addAll(const <String>['-ngl', '99']);
+    }
+    args.addAll(<String>[
+      '-fa',
+      'on',
+      '-ctk',
+      'q8_0',
+      '-ctv',
+      'q8_0',
+      '-c',
+      '${slots * 4096}',
+      '-b',
+      '2048',
+      '-ub',
+      '512',
+      '--cont-batching',
+    ]);
+  }
+  args.addAll(<String>['--parallel', '$slots']);
+  if (mmprojPath != null) {
+    args.addAll(<String>['--mmproj', mmprojPath]);
+  }
+  args.addAll(deviceArguments);
+  return args;
+}
+
+bool _isCpuDeviceArgs(List<String> args) {
+  for (int i = 0; i < args.length; i++) {
+    if (args[i] == '--device' && i + 1 < args.length && args[i + 1] == 'none') {
+      return true;
+    }
+    if (args[i] == '-ngl' && i + 1 < args.length && args[i + 1] == '0') {
+      return true;
+    }
+  }
+  return false;
+}
 
 /// Device arguments for the first attempt and the CPU retry. [devices] is null
 /// when the build cannot list them. Apple keeps llama.cpp's Metal default;
@@ -41,9 +110,7 @@ List<String> parseLlamaDevices(String output) => RegExp(
       devices.where((String d) => d.startsWith('CUDA')).toList();
   final List<String> rocm =
       devices
-          .where(
-            (String d) => d.startsWith('ROCm') || d.startsWith('HIP'),
-          )
+          .where((String d) => d.startsWith('ROCm') || d.startsWith('HIP'))
           .toList();
   final List<String> sycl =
       devices.where((String d) => d.startsWith('SYCL')).toList();
@@ -84,9 +151,51 @@ Future<T> runLlamaServerWithCpuRetry<T>({
   }
 }
 
-/// Desktop-only adapter. Each translation owns a localhost llama-server
-/// process; a server crash is therefore contained to the current task and the
-/// runtime binary can be upgraded independently of the Flutter bundle.
+class _ResidentLlamaServer {
+  _ResidentLlamaServer({
+    required this.key,
+    required this.process,
+    required this.port,
+  }) {
+    unawaited(
+      process.exitCode.then<void>((int _) {
+        exited = true;
+      }),
+    );
+  }
+
+  final String key;
+  final Process process;
+  final int port;
+  int inFlight = 0;
+  Timer? idleTimer;
+  bool exited = false;
+  bool stopping = false;
+
+  Future<void> stop() async {
+    if (stopping) {
+      return;
+    }
+    stopping = true;
+    idleTimer?.cancel();
+    idleTimer = null;
+    if (!exited) {
+      process.kill();
+      await Future.any<void>(<Future<void>>[
+        process.exitCode.then<void>((int _) {}),
+        Future<void>.delayed(const Duration(seconds: 2)),
+      ]);
+      if (!exited) {
+        process.kill(ProcessSignal.sigkill);
+      }
+      exited = true;
+    }
+  }
+}
+
+/// Desktop-only adapter using a resident localhost `llama-server` process with
+/// tuned GPU/KV-cache flags and continuous batching. Reuses the loaded model
+/// across pages and concurrent LAN requests, and shuts down after [idleTimeout].
 class LlamaServerTranslationEngine
     implements TranslationEngine, ContextTranslationEngine {
   LlamaServerTranslationEngine({
@@ -94,15 +203,20 @@ class LlamaServerTranslationEngine
     GgufModelStore? store,
     LlamaRuntimeStore? runtimeStore,
     HttpClient? client,
+    this.idleTimeout = const Duration(minutes: 5),
   }) : _setting = setting ?? imageTranslationSetting,
        _store = store ?? GgufModelStore.instance,
        _runtimeStore = runtimeStore ?? LlamaRuntimeStore.instance,
-       _client = client ?? HttpClient();
+       _client = (client ?? HttpClient())..maxConnectionsPerHost = 8;
 
   final ImageTranslationSetting _setting;
   final GgufModelStore _store;
   final LlamaRuntimeStore _runtimeStore;
   final HttpClient _client;
+  final Duration idleTimeout;
+
+  _ResidentLlamaServer? _resident;
+  Future<_ResidentLlamaServer>? _starting;
 
   @override
   final EngineDescriptor descriptor = const EngineDescriptor(
@@ -116,11 +230,24 @@ class LlamaServerTranslationEngine
     },
   );
 
+  bool get hasExecutable => _isDesktop && _resolveExecutable() != null;
+
+  bool isModelReady(String modelId) =>
+      hasExecutable && modelId.isNotEmpty && _store.isInstalledSync(modelId);
+
   @override
   bool get isReady =>
       _isDesktop &&
       _resolveExecutable() != null &&
       _store.isInstalledSync(_setting.localModelId.value);
+
+  Future<void> disposeResident() async {
+    final _ResidentLlamaServer? current = _resident;
+    _resident = null;
+    if (current != null) {
+      await current.stop();
+    }
+  }
 
   @override
   EngineTask<TranslationResult> translate(
@@ -143,7 +270,12 @@ class LlamaServerTranslationEngine
           engineId: 'llama-server-translation',
         );
       }
-      final String modelId = _setting.localModelId.value;
+      final String? requestedModelId =
+          (request.configuration['model'] as String?)?.trim();
+      final String modelId =
+          requestedModelId != null && requestedModelId.isNotEmpty
+              ? requestedModelId
+              : _setting.localModelId.value;
       final ModelDescriptor model =
           _store.catalog.find(modelId) ??
           (throw const EngineException(
@@ -155,73 +287,65 @@ class LlamaServerTranslationEngine
         context.report(EngineTaskStage.loading, 0.05);
         await _store.validateInstalled(modelId);
         context.cancellation.throwIfCancelled();
-        final int port = await _reservePort();
-        final List<String> arguments = <String>[
-          '-m',
-          _store.artifactPath(modelId, model.artifacts.first.id),
-          '--host',
-          '127.0.0.1',
-          '--port',
-          '$port',
-          '--parallel',
-          '1',
-        ];
-        if (model.imageProjectorArtifactId != null) {
-          arguments.addAll(<String>[
-            '--mmproj',
-            _store.artifactPath(modelId, model.imageProjectorArtifactId!),
-          ]);
-        }
-        return await _withServer<TranslationResult>(
-          executable,
-          arguments,
-          port,
-          context,
-          () async {
-          context.report(EngineTaskStage.processing, 0.35);
-          final LocalTranslationPrompt prompt = buildLocalTranslationPrompt(
-            request.blocks,
-            request.targetLanguage,
-            mergeTextBlocks: request.mergeTextBlocks,
-            containers: request.containers,
-          );
-          final dynamic response = await _complete(
-            port,
-            modelId,
-            prompt,
-            request,
-            model,
-            context.cancellation,
-          );
-          final String? content = _contentFromResponse(response);
-          if (content == null || content.trim().isEmpty) {
-            throw const EngineException(
-              code: 'invalid_response',
-              message: 'llama-server returned no translation text.',
-              engineId: 'llama-server-translation',
+        final String modelPath = _store.artifactPath(
+          modelId,
+          model.artifacts.first.id,
+        );
+        final String? mmprojPath =
+            model.imageProjectorArtifactId == null
+                ? null
+                : _store.artifactPath(modelId, model.imageProjectorArtifactId!);
+        return await _withResidentServer<TranslationResult>(
+          executable: executable,
+          modelPath: modelPath,
+          mmprojPath: mmprojPath,
+          context: context,
+          use: (int port) async {
+            context.report(EngineTaskStage.processing, 0.35);
+            final LocalTranslationPrompt prompt = buildLocalTranslationPrompt(
+              request.blocks,
+              request.targetLanguage,
+              mergeTextBlocks: request.mergeTextBlocks,
+              containers: request.containers,
+              modelId: modelId,
             );
-          }
-      final List<RecognizedTextGroup> groups = translationTextGroups(
-        request.blocks,
-        merge: request.mergeTextBlocks,
-        containers: request.containers,
-      );
-          final List<String> groupTranslations = parseNumberedTranslations(
-            stripLocalReasoning(content),
-            groups.length,
-            legacyCount: prompt.sourceLines.length,
-          );
-          final List<String> lines = expandGroupTranslationsToLines(
-            blocks: request.blocks,
-            groups: groups,
-            groupTranslations: groupTranslations,
-          );
-          context.report(EngineTaskStage.finalizing, 0.98);
-          return TranslationResult(
-            translatedText: lines.join('\n'),
-            lines: lines,
-            groupTranslations: groupTranslations,
-          );
+            final dynamic response = await _complete(
+              port,
+              modelId,
+              prompt,
+              request,
+              model,
+              context.cancellation,
+            );
+            final String? content = _contentFromResponse(response);
+            if (content == null || content.trim().isEmpty) {
+              throw const EngineException(
+                code: 'invalid_response',
+                message: 'llama-server returned no translation text.',
+                engineId: 'llama-server-translation',
+              );
+            }
+            final List<RecognizedTextGroup> groups = translationTextGroups(
+              request.blocks,
+              merge: request.mergeTextBlocks,
+              containers: request.containers,
+            );
+            final List<String> groupTranslations = parseNumberedTranslations(
+              stripLocalReasoning(content),
+              groups.length,
+              legacyCount: prompt.sourceLines.length,
+            );
+            final List<String> lines = expandGroupTranslationsToLines(
+              blocks: request.blocks,
+              groups: groups,
+              groupTranslations: groupTranslations,
+            );
+            context.report(EngineTaskStage.finalizing, 0.98);
+            return TranslationResult(
+              translatedText: lines.join('\n'),
+              lines: lines,
+              groupTranslations: groupTranslations,
+            );
           },
         );
       } on EngineException {
@@ -275,7 +399,12 @@ class LlamaServerTranslationEngine
           engineId: 'llama-server-translation',
         );
       }
-      final String modelId = _setting.localModelId.value;
+      final String? requestedModelId =
+          (request.configuration['model'] as String?)?.trim();
+      final String modelId =
+          requestedModelId != null && requestedModelId.isNotEmpty
+              ? requestedModelId
+              : _setting.localModelId.value;
       final ModelDescriptor model =
           _store.catalog.find(modelId) ??
           (throw const EngineException(
@@ -287,42 +416,36 @@ class LlamaServerTranslationEngine
         context.report(EngineTaskStage.loading, 0.05);
         await _store.validateInstalled(modelId);
         context.cancellation.throwIfCancelled();
-        final int port = await _reservePort();
-        return await _withServer<ContextTranslationResult>(
-          executable,
-          <String>[
-            '-m',
-            _store.artifactPath(modelId, model.artifacts.first.id),
-            '--host',
-            '127.0.0.1',
-            '--port',
-            '$port',
-            '--parallel',
-            '1',
-          ],
-          port,
-          context,
-          () async {
-          context.report(EngineTaskStage.processing, 0.35);
-          final LocalContextTranslationPrompt prompt =
-              buildLocalContextTranslationPrompt(request);
-          final dynamic response = await _completeContext(
-            port,
-            modelId,
-            prompt,
-            request,
-            context.cancellation,
-          );
-          final String? content = _contentFromResponse(response);
-          if (content == null || content.trim().isEmpty) {
-            throw const EngineException(
-              code: 'invalid_response',
-              message: 'llama-server returned no context translation.',
-              engineId: 'llama-server-translation',
+        final String modelPath = _store.artifactPath(
+          modelId,
+          model.artifacts.first.id,
+        );
+        return await _withResidentServer<ContextTranslationResult>(
+          executable: executable,
+          modelPath: modelPath,
+          mmprojPath: null,
+          context: context,
+          use: (int port) async {
+            context.report(EngineTaskStage.processing, 0.35);
+            final LocalContextTranslationPrompt prompt =
+                buildLocalContextTranslationPrompt(request);
+            final dynamic response = await _completeContext(
+              port,
+              modelId,
+              prompt,
+              request,
+              context.cancellation,
             );
-          }
-          context.report(EngineTaskStage.finalizing, 0.98);
-          return parseLocalContextTranslationResponse(content);
+            final String? content = _contentFromResponse(response);
+            if (content == null || content.trim().isEmpty) {
+              throw const EngineException(
+                code: 'invalid_response',
+                message: 'llama-server returned no context translation.',
+                engineId: 'llama-server-translation',
+              );
+            }
+            context.report(EngineTaskStage.finalizing, 0.98);
+            return parseLocalContextTranslationResponse(content);
           },
         );
       } on EngineException {
@@ -385,46 +508,264 @@ class LlamaServerTranslationEngine
     }
   }
 
-  /// Starts a server, runs [use] against it and stops it, retrying on the CPU
-  /// when the accelerated server fails to start or to answer.
-  Future<T> _withServer<T>(
-    String executable,
-    List<String> arguments,
-    int port,
-    EngineTaskContext context,
-    Future<T> Function() use,
-  ) async {
+  /// Acquires or starts the resident server with a fallback chain:
+  ///   1. optimized GPU launch flags + primary device
+  ///   2. safe legacy flags + primary device
+  ///   3. safe legacy flags + CPU retry
+  /// Concurrent calls targeting the same model/config share the same process.
+  Future<T> _withResidentServer<T>({
+    required String executable,
+    required String modelPath,
+    required String? mmprojPath,
+    required EngineTaskContext context,
+    required Future<T> Function(int port) use,
+  }) async {
     final ({List<String> primary, List<String>? cpuRetry}) devices =
         llamaServerDeviceArguments(
           operatingSystem: Platform.operatingSystem,
           devices: await (_devices[executable] ??= _listDevices(executable)),
         );
     context.cancellation.throwIfCancelled();
-    return runLlamaServerWithCpuRetry<T>(
-      arguments: devices,
-      isCancelled: () => context.cancellation.isCancelled,
-      attempt: (List<String> deviceArguments) async {
-        final Process process = await Process.start(executable, <String>[
-          ...arguments,
-          ...deviceArguments,
-        ], environment: _environmentFor(executable));
-        // Drain both pipes so a verbose server cannot block on a full pipe.
-        unawaited(process.stdout.drain<void>());
-        unawaited(process.stderr.drain<void>());
-        try {
-          context.report(EngineTaskStage.loading, 0.15);
-          await _waitUntilHealthy(process, port, context.cancellation);
-          return await use();
-        } finally {
-          process.kill();
-          await Future.any<void>(<Future<void>>[
-            process.exitCode.then<void>((int _) {}),
-            Future<void>.delayed(const Duration(seconds: 2)),
-          ]);
-        }
-      },
+
+    final List<({bool optimized, List<String> deviceArgs})> attempts =
+        <({bool optimized, List<String> deviceArgs})>[
+          (optimized: true, deviceArgs: devices.primary),
+          (optimized: false, deviceArgs: devices.primary),
+          if (devices.cpuRetry != null)
+            (optimized: false, deviceArgs: devices.cpuRetry!),
+        ];
+
+    // Fast path: reuse an already-healthy resident matching any compatible key.
+    final _ResidentLlamaServer? existing = _resident;
+    if (existing != null && !existing.exited && !existing.stopping) {
+      final bool matches = attempts.any(
+        (attempt) =>
+            existing.key ==
+            _serverKey(
+              executable,
+              modelPath,
+              mmprojPath,
+              attempt.optimized,
+              attempt.deviceArgs,
+            ),
+      );
+      if (matches) {
+        return _executeOnServer<T>(
+          existing,
+          use,
+          onDeadServerRetry:
+              () => _startAndExecute<T>(
+                executable: executable,
+                modelPath: modelPath,
+                mmprojPath: mmprojPath,
+                attempts: attempts,
+                context: context,
+                use: use,
+              ),
+          cancellation: context.cancellation,
+        );
+      }
+    }
+
+    return _startAndExecute<T>(
+      executable: executable,
+      modelPath: modelPath,
+      mmprojPath: mmprojPath,
+      attempts: attempts,
+      context: context,
+      use: use,
     );
   }
+
+  Future<T> _startAndExecute<T>({
+    required String executable,
+    required String modelPath,
+    required String? mmprojPath,
+    required List<({bool optimized, List<String> deviceArgs})> attempts,
+    required EngineTaskContext context,
+    required Future<T> Function(int port) use,
+  }) async {
+    Object? lastError;
+    for (final attempt in attempts) {
+      context.cancellation.throwIfCancelled();
+      final String key = _serverKey(
+        executable,
+        modelPath,
+        mmprojPath,
+        attempt.optimized,
+        attempt.deviceArgs,
+      );
+      try {
+        final _ResidentLlamaServer server = await _acquireServer(
+          key: key,
+          executable: executable,
+          modelPath: modelPath,
+          mmprojPath: mmprojPath,
+          optimized: attempt.optimized,
+          deviceArgs: attempt.deviceArgs,
+          context: context,
+        );
+        return await _executeOnServer<T>(
+          server,
+          use,
+          cancellation: context.cancellation,
+        );
+      } on EngineTaskCancelledException {
+        rethrow;
+      } on EngineException {
+        rethrow;
+      } on Object catch (error) {
+        if (context.cancellation.isCancelled) {
+          throw EngineTaskCancelledException(context.cancellation.reason);
+        }
+        lastError = error;
+        if (_resident?.key == key) {
+          await disposeResident();
+        }
+      }
+    }
+    throw lastError ?? StateError('Failed to start llama-server.');
+  }
+
+  Future<T> _executeOnServer<T>(
+    _ResidentLlamaServer server,
+    Future<T> Function(int port) use, {
+    required EngineCancellationToken cancellation,
+    Future<T> Function()? onDeadServerRetry,
+  }) async {
+    server.idleTimer?.cancel();
+    server.idleTimer = null;
+    server.inFlight++;
+    try {
+      return await use(server.port);
+    } on Object catch (error) {
+      if (onDeadServerRetry != null &&
+          !cancellation.isCancelled &&
+          _isServerTransportError(error)) {
+        await disposeResident();
+        return await onDeadServerRetry();
+      }
+      rethrow;
+    } finally {
+      server.inFlight--;
+      if (server.inFlight <= 0 && identical(_resident, server) && !server.exited) {
+        server.idleTimer?.cancel();
+        server.idleTimer = Timer(idleTimeout, () {
+          if (identical(_resident, server) && server.inFlight <= 0) {
+            unawaited(disposeResident());
+          }
+        });
+      }
+    }
+  }
+
+  bool _isServerTransportError(Object error) =>
+      error is SocketException ||
+      error is HttpException ||
+      error is TimeoutException;
+
+  Future<_ResidentLlamaServer> _acquireServer({
+    required String key,
+    required String executable,
+    required String modelPath,
+    required String? mmprojPath,
+    required bool optimized,
+    required List<String> deviceArgs,
+    required EngineTaskContext context,
+  }) async {
+    while (_starting != null) {
+      try {
+        final _ResidentLlamaServer started = await _starting!;
+        if (started.key == key && !started.exited && !started.stopping) {
+          return started;
+        }
+        break;
+      } on Object {
+        break;
+      }
+    }
+
+    final _ResidentLlamaServer? existing = _resident;
+    if (existing != null) {
+      if (existing.key == key && !existing.exited && !existing.stopping) {
+        return existing;
+      }
+      while (existing.inFlight > 0 && !existing.exited) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (identical(_resident, existing)) {
+        await disposeResident();
+      }
+    }
+
+    final Future<_ResidentLlamaServer> startFuture = _launchServer(
+      key: key,
+      executable: executable,
+      modelPath: modelPath,
+      mmprojPath: mmprojPath,
+      optimized: optimized,
+      deviceArgs: deviceArgs,
+      context: context,
+    );
+    _starting = startFuture;
+    try {
+      final _ResidentLlamaServer server = await startFuture;
+      _resident = server;
+      return server;
+    } finally {
+      if (identical(_starting, startFuture)) {
+        _starting = null;
+      }
+    }
+  }
+
+  Future<_ResidentLlamaServer> _launchServer({
+    required String key,
+    required String executable,
+    required String modelPath,
+    required String? mmprojPath,
+    required bool optimized,
+    required List<String> deviceArgs,
+    required EngineTaskContext context,
+  }) async {
+    final int port = await _reservePort();
+    final List<String> args = buildLlamaServerLaunchArguments(
+      modelPath: modelPath,
+      port: port,
+      mmprojPath: mmprojPath,
+      optimized: optimized,
+      deviceArguments: deviceArgs,
+    );
+    final Process process = await Process.start(
+      executable,
+      args,
+      environment: _environmentFor(executable),
+    );
+    // Drain both pipes so a verbose server cannot block on a full pipe.
+    unawaited(process.stdout.drain<void>());
+    unawaited(process.stderr.drain<void>());
+    final _ResidentLlamaServer server = _ResidentLlamaServer(
+      key: key,
+      process: process,
+      port: port,
+    );
+    try {
+      context.report(EngineTaskStage.loading, 0.15);
+      await _waitUntilHealthy(process, port, context.cancellation);
+      return server;
+    } on Object {
+      await server.stop();
+      rethrow;
+    }
+  }
+
+  String _serverKey(
+    String executable,
+    String modelPath,
+    String? mmprojPath,
+    bool optimized,
+    List<String> deviceArgs,
+  ) => '$executable|$modelPath|${mmprojPath ?? ''}|$optimized|${deviceArgs.join(',')}';
 
   Future<void> _waitUntilHealthy(
     Process process,
@@ -453,9 +794,25 @@ class LlamaServerTranslationEngine
       } on Object {
         // The server is still loading the GGUF; retry until the hard deadline.
       }
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
     }
     throw TimeoutException('llama-server health check timed out.');
+  }
+
+  double _temperatureFor(String modelId) {
+    final String lower = modelId.toLowerCase();
+    return (lower.contains('hy-mt') || lower.contains('hunyuan')) ? 0.1 : 0.2;
+  }
+
+  List<String> _stopTokensFor(String modelId) {
+    final String lower = modelId.toLowerCase();
+    if (lower.contains('hy-mt') || lower.contains('hunyuan')) {
+      return const <String>['<｜hy_place▁holder▁no▁2｜>'];
+    }
+    if (lower.contains('qwen')) {
+      return const <String>['<|im_end|>'];
+    }
+    return const <String>[];
   }
 
   Future<dynamic> _complete(
@@ -466,10 +823,18 @@ class LlamaServerTranslationEngine
     ModelDescriptor model,
     EngineCancellationToken cancellation,
   ) async {
+    final bool enableThinking = request.configuration['thinking'] == true;
+    final int maxTokens = (prompt.sourceLines.length * 96).clamp(128, 2048);
+    final List<String> stopTokens = _stopTokensFor(modelId);
     final Map<String, dynamic> userMessage = <String, dynamic>{
       'role': 'user',
       'content': await _messageContent(prompt.prompt, request, model),
     };
+    final List<Map<String, dynamic>> messages = <Map<String, dynamic>>[
+      if (prompt.instruction.isNotEmpty)
+        <String, dynamic>{'role': 'system', 'content': prompt.instruction},
+      userMessage,
+    ];
     final HttpClientRequest httpRequest = await _client.postUrl(
       Uri.parse('http://127.0.0.1:$port/v1/chat/completions'),
     );
@@ -477,12 +842,15 @@ class LlamaServerTranslationEngine
     httpRequest.write(
       jsonEncode(<String, dynamic>{
         'model': modelId,
-        'temperature': 0.2,
-        'max_tokens': 2048,
-        'messages': <Map<String, dynamic>>[
-          <String, dynamic>{'role': 'system', 'content': prompt.instruction},
-          userMessage,
-        ],
+        'temperature': _temperatureFor(modelId),
+        'top_p': 0.9,
+        'max_tokens': maxTokens,
+        if (stopTokens.isNotEmpty) 'stop': stopTokens,
+        'cache_prompt': true,
+        'chat_template_kwargs': <String, dynamic>{
+          'enable_thinking': enableThinking,
+        },
+        'messages': messages,
         'stream': false,
       }),
     );
@@ -504,15 +872,14 @@ class LlamaServerTranslationEngine
     ContextTranslationEngineRequest request,
     EngineCancellationToken cancellation,
   ) async {
+    final bool enableThinking = request.configuration['thinking'] == true;
+    final List<String> stopTokens = _stopTokensFor(modelId);
     final int lineCount = request.pages.fold<int>(
       0,
       (int total, ContextTranslationPageRequest page) =>
           total + page.lines.length,
     );
     final int maxTokens = (lineCount * 128 + 512).clamp(2048, 8192);
-    // NB: llama-server models often have a smaller context window than the
-    // API models; a request whose prompt + max_tokens exceeds n_ctx returns
-    // HTTP 400. The reader's per-page fallback absorbs that failure.
     final HttpClientRequest httpRequest = await _client.postUrl(
       Uri.parse('http://127.0.0.1:$port/v1/chat/completions'),
     );
@@ -520,8 +887,14 @@ class LlamaServerTranslationEngine
     httpRequest.write(
       jsonEncode(<String, dynamic>{
         'model': modelId,
-        'temperature': 0.2,
+        'temperature': _temperatureFor(modelId),
+        'top_p': 0.9,
         'max_tokens': maxTokens,
+        if (stopTokens.isNotEmpty) 'stop': stopTokens,
+        'cache_prompt': true,
+        'chat_template_kwargs': <String, dynamic>{
+          'enable_thinking': enableThinking,
+        },
         'messages': <Map<String, String>>[
           <String, String>{'role': 'system', 'content': prompt.instruction},
           <String, String>{'role': 'user', 'content': prompt.prompt},

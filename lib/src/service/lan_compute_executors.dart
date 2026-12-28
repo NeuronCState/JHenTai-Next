@@ -13,6 +13,7 @@ import 'package:path/path.dart' as path;
 import 'engine/engine_contract.dart';
 import 'engine/engine_registry.dart';
 import 'engine/llama_cpp_ffi_engine.dart';
+import 'engine/llama_server_translation_engine.dart';
 import 'lan_compute_protocol.dart';
 import 'lan_compute_runtime.dart';
 import 'lan_compute_scheduler.dart';
@@ -403,6 +404,12 @@ class LanTranslationComputeExecutor implements LanComputePreparable {
   ) {
     final String? requestedModel =
         (configuration['model'] as String?)?.trim();
+    if (match is LlamaServerTranslationEngine) {
+      if (requestedModel != null && requestedModel.isNotEmpty) {
+        return match.isModelReady(requestedModel);
+      }
+      return match.isReady;
+    }
     if (match is LlamaCppFfiTranslationEngine) {
       if (requestedModel != null && requestedModel.isNotEmpty) {
         return match.isModelReady(requestedModel);
@@ -426,17 +433,29 @@ class LanTranslationComputeExecutor implements LanComputePreparable {
     final String? translatorEngineName =
         (configuration['translatorEngine'] as String?)?.trim();
     if (translatorEngineName != null && translatorEngineName.isNotEmpty) {
-      final String? mappedId = switch (translatorEngineName) {
-        'appleOnDevice' => 'apple-translation',
-        'api' => 'api-translation',
-        'localGguf' => 'llama-ffi-translation',
-        _ => null,
-      };
-      if (mappedId != null) {
-        final TranslationEngine? match = _findEngineById(mappedId);
-        if (match != null &&
-            _isEngineReadyForConfiguration(match, configuration)) {
-          return (engine: match, matchedClientRequest: true);
+      if (translatorEngineName == 'localGguf') {
+        for (final String candidateId in const <String>[
+          'llama-server-translation',
+          'llama-ffi-translation',
+        ]) {
+          final TranslationEngine? match = _findEngineById(candidateId);
+          if (match != null &&
+              _isEngineReadyForConfiguration(match, configuration)) {
+            return (engine: match, matchedClientRequest: true);
+          }
+        }
+      } else {
+        final String? mappedId = switch (translatorEngineName) {
+          'appleOnDevice' => 'apple-translation',
+          'api' => 'api-translation',
+          _ => null,
+        };
+        if (mappedId != null) {
+          final TranslationEngine? match = _findEngineById(mappedId);
+          if (match != null &&
+              _isEngineReadyForConfiguration(match, configuration)) {
+            return (engine: match, matchedClientRequest: true);
+          }
         }
       }
     }
@@ -449,6 +468,7 @@ class LanTranslationComputeExecutor implements LanComputePreparable {
       return primary;
     }
     for (final String id in const <String>[
+      'llama-server-translation',
       'llama-ffi-translation',
       'apple-translation',
       'api-translation',

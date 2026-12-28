@@ -151,6 +151,25 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
   bool _available = false;
   Set<LlamaCppLibraryCapability> _capabilities =
       const <LlamaCppLibraryCapability>{};
+  LlamaOpenAIClient? _residentClient;
+  String? _residentKey;
+  Timer? _idleTimer;
+
+  static const Duration _idleTimeout = Duration(minutes: 5);
+
+  Future<void> dispose() async {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    _residentClient = null;
+    _residentKey = null;
+  }
+
+  void _scheduleIdleClose() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(_idleTimeout, () {
+      unawaited(dispose());
+    });
+  }
 
   @override
   bool get isAvailable => _available;
@@ -240,9 +259,17 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
         );
         return out;
       }
-      final LlamaOpenAIClient client = LlamaOpenAIClient(
-        models: <String, LlamaModelConfig>{'local': config},
-      );
+      final String clientKey = '$modelPath|${mmprojPath ?? ''}|$gpuLayers';
+      _idleTimer?.cancel();
+      _idleTimer = null;
+      LlamaOpenAIClient? client = _residentClient;
+      if (client == null || _residentKey != clientKey) {
+        client = LlamaOpenAIClient(
+          models: <String, LlamaModelConfig>{'local': config},
+        );
+        _residentClient = client;
+        _residentKey = clientKey;
+      }
       final String lowerModelPath = modelPath.toLowerCase();
       final bool isHyMt =
           lowerModelPath.contains('hy-mt') ||
@@ -254,15 +281,22 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
               : isQwen
               ? const <String>['<|im_end|>']
               : const <String>[];
-      final LlamaResponseObject response = await client.responses.create(
-        model: 'local',
-        input: input,
-        instructions: instruction.isEmpty ? null : instruction,
-        stop: stopTokens,
-        maxOutputTokens: maxOutputTokens,
-        temperature: isHyMt ? 0.1 : 0.2,
-        topP: 0.9,
-      );
+      final LlamaResponseObject response;
+      try {
+        response = await client.responses.create(
+          model: 'local',
+          input: input,
+          instructions: instruction.isEmpty ? null : instruction,
+          stop: stopTokens,
+          maxOutputTokens: maxOutputTokens,
+          temperature: isHyMt ? 0.1 : 0.2,
+          topP: 0.9,
+        );
+      } on Object {
+        await dispose();
+        rethrow;
+      }
+      _scheduleIdleClose();
       final String out = response.outputText
           .replaceAll('<｜hy_place▁holder▁no▁2｜>', '')
           .replaceAll('<|im_end|>', '')

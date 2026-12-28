@@ -372,15 +372,26 @@ class EngineRegistry {
   }
 
   TranslationEngine get selectedTranslation {
-    final String id = switch (_setting.translatorEngine.value) {
-      ImageTranslationEngine.appleOnDevice => 'apple-translation',
-      ImageTranslationEngine.api => 'api-translation',
-      // The federated llama.cpp FFI runtime is the single local-GGUF path on
-      // every supported target. The server adapter remains registered for
-      // compatibility with older desktop settings, but is not selected for
-      // new work and therefore cannot make mobile/desktop behavior diverge.
-      ImageTranslationEngine.localGguf => 'llama-ffi-translation',
-    };
+    final String id;
+    switch (_setting.translatorEngine.value) {
+      case ImageTranslationEngine.appleOnDevice:
+        id = 'apple-translation';
+      case ImageTranslationEngine.api:
+        id = 'api-translation';
+      case ImageTranslationEngine.localGguf:
+        // On desktop, prefer the resident GPU llama-server when available
+        // (bundled in Full packages or user-configured) for continuous batching
+        // and zero per-page reload; fall back to in-process llama.cpp FFI.
+        final bool isDesktop =
+            Platform.isLinux || Platform.isMacOS || Platform.isWindows;
+        final TranslationEngine? server = _translations['llama-server-translation'];
+        id =
+            (isDesktop &&
+                    server is LlamaServerTranslationEngine &&
+                    server.hasExecutable)
+                ? 'llama-server-translation'
+                : 'llama-ffi-translation';
+    }
     return _translations[id]!;
   }
 
