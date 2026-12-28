@@ -256,6 +256,9 @@ jobs:
           PACKAGE_FORMAT: zip
           DMG_SUFFIX: -Lite
         run: |
+          # The lite build must not inherit runtime/{llama,audiocpp} or mihomo
+          # copied into the .app bundle by the preceding Metal Full build.
+          rm -rf build/macos/Build/Products/Release
           bash scripts/build_edition.sh lite macos
           DMG_SKIP_BUILD=1 bash dmg.sh
           ls -l "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.app.zip"
