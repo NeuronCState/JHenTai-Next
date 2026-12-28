@@ -66,7 +66,7 @@ jobs:
             cache_pod_path: macos/Pods
             cache_pod_restore_keys_hash_file: macos/Podfile.lock
             artifact_name: release-macOS
-            artifact_path: "*.dmg"
+            artifact_path: "*.app.zip"
     outputs:
       version: ${{ steps.get_version.outputs.version }}
       arch: ${{ steps.get_version.outputs.arch}}
@@ -190,25 +190,25 @@ jobs:
       - name: Build Android
         if: matrix.target == 'Android'
         run: |
-          flutter build apk -t lib/src/main.dart --release --split-per-abi
+          flutter build apk -t lib/src/main.dart --release --target-platform android-arm64
           cd build/app/outputs/apk/release
-          mv app-arm64-v8a-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-arm64-v8a.apk
-          mv app-armeabi-v7a-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-armeabi-v7a.apk
-          mv app-x86_64-release.apk JHenTai-Next-${{ steps.get_version.outputs.version }}-x64.apk
-          # Park the Full APKs: the later Lite build wipes this directory.
+          mv app-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-arm64-v8a.apk"
+          # Park the Full APK: the later Lite build wipes this directory.
           mkdir -p ../full
           mv JHenTai-Next-*.apk ../full/
           cd ../../../..
-      # Build Android .apk (Lite: zero-native AI stubs, split-per-abi like Full,
-      # each APK gated at 70 MB by the script)
+      # Build Android .apk (Lite: zero-native AI stubs, arm64-v8a only,
+      # gated at 70 MB by the script)
       - name: Build Android Lite
         if: matrix.target == 'Android'
         run: |
           bash scripts/build_edition.sh lite android
           cd build/app/outputs/apk/release
-          mv app-arm64-v8a-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-arm64-v8a.apk"
-          mv app-armeabi-v7a-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-armeabi-v7a.apk"
-          mv app-x86_64-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-x64.apk"
+          if [ -f app-arm64-v8a-release.apk ]; then
+            mv app-arm64-v8a-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-arm64-v8a.apk"
+          else
+            mv app-release.apk "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite-arm64-v8a.apk"
+          fi
       # Build iOS .ipa
       - name: Build iOS
         if: matrix.target == 'iOS'
@@ -237,27 +237,28 @@ jobs:
           mkdir -p Payload
           mv ios/iphoneos/*.app Payload
           zip -9 JHenTai-Next_${{ steps.get_version.outputs.version }}_Lite.ipa -r Payload
-      # Build macOS .dmg
+      # Build macOS .app.zip (Metal)
       - name: Build macOS
         if: matrix.target == 'macOS'
+        env:
+          PACKAGE_FORMAT: zip
+          DMG_SUFFIX: -Metal
         run: |
           flutter precache --macos
           cd macos
           pod update
           cd ..
           bash dmg.sh
-      # Build macOS .dmg (Lite: zero-native AI stubs with an 80 MB gate).
-      # build_edition.sh swaps the pubspec to the stubs and builds the app;
-      # dmg.sh then only packages it (DMG_SKIP_BUILD) — building via dmg.sh
-      # alone would bundle the Full native frameworks again.
+      # Build macOS .app.zip (Lite: zero-native AI stubs with an 80 MB gate).
       - name: Build macOS Lite
         if: matrix.target == 'macOS'
         env:
+          PACKAGE_FORMAT: zip
           DMG_SUFFIX: -Lite
         run: |
           bash scripts/build_edition.sh lite macos
           DMG_SKIP_BUILD=1 bash dmg.sh
-          ls -l "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.dmg"
+          ls -l "JHenTai-Next-${{ steps.get_version.outputs.version }}-Lite.app.zip"
       # Optional ffmpeg bundling: needs repository variables holding the URL of a
       # static ffmpeg executable and its SHA-256.
       - name: Fetch ffmpeg (Windows, Linux)
@@ -282,24 +283,33 @@ jobs:
             exit 1
           fi
           echo "FFMPEG_BINARY=$dir/$name" >> "$GITHUB_ENV"
-      # Build Windows .zip
+      # Build Windows .zip (Full backend flavors: CUDA, ROCm, OpenVINO)
       - name: Build Windows
         if: matrix.target == 'Windows'
         run: |
-          flutter build windows -t lib/src/main.dart --release
-          $DestDir = "build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}"
-          $SrcDir = "build\windows\x64\runner\Release"
-          New-Item -Path $DestDir -ItemType Directory
-          Copy-Item $SrcDir\* -Recurse $DestDir
-          Copy-Item -Filter *.dll -Path windows\* -Destination $DestDir -Force
-          if ($env:FFMPEG_BINARY) {
-            & "$env:ProgramFiles\Git\bin\bash.exe" scripts/bundle_ffmpeg.sh "$env:FFMPEG_BINARY" ($DestDir -replace '\\', '/')
+          $Backends = @(
+            @{ id = "cuda"; label = "CUDA" },
+            @{ id = "rocm"; label = "ROCm" },
+            @{ id = "openvino"; label = "OpenVINO" }
+          )
+          foreach ($b in $Backends) {
+            Remove-Item -Recurse -Force build\windows\x64\runner\Release -ErrorAction SilentlyContinue
+            flutter build windows -t lib/src/main.dart --release --dart-define-from-file="config/edition_full_$($b.id).json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $DestDir = "build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Full_$($b.label)"
+            $SrcDir = "build\windows\x64\runner\Release"
+            New-Item -Path $DestDir -ItemType Directory -Force | Out-Null
+            Copy-Item $SrcDir\* -Recurse $DestDir
+            Copy-Item -Filter *.dll -Path windows\* -Destination $DestDir -Force
+            if ($env:FFMPEG_BINARY) {
+              & "$env:ProgramFiles\Git\bin\bash.exe" scripts/bundle_ffmpeg.sh "$env:FFMPEG_BINARY" ($DestDir -replace '\\', '/')
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            # Proxy core, Full only (Lite downloads it on demand)
+            & "$env:ProgramFiles\Git\bin\bash.exe" scripts/fetch_mihomo.sh windows x64 ($DestDir -replace '\\', '/')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Compress-Archive $DestDir "build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows_Full_$($b.label).zip" -Force
           }
-          # Proxy core, Full only (Lite downloads it on demand)
-          & "$env:ProgramFiles\Git\bin\bash.exe" scripts/fetch_mihomo.sh windows x64 ($DestDir -replace '\\', '/')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows.zip
       # Build Windows .zip (Lite: zero-native AI stubs)
       - name: Build Windows Lite
         if: matrix.target == 'Windows'
@@ -319,7 +329,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows_Lite.zip
-      # Build Linux .deb
+      # Build Linux .deb (x64 ships CUDA / ROCm / OpenVINO backend flavors; arm64 ships Full)
       - name: Build Linux deb
         if: matrix.target == 'Linux-x64-deb' || matrix.target == 'Linux-arm64-deb'
         run: |
@@ -329,37 +339,51 @@ jobs:
           sudo apt-get update -y
           sudo apt-get remove -y 'libunwind-*'
           sudo apt-get install -y ninja-build libfuse2 webkit2gtk-4.1 libayatana-appindicator3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-          
-          # Compile
-          flutter build linux --release -t lib/src/main.dart
 
-          if [ -n "${FFMPEG_BINARY:-}" ]; then
-            bash scripts/bundle_ffmpeg.sh "$FFMPEG_BINARY" build/linux/${{ steps.get_version.outputs.arch }}/release/bundle
+          ARCH="${{ steps.get_version.outputs.arch }}"
+          VER="${{ steps.get_version.outputs.version }}"
+          if [ "$ARCH" = "x64" ]; then
+            FLAVORS=("cuda:CUDA" "rocm:ROCm" "openvino:OpenVINO")
+          else
+            FLAVORS=("default:")
           fi
 
-          # Build debian package
-          mkdir -p build/linux/JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-${{ steps.get_version.outputs.arch }}
-          cd build/linux/JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-${{ steps.get_version.outputs.arch }}
-          mkdir -p opt/jhentai
-          mkdir -p usr/share/applications
-          mkdir -p usr/share/icons/hicolor/512x512/apps
-          cp -r ../${{ steps.get_version.outputs.arch }}/release/bundle/* opt/jhentai
-          # Proxy core, Full only (Lite downloads it on demand)
-          bash ../../../scripts/fetch_mihomo.sh linux ${{ steps.get_version.outputs.arch }} opt/jhentai
-          cp -r ../../../linux/assets/DEBIAN .
-          chmod 0755 DEBIAN/postinst
-          chmod 0755 DEBIAN/postrm
+          for entry in "${FLAVORS[@]}"; do
+            id="${entry%%:*}"
+            label="${entry#*:}"
+            rm -rf "build/linux/${ARCH}/release/bundle"
+            if [ "$id" = "default" ]; then
+              flutter build linux --release -t lib/src/main.dart
+              pkg_name="JHenTai-Next-${VER}-Linux-${ARCH}"
+            else
+              flutter build linux --release -t lib/src/main.dart --dart-define-from-file="config/edition_full_${id}.json"
+              pkg_name="JHenTai-Next-${VER}-Full-${label}-Linux-${ARCH}"
+            fi
 
-          cp ../../../linux/assets/top.jtmonster.jhentai.desktop usr/share/applications
-          cp ../../../assets/icon/JHenTai_512.png usr/share/icons/hicolor/512x512/apps/top.jtmonster.jhentai.png
+            if [ -n "${FFMPEG_BINARY:-}" ]; then
+              bash scripts/bundle_ffmpeg.sh "$FFMPEG_BINARY" "build/linux/${ARCH}/release/bundle"
+            fi
 
-          sed -i "/^Version: /s/Version: .*/Version: ${{ steps.get_version.outputs.version }}/" DEBIAN/control
-          if [ "${{ steps.get_version.outputs.arch }}" = "arm64" ]; then
-              sed -i "/^Architecture: /s/Architecture: .*/Architecture: arm64/" DEBIAN/control
-          fi
+            mkdir -p "build/linux/${pkg_name}/opt/jhentai"
+            mkdir -p "build/linux/${pkg_name}/usr/share/applications"
+            mkdir -p "build/linux/${pkg_name}/usr/share/icons/hicolor/512x512/apps"
+            cp -r "build/linux/${ARCH}/release/bundle/"* "build/linux/${pkg_name}/opt/jhentai"
+            # Proxy core, Full only (Lite downloads it on demand)
+            bash scripts/fetch_mihomo.sh linux "${ARCH}" "build/linux/${pkg_name}/opt/jhentai"
+            cp -r linux/assets/DEBIAN "build/linux/${pkg_name}/"
+            chmod 0755 "build/linux/${pkg_name}/DEBIAN/postinst"
+            chmod 0755 "build/linux/${pkg_name}/DEBIAN/postrm"
 
-          cd ..
-          dpkg-deb --build --root-owner-group JHenTai-Next-${{ steps.get_version.outputs.version }}-Linux-${{ steps.get_version.outputs.arch }}
+            cp linux/assets/top.jtmonster.jhentai.desktop "build/linux/${pkg_name}/usr/share/applications"
+            cp assets/icon/JHenTai_512.png "build/linux/${pkg_name}/usr/share/icons/hicolor/512x512/apps/top.jtmonster.jhentai.png"
+
+            sed -i "/^Version: /s/Version: .*/Version: ${VER}/" "build/linux/${pkg_name}/DEBIAN/control"
+            if [ "$ARCH" = "arm64" ]; then
+              sed -i "/^Architecture: /s/Architecture: .*/Architecture: arm64/" "build/linux/${pkg_name}/DEBIAN/control"
+            fi
+
+            (cd build/linux && dpkg-deb --build --root-owner-group "${pkg_name}")
+          done
       # Build Linux .deb (Lite: zero-native AI stubs)
       - name: Build Linux deb Lite
         if: matrix.target == 'Linux-x64-deb' || matrix.target == 'Linux-arm64-deb'
@@ -519,7 +543,7 @@ jobs:
           omitPrereleaseDuringUpdate: true
           omitDraftDuringUpdate: true
           bodyFile: ${{ steps.release_meta.outputs.notes_file }}
-          artifacts: /tmp/artifacts/release-Android/**/*.apk,/tmp/artifacts/release-iOS/*.ipa,/tmp/artifacts/release-macOS/*.dmg,/tmp/artifacts/release-Windows/*.zip,/tmp/artifacts/release-Linux-x64-deb/*.deb,/tmp/artifacts/release-Linux-arm64-deb/*.deb
+          artifacts: /tmp/artifacts/release-Android/**/*.apk,/tmp/artifacts/release-iOS/*.ipa,/tmp/artifacts/release-macOS/*.zip,/tmp/artifacts/release-Windows/*.zip,/tmp/artifacts/release-Linux-x64-deb/*.deb,/tmp/artifacts/release-Linux-arm64-deb/*.deb
           artifactErrorsFailBuild: true
           replacesArtifacts: true
 

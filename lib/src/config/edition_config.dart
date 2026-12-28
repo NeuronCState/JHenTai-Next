@@ -21,6 +21,18 @@ const bool kEnableAppleSystemAi = bool.fromEnvironment(
   defaultValue: true,
 );
 
+/// Target GPU backend flavor baked into this build via
+/// `--dart-define=JH_GPU_BACKEND=metal|cuda|rocm|openvino|vulkan|lite`.
+/// Empty string means auto-detect (native GPU backend first, Vulkan fallback).
+const String kGpuBackend = String.fromEnvironment(
+  'JH_GPU_BACKEND',
+  defaultValue: '',
+);
+
+/// Normalized effective backend tag for diagnostics and release asset matching.
+String get effectiveGpuBackend =>
+    isLiteEdition ? 'lite' : kGpuBackend.trim().toLowerCase();
+
 /// Lets tests exercise the Lite UI without a separate `--dart-define` run.
 @visibleForTesting
 bool? debugLiteEditionOverride;

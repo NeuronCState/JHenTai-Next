@@ -472,5 +472,57 @@ void main() {
         isNull,
       );
     });
+
+    test('prefers macOS .app.zip over .dmg and matches Windows/Linux GPU backend tags', () {
+      final List<GithubReleaseAsset> macAssets = <GithubReleaseAsset>[
+        asset('JHenTai-Next-2.0.0-pre.2+1.dmg'),
+        asset('JHenTai-Next-2.0.0-pre.2+1-Metal.app.zip'),
+        asset('JHenTai-Next-2.0.0-pre.2+1-Lite.app.zip'),
+      ];
+      final macPair = matchedEditionAssets(
+        macAssets,
+        AppReleasePlatform.macOS,
+        desktopArchitecture: 'arm64',
+        gpuBackend: 'metal',
+      );
+      expect(macPair.full?.name, 'JHenTai-Next-2.0.0-pre.2+1-Metal.app.zip');
+      expect(macPair.lite?.name, 'JHenTai-Next-2.0.0-pre.2+1-Lite.app.zip');
+
+      final List<GithubReleaseAsset> winAssets = <GithubReleaseAsset>[
+        asset('JHenTai-Next_2.0.0-pre.2+1_Windows_Full_CUDA.zip'),
+        asset('JHenTai-Next_2.0.0-pre.2+1_Windows_Full_ROCm.zip'),
+        asset('JHenTai-Next_2.0.0-pre.2+1_Windows_Full_OpenVINO.zip'),
+        asset('JHenTai-Next_2.0.0-pre.2+1_Windows_Lite.zip'),
+      ];
+      expect(
+        matchedPlatformAsset(
+          winAssets,
+          AppReleasePlatform.windows,
+          desktopArchitecture: 'x64',
+          edition: AppReleaseEdition.full,
+          gpuBackend: 'rocm',
+        )?.name,
+        'JHenTai-Next_2.0.0-pre.2+1_Windows_Full_ROCm.zip',
+      );
+      expect(
+        matchedPlatformAsset(
+          winAssets,
+          AppReleasePlatform.windows,
+          desktopArchitecture: 'x64',
+          edition: AppReleaseEdition.full,
+          gpuBackend: 'openvino',
+        )?.name,
+        'JHenTai-Next_2.0.0-pre.2+1_Windows_Full_OpenVINO.zip',
+      );
+      expect(
+        matchedPlatformAsset(
+          winAssets,
+          AppReleasePlatform.windows,
+          desktopArchitecture: 'x64',
+          edition: AppReleaseEdition.lite,
+        )?.name,
+        'JHenTai-Next_2.0.0-pre.2+1_Windows_Lite.zip',
+      );
+    });
   });
 }

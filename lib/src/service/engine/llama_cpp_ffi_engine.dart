@@ -90,20 +90,34 @@ abstract interface class LlamaCppRuntime {
   });
 }
 
-enum LlamaAccelerator { metal, vulkan, cpu }
+enum LlamaAccelerator { metal, cuda, vulkan, cpu }
 
-/// Metal on Apple, Vulkan elsewhere when the library advertises it, else CPU.
-/// CUDA is never selected, and `nnapi` is not a llama.cpp backend.
+/// Metal on Apple. Elsewhere prefers native CUDA when advertised (unless
+/// [preferredBackend] explicitly requests Vulkan), falling back to Vulkan and
+/// then CPU. `nnapi` is never selected because it is not a llama.cpp backend.
 LlamaAccelerator selectLlamaAccelerator({
   required String operatingSystem,
   required Set<LlamaCppLibraryCapability> capabilities,
+  String? preferredBackend,
 }) {
   if (operatingSystem == 'macos' || operatingSystem == 'ios') {
     return LlamaAccelerator.metal;
   }
-  return capabilities.contains(LlamaCppLibraryCapability.vulkan)
-      ? LlamaAccelerator.vulkan
-      : LlamaAccelerator.cpu;
+  final String backend = (preferredBackend ?? kGpuBackend).trim().toLowerCase();
+  final bool hasCuda = capabilities.contains(LlamaCppLibraryCapability.cuda);
+  final bool hasVulkan = capabilities.contains(
+    LlamaCppLibraryCapability.vulkan,
+  );
+  if (backend == 'vulkan') {
+    if (hasVulkan) {
+      return LlamaAccelerator.vulkan;
+    }
+    return hasCuda ? LlamaAccelerator.cuda : LlamaAccelerator.cpu;
+  }
+  if (hasCuda) {
+    return LlamaAccelerator.cuda;
+  }
+  return hasVulkan ? LlamaAccelerator.vulkan : LlamaAccelerator.cpu;
 }
 
 /// Direct in-process llama.cpp runtime supplied by [lib_llama_cpp].

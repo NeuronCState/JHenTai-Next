@@ -1,5 +1,6 @@
 {
   "JH_EDITION": "lite",
   "JH_BUNDLED_AI": false,
-  "JH_APPLE_SYSTEM_AI": true
+  "JH_APPLE_SYSTEM_AI": true,
+  "JH_GPU_BACKEND": "lite"
 }

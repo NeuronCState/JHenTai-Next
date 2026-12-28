@@ -776,7 +776,7 @@ void main() {
   });
 
   group('llama.cpp', () {
-    test('accelerator selection never uses CUDA or NNAPI', () {
+    test('accelerator selection prefers native GPU backend and never uses NNAPI', () {
       const Set<LlamaCppLibraryCapability> cudaOnly =
           <LlamaCppLibraryCapability>{
             LlamaCppLibraryCapability.cpu,
@@ -786,7 +786,7 @@ void main() {
       for (final String os in <String>['windows', 'linux', 'android']) {
         expect(
           selectLlamaAccelerator(operatingSystem: os, capabilities: cudaOnly),
-          LlamaAccelerator.cpu,
+          LlamaAccelerator.cuda,
         );
         expect(
           selectLlamaAccelerator(
@@ -796,7 +796,28 @@ void main() {
               LlamaCppLibraryCapability.vulkan,
             },
           ),
+          LlamaAccelerator.cuda,
+        );
+        expect(
+          selectLlamaAccelerator(
+            operatingSystem: os,
+            capabilities: <LlamaCppLibraryCapability>{
+              ...cudaOnly,
+              LlamaCppLibraryCapability.vulkan,
+            },
+            preferredBackend: 'vulkan',
+          ),
           LlamaAccelerator.vulkan,
+        );
+        expect(
+          selectLlamaAccelerator(
+            operatingSystem: os,
+            capabilities: const <LlamaCppLibraryCapability>{
+              LlamaCppLibraryCapability.cpu,
+              LlamaCppLibraryCapability.nnapi,
+            },
+          ),
+          LlamaAccelerator.cpu,
         );
       }
       expect(
@@ -809,21 +830,40 @@ void main() {
       final List<String> devices = parseLlamaDevices(
         'Available devices:\n'
         '  CUDA0: NVIDIA (1 MiB, 1 MiB free)\n'
+        '  ROCm0: AMD (1 MiB, 1 MiB free)\n'
+        '  SYCL0: Intel Arc (1 MiB, 1 MiB free)\n'
         '  Vulkan0: NVIDIA (1 MiB, 1 MiB free)\n',
       );
-      expect(devices, <String>['CUDA0', 'Vulkan0']);
+      expect(devices, <String>['CUDA0', 'ROCm0', 'SYCL0', 'Vulkan0']);
       final args = llamaServerDeviceArguments(
         operatingSystem: 'linux',
         devices: devices,
       );
-      expect(args.primary, <String>['--device', 'Vulkan0']);
+      expect(args.primary, <String>['--device', 'CUDA0']);
       expect(args.cpuRetry, <String>['--device', 'none']);
       expect(
         llamaServerDeviceArguments(
           operatingSystem: 'windows',
-          devices: <String>['CUDA0'],
+          devices: devices,
+          preferredBackend: 'rocm',
         ).primary,
-        <String>['--device', 'none'],
+        <String>['--device', 'ROCm0'],
+      );
+      expect(
+        llamaServerDeviceArguments(
+          operatingSystem: 'windows',
+          devices: devices,
+          preferredBackend: 'openvino',
+        ).primary,
+        <String>['--device', 'SYCL0'],
+      );
+      expect(
+        llamaServerDeviceArguments(
+          operatingSystem: 'windows',
+          devices: <String>['Vulkan0'],
+          preferredBackend: 'cuda',
+        ).primary,
+        <String>['--device', 'Vulkan0'],
       );
       expect(
         llamaServerDeviceArguments(

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
 
@@ -20,10 +21,12 @@ List<String> parseLlamaDevices(String output) => RegExp(
 
 /// Device arguments for the first attempt and the CPU retry. [devices] is null
 /// when the build cannot list them. Apple keeps llama.cpp's Metal default;
-/// elsewhere only Vulkan devices are offered, never CUDA.
+/// elsewhere native GPU backends (CUDA / ROCm-HIP / SYCL) are preferred in
+/// accordance with [preferredBackend], falling back to Vulkan and then CPU.
 ({List<String> primary, List<String>? cpuRetry}) llamaServerDeviceArguments({
   required String operatingSystem,
   required List<String>? devices,
+  String? preferredBackend,
 }) {
   if (devices == null) {
     return (primary: const <String>[], cpuRetry: const <String>['-ngl', '0']);
@@ -32,11 +35,34 @@ List<String> parseLlamaDevices(String output) => RegExp(
   if (operatingSystem == 'macos') {
     return (primary: const <String>[], cpuRetry: cpu);
   }
+  final String backend = (preferredBackend ?? kGpuBackend).trim().toLowerCase();
+  final List<String> cuda =
+      devices.where((String d) => d.startsWith('CUDA')).toList();
+  final List<String> rocm =
+      devices
+          .where(
+            (String d) => d.startsWith('ROCm') || d.startsWith('HIP'),
+          )
+          .toList();
+  final List<String> sycl =
+      devices.where((String d) => d.startsWith('SYCL')).toList();
   final List<String> vulkan =
       devices.where((String d) => d.startsWith('Vulkan')).toList();
-  return vulkan.isEmpty
-      ? (primary: cpu, cpuRetry: null)
-      : (primary: <String>['--device', vulkan.join(',')], cpuRetry: cpu);
+
+  final List<List<String>> order = switch (backend) {
+    'cuda' => <List<String>>[cuda, rocm, sycl, vulkan],
+    'rocm' || 'hip' => <List<String>>[rocm, cuda, sycl, vulkan],
+    'openvino' || 'intel' || 'sycl' => <List<String>>[sycl, vulkan, cuda, rocm],
+    'vulkan' => <List<String>>[vulkan, cuda, rocm, sycl],
+    _ => <List<String>>[cuda, rocm, sycl, vulkan],
+  };
+
+  for (final List<String> candidate in order) {
+    if (candidate.isNotEmpty) {
+      return (primary: <String>['--device', candidate.join(',')], cpuRetry: cpu);
+    }
+  }
+  return (primary: cpu, cpuRetry: null);
 }
 
 /// Runs [attempt] with the accelerated arguments and, unless the user
@@ -332,11 +358,9 @@ class LlamaServerTranslationEngine
   static final Map<String, Future<List<String>?>> _devices =
       <String, Future<List<String>?>>{};
 
-  /// Never expose CUDA devices to the server outside Apple platforms.
-  Map<String, String>? get _environment =>
-      Platform.isMacOS
-          ? null
-          : const <String, String>{'CUDA_VISIBLE_DEVICES': '-1'};
+  /// Preserve host GPU visibility so native CUDA / ROCm / SYCL backends can be
+  /// probed and used instead of forcing Vulkan.
+  Map<String, String>? get _environment => null;
 
   Future<List<String>?> _listDevices(String executable) async {
     Process? process;

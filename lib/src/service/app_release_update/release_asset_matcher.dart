@@ -65,13 +65,15 @@ const List<String> androidAbiPreference = <String>[
 /// Finds the asset to download for [platform], or null when none matches (in
 /// particular always null for iOS). When [edition] is supplied, only assets
 /// belonging to that edition (Full or Lite) are considered so the wrong build
-/// is never downloaded by mistake.
+/// is never downloaded by mistake. When [gpuBackend] is supplied (e.g. `cuda`,
+/// `rocm`, `openvino`, `metal`), assets matching that backend tag are preferred.
 GithubReleaseAsset? matchedPlatformAsset(
   List<GithubReleaseAsset> assets,
   AppReleasePlatform platform, {
   List<String> androidAbis = androidAbiPreference,
   String? desktopArchitecture,
   AppReleaseEdition? edition,
+  String? gpuBackend,
 }) {
   final List<GithubReleaseAsset> filtered =
       edition == null
@@ -87,6 +89,9 @@ GithubReleaseAsset? matchedPlatformAsset(
   if (filtered.isEmpty) {
     return null;
   }
+  final String preferredBackend = (gpuBackend ?? effectiveGpuBackend)
+      .trim()
+      .toLowerCase();
   switch (platform) {
     case AppReleasePlatform.iOS:
     case AppReleasePlatform.unknown:
@@ -95,18 +100,30 @@ GithubReleaseAsset? matchedPlatformAsset(
       return _matchApk(filtered, androidAbis);
     case AppReleasePlatform.macOS:
       return _matchByExtension(
-        filtered,
-        '.dmg',
-        architecture: desktopArchitecture,
-      );
+            filtered,
+            '.zip',
+            architecture: desktopArchitecture,
+            gpuBackend: preferredBackend,
+          ) ??
+          _matchByExtension(
+            filtered,
+            '.dmg',
+            architecture: desktopArchitecture,
+            gpuBackend: preferredBackend,
+          );
     case AppReleasePlatform.windows:
       return _matchByExtension(
         filtered,
         '.zip',
         architecture: desktopArchitecture,
+        gpuBackend: preferredBackend,
       );
     case AppReleasePlatform.linux:
-      return _matchDeb(filtered, desktopArchitecture);
+      return _matchDeb(
+        filtered,
+        desktopArchitecture,
+        gpuBackend: preferredBackend,
+      );
   }
 }
 
@@ -117,6 +134,7 @@ GithubReleaseAsset? matchedPlatformAsset(
   AppReleasePlatform platform, {
   List<String> androidAbis = androidAbiPreference,
   String? desktopArchitecture,
+  String? gpuBackend,
 }) => (
   full: matchedPlatformAsset(
     assets,
@@ -124,6 +142,7 @@ GithubReleaseAsset? matchedPlatformAsset(
     androidAbis: androidAbis,
     desktopArchitecture: desktopArchitecture,
     edition: AppReleaseEdition.full,
+    gpuBackend: gpuBackend,
   ),
   lite: matchedPlatformAsset(
     assets,
@@ -131,6 +150,7 @@ GithubReleaseAsset? matchedPlatformAsset(
     androidAbis: androidAbis,
     desktopArchitecture: desktopArchitecture,
     edition: AppReleaseEdition.lite,
+    gpuBackend: gpuBackend,
   ),
 );
 
@@ -167,42 +187,60 @@ bool _apkMatchesAbi(String name, String abi) {
 
 GithubReleaseAsset? _matchDeb(
   List<GithubReleaseAsset> assets,
-  String? architecture,
-) {
+  String? architecture, {
+  String gpuBackend = '',
+}) {
   final List<GithubReleaseAsset> debs = _withExtension(assets, '.deb');
   if (debs.isEmpty) {
     return null;
   }
   final String? token = _archToken(architecture);
-  if (token == null) {
-    return debs.first;
-  }
-  for (final GithubReleaseAsset deb in debs) {
-    if (_nameMatchesArch(deb.name, token)) {
-      return deb;
+  List<GithubReleaseAsset> scoped = debs;
+  if (token != null) {
+    final List<GithubReleaseAsset> archMatched =
+        debs.where((GithubReleaseAsset deb) => _nameMatchesArch(deb.name, token)).toList();
+    if (archMatched.isNotEmpty) {
+      scoped = archMatched;
+    } else {
+      final List<GithubReleaseAsset> unmarked =
+          debs.where((GithubReleaseAsset deb) => !_nameMentionsAnyArch(deb.name)).toList();
+      if (unmarked.isNotEmpty) {
+        scoped = unmarked;
+      }
     }
   }
-  // Names without any architecture token fit every machine.
-  final List<GithubReleaseAsset> unmarked =
-      debs
-          .where((GithubReleaseAsset deb) => !_nameMentionsAnyArch(deb.name))
-          .toList();
-  return unmarked.isEmpty ? debs.first : unmarked.first;
+  return _preferBackend(scoped, gpuBackend);
 }
 
 GithubReleaseAsset? _matchByExtension(
   List<GithubReleaseAsset> assets,
   String extension, {
   String? architecture,
+  String gpuBackend = '',
 }) {
   final List<GithubReleaseAsset> candidates = _withExtension(assets, extension);
   if (candidates.isEmpty) {
     return null;
   }
   final String? token = _archToken(architecture);
+  List<GithubReleaseAsset> scoped = candidates;
   if (token != null) {
+    final List<GithubReleaseAsset> archMatched =
+        candidates.where((GithubReleaseAsset c) => _nameMatchesArch(c.name, token)).toList();
+    if (archMatched.isNotEmpty) {
+      scoped = archMatched;
+    }
+  }
+  return _preferBackend(scoped, gpuBackend);
+}
+
+GithubReleaseAsset _preferBackend(
+  List<GithubReleaseAsset> candidates,
+  String gpuBackend,
+) {
+  if (gpuBackend.isNotEmpty && gpuBackend != 'lite') {
     for (final GithubReleaseAsset candidate in candidates) {
-      if (_nameMatchesArch(candidate.name, token)) {
+      if (candidate.name.toLowerCase().contains(gpuBackend)) {
         return candidate;
       }
     }

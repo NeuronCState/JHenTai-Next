@@ -10,6 +10,9 @@ app_path="build/macos/Build/Products/Release/JHenTai-Next.app"
 # app that is already on disk (e.g. built by scripts/build_edition.sh, whose
 # Lite pass also swaps the pubspec to the zero-native stubs).
 if [[ "${DMG_SKIP_BUILD:-}" != "1" ]]; then
+  if [[ -z "${FLUTTER_BUILD_ARGS:-}" && "${JH_EDITION:-full}" != "lite" ]]; then
+    FLUTTER_BUILD_ARGS="--dart-define-from-file=config/edition_full_metal.json"
+  fi
   flutter build macos --release -t lib/src/main.dart ${FLUTTER_BUILD_ARGS:-}
 fi
 
@@ -68,12 +71,29 @@ find "$app_path/Contents" -depth -type d \( -name "*.framework" -o -name "*.app"
 codesign --force --entitlements macos/Runner/Release.entitlements --sign - "$app_path"
 codesign --verify --deep --strict --verbose=2 "$app_path"
 
-command -v create-dmg >/dev/null 2>&1 || brew install create-dmg
-create-dmg \
-  --volname "JHenTai-Next-${version}" \
-  --window-pos 200 120 \
-  --window-size 800 450 \
-  --icon-size 100 \
-  --app-drop-link 600 185 \
-  "JHenTai-Next-${version}${DMG_SUFFIX:-}.dmg" \
-  "$app_path"
+package_format="${PACKAGE_FORMAT:-zip}"
+suffix="${DMG_SUFFIX:-}"
+if [[ -z "$suffix" ]]; then
+  if [[ "${JH_EDITION:-full}" == "lite" ]]; then
+    suffix="-Lite"
+  else
+    suffix="-Metal"
+  fi
+fi
+
+if [[ "$package_format" == "dmg" ]]; then
+  command -v create-dmg >/dev/null 2>&1 || brew install create-dmg
+  create-dmg \
+    --volname "JHenTai-Next-${version}" \
+    --window-pos 200 120 \
+    --window-size 800 450 \
+    --icon-size 100 \
+    --app-drop-link 600 185 \
+    "JHenTai-Next-${version}${suffix}.dmg" \
+    "$app_path"
+else
+  out_zip="JHenTai-Next-${version}${suffix}.app.zip"
+  rm -f "$out_zip"
+  ditto -c -k --sequesterRsrc --keepParent "$app_path" "$out_zip"
+  ls -lh "$out_zip"
+fi
