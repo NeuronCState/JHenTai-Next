@@ -87,6 +87,8 @@ abstract interface class LlamaCppRuntime {
     required int maxOutputTokens,
     String? mmprojPath,
     String? imagePath,
+    String? modelId,
+    bool enableThinking = false,
   });
 }
 
@@ -151,17 +153,33 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
   bool _available = false;
   Set<LlamaCppLibraryCapability> _capabilities =
       const <LlamaCppLibraryCapability>{};
-  LlamaOpenAIClient? _residentClient;
-  String? _residentKey;
+  ResidentLlamaEngine? _residentEngine;
+  String? _loadedKey;
   Timer? _idleTimer;
 
-  static const Duration _idleTimeout = Duration(minutes: 5);
+  static Duration get _idleTimeout =>
+      (Platform.isAndroid || Platform.isIOS)
+          ? const Duration(seconds: 90)
+          : const Duration(minutes: 5);
 
   Future<void> dispose() async {
     _idleTimer?.cancel();
     _idleTimer = null;
-    _residentClient = null;
-    _residentKey = null;
+    final ResidentLlamaEngine? engine = _residentEngine;
+    _residentEngine = null;
+    _loadedKey = null;
+    if (engine != null && !engine.isClosed) {
+      try {
+        await engine
+            .transform(
+              Stream<LlamaCommand>.value(const LlamaDisposeCommand()),
+            )
+            .drain<void>();
+      } on Object {
+        // Best-effort unload before closing the resident isolate.
+      }
+      await engine.close();
+    }
   }
 
   void _scheduleIdleClose() {
@@ -182,7 +200,7 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
       LlamaAccelerator.cpu;
 
   static int get defaultContextSize =>
-      (Platform.isAndroid || Platform.isIOS) ? 2048 : 4096;
+      (Platform.isAndroid || Platform.isIOS) ? 4096 : 8192;
 
   @override
   Future<bool> ensureAvailable() async {
@@ -217,9 +235,12 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
     required int maxOutputTokens,
     String? mmprojPath,
     String? imagePath,
+    String? modelId,
+    bool enableThinking = false,
   }) async {
+    final bool hasMedia = imagePath != null && mmprojPath != null;
     final Object input =
-        imagePath != null && mmprojPath != null
+        hasMedia
             ? <LlamaChatMessage>[
               LlamaChatMessage(
                 role: 'user',
@@ -234,15 +255,21 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
     Future<String> runWithOffload({required bool useGpu}) async {
       final Stopwatch sw = Stopwatch()..start();
       final int gpuLayers = useGpu ? 99 : 0;
+      final bool isMobile = Platform.isAndroid || Platform.isIOS;
       log.info(
         '[llama.cpp] generate start: model=${modelPath.split(Platform.pathSeparator).last} '
         'ctx=$defaultContextSize gpuLayers=$gpuLayers maxTokens=$maxOutputTokens '
-        'mmproj=${mmprojPath != null} promptChars=${prompt.length}',
+        'mmproj=${mmprojPath != null} promptChars=${prompt.length} thinking=$enableThinking',
       );
       final LlamaModelConfig config = LlamaModelConfig(
         modelPath: modelPath,
         contextSize: defaultContextSize,
         gpuLayerCount: gpuLayers,
+        batchSize: isMobile ? 512 : 2048,
+        microBatchSize: isMobile ? 256 : 512,
+        flashAttention: 1,
+        cacheTypeK: 8,
+        cacheTypeV: 8,
         mmprojPath: mmprojPath,
         mmprojUseGpu: useGpu && mmprojPath != null,
       );
@@ -259,50 +286,126 @@ class LibLlamaCppRuntime implements LlamaCppRuntime {
         );
         return out;
       }
-      final String clientKey = '$modelPath|${mmprojPath ?? ''}|$gpuLayers';
-      _idleTimer?.cancel();
-      _idleTimer = null;
-      LlamaOpenAIClient? client = _residentClient;
-      if (client == null || _residentKey != clientKey) {
-        client = LlamaOpenAIClient(
-          models: <String, LlamaModelConfig>{'local': config},
-        );
-        _residentClient = client;
-        _residentKey = clientKey;
-      }
-      final String lowerModelPath = modelPath.toLowerCase();
+
+      final String resolvedModelId = (modelId ?? modelPath).toLowerCase();
       final bool isHyMt =
-          lowerModelPath.contains('hy-mt') ||
-          lowerModelPath.contains('hunyuan');
-      final bool isQwen = lowerModelPath.contains('qwen');
+          resolvedModelId.contains('hy-mt') ||
+          resolvedModelId.contains('hunyuan');
+      final bool isQwen = resolvedModelId.contains('qwen');
+      final double temperature = isHyMt ? 0.1 : 0.2;
       final List<String> stopTokens =
           isHyMt
               ? const <String>['<｜hy_place▁holder▁no▁2｜>']
               : isQwen
               ? const <String>['<|im_end|>']
               : const <String>[];
-      final LlamaResponseObject response;
-      try {
-        response = await client.responses.create(
-          model: 'local',
-          input: input,
-          instructions: instruction.isEmpty ? null : instruction,
-          stop: stopTokens,
-          maxOutputTokens: maxOutputTokens,
-          temperature: isHyMt ? 0.1 : 0.2,
-          topP: 0.9,
+
+      final String engineKey =
+          '$modelPath|${mmprojPath ?? ''}|$gpuLayers|$defaultContextSize';
+      _idleTimer?.cancel();
+      _idleTimer = null;
+
+      final bool needsLoad =
+          _residentEngine == null ||
+          _residentEngine!.isClosed ||
+          _loadedKey != engineKey;
+      if (needsLoad) {
+        await dispose();
+        _residentEngine = ResidentLlamaEngine();
+      }
+      final ResidentLlamaEngine engine = _residentEngine!;
+
+      final List<LlamaCommand> commands = <LlamaCommand>[
+        if (needsLoad)
+          LlamaLoadModelCommand(
+            modelPath: config.modelPath,
+            contextSize: config.contextSize,
+            gpuLayerCount: config.gpuLayerCount,
+            batchSize: config.batchSize,
+            microBatchSize: config.microBatchSize,
+            flashAttention: config.flashAttention,
+            cacheTypeK: config.cacheTypeK,
+            cacheTypeV: config.cacheTypeV,
+            mmprojPath: config.mmprojPath,
+            mmprojUseGpu: config.mmprojUseGpu,
+          ),
+      ];
+
+      final String? rawPrompt =
+          hasMedia
+              ? null
+              : buildRawModelChatPrompt(
+                modelId: modelId ?? modelPath,
+                instruction: instruction,
+                prompt: prompt,
+                enableThinking: enableThinking,
+              );
+      if (rawPrompt != null) {
+        commands.add(
+          LlamaGenerateCommand(
+            prompt: rawPrompt,
+            maxTokens: maxOutputTokens,
+            temperature: temperature,
+            topP: 0.9,
+            stop: stopTokens,
+          ),
         );
+      } else {
+        commands.add(
+          LlamaGenerateMessagesCommand(
+            messages: <LlamaMessage>[
+              if (instruction.isNotEmpty)
+                LlamaMessage(role: 'system', content: instruction),
+              LlamaMessage(
+                role: 'user',
+                content:
+                    hasMedia
+                        ? <LlamaContentPart>[
+                          LlamaTextPart(prompt),
+                          LlamaImageFilePart(path: imagePath),
+                        ]
+                        : prompt,
+              ),
+            ],
+            maxTokens: maxOutputTokens,
+            temperature: temperature,
+            topP: 0.9,
+            stop: stopTokens,
+          ),
+        );
+      }
+
+      final StringBuffer output = StringBuffer();
+      try {
+        await for (final LlamaResponse response in engine.transform(
+          Stream<LlamaCommand>.fromIterable(commands),
+        )) {
+          switch (response) {
+            case LlamaTokenResponse(:final text):
+              output.write(text);
+            case LlamaErrorResponse(:final message):
+              throw StateError(message);
+            case LlamaDoneResponse() ||
+                LlamaReadyResponse() ||
+                LlamaStateChangedResponse() ||
+                LlamaToolCallResponse():
+              break;
+          }
+        }
+        _loadedKey = engineKey;
       } on Object {
         await dispose();
         rethrow;
       }
       _scheduleIdleClose();
-      final String out = response.outputText
+
+      final String out = output
+          .toString()
           .replaceAll('<｜hy_place▁holder▁no▁2｜>', '')
           .replaceAll('<|im_end|>', '')
           .trim();
       log.info(
-        '[llama.cpp] generate done: gpuLayers=$gpuLayers '
+        '[llama.cpp] generate done (resident=${!needsLoad}): gpuLayers=$gpuLayers '
         'outChars=${out.length} elapsed=${sw.elapsedMilliseconds}ms',
       );
       return out;
@@ -422,6 +525,7 @@ class LlamaCppFfiTranslationEngine
           mergeTextBlocks: request.mergeTextBlocks,
           containers: request.containers,
           modelId: modelId,
+          wrapChatTemplate: false,
         );
         final String raw = await _runExclusive<String>(() async {
           context.cancellation.throwIfCancelled();
@@ -441,6 +545,8 @@ class LlamaCppFfiTranslationEngine
                 model.supportsImages && model.imageProjectorArtifactId != null
                     ? request.imagePath
                     : null,
+            modelId: modelId,
+            enableThinking: request.configuration['thinking'] == true,
           );
         });
         context.cancellation.throwIfCancelled();
@@ -521,6 +627,8 @@ class LlamaCppFfiTranslationEngine
             instruction: prompt.instruction,
             prompt: prompt.prompt,
             maxOutputTokens: 2048,
+            modelId: modelId,
+            enableThinking: request.configuration['thinking'] == true,
           );
         });
         context.cancellation.throwIfCancelled();

@@ -129,8 +129,8 @@ dependencies:
   crypto: ^3.0.6
   ffi: ^2.1.3
   # Unified in-process llama.cpp runtime for Android, iOS, macOS, Windows and Linux.
-  lib_llama_cpp: ^0.7.3
-  lib_llama_cpp_platform_interface: ^0.7.3
+  lib_llama_cpp: ^0.7.5
+  lib_llama_cpp_platform_interface: ^0.7.5
   csv: 5.1.1
   dotted_border: 2.1.0
   j_downloader:

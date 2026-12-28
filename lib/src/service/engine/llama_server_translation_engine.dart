@@ -61,7 +61,7 @@ List<String> buildLlamaServerLaunchArguments({
       '-ctv',
       'q8_0',
       '-c',
-      '${slots * 4096}',
+      '${slots * 8192}',
       '-b',
       '2048',
       '-ub',
@@ -308,6 +308,7 @@ class LlamaServerTranslationEngine
               mergeTextBlocks: request.mergeTextBlocks,
               containers: request.containers,
               modelId: modelId,
+              wrapChatTemplate: false,
             );
             final dynamic response = await _complete(
               port,

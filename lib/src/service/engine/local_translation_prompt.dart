@@ -91,12 +91,47 @@ ContextTranslationResult parseLocalContextTranslationResponse(dynamic value) {
   );
 }
 
+/// Formats a single-turn raw ChatML / HY-MT prompt for engines that use raw
+/// completion (`LlamaGenerateCommand`) instead of a Jinja chat-template API.
+/// For Qwen3/3.5, appending `<think>\n\n</think>\n\n` when [enableThinking] is
+/// false matches the exact output of Qwen's official `enable_thinking=false`
+/// Jinja template without double-wrapping.
+String? buildRawModelChatPrompt({
+  required String modelId,
+  required String instruction,
+  required String prompt,
+  bool enableThinking = false,
+}) {
+  final String normalized = modelId.toLowerCase();
+  if (normalized.contains('qwen')) {
+    final StringBuffer buffer = StringBuffer();
+    if (instruction.trim().isNotEmpty) {
+      buffer.write('<|im_start|>system\n${instruction.trim()}<|im_end|>\n');
+    }
+    buffer.write('<|im_start|>user\n$prompt<|im_end|>\n');
+    buffer.write('<|im_start|>assistant\n');
+    if (!enableThinking) {
+      buffer.write('<think>\n\n</think>\n\n');
+    }
+    return buffer.toString();
+  }
+  if (normalized.contains('hy-mt') || normalized.contains('hunyuan')) {
+    final String userContent =
+        instruction.trim().isEmpty
+            ? prompt
+            : '${instruction.trim()}\n\n$prompt';
+    return '<｜hy_begin▁of▁sentence｜><｜hy_User｜>$userContent<｜hy_Assistant｜>';
+  }
+  return null;
+}
+
 LocalTranslationPrompt buildLocalTranslationPrompt(
   List<RecognizedTextBlock> blocks,
   String targetLanguage, {
   bool mergeTextBlocks = true,
   List<RecognizedTextContainer> containers = const <RecognizedTextContainer>[],
   String? modelId,
+  bool wrapChatTemplate = true,
 }) {
   final List<String> sourceLines = blocks
       .map((RecognizedTextBlock block) => block.text.trim())
@@ -121,7 +156,9 @@ LocalTranslationPrompt buildLocalTranslationPrompt(
     return LocalTranslationPrompt(
       instruction: '',
       prompt:
-          '<｜hy_begin▁of▁sentence｜><｜hy_User｜>$userPrompt<｜hy_Assistant｜>',
+          wrapChatTemplate
+              ? '<｜hy_begin▁of▁sentence｜><｜hy_User｜>$userPrompt<｜hy_Assistant｜>'
+              : userPrompt,
       sourceLines: sourceLines,
     );
   }
@@ -134,13 +171,13 @@ LocalTranslationPrompt buildLocalTranslationPrompt(
       'add headings or commentary, or include reasoning/think blocks.';
   final String userPrompt =
       'Translate the following comic text into $targetLanguage. Keep the same group numbers:\n\n$numberedSource';
-  if (normalizedModelId.contains('qwen')) {
+  if (wrapChatTemplate && normalizedModelId.contains('qwen')) {
     return LocalTranslationPrompt(
       instruction: '',
       prompt:
           '<|im_start|>system\n$instruction<|im_end|>\n'
           '<|im_start|>user\n$userPrompt<|im_end|>\n'
-          '<|im_start|>assistant\n<think>\n</think>\n',
+          '<|im_start|>assistant\n<think>\n\n</think>\n\n',
       sourceLines: sourceLines,
     );
   }

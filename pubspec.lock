@@ -1126,10 +1126,10 @@ packages:
     dependency: "direct main"
     description:
       name: lib_llama_cpp
-      sha256: "94cb9dd4cae4e3138be5fb4a666b565f9030d4d053298520628290dcbdf277c6"
+      sha256: f57853358a307a4330381f43d787ba680c5a66d2a6cbb856f509112109c72792
       url: "https://pub.dev"
     source: hosted
-    version: "0.7.3"
+    version: "0.7.5"
   lib_llama_cpp_android:
     dependency: transitive
     description:
@@ -1166,10 +1166,10 @@ packages:
     dependency: transitive
     description:
       name: lib_llama_cpp_macos
-      sha256: e70100333ce0c573117187e95dbcd2dc0bae122a5aaa37919b971086e8ac94f6
+      sha256: "6b42c0d677601b48de50aec543f456c6d83e5f907e37898ff30e9105a81ad9a3"
       url: "https://pub.dev"
     source: hosted
-    version: "0.7.3"
+    version: "0.7.5"
   lib_llama_cpp_platform_interface:
     dependency: "direct main"
     description:
