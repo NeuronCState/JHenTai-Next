@@ -13,9 +13,11 @@ set -euo pipefail
 #   scripts/bundle_gpu_runtimes.sh windows x64   cuda     build/windows/JHenTai-Next_...
 #   scripts/bundle_gpu_runtimes.sh windows x64   rocm     build/windows/JHenTai-Next_...
 #   scripts/bundle_gpu_runtimes.sh windows x64   openvino build/windows/JHenTai-Next_...
+#   scripts/bundle_gpu_runtimes.sh windows x64   vulkan   build/windows/JHenTai-Next_...
 #   scripts/bundle_gpu_runtimes.sh linux   x64   cuda     build/linux/.../opt/jhentai
 #   scripts/bundle_gpu_runtimes.sh linux   x64   rocm     build/linux/.../opt/jhentai
 #   scripts/bundle_gpu_runtimes.sh linux   x64   openvino build/linux/.../opt/jhentai
+#   scripts/bundle_gpu_runtimes.sh linux   x64   vulkan   build/linux/.../opt/jhentai
 #   scripts/bundle_gpu_runtimes.sh linux   arm64 default  build/linux/.../opt/jhentai
 
 if [[ $# -ne 4 ]]; then
@@ -55,6 +57,10 @@ case "${PLATFORM}-${ARCH}-${BACKEND}" in
     LLAMA_URL="${LLAMA_BASE}/llama-${LLAMA_VER}-bin-win-sycl-x64.zip"
     AUDIO_URL="${AUDIO_BASE}/audio-${AUDIO_VER}-bin-windows-x64-vulkan-portable.zip"
     ;;
+  windows-x64-vulkan)
+    LLAMA_URL="${LLAMA_BASE}/llama-${LLAMA_VER}-bin-win-vulkan-x64.zip"
+    AUDIO_URL="${AUDIO_BASE}/audio-${AUDIO_VER}-bin-windows-x64-vulkan-portable.zip"
+    ;;
   linux-x64-cuda)
     LLAMA_URL="${LLAMA_BASE}/llama-${LLAMA_VER}-bin-ubuntu-vulkan-x64.tar.gz"
     CUDART_URL="${AUDIO_BASE}/audio-${AUDIO_VER}-cudart-ubuntu-x64-cuda12.8.tar.gz"
@@ -66,6 +72,10 @@ case "${PLATFORM}-${ARCH}-${BACKEND}" in
     ;;
   linux-x64-openvino)
     LLAMA_URL="${LLAMA_BASE}/llama-${LLAMA_VER}-bin-ubuntu-openvino-2026.0-x64.tar.gz"
+    AUDIO_URL="${AUDIO_BASE}/audio-${AUDIO_VER}-bin-ubuntu-x64-vulkan-portable.tar.gz"
+    ;;
+  linux-x64-vulkan)
+    LLAMA_URL="${LLAMA_BASE}/llama-${LLAMA_VER}-bin-ubuntu-vulkan-x64.tar.gz"
     AUDIO_URL="${AUDIO_BASE}/audio-${AUDIO_VER}-bin-ubuntu-x64-vulkan-portable.tar.gz"
     ;;
   linux-arm64-default)

@@ -283,14 +283,15 @@ jobs:
             exit 1
           fi
           echo "FFMPEG_BINARY=$dir/$name" >> "$GITHUB_ENV"
-      # Build Windows .zip (Full backend flavors: CUDA, ROCm, OpenVINO)
+      # Build Windows .zip (Full backend flavors: CUDA, ROCm, OpenVINO, Vulkan)
       - name: Build Windows
         if: matrix.target == 'Windows'
         run: |
           $Backends = @(
             @{ id = "cuda"; label = "CUDA" },
             @{ id = "rocm"; label = "ROCm" },
-            @{ id = "openvino"; label = "OpenVINO" }
+            @{ id = "openvino"; label = "OpenVINO" },
+            @{ id = "vulkan"; label = "Vulkan" }
           )
           foreach ($b in $Backends) {
             Remove-Item -Recurse -Force build\windows\x64\runner\Release -ErrorAction SilentlyContinue
@@ -333,7 +334,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Compress-Archive $DestDir build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows_Lite.zip
-      # Build Linux .deb (x64 ships CUDA / ROCm / OpenVINO backend flavors; arm64 ships Full)
+      # Build Linux .deb (x64 ships CUDA / ROCm / OpenVINO / Vulkan backend flavors; arm64 ships Full)
       - name: Build Linux deb
         if: matrix.target == 'Linux-x64-deb' || matrix.target == 'Linux-arm64-deb'
         run: |
@@ -347,7 +348,7 @@ jobs:
           ARCH="${{ steps.get_version.outputs.arch }}"
           VER="${{ steps.get_version.outputs.version }}"
           if [ "$ARCH" = "x64" ]; then
-            FLAVORS=("cuda:CUDA" "rocm:ROCm" "openvino:OpenVINO")
+            FLAVORS=("cuda:CUDA" "rocm:ROCm" "openvino:OpenVINO" "vulkan:Vulkan")
           else
             FLAVORS=("default:")
           fi
