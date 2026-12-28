@@ -18,14 +18,18 @@ fi
 
 xattr -cr "$app_path"
 
-# Bundle mihomo core inside Full macOS builds only. Lite keeps it optional /
-# on-demand via MihomoRuntimeStore.
+# Bundle mihomo core and native Metal GPU runtimes (llama-server +
+# audiocpp_server) inside Full macOS builds only. Lite keeps them optional /
+# on-demand.
 if [[ "${JH_EDITION:-full}" != "lite" && "${DMG_SUFFIX:-}" != *"Lite"* ]]; then
   case "$(uname -m)" in
     arm64|aarch64) mihomo_arch=arm64 ;;
     *) mihomo_arch=x64 ;;
   esac
   bash scripts/fetch_mihomo.sh macos "$mihomo_arch" "$app_path/Contents/Resources"
+  if [[ "$mihomo_arch" == "arm64" ]]; then
+    bash scripts/bundle_gpu_runtimes.sh macos arm64 metal "$app_path/Contents/Resources"
+  fi
 fi
 
 # pub.dev tarballs flatten symlinks in prebuilt macOS frameworks (e.g.
@@ -63,7 +67,7 @@ if [ "$(uname -m)" = "arm64" ] && [ -d "$app_path/Contents/Frameworks" ]; then
   done
 fi
 
-find "$app_path/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} +
+find "$app_path/Contents" -type f \( -name "*.dylib" -o -name "*.so" -o -name "llama-server" -o -name "audiocpp_server" \) -exec codesign --force --sign - {} +
 if [ -d "$app_path/Contents/Frameworks" ]; then
   find "$app_path/Contents/Frameworks" -type f -perm -111 -exec sh -c 'for f in "$@"; do file "$f" | grep -q "Mach-O" && codesign --force --sign - "$f"; done' _ {} +
 fi

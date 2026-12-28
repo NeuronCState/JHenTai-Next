@@ -308,7 +308,11 @@ jobs:
             # Proxy core, Full only (Lite downloads it on demand)
             & "$env:ProgramFiles\Git\bin\bash.exe" scripts/fetch_mihomo.sh windows x64 ($DestDir -replace '\\', '/')
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Native GPU C++ runtimes (llama-server + audiocpp_server + shared CUDA runtime)
+            & "$env:ProgramFiles\Git\bin\bash.exe" scripts/bundle_gpu_runtimes.sh windows x64 "$($b.id)" ($DestDir -replace '\\', '/')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Compress-Archive $DestDir "build\windows\JHenTai-Next_${{ steps.get_version.outputs.version }}_Windows_Full_$($b.label).zip" -Force
+            Remove-Item -Recurse -Force $DestDir -ErrorAction SilentlyContinue
           }
       # Build Windows .zip (Lite: zero-native AI stubs)
       - name: Build Windows Lite
@@ -370,6 +374,8 @@ jobs:
             cp -r "build/linux/${ARCH}/release/bundle/"* "build/linux/${pkg_name}/opt/jhentai"
             # Proxy core, Full only (Lite downloads it on demand)
             bash scripts/fetch_mihomo.sh linux "${ARCH}" "build/linux/${pkg_name}/opt/jhentai"
+            # Native GPU C++ runtimes (llama-server + audiocpp_server + shared CUDA runtime)
+            bash scripts/bundle_gpu_runtimes.sh linux "${ARCH}" "${id}" "build/linux/${pkg_name}/opt/jhentai"
             cp -r linux/assets/DEBIAN "build/linux/${pkg_name}/"
             chmod 0755 "build/linux/${pkg_name}/DEBIAN/postinst"
             chmod 0755 "build/linux/${pkg_name}/DEBIAN/postrm"
@@ -383,6 +389,7 @@ jobs:
             fi
 
             (cd build/linux && dpkg-deb --build --root-owner-group "${pkg_name}")
+            rm -rf "build/linux/${pkg_name}"
           done
       # Build Linux .deb (Lite: zero-native AI stubs)
       - name: Build Linux deb Lite

@@ -6,6 +6,7 @@ import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
 
+import 'bundled_runtime_locator.dart';
 import 'engine_contract.dart';
 import 'context_translation_contract.dart';
 import 'gguf_model_store.dart';
@@ -358,16 +359,17 @@ class LlamaServerTranslationEngine
   static final Map<String, Future<List<String>?>> _devices =
       <String, Future<List<String>?>>{};
 
-  /// Preserve host GPU visibility so native CUDA / ROCm / SYCL backends can be
-  /// probed and used instead of forcing Vulkan.
-  Map<String, String>? get _environment => null;
+  /// Expose bundled GPU runtime libraries (`runtime/llama`, `runtime/cuda`) to
+  /// `llama-server` without hiding host CUDA / ROCm / SYCL devices.
+  Map<String, String> _environmentFor(String executable) =>
+      bundledRuntimeLibraryEnvironment(File(executable).parent.path);
 
   Future<List<String>?> _listDevices(String executable) async {
     Process? process;
     try {
       process = await Process.start(executable, const <String>[
         '--list-devices',
-      ], environment: _environment);
+      ], environment: _environmentFor(executable));
       final Future<String> output =
           process.stdout
               .transform(const Utf8Decoder(allowMalformed: true))
@@ -405,7 +407,7 @@ class LlamaServerTranslationEngine
         final Process process = await Process.start(executable, <String>[
           ...arguments,
           ...deviceArguments,
-        ], environment: _environment);
+        ], environment: _environmentFor(executable));
         // Drain both pipes so a verbose server cannot block on a full pipe.
         unawaited(process.stdout.drain<void>());
         unawaited(process.stderr.drain<void>());

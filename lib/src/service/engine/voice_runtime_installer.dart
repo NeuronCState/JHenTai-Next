@@ -4,7 +4,9 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../../config/edition_config.dart';
 import '../../utils/archive_util.dart';
+import 'bundled_runtime_locator.dart';
 import 'download/app_download_proxy.dart';
 import 'download/download_engine.dart';
 import 'download/selecting_download_engine.dart';
@@ -152,6 +154,12 @@ class VoiceRuntimeInstaller {
 
   /// The program that runs models of [kind], or null when none is installed.
   Future<String?> executableFor(FishAudioRuntimeKind kind) async {
+    if (kind == FishAudioRuntimeKind.audioCpp) {
+      final String? bundled = bundledAudioCppServerPath();
+      if (bundled != null) {
+        return bundled;
+      }
+    }
     final VoiceRuntimePackage? package = _packageFor(kind);
     if (package != null) {
       final Directory directory = _installDirectory(package);
@@ -486,14 +494,9 @@ class VoiceRuntimeInstaller {
       );
     }
     final String directory = p.dirname(executable);
-    final Map<String, String> environment = <String, String>{
-      if (Platform.isLinux)
-        'LD_LIBRARY_PATH': <String>[
-          directory,
-          if (Platform.environment['LD_LIBRARY_PATH']?.isNotEmpty ?? false)
-            Platform.environment['LD_LIBRARY_PATH']!,
-        ].join(':'),
-    };
+    final Map<String, String> environment = bundledRuntimeLibraryEnvironment(
+      directory,
+    );
     String devices = '';
     try {
       final ProcessResult result = await Process.run(
@@ -507,19 +510,72 @@ class VoiceRuntimeInstaller {
     } on Object {
       // Falls back to the CPU below.
     }
-    final int? gpu = selectVulkanDevice(devices);
+    final ({String backend, int device})? selected = selectAudioCppDevice(
+      devices,
+      preferredBackend: kGpuBackend,
+    );
     return (
       executable: executable,
       arguments: <String>[
         '--config',
         configPath,
         '--backend',
-        if (gpu == null) 'cpu' else ...<String>['vulkan', '--device', '$gpu'],
+        if (selected == null)
+          'cpu'
+        else ...<String>[selected.backend, '--device', '${selected.device}'],
         '--no-ui',
       ],
       workingDirectory: directory,
       environment: environment,
     );
+  }
+
+  /// Picks the best GPU backend + device from `audiocpp_server --list-devices --json`,
+  /// preferring native backends (`metal` / `cuda` / `rocm`) per [preferredBackend]
+  /// and falling back to `vulkan`. Returns null when only CPU is available.
+  static ({String backend, int device})? selectAudioCppDevice(
+    String json, {
+    String preferredBackend = '',
+  }) {
+    try {
+      final Object? rawDevices = (jsonDecode(json) as Map)['devices'];
+      if (rawDevices is! List) {
+        return null;
+      }
+      final List<Map<dynamic, dynamic>> all =
+          rawDevices.whereType<Map<dynamic, dynamic>>().toList();
+      final String pref = preferredBackend.trim().toLowerCase();
+      final List<String> order = switch (pref) {
+        'metal' => const <String>['metal', 'vulkan'],
+        'cuda' => const <String>['cuda', 'rocm', 'vulkan'],
+        'rocm' || 'hip' => const <String>['rocm', 'hip', 'cuda', 'vulkan'],
+        'vulkan' || 'openvino' => const <String>['vulkan', 'cuda', 'rocm'],
+        _ => const <String>['metal', 'cuda', 'rocm', 'hip', 'vulkan'],
+      };
+      for (final String backend in order) {
+        final List<Map<dynamic, dynamic>> matching =
+            all
+                .where(
+                  (Map<dynamic, dynamic> d) =>
+                      (d['backend']?.toString().toLowerCase() ?? '') == backend,
+                )
+                .toList();
+        if (matching.isEmpty) {
+          continue;
+        }
+        final Map<dynamic, dynamic> picked = matching.firstWhere(
+          (Map<dynamic, dynamic> d) => d['type'] == 'discrete',
+          orElse: () => matching.first,
+        );
+        final Object? index = picked['index'];
+        if (index is int) {
+          return (backend: backend, device: index);
+        }
+      }
+      return null;
+    } on Object {
+      return null;
+    }
   }
 
   /// Picks a Vulkan device from `--list-devices --json`, a dedicated GPU

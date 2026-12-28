@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../../utils/archive_util.dart';
 import '../path_service.dart';
+import 'bundled_runtime_locator.dart';
 import 'download/app_download_proxy.dart';
 import 'download/dart_download_engine.dart';
 import 'download/download_engine.dart';
@@ -153,6 +154,12 @@ class LlamaRuntimeStore {
   }
 
   String? managedExecutablePathSync() {
+    if (_rootDirectory == null && _artifact == null) {
+      final String? bundled = bundledLlamaServerPath();
+      if (bundled != null) {
+        return bundled;
+      }
+    }
     try {
       final LlamaRuntimeArtifact selected = _requireArtifact();
       final File marker = File(p.join(installDirectory.path, 'install.json'));
