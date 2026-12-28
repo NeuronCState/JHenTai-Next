@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 
 class BlankPage extends StatelessWidget {
@@ -15,10 +14,10 @@ class BlankPage extends StatelessWidget {
           child: FittedBox(
             fit: BoxFit.scaleDown,
             child: Text(
-              ThemeConfig.isApple ? 'JHenTai-Next' : 'J',
+              'JHenTai-Next',
               style: TextStyle(
                   color: UIConfig.jHentaiIconColor(context),
-                  fontSize: ThemeConfig.isApple ? 72 : 120,
+                  fontSize: 72,
                   fontWeight: FontWeight.w600),
             ),
           ),

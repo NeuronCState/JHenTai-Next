@@ -86,6 +86,18 @@ void main() {
     );
   });
 
+  test('default StyleSetting enables Apple Flutter everywhere and SwiftUI only on Apple OS 26+', () {
+    final StyleSetting setting = StyleSetting();
+    expect(setting.appleVisualStyle.value, isTrue);
+    expect(setting.preferNativeAppleUI.value, StyleSetting.isAppleOS26Plus);
+    expect(
+      setting.uiStyleMode,
+      StyleSetting.isAppleOS26Plus
+          ? UiStyleMode.appleSwiftUI
+          : UiStyleMode.appleFlutter,
+    );
+  });
+
   test('uiStyleMode resolves defaultFlutter, appleFlutter, and appleSwiftUI', () {
     final StyleSetting setting = StyleSetting();
     setting.applyBeanConfig('{"appleVisualStyle":false,"preferNativeAppleUI":false}');

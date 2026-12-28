@@ -360,8 +360,8 @@ class Routes {
     ),
     EHPage(
       name: lanSilentMode,
-      page: () =>
-          const LanSilentModePage().withEscOrFifthButton2BackRightRoute(),
+      page: () => const LanSilentModePage(),
+      side: Side.fullScreen,
       transition: defaultTransition,
       offAllBefore: false,
     ),

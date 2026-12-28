@@ -4,7 +4,7 @@ import 'package:get/get.dart';
 
 class ThemeConfig {
   /// The Apple visual overhaul is opt-in on every platform.
-  static bool appleVisualStyleEnabled = false;
+  static bool appleVisualStyleEnabled = true;
 
   /// Since Flutter 3.35, Material buttons default to the basic arrow cursor on desktop; restore the hand cursor.
   static const WidgetStatePropertyAll<MouseCursor> clickableMouseCursor =

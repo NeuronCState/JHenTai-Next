@@ -3,14 +3,17 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
+import 'package:jhentai/src/mixin/window_widget_mixin.dart';
 import 'package:jhentai/src/pages/lock_page.dart';
 import 'package:jhentai/src/service/windows_service.dart';
 import 'package:jhentai/src/setting/security_setting.dart';
 import 'package:jhentai/src/utils/byte_util.dart';
+import 'package:jhentai/src/utils/system_resource_sampler.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_alert_dialog.dart';
 import 'package:jhentai/src/widget/eh_app_bar.dart';
 import 'package:jhentai/src/widget/eh_apple_settings_list_view.dart';
+import 'package:window_manager/window_manager.dart';
 
 class LanSilentModePage extends StatefulWidget {
   const LanSilentModePage({super.key});
@@ -19,7 +22,10 @@ class LanSilentModePage extends StatefulWidget {
   State<LanSilentModePage> createState() => _LanSilentModePageState();
 }
 
-class _LanSilentModePageState extends State<LanSilentModePage> {
+class _LanSilentModePageState extends State<LanSilentModePage>
+    with WindowListener, WindowWidgetMixin {
+  final SystemResourceSampler _resourceSampler = SystemResourceSampler();
+  SystemResourceSnapshot? _resources;
   Map<String, dynamic>? _stats;
   List<Map<String, dynamic>> _models = const <Map<String, dynamic>>[];
   bool _loading = true;
@@ -33,6 +39,7 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
   @override
   void initState() {
     super.initState();
+    _resources = _resourceSampler.sample();
     unawaited(windowService.setSilentModeActive(true));
     unawaited(_refreshAll(initial: true));
     _refreshTimer = Timer.periodic(
@@ -67,6 +74,7 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
       final List<dynamic> rawModels =
           modelsPayload['models'] as List<dynamic>? ?? const <dynamic>[];
       setState(() {
+        _resources = _resourceSampler.sample();
         _stats = stats;
         _models = rawModels
             .whereType<Map>()
@@ -259,6 +267,17 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
             .map((e) => Map<String, dynamic>.from(e))
             .toList();
 
+    final int activeTaskCount =
+        (stats['activeTaskCount'] as num?)?.toInt() ?? 0;
+    final int queuedTaskCount =
+        (stats['queuedTaskCount'] as num?)?.toInt() ?? 0;
+    final List<Map<String, dynamic>> tasks =
+        (stats['tasks'] as List<dynamic>? ?? const <dynamic>[])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+    final SystemResourceSnapshot? resources = _resources;
+
     return PopScope(
       canPop: !_requiresAuthToExit,
       onPopInvokedWithResult: (bool didPop, Object? _) {
@@ -266,45 +285,140 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
           unawaited(_exitSilentMode());
         }
       },
-      child: Scaffold(
-        appBar: EHAppBar(
-          automaticallyImplyLeading: false,
-          centerTitle: true,
-          title: Text('lanSilentMode'.tr),
-        actions: [
-          IconButton(
-            tooltip: 'refresh'.tr,
-            onPressed: () => _refreshAll(),
-            icon: const Icon(Icons.refresh),
+      child: buildWindow(
+        child: Scaffold(
+          appBar: EHAppBar(
+            automaticallyImplyLeading: false,
+            centerTitle: true,
+            title: Text('lanSilentMode'.tr),
+            actions: [
+              IconButton(
+                tooltip: 'refresh'.tr,
+                onPressed: () => _refreshAll(),
+                icon: const Icon(Icons.refresh),
+              ),
+              TextButton.icon(
+                onPressed: _exitSilentMode,
+                icon: const Icon(Icons.exit_to_app),
+                label: Text('lanExitSilentMode'.tr),
+              ),
+            ],
           ),
-          TextButton.icon(
-            onPressed: _exitSilentMode,
-            icon: const Icon(Icons.exit_to_app),
-            label: Text('lanExitSilentMode'.tr),
-          ),
-        ],
-      ),
-      body: _loading && _stats == null
-          ? const Center(child: CircularProgressIndicator())
-          : EHAppleSettingsListView(
-              groups: [
-                EHAppleSettingsGroup(
-                  title: 'lanSilentModeStatus'.tr,
-                  children: [
-                    ListTile(
-                      leading: const Icon(
-                        Icons.nights_stay_outlined,
-                        color: Colors.green,
-                      ),
-                      title: Text('lanSilentModeActiveTitle'.tr),
-                      subtitle: Text('lanSilentModeActiveHint'.tr),
-                      trailing: OutlinedButton(
-                        onPressed: _exitSilentMode,
-                        child: Text('lanExitSilentMode'.tr),
-                      ),
+          body: _loading && _stats == null
+              ? const Center(child: CircularProgressIndicator())
+              : EHAppleSettingsListView(
+                  groups: [
+                    EHAppleSettingsGroup(
+                      title: 'lanSilentModeStatus'.tr,
+                      children: [
+                        ListTile(
+                          leading: const Icon(
+                            Icons.nights_stay_outlined,
+                            color: Colors.green,
+                          ),
+                          title: Text('lanSilentModeActiveTitle'.tr),
+                          subtitle: Text('lanSilentModeActiveHint'.tr),
+                          trailing: OutlinedButton(
+                            onPressed: _exitSilentMode,
+                            child: Text('lanExitSilentMode'.tr),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                    if (resources != null &&
+                        (resources.cpuUsage != null ||
+                            resources.memoryUsage != null))
+                      EHAppleSettingsGroup(
+                        title: '硬件监控',
+                        children: [
+                          if (resources.cpuUsage != null)
+                            ListTile(
+                              leading: const Icon(Icons.memory),
+                              title: Text('CPU (${resources.cpuCores} 核)'),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: LinearProgressIndicator(
+                                  value: resources.cpuUsage,
+                                ),
+                              ),
+                              trailing: Text(
+                                '${(resources.cpuUsage! * 100).round()}%',
+                                style: Theme.of(context).textTheme.titleSmall,
+                              ),
+                            ),
+                          if (resources.memoryUsage != null)
+                            ListTile(
+                              leading: const Icon(Icons.storage_outlined),
+                              title: Text(
+                                '内存 (${byte2String(resources.memoryUsedBytes.toDouble())} / ${byte2String(resources.memoryTotalBytes.toDouble())})',
+                              ),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: LinearProgressIndicator(
+                                  value: resources.memoryUsage,
+                                ),
+                              ),
+                              trailing: Text(
+                                '${(resources.memoryUsage! * 100).round()}%',
+                                style: Theme.of(context).textTheme.titleSmall,
+                              ),
+                            ),
+                        ],
+                      ),
+                    EHAppleSettingsGroup(
+                      title:
+                          '任务队列（运行中 $activeTaskCount · 排队中 $queuedTaskCount）',
+                      children: tasks.isEmpty
+                          ? [
+                              const ListTile(
+                                leading: Icon(Icons.inbox_outlined),
+                                title: Text('当前没有活动任务'),
+                              ),
+                            ]
+                          : tasks.map((Map<String, dynamic> task) {
+                              final String title =
+                                  task['title']?.toString() ?? 'Task';
+                              final String subtitle =
+                                  task['subtitle']?.toString() ?? '';
+                              final String status =
+                                  task['status']?.toString() ?? 'running';
+                              final double progress =
+                                  (task['progress'] as num?)?.toDouble() ?? 0;
+                              final String kind =
+                                  task['kind']?.toString() ?? '';
+                              final IconData icon = switch (kind) {
+                                'compute' => Icons.auto_awesome_outlined,
+                                'modelDownload' => Icons.cloud_download_outlined,
+                                _ => Icons.downloading_outlined,
+                              };
+                              return ListTile(
+                                leading: Icon(icon),
+                                title: Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    if (subtitle.isNotEmpty) Text(subtitle),
+                                    const SizedBox(height: 4),
+                                    LinearProgressIndicator(
+                                      value: progress > 0 && progress <= 1
+                                          ? progress
+                                          : null,
+                                    ),
+                                  ],
+                                ),
+                                trailing: Text(
+                                  status == 'queued'
+                                      ? '排队中'
+                                      : '${(progress * 100).round()}%',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              );
+                            }).toList(),
+                    ),
                 EHAppleSettingsGroup(
                   title: 'lanHostStorageOverview'.tr,
                   children: [
@@ -399,6 +513,7 @@ class _LanSilentModePageState extends State<LanSilentModePage> {
                 ..._buildCategorizedModelGroups(),
               ],
             ),
+        ),
       ),
     );
   }

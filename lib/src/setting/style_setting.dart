@@ -38,8 +38,8 @@ class StyleSetting
   RxnInt crossAxisCountInDetailPage = RxnInt(null);
   RxMap<String, ListMode> pageListMode = <String, ListMode>{}.obs;
   RxBool moveCover2RightSide = false.obs;
-  RxBool appleVisualStyle = false.obs;
-  RxBool preferNativeAppleUI = false.obs;
+  RxBool appleVisualStyle = true.obs;
+  RxBool preferNativeAppleUI = isAppleOS26Plus.obs;
 
   bool get shouldUseNativeAppleUI =>
       isAppleOS26Plus && appleVisualStyle.value && preferNativeAppleUI.value;
@@ -206,7 +206,8 @@ class StyleSetting
     appleVisualStyle.value =
         map['appleVisualStyle'] ?? appleVisualStyle.value;
     preferNativeAppleUI.value =
-        map['preferNativeAppleUI'] ?? appleVisualStyle.value;
+        map['preferNativeAppleUI'] ??
+        (isAppleOS26Plus && appleVisualStyle.value);
     ThemeConfig.appleVisualStyleEnabled = appleVisualStyle.value;
     layout.value = _layoutAt(map['layout'], layout.value);
     layoutFollowOrientation.value =
@@ -347,10 +348,9 @@ class StyleSetting
 
   @override
   Future<void> doInitBean() async {
-    final bool autoApple = shouldAutoEnableAppleVisualStyle();
-    appleVisualStyle.value = autoApple;
-    preferNativeAppleUI.value = autoApple;
-    ThemeConfig.appleVisualStyleEnabled = autoApple;
+    appleVisualStyle.value = true;
+    preferNativeAppleUI.value = isAppleOS26Plus;
+    ThemeConfig.appleVisualStyleEnabled = true;
   }
 
   @override

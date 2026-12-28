@@ -1,8 +1,25 @@
 #include "flutter_window.h"
 
+#include <dwmapi.h>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+
+#pragma comment(lib, "dwmapi.lib")
+
+namespace {
+// Suppress the default Windows 11 1px white/light top DWM frame border when
+// Flutter renders a hidden-title-bar window (window_manager TitleBarStyle.hidden).
+void SuppressDwmTopBorder(HWND hwnd) {
+  constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+  constexpr DWORD kDwmwaBorderColor = 34;
+  constexpr COLORREF kDwmwaColorNone = 0xFFFFFFFE;
+  BOOL dark = TRUE;
+  ::DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
+  COLORREF none = kDwmwaColorNone;
+  ::DwmSetWindowAttribute(hwnd, kDwmwaBorderColor, &none, sizeof(none));
+}
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -26,6 +43,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  SuppressDwmTopBorder(GetHandle());
   return true;
 }
 

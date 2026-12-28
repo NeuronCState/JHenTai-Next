@@ -57,6 +57,7 @@ class _HomePageState extends State<HomePage> with LoginRequiredMixin, WindowList
   String? _lastDetectedText;
 
   late final AppLifecycleListener _listener;
+  bool _lanPromptShowing = false;
 
   @override
   void initState() {
@@ -72,7 +73,7 @@ class _HomePageState extends State<HomePage> with LoginRequiredMixin, WindowList
   }
 
   Future<void> _maybePromptLanSharingForUnauthenticatedUser() async {
-    if (userSetting.hasLoggedIn()) {
+    if (userSetting.hasLoggedIn() || _lanPromptShowing) {
       return;
     }
     final String? shown = await localConfigService.read(
@@ -85,38 +86,54 @@ class _HomePageState extends State<HomePage> with LoginRequiredMixin, WindowList
       configKey: ConfigEnum.lanFirstRunPromptShown,
       value: 'true',
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || userSetting.hasLoggedIn()) {
-        return;
-      }
-      showDialog<void>(
+    // Give Windows window_manager/splash handoff time to settle so opening a
+    // modal dialog on the very first frame never deadlocks input focus.
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    if (!mounted || userSetting.hasLoggedIn() || _lanPromptShowing) {
+      return;
+    }
+    _lanPromptShowing = true;
+    try {
+      await showDialog<void>(
         context: context,
+        useRootNavigator: true,
         builder: (BuildContext dialogContext) => AlertDialog(
           title: Text('lanUnauthPromptTitle'.tr),
           content: Text('lanUnauthPromptMessage'.tr),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
+              onPressed: () =>
+                  Navigator.of(dialogContext, rootNavigator: true).pop(),
               child: Text('later'.tr),
             ),
             TextButton(
               onPressed: () {
-                Navigator.of(dialogContext).pop();
-                toRoute(Routes.login);
+                Navigator.of(dialogContext, rootNavigator: true).pop();
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) {
+                    toRoute(Routes.login);
+                  }
+                });
               },
               child: Text('login'.tr),
             ),
             FilledButton(
               onPressed: () {
-                Navigator.of(dialogContext).pop();
-                toRoute(Routes.lanSharing);
+                Navigator.of(dialogContext, rootNavigator: true).pop();
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) {
+                    toRoute(Routes.lanSharing);
+                  }
+                });
               },
               child: Text('lanQuickEntry'.tr),
             ),
           ],
         ),
       );
-    });
+    } finally {
+      _lanPromptShowing = false;
+    }
   }
 
   /// Window resized or rotated, which may change the layout to apply. Called before rebuilding, when the old layout is still alive.

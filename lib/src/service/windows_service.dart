@@ -130,7 +130,13 @@ class WindowService
         center: true,
         size: Size(windowWidth, windowHeight),
         // The macOS host restores these properties when attaching Flutter.
-        backgroundColor: GetPlatform.isMacOS ? null : Colors.transparent,
+        // Avoid Colors.transparent on Windows to prevent a white DWM seam
+        // along the top edge with TitleBarStyle.hidden.
+        backgroundColor: GetPlatform.isMacOS
+            ? null
+            : GetPlatform.isWindows
+                ? null
+                : Colors.transparent,
         skipTaskbar: false,
         title: 'JHenTai-Next',
         titleBarStyle: GetPlatform.isMacOS
