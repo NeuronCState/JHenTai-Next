@@ -1,0 +1,44 @@
+name: Sync CI Artifacts to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build & Release workflow run ID'
+        required: true
+        type: string
+      tag:
+        description: 'Target GitHub release tag'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download CI artifacts and upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ci_sync && mkdir -p /tmp/ci_sync
+          gh run download "$RUN_ID" -R "$REPO" -D /tmp/ci_sync \
+            -n release-Android \
+            -n release-Windows \
+            -n release-Linux-x64-deb \
+            -n release-Linux-arm64-deb
+          echo "=== Downloaded files ==="
+          find /tmp/ci_sync -type f -exec ls -lh {} +
+          find /tmp/ci_sync -type f | sort | while read -r f; do
+            echo "Uploading $(basename "$f")..."
+            gh release upload "$TAG" "$f" -R "$REPO" --clobber
+          done
+          echo "=== Release assets ==="
+          gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[] | "\(.name)  (\((.size / 1048576 * 10 | round) / 10) MB)"'
