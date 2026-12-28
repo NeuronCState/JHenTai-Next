@@ -36,7 +36,12 @@ ImageTranslationService imageTranslationService = ImageTranslationService();
 /// actually displayed in. Tesseract/Paddle return null and the caller falls
 /// back to its header-based dimension probe.
 typedef _RecognizeResult =
-    ({List<RecognizedTextBlock> blocks, int? imageWidth, int? imageHeight});
+    ({
+      List<RecognizedTextBlock> blocks,
+      List<RecognizedTextContainer> containers,
+      int? imageWidth,
+      int? imageHeight,
+    });
 
 /// The recognized source of one page, produced by [ImageTranslationService.recognizeImage]
 /// and consumed by [ImageTranslationService.translateRecognizedText]. Carrying it
@@ -649,7 +654,9 @@ class ImageTranslationService extends GetxController
         imageHeight = height;
       }
       List<RecognizedTextContainer> containers =
-          useBubbleDetection
+          recognized.containers.isNotEmpty
+              ? recognized.containers
+              : useBubbleDetection
               ? _containersFromBubbleDetection(
                 blocks,
                 bubbleDetection,
@@ -1538,7 +1545,12 @@ class ImageTranslationService extends GetxController
         throw ImageTranslationException('CANCELED');
       }
       if (remoteOcr != null) {
-        return remoteOcr;
+        return (
+          blocks: remoteOcr.blocks,
+          containers: const <RecognizedTextContainer>[],
+          imageWidth: remoteOcr.imageWidth,
+          imageHeight: remoteOcr.imageHeight,
+        );
       }
     }
     final OcrEngine engine = engineRegistry.selectedOcr;
@@ -1563,6 +1575,7 @@ class ImageTranslationService extends GetxController
       );
       return (
         blocks: result.blocks,
+        containers: result.containers,
         imageWidth: result.imageWidth,
         imageHeight: result.imageHeight,
       );
@@ -2255,6 +2268,9 @@ List<(Rect, String)> translationBubbleEntries(
   );
   final lines = result.translatedText.split('\n');
   final entries = <(Rect, String)>[];
+  final rawRects = <Rect>[];
+  final anchored = <bool>[];
+  final texts = <String>[];
   for (int i = 0; i < groups.length; i++) {
     final group = groups[i];
     final grouped =
@@ -2272,23 +2288,186 @@ List<(Rect, String)> translationBubbleEntries(
     if (text.isEmpty) {
       continue;
     }
+    final explicitBounds = explicitRenderBoundsForRecognizedTextGroup(
+      group,
+      result.containers,
+    );
     final bounds =
-        explicitRenderBoundsForRecognizedTextGroup(group, result.containers) ??
+        explicitBounds ??
         renderBoundsForRecognizedTextGroup(group, result.blocks);
+    final bool isLongParagraph =
+        text.length >= 80 && bounds.width > bounds.height * 1.4;
+    final double padX = isLongParagraph ? 10 : 8;
+    final double padY = isLongParagraph ? 8 : 6;
     final rect = safeTranslationBackgroundRect(
       Rect.fromLTRB(
-        bounds.left - 4,
-        bounds.top - 3,
-        bounds.right + 4,
-        bounds.bottom + 3,
+        bounds.left - padX,
+        bounds.top - padY,
+        bounds.right + padX,
+        bounds.bottom + padY,
       ),
       sourceSize,
     );
     if (rect != null) {
-      entries.add((rect, text));
+      rawRects.add(rect);
+      anchored.add(explicitBounds != null);
+      texts.add(text);
     }
   }
+  final resolvedRects = resolveNonOverlappingBubbleRects(
+    rawRects,
+    anchored: anchored,
+  );
+  for (int i = 0; i < resolvedRects.length; i++) {
+    entries.add((resolvedRects[i], texts[i]));
+  }
   return entries;
+}
+
+/// Resolves pairwise overlaps between translation bubble backing plates using
+/// scale-invariant penetration checks. Container-backed bubbles act as fixed
+/// anchors so loose OCR-clustered plates trim around them instead of eating
+/// into real detected bubble interiors. Never collapses a valid rect to empty.
+List<Rect> resolveNonOverlappingBubbleRects(
+  List<Rect> input, {
+  List<bool>? anchored,
+  double minExtent = 16,
+  double gutter = 1,
+}) {
+  if (input.length <= 1) {
+    return List<Rect>.from(input);
+  }
+  final List<Rect> rects = List<Rect>.from(input);
+  final List<bool> isAnchored =
+      anchored != null && anchored.length == input.length
+          ? anchored
+          : List<bool>.filled(input.length, false);
+
+  bool validSize(Rect r, Rect orig) =>
+      r.width >= math.min(orig.width, minExtent) &&
+      r.height >= math.min(orig.height, minExtent);
+
+  for (int pass = 0; pass < 3; pass++) {
+    bool changed = false;
+    for (int i = 0; i < rects.length; i++) {
+      for (int j = i + 1; j < rects.length; j++) {
+        final Rect a = rects[i];
+        final Rect b = rects[j];
+        final Rect inter = a.intersect(b);
+        if (inter.width <= 0 || inter.height <= 0) {
+          continue;
+        }
+        final bool aFixed = isAnchored[i];
+        final bool bFixed = isAnchored[j];
+        final double relX = inter.width / math.max(1, math.min(a.width, b.width));
+        final double relY =
+            inter.height / math.max(1, math.min(a.height, b.height));
+        final bool splitHoriz = relX < relY;
+
+        Rect nextA = a;
+        Rect nextB = b;
+
+        if (splitHoriz) {
+          final bool aIsLeft = a.center.dx <= b.center.dx;
+          final double mid = (inter.left + inter.right) / 2;
+          if (aFixed && !bFixed) {
+            nextB =
+                aIsLeft
+                    ? Rect.fromLTRB(a.right + gutter, b.top, b.right, b.bottom)
+                    : Rect.fromLTRB(b.left, b.top, a.left - gutter, b.bottom);
+          } else if (bFixed && !aFixed) {
+            nextA =
+                aIsLeft
+                    ? Rect.fromLTRB(a.left, a.top, b.left - gutter, a.bottom)
+                    : Rect.fromLTRB(b.right + gutter, a.top, a.right, a.bottom);
+          } else {
+            if (aIsLeft) {
+              nextA = Rect.fromLTRB(a.left, a.top, mid - gutter, a.bottom);
+              nextB = Rect.fromLTRB(mid + gutter, b.top, b.right, b.bottom);
+            } else {
+              nextB = Rect.fromLTRB(b.left, b.top, mid - gutter, b.bottom);
+              nextA = Rect.fromLTRB(mid + gutter, a.top, a.right, a.bottom);
+            }
+          }
+        } else {
+          final bool aIsTop = a.center.dy <= b.center.dy;
+          final double mid = (inter.top + inter.bottom) / 2;
+          if (aFixed && !bFixed) {
+            nextB =
+                aIsTop
+                    ? Rect.fromLTRB(b.left, a.bottom + gutter, b.right, b.bottom)
+                    : Rect.fromLTRB(b.left, b.top, b.right, a.top - gutter);
+          } else if (bFixed && !aFixed) {
+            nextA =
+                aIsTop
+                    ? Rect.fromLTRB(a.left, a.top, a.right, b.top - gutter)
+                    : Rect.fromLTRB(a.left, b.bottom + gutter, a.right, a.bottom);
+          } else {
+            if (aIsTop) {
+              nextA = Rect.fromLTRB(a.left, a.top, a.right, mid - gutter);
+              nextB = Rect.fromLTRB(b.left, mid + gutter, b.right, b.bottom);
+            } else {
+              nextB = Rect.fromLTRB(b.left, b.top, b.right, mid - gutter);
+              nextA = Rect.fromLTRB(a.left, mid + gutter, a.right, a.bottom);
+            }
+          }
+        }
+
+        final bool aOk = validSize(nextA, input[i]);
+        final bool bOk = validSize(nextB, input[j]);
+        if (aOk && nextA != a) {
+          rects[i] = nextA;
+          changed = true;
+        }
+        if (bOk && nextB != b) {
+          rects[j] = nextB;
+          changed = true;
+        }
+        // If one box enveloped the other so trimming on the chosen axis was
+        // invalid for the smaller rect, trim the larger enveloping box instead
+        // so the smaller bubble stays intact.
+        if (!aOk && !aFixed && bOk) {
+          final double areaA = a.width * a.height;
+          final double areaB = b.width * b.height;
+          if (areaB > areaA && !bFixed) {
+            final Rect shrinkB =
+                splitHoriz
+                    ? (b.center.dx <= a.center.dx
+                        ? Rect.fromLTRB(b.left, b.top, a.left - gutter, b.bottom)
+                        : Rect.fromLTRB(a.right + gutter, b.top, b.right, b.bottom))
+                    : (b.center.dy <= a.center.dy
+                        ? Rect.fromLTRB(b.left, b.top, b.right, a.top - gutter)
+                        : Rect.fromLTRB(b.left, a.bottom + gutter, b.right, b.bottom));
+            if (validSize(shrinkB, input[j])) {
+              rects[j] = shrinkB;
+              changed = true;
+            }
+          }
+        } else if (!bOk && !bFixed && aOk) {
+          final double areaA = a.width * a.height;
+          final double areaB = b.width * b.height;
+          if (areaA > areaB && !aFixed) {
+            final Rect shrinkA =
+                splitHoriz
+                    ? (a.center.dx <= b.center.dx
+                        ? Rect.fromLTRB(a.left, a.top, b.left - gutter, a.bottom)
+                        : Rect.fromLTRB(b.right + gutter, a.top, a.right, a.bottom))
+                    : (a.center.dy <= b.center.dy
+                        ? Rect.fromLTRB(a.left, a.top, a.right, b.top - gutter)
+                        : Rect.fromLTRB(a.left, b.bottom + gutter, a.right, a.bottom));
+            if (validSize(shrinkA, input[i])) {
+              rects[i] = shrinkA;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+  return rects;
 }
 
 /// Paints the white rounded pill behind one translated bubble. Drawn for ALL
@@ -2325,7 +2504,15 @@ void paintTranslationBubbleBackground(
   Color? color,
   double? opacity,
 }) {
-  final RRect rrect = RRect.fromRectAndRadius(rect, const Radius.circular(3));
+  final bool isTallBubble = rect.height > rect.width * 1.55;
+  final bool isWideParagraph = rect.width > rect.height * 1.4 && rect.height >= 140;
+  final double radius =
+      isWideParagraph
+          ? 6
+          : isTallBubble
+          ? math.min(20, rect.width * 0.28)
+          : math.min(12, math.min(rect.width, rect.height) * 0.18);
+  final RRect rrect = RRect.fromRectAndRadius(rect, Radius.circular(radius));
   final Color configured =
       color ?? imageTranslationSetting.translationBackgroundColor.value;
   final int alpha = ((opacity ??
@@ -2334,21 +2521,225 @@ void paintTranslationBubbleBackground(
       .round()
       .clamp(0, 255);
   canvas.drawRRect(rrect, Paint()..color = configured.withAlpha(alpha));
-  canvas.drawRRect(
-    rrect,
-    Paint()
-      ..color = const Color(0x33000000)
-      ..style = PaintingStyle.stroke,
+}
+
+bool _isVerticalCjkBubble(Rect rect, String text) {
+  if (rect.height <= rect.width * 1.55) {
+    return false;
+  }
+  final String compact = text.replaceAll(RegExp(r'\s+'), '');
+  if (compact.length < 2) {
+    return false;
+  }
+  int cjkOrPunct = 0;
+  int latin = 0;
+  for (final int rune in compact.runes) {
+    if ((rune >= 0x3000 && rune <= 0x9FFF) ||
+        (rune >= 0xFF00 && rune <= 0xFFEF) ||
+        rune == 0x2665 /* ♥ */ ||
+        rune == 0x301C /* 〜 */ ||
+        rune == 0x007E /* ~ */ ||
+        rune == 0x002A /* * */ ||
+        rune == 0x0021 /* ! */ ||
+        rune == 0x003F /* ? */) {
+      cjkOrPunct++;
+    } else if ((rune >= 0x0041 && rune <= 0x005A) ||
+        (rune >= 0x0061 && rune <= 0x007A)) {
+      latin++;
+    }
+  }
+  return cjkOrPunct / compact.runes.length >= 0.65 && latin <= 4;
+}
+
+const Set<String> _verticalNoStartChars = <String>{
+  '。',
+  '、',
+  '，',
+  '！',
+  '？',
+  '!',
+  '?',
+  '）',
+  '」',
+  '』',
+  '”',
+  '♥',
+  '~',
+  '〜',
+  '…',
+  '—',
+};
+
+const Set<String> _verticalRotateChars = <String>{
+  '~',
+  '〜',
+  'ー',
+  '—',
+  '…',
+  '（',
+  '）',
+  '(',
+  ')',
+  '「',
+  '」',
+  '『',
+  '』',
+};
+
+const Set<String> _verticalCornerPunctChars = <String>{'。', '、', '，'};
+
+List<List<String>> _layoutVerticalColumns(
+  String text,
+  double height,
+  double fontSize,
+) {
+  final double stepY = fontSize * 1.06;
+  final int maxRows = math.max(1, (height / stepY).floor());
+  final List<List<String>> cols = <List<String>>[<String>[]];
+  for (final int rune in text.runes) {
+    final String ch = String.fromCharCode(rune);
+    if (ch == '\n') {
+      if (cols.last.isNotEmpty) {
+        cols.add(<String>[]);
+      }
+      continue;
+    }
+    if (cols.last.length >= maxRows) {
+      if (_verticalNoStartChars.contains(ch)) {
+        cols.last.add(ch);
+        continue;
+      }
+      cols.add(<String>[]);
+    }
+    cols.last.add(ch);
+  }
+  return cols.where((List<String> col) => col.isNotEmpty).toList();
+}
+
+double _fitVerticalCjkFontSize(
+  String text,
+  double maxWidth,
+  double maxHeight, {
+  double minFont = 8,
+  double maxFont = 24,
+}) {
+  double low = minFont;
+  double high = maxFont;
+  double best = minFont;
+  while (low <= high) {
+    final double mid = (low + high) / 2;
+    final List<List<String>> cols = _layoutVerticalColumns(
+      text,
+      maxHeight,
+      mid,
+    );
+    final double neededW = cols.length * mid * 1.24;
+    final int maxColLen = cols.fold<int>(
+      0,
+      (int prev, List<String> col) => math.max(prev, col.length),
+    );
+    final double neededH = maxColLen * mid * 1.06;
+    if (neededW <= maxWidth + 2 && neededH <= maxHeight + mid * 0.4) {
+      best = mid;
+      low = mid + 0.5;
+    } else {
+      high = mid - 0.5;
+    }
+  }
+  return best;
+}
+
+void _paintVerticalCjkText(
+  Canvas canvas,
+  Rect rect,
+  String text,
+  TextDirection textDirection, {
+  double? fontSize,
+  bool outlined = false,
+}) {
+  final double padX = math.max(4, rect.width * 0.08);
+  final double padY = math.max(6, rect.height * 0.05);
+  final double innerW = math.max(8, rect.width - padX * 2);
+  final double innerH = math.max(8, rect.height - padY * 2);
+  final double resolvedFontSize =
+      fontSize ??
+      _fitVerticalCjkFontSize(
+        text,
+        innerW,
+        innerH,
+        minFont: outlined ? 1 : 8,
+        maxFont: 24,
+      );
+  final List<List<String>> cols = _layoutVerticalColumns(
+    text,
+    innerH,
+    resolvedFontSize,
   );
+  if (cols.isEmpty) {
+    return;
+  }
+  final double colStep = resolvedFontSize * 1.24;
+  final double stepY = resolvedFontSize * 1.06;
+  final double totalW = cols.length * colStep;
+  final int maxColLen = cols.fold<int>(
+    0,
+    (int prev, List<String> col) => math.max(prev, col.length),
+  );
+  final double maxColH = maxColLen * stepY;
+  final double startXRight = rect.center.dx + totalW / 2 - colStep / 2;
+  final double startYTop = rect.center.dy - maxColH / 2;
+  final TextStyle style = TextStyle(
+    color: const Color(0xFF0D0D0D),
+    fontSize: resolvedFontSize,
+    height: 1.0,
+    fontWeight: outlined ? FontWeight.w600 : FontWeight.w500,
+    shadows:
+        outlined
+            ? <Shadow>[
+              Shadow(color: Colors.white, blurRadius: resolvedFontSize * 0.15),
+            ]
+            : null,
+  );
+
+  canvas.save();
+  canvas.clipRect(rect);
+  for (int ci = 0; ci < cols.length; ci++) {
+    final double cx = startXRight - ci * colStep;
+    final List<String> col = cols[ci];
+    for (int ri = 0; ri < col.length; ri++) {
+      final String ch = col[ri];
+      final double cy = startYTop + (ri + 0.5) * stepY;
+      final TextPainter glyph = TextPainter(
+        text: TextSpan(text: ch, style: style),
+        textDirection: textDirection,
+      )..layout();
+      if (_verticalRotateChars.contains(ch)) {
+        canvas.save();
+        canvas.translate(cx, cy);
+        canvas.rotate(math.pi / 2);
+        glyph.paint(canvas, Offset(-glyph.width / 2, -glyph.height / 2));
+        canvas.restore();
+      } else if (_verticalCornerPunctChars.contains(ch)) {
+        glyph.paint(
+          canvas,
+          Offset(
+            cx - glyph.width / 2 + resolvedFontSize * 0.22,
+            cy - glyph.height / 2 - resolvedFontSize * 0.20,
+          ),
+        );
+      } else {
+        glyph.paint(canvas, Offset(cx - glyph.width / 2, cy - glyph.height / 2));
+      }
+      glyph.dispose();
+    }
+  }
+  canvas.restore();
 }
 
 /// Paints one translated utterance into its bubble [rect], sized to fit both
-/// the width and the height of the box so a long translation wraps inside the
-/// bubble instead of overflowing it or being chopped by an ellipsis.
-///
-/// [fontSize] overrides the per-line fit so every line of a merged bubble
-/// shares the same size; pass the group's shared size (see
-/// [fitTranslationFontSize]).
+/// the width and the height of the box. Tall CJK bubbles are laid out in
+/// natural right-to-left vertical columns; horizontal bubbles and wide
+/// paragraphs use balanced centered or left-aligned typesetting.
 void paintTranslationBubbleText(
   Canvas canvas,
   Rect rect,
@@ -2357,8 +2748,30 @@ void paintTranslationBubbleText(
   double? fontSize,
   bool outlined = false,
 }) {
-  final double maxWidth = math.max(1, rect.width - 4);
-  final double maxHeight = rect.height;
+  if (_isVerticalCjkBubble(rect, translation)) {
+    _paintVerticalCjkText(
+      canvas,
+      rect,
+      translation,
+      textDirection,
+      fontSize: fontSize,
+      outlined: outlined,
+    );
+    return;
+  }
+  final bool isLongParagraph =
+      translation.length >= 80 && rect.width > rect.height * 1.4;
+  final double padX = isLongParagraph ? 12 : math.max(5, rect.width * 0.06);
+  final double padY = isLongParagraph ? 10 : math.max(3, rect.height * 0.05);
+  final double maxWidth = math.max(1, rect.width - padX * 2);
+  final double maxHeight = math.max(1, rect.height - padY * 2);
+  final double lineHeight = isLongParagraph ? 1.38 : 1.24;
+  final double maxFont =
+      outlined
+          ? math.max(30, math.min(rect.height / 2, rect.width / 3))
+          : (rect.height > 65 && rect.width > 400 && !isLongParagraph)
+          ? 46
+          : 28;
   final double resolvedFontSize =
       fontSize ??
       fitTranslationFontSize(
@@ -2366,25 +2779,23 @@ void paintTranslationBubbleText(
         maxWidth,
         maxHeight,
         textDirection,
-        fontWeight: outlined ? FontWeight.w600 : FontWeight.normal,
+        fontWeight: outlined ? FontWeight.w600 : FontWeight.w500,
         minFont: outlined ? 1 : 8,
-        maxFont:
-            outlined
-                ? math.max(30, math.min(rect.height / 2, rect.width / 3))
-                : 30,
+        maxFont: maxFont,
+        lineHeight: lineHeight,
       );
   final int maxLines = math.max(
     1,
-    (maxHeight / (resolvedFontSize * 1.05)).floor(),
+    (maxHeight / (resolvedFontSize * lineHeight)).floor(),
   );
   final TextPainter painter = TextPainter(
     text: TextSpan(
       text: translation,
       style: TextStyle(
-        color: Colors.black,
+        color: const Color(0xFF0D0D0D),
         fontSize: resolvedFontSize,
-        height: 1.05,
-        fontWeight: outlined ? FontWeight.w600 : FontWeight.normal,
+        height: lineHeight,
+        fontWeight: outlined ? FontWeight.w600 : FontWeight.w500,
         shadows:
             outlined
                 ? [
@@ -2396,7 +2807,7 @@ void paintTranslationBubbleText(
                 : null,
       ),
     ),
-    textAlign: TextAlign.center,
+    textAlign: isLongParagraph ? TextAlign.left : TextAlign.center,
     textDirection: textDirection,
     maxLines: outlined ? null : maxLines,
     ellipsis: outlined ? null : '…',
@@ -2405,14 +2816,14 @@ void paintTranslationBubbleText(
   canvas.clipRect(rect);
   painter.paint(
     canvas,
-    Offset(rect.left + 2, rect.center.dy - painter.height / 2),
+    Offset(rect.left + padX, rect.center.dy - painter.height / 2),
   );
   canvas.restore();
   painter.dispose();
 }
 
-/// The largest font size (clamped 8-30) whose laid-out wrapped text still fits
-/// the box, found with a binary search over [TextPainter] layouts.
+/// The largest font size whose laid-out wrapped text still fits the box, found
+/// with a binary search over [TextPainter] layouts.
 double fitTranslationFontSize(
   String text,
   double maxWidth,
@@ -2420,7 +2831,8 @@ double fitTranslationFontSize(
   TextDirection textDirection, {
   double minFont = 8,
   double maxFont = 30,
-  FontWeight fontWeight = FontWeight.normal,
+  double lineHeight = 1.24,
+  FontWeight fontWeight = FontWeight.w500,
 }) {
   double low = minFont;
   double high = maxFont;
@@ -2430,7 +2842,11 @@ double fitTranslationFontSize(
     final TextPainter probe = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(fontSize: mid, height: 1.05, fontWeight: fontWeight),
+        style: TextStyle(
+          fontSize: mid,
+          height: lineHeight,
+          fontWeight: fontWeight,
+        ),
       ),
       textAlign: TextAlign.center,
       textDirection: textDirection,

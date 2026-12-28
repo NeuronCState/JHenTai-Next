@@ -10,6 +10,7 @@ import 'package:jhentai/src/widget/fade_slide_widget.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 import 'package:path/path.dart' as p;
 
+import 'package:jhentai/src/widget/cached_gallery_section.dart';
 import '../../../../config/ui_config.dart';
 import '../../../../mixin/scroll_to_top_logic_mixin.dart';
 import '../../../../mixin/scroll_to_top_page_mixin.dart';
@@ -129,45 +130,73 @@ class LocalGalleryListPage extends StatelessWidget with Scroll2TopPageMixin {
   }
 
   Widget buildBody(BuildContext context) {
-    return GetBuilder<LocalGalleryService>(
-      id: localGalleryService.galleryCountChangedId,
-      builder: (_) => GetBuilder<LocalGalleryListPageLogic>(
-        id: logic.bodyId,
-        builder: (_) => LoadingStateIndicator(
-          loadingState: localGalleryService.loadingState,
-          successWidgetBuilder: () =>
-              NotificationListener<UserScrollNotification>(
-            onNotification: logic.onUserScroll,
-            child: EHWheelSpeedController(
-              controller: state.scrollController,
-              child: ListView.builder(
-                controller: state.scrollController,
-                padding: EdgeInsets.only(
-                    bottom: 80 + UIConfig.liquidGlassNavContentInset(context)),
-                itemCount: logic.computeItemCount(),
-                itemBuilder: (context, index) {
-                  if (logic.isAtRootPath) {
-                    return rootDirectoryItemBuilder(context, index);
-                  }
+    return Column(
+      children: [
+        Expanded(
+          child: GetBuilder<LocalGalleryService>(
+            id: localGalleryService.galleryCountChangedId,
+            builder:
+                (_) => GetBuilder<LocalGalleryListPageLogic>(
+                  id: logic.bodyId,
+                  builder:
+                      (_) => LoadingStateIndicator(
+                        loadingState: localGalleryService.loadingState,
+                        successWidgetBuilder:
+                            () => NotificationListener<UserScrollNotification>(
+                              onNotification: logic.onUserScroll,
+                              child: EHWheelSpeedController(
+                                controller: state.scrollController,
+                                child: ListView.builder(
+                                  controller: state.scrollController,
+                                  padding: EdgeInsets.only(
+                                    bottom:
+                                        80 +
+                                        UIConfig.liquidGlassNavContentInset(
+                                          context,
+                                        ),
+                                  ),
+                                  itemCount: logic.computeItemCount(),
+                                  itemBuilder: (context, index) {
+                                    if (logic.isAtRootPath) {
+                                      return rootDirectoryItemBuilder(
+                                        context,
+                                        index,
+                                      );
+                                    }
 
-                  if (index == 0) {
-                    return parentDirectoryItemBuilder(context);
-                  }
+                                    if (index == 0) {
+                                      return parentDirectoryItemBuilder(
+                                        context,
+                                      );
+                                    }
 
-                  index--;
+                                    index--;
 
-                  if (index < logic.computeCurrentDirectoryCount()) {
-                    return childDirectoryItemBuilder(context, index);
-                  }
+                                    if (index <
+                                        logic.computeCurrentDirectoryCount()) {
+                                      return childDirectoryItemBuilder(
+                                        context,
+                                        index,
+                                      );
+                                    }
 
-                  return galleryItemBuilder(
-                      context, index - logic.computeCurrentDirectoryCount());
-                },
-              ),
-            ),
+                                    return galleryItemBuilder(
+                                      context,
+                                      index -
+                                          logic.computeCurrentDirectoryCount(),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ),
+                      ),
+                ),
           ),
         ),
-      ),
+        CachedGallerySection(
+          bottomInset: UIConfig.liquidGlassNavContentInset(context),
+        ),
+      ],
     );
   }
 

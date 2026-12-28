@@ -70,15 +70,20 @@ class AppleLiveTextOcrEngine implements OcrEngine {
             engineId: 'apple-live-text-ocr',
           );
         }
-        final List<RecognizedTextBlock> blocks =
+        final List<RecognizedTextBlock> rawBlocks =
             (response['lines'] as List?)
                 ?.whereType<Map>()
                 .map(_blockFromJson)
-                .where(
-                  (RecognizedTextBlock block) => block.text.trim().isNotEmpty,
-                )
                 .toList(growable: false) ??
             const <RecognizedTextBlock>[];
+        final List<RecognizedTextBlock> blocks = <RecognizedTextBlock>[];
+        final Map<int, int> rawToKept = <int, int>{};
+        for (int i = 0; i < rawBlocks.length; i++) {
+          if (rawBlocks[i].text.trim().isNotEmpty) {
+            rawToKept[i] = blocks.length;
+            blocks.add(rawBlocks[i]);
+          }
+        }
         if (blocks.isEmpty) {
           throw const EngineException(
             code: 'no_text',
@@ -86,9 +91,55 @@ class AppleLiveTextOcrEngine implements OcrEngine {
             engineId: 'apple-live-text-ocr',
           );
         }
+        final List<OcrLayoutBox> orderedBoxes = sortOcrReadingOrder(<OcrLayoutBox>[
+          for (int i = 0; i < blocks.length; i++)
+            OcrLayoutBox(
+              sourceIndex: i,
+              left: blocks[i].left,
+              top: blocks[i].top,
+              width: blocks[i].width,
+              height: blocks[i].height,
+            ),
+        ]);
+        final List<RecognizedTextBlock> sortedBlocks = orderedBoxes
+            .map((OcrLayoutBox box) => blocks[box.sourceIndex])
+            .toList(growable: false);
+        final Map<int, int> keptToSorted = <int, int>{
+          for (int sortedIdx = 0; sortedIdx < orderedBoxes.length; sortedIdx++)
+            orderedBoxes[sortedIdx].sourceIndex: sortedIdx,
+        };
+        final List<RecognizedTextContainer> containers = <RecognizedTextContainer>[];
+        for (final dynamic rawContainer in (response['containers'] as List? ?? const [])) {
+          if (rawContainer is! Map) continue;
+          final List<int> mappedIndices = <int>[];
+          for (final dynamic rawIdx in (rawContainer['blockIndices'] as List? ?? const [])) {
+            if (rawIdx is! num) continue;
+            final int? keptIdx = rawToKept[rawIdx.toInt()];
+            final int? sortedIdx = keptIdx == null ? null : keptToSorted[keptIdx];
+            if (sortedIdx != null) mappedIndices.add(sortedIdx);
+          }
+          if (mappedIndices.isEmpty) continue;
+          mappedIndices.sort();
+          final double left = (rawContainer['left'] as num?)?.toDouble() ?? 0;
+          final double top = (rawContainer['top'] as num?)?.toDouble() ?? 0;
+          final double width = (rawContainer['width'] as num?)?.toDouble() ?? 0;
+          final double height = (rawContainer['height'] as num?)?.toDouble() ?? 0;
+          if (width <= 0 || height <= 0) continue;
+          containers.add(
+            RecognizedTextContainer(
+              blockIndices: mappedIndices,
+              left: left,
+              top: top,
+              width: width,
+              height: height,
+              confidence: (rawContainer['confidence'] as num?)?.toDouble() ?? 0,
+            ),
+          );
+        }
         context.report(EngineTaskStage.finalizing, 0.98);
         return OcrResult(
-          blocks: sortRecognizedTextBlocks(blocks),
+          blocks: sortedBlocks,
+          containers: containers,
           imageWidth: (response['width'] as num?)?.toInt(),
           imageHeight: (response['height'] as num?)?.toInt(),
         );
@@ -242,15 +293,67 @@ class AppleTranslationEngine implements TranslationEngine {
     final bool hasCjk = RegExp(
       r'[\u3040-\u30ff\u3400-\u9fff]',
     ).hasMatch(lines.join());
-    return hasCjk ? lines.join() : lines.join(' ');
+    return hasCjk ? lines.join() : rejoinHyphenatedEnglishLines(lines);
   }
+}
+
+/// Joins English lines with spaces while reconnecting hyphenated line breaks
+/// (e.g. `["CONGRATU-", "LATIONS"]` → `"CONGRATULATIONS"`), avoiding broken
+/// words in Apple on-device Translation without altering real dashes.
+String rejoinHyphenatedEnglishLines(List<String> lines) {
+  final StringBuffer buffer = StringBuffer();
+  for (int i = 0; i < lines.length; i++) {
+    final String line = lines[i];
+    if (i == 0) {
+      buffer.write(line);
+      continue;
+    }
+    final String prev = buffer.toString();
+    final bool prevEndsWithWordHyphen =
+        prev.length >= 2 &&
+        (prev.endsWith('-') || prev.endsWith('\u00AD')) &&
+        RegExp(r'[A-Za-z]$').hasMatch(prev[prev.length - 2]);
+    final bool nextStartsWithLetter =
+        line.isNotEmpty && RegExp(r'^[A-Za-z]').hasMatch(line);
+    if (prevEndsWithWordHyphen && nextStartsWithLetter) {
+      final String trimmedPrev = prev.substring(0, prev.length - 1);
+      buffer
+        ..clear()
+        ..write(trimmedPrev)
+        ..write(line);
+    } else {
+      buffer
+        ..write(' ')
+        ..write(line);
+    }
+  }
+  return buffer.toString();
 }
 
 /// Collapses unintended back-to-back repetition in Apple on-device translation
 /// output (e.g. `"你好！你好！"` or `"你好\n你好"`) when [source] itself is not
 /// a doubled repeat.
 String sanitizeAppleTranslationOutput(String raw, {String source = ''}) {
-  final String trimmed = raw.trim();
+  String trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return trimmed;
+  }
+  trimmed = trimmed.replaceAll(RegExp(r'\n\s*\n+'), '\n');
+  trimmed = trimmed.replaceAll('\uFFFD', '');
+  trimmed = trimmed.replaceAll(RegExp(r'[・•·.…]{3,}'), '……');
+  trimmed = trimmed.replaceAllMapped(
+    RegExp(r'([。！？])・+'),
+    (Match m) => m.group(1)!,
+  );
+  trimmed = trimmed.replaceAll(RegExp(r'……+'), '……');
+  trimmed = trimmed.replaceAllMapped(
+    RegExp(r'([。！？，：；、」』）]) +'),
+    (Match m) => m.group(1)!,
+  );
+  trimmed = trimmed.replaceAllMapped(
+    RegExp(r' +([。！？，：；、」』）])'),
+    (Match m) => m.group(1)!,
+  );
   if (trimmed.length < 4) {
     return trimmed;
   }

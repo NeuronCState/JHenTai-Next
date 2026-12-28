@@ -5,6 +5,7 @@ import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/widget/cached_gallery_section.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/pages/download/mixin/gallery/gallery_download_page_mixin.dart';
@@ -242,80 +243,103 @@ class GalleryListDownloadPage extends StatelessWidget
   }
 
   Widget buildBody(BuildContext context) {
-    return GetBuilder<ReadProgressService>(
-      id: ReadProgressService.downloadReadFilterId,
-      builder:
-          (_) => GetBuilder<GalleryDownloadService>(
-            id: logic.downloadService.galleryCountChangedId,
+    return Column(
+      children: [
+        Expanded(
+          child: GetBuilder<ReadProgressService>(
+            id: ReadProgressService.downloadReadFilterId,
             builder:
-                (_) => GetBuilder<GalleryListDownloadPageLogic>(
-                  id: logic.bodyId,
+                (_) => GetBuilder<GalleryDownloadService>(
+                  id: logic.downloadService.galleryCountChangedId,
                   builder:
-                      (_) => NotificationListener<UserScrollNotification>(
-                        onNotification: logic.onUserScroll,
-                        child: FutureBuilder(
-                          future: state.displayGroupsCompleter.future,
-                          builder:
-                              (_, __) =>
-                                  !state.displayGroupsCompleter.isCompleted
-                                      ? const Center()
-                                      : GroupedList<
-                                        String,
-                                        GalleryDownloadInfo
-                                      >(
-                                        maxGalleryNum4Animation:
-                                            performanceSetting
-                                                .maxGalleryNum4Animation
-                                                .value,
-                                        scrollController:
-                                            state.scrollController,
-                                        controller: state.groupedListController,
-                                        bottomPadding:
-                                            UIConfig.liquidGlassNavContentInset(
-                                              context,
-                                            ),
-                                        groups: Map.fromEntries(
-                                          logic.downloadService.allGroups.map(
-                                            (e) => MapEntry(
-                                              e,
-                                              state.displayGroups.contains(e),
-                                            ),
-                                          ),
-                                        ),
-                                        elements:
-                                            logic
-                                                .filterByReadProgress(
+                      (_) => GetBuilder<GalleryListDownloadPageLogic>(
+                        id: logic.bodyId,
+                        builder:
+                            (_) => NotificationListener<UserScrollNotification>(
+                              onNotification: logic.onUserScroll,
+                              child: FutureBuilder(
+                                future: state.displayGroupsCompleter.future,
+                                builder:
+                                    (_, __) =>
+                                        !state
+                                                .displayGroupsCompleter
+                                                .isCompleted
+                                            ? const Center()
+                                            : GroupedList<
+                                              String,
+                                              GalleryDownloadInfo
+                                            >(
+                                              maxGalleryNum4Animation:
+                                                  performanceSetting
+                                                      .maxGalleryNum4Animation
+                                                      .value,
+                                              scrollController:
+                                                  state.scrollController,
+                                              controller:
+                                                  state.groupedListController,
+                                              bottomPadding:
+                                                  UIConfig.liquidGlassNavContentInset(
+                                                    context,
+                                                  ),
+                                              groups: Map.fromEntries(
+                                                logic.downloadService.allGroups
+                                                    .map(
+                                                      (e) => MapEntry(
+                                                        e,
+                                                        state.displayGroups
+                                                            .contains(e),
+                                                      ),
+                                                    ),
+                                              ),
+                                              elements:
                                                   logic
-                                                      .downloadService
-                                                      .galleries,
-                                                )
-                                                .toList(),
-                                        elementGroup:
-                                            (GalleryDownloadInfo gallery) =>
-                                                gallery.group,
-                                        groupBuilder:
-                                            (context, groupName, isOpen) =>
-                                                _groupBuilder(
-                                                  context,
-                                                  groupName,
-                                                  isOpen,
-                                                ).marginAll(5),
-                                        elementBuilder:
-                                            (
-                                              BuildContext context,
-                                              String group,
-                                              GalleryDownloadInfo gallery,
-                                              isOpen,
-                                            ) => _itemBuilder(context, gallery),
-                                        groupUniqueKey: (String group) => group,
-                                        elementUniqueKey:
-                                            (GalleryDownloadInfo gallery) =>
-                                                gallery.gid.toString(),
-                                      ),
-                        ),
+                                                      .filterByReadProgress(
+                                                        logic
+                                                            .downloadService
+                                                            .galleries,
+                                                      )
+                                                      .toList(),
+                                              elementGroup:
+                                                  (
+                                                    GalleryDownloadInfo gallery,
+                                                  ) => gallery.group,
+                                              groupBuilder:
+                                                  (
+                                                    context,
+                                                    groupName,
+                                                    isOpen,
+                                                  ) => _groupBuilder(
+                                                    context,
+                                                    groupName,
+                                                    isOpen,
+                                                  ).marginAll(5),
+                                              elementBuilder:
+                                                  (
+                                                    BuildContext context,
+                                                    String group,
+                                                    GalleryDownloadInfo gallery,
+                                                    isOpen,
+                                                  ) => _itemBuilder(
+                                                    context,
+                                                    gallery,
+                                                  ),
+                                              groupUniqueKey:
+                                                  (String group) => group,
+                                              elementUniqueKey:
+                                                  (
+                                                    GalleryDownloadInfo gallery,
+                                                  ) => gallery.gid.toString(),
+                                            ),
+                              ),
+                            ),
                       ),
                 ),
           ),
+        ),
+        CachedGallerySection(
+          bottomInset: UIConfig.liquidGlassNavContentInset(context),
+        ),
+      ],
     );
   }
 
@@ -445,11 +469,17 @@ class GalleryListDownloadPage extends StatelessWidget
   Widget _buildCover(BuildContext context, GalleryDownloadInfo gallery) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => toRoute(
-        Routes.details,
-        arguments: DetailsPageArgument(
-            galleryUrl: GalleryUrl.parse(gallery.galleryUrl)),
-      ),
+      onTap: () {
+        if (gallery.galleryUrl.isEmpty) {
+          return;
+        }
+        toRoute(
+          Routes.details,
+          arguments: DetailsPageArgument(
+            galleryUrl: GalleryUrl.parse(gallery.galleryUrl),
+          ),
+        );
+      },
       child: GetBuilder<GalleryDownloadService>(
         id: '${logic.downloadService.downloadImageUrlId}::${gallery.gid}::0',
         builder: (_) {

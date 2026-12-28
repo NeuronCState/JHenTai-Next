@@ -399,8 +399,9 @@ class LanPairingAcceptance {
   });
 }
 
-/// A single downloaded-gallery summary a trusted host serves to a peer, so the
-/// peer can browse the host's library without fetching gallery metadata itself.
+/// A single downloaded-gallery or cached-gallery summary a trusted host serves
+/// to a peer, so the peer can browse the host's library without fetching
+/// gallery metadata itself.
 class LanSharedGallerySummary {
   final String deviceId;
   final String deviceName;
@@ -415,6 +416,13 @@ class LanSharedGallerySummary {
   final List<int>? coverBytes;
   final String? coverCachePath;
 
+  /// Number of cached pages available on the host (set for cached-only entries).
+  final int? cachedCount;
+
+  /// True when this entry represents a gallery that only exists in the host's
+  /// image cache rather than its completed downloads directory.
+  final bool isCachedOnly;
+
   const LanSharedGallerySummary({
     required this.deviceId,
     required this.deviceName,
@@ -428,6 +436,8 @@ class LanSharedGallerySummary {
     this.coverUrl,
     this.coverBytes,
     this.coverCachePath,
+    this.cachedCount,
+    this.isCachedOnly = false,
   });
 
   LanSharedGallerySummary copyWith({
@@ -436,6 +446,8 @@ class LanSharedGallerySummary {
     String? coverUrl,
     List<int>? coverBytes,
     String? coverCachePath,
+    int? cachedCount,
+    bool? isCachedOnly,
   }) => LanSharedGallerySummary(
     deviceId: deviceId ?? this.deviceId,
     deviceName: deviceName ?? this.deviceName,
@@ -449,6 +461,8 @@ class LanSharedGallerySummary {
     coverUrl: coverUrl ?? this.coverUrl,
     coverBytes: coverBytes ?? this.coverBytes,
     coverCachePath: coverCachePath ?? this.coverCachePath,
+    cachedCount: cachedCount ?? this.cachedCount,
+    isCachedOnly: isCachedOnly ?? this.isCachedOnly,
   );
 
   Map<String, dynamic> toJson() => {
@@ -463,6 +477,8 @@ class LanSharedGallerySummary {
     'publishTime': publishTime,
     if (coverUrl != null) 'coverUrl': coverUrl,
     if (coverBytes != null) 'coverBytes': base64UrlEncode(coverBytes!),
+    if (cachedCount != null) 'cachedCount': cachedCount,
+    if (isCachedOnly) 'isCachedOnly': true,
   };
 
   factory LanSharedGallerySummary.fromJson(Map<String, dynamic> json) {
@@ -487,8 +503,36 @@ class LanSharedGallerySummary {
       publishTime: json['publishTime'] as String? ?? '',
       coverUrl: json['coverUrl'] as String?,
       coverBytes: coverBytes,
+      cachedCount: (json['cachedCount'] as num?)?.toInt(),
+      isCachedOnly: json['isCachedOnly'] as bool? ?? false,
     );
   }
+}
+
+/// Metadata for a single cached image page advertised by a LAN peer.
+class LanCachedGalleryPageInfo {
+  final int serialNo;
+  final String href;
+  final Map<String, dynamic> image;
+
+  const LanCachedGalleryPageInfo({
+    required this.serialNo,
+    required this.href,
+    required this.image,
+  });
+
+  Map<String, dynamic> toJson() => {
+    'serialNo': serialNo,
+    'href': href,
+    'image': image,
+  };
+
+  factory LanCachedGalleryPageInfo.fromJson(Map<String, dynamic> json) =>
+      LanCachedGalleryPageInfo(
+        serialNo: (json['serialNo'] as num?)?.toInt() ?? 0,
+        href: json['href'] as String? ?? '',
+        image: Map<String, dynamic>.from(json['image'] as Map? ?? const {}),
+      );
 }
 
 /// A gallery a trusted peer asks this device to download on its behalf (LAN

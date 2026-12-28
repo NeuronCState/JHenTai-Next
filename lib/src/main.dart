@@ -74,6 +74,7 @@ import 'service/lan_device_trust_service.dart';
 import 'service/lan_sharing_runtime.dart';
 import 'service/lan_unified_state_service.dart';
 import 'service/account_pool/account_pool_service.dart';
+import 'service/cached_gallery_service.dart';
 import 'service/image_route_service.dart';
 import 'service/proxy_core/proxy_subscription_service.dart';
 
@@ -106,6 +107,7 @@ List<JHLifeCircleBean> lifeCircleBeans = [
   lanDeviceTrustService,
   lanUnifiedStateService,
   lanSharingRuntime,
+  cachedGalleryService,
   imageRouteService,
   proxySubscriptionService,
   accountPoolService,

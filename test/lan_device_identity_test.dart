@@ -46,6 +46,22 @@ class _FakeSession implements LanPeerSession {
   );
 
   @override
+  Future<LanSharedGalleryPage> listCachedGalleriesPage({
+    String? cursor,
+    int limit = 50,
+    String? knownRevision,
+  }) async => const LanSharedGalleryPage(
+    revision: '',
+    nextCursor: null,
+    galleries: <LanSharedGallerySummary>[],
+  );
+
+  @override
+  Future<List<LanCachedGalleryPageInfo>> fetchCachedGalleryPages(
+    int gid,
+  ) async => const <LanCachedGalleryPageInfo>[];
+
+  @override
   Future<bool> pushCacheFile(String key, List<int> bytes) async => false;
 
   @override

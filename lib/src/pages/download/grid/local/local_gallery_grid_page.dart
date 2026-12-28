@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_draggable_gridview/flutter_draggable_gridview.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/widget/cached_gallery_section.dart';
 import 'package:jhentai/src/mixin/scroll_to_top_page_mixin.dart';
 import 'package:jhentai/src/pages/download/download_base_page.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
@@ -24,6 +26,18 @@ class LocalGalleryGridPage extends StatelessWidget with Scroll2TopPageMixin, Gri
   final LocalGalleryGridPageLogic logic = Get.put<LocalGalleryGridPageLogic>(LocalGalleryGridPageLogic(), permanent: true);
   @override
   final LocalGalleryGridPageState state = Get.find<LocalGalleryGridPageLogic>().state;
+
+  @override
+  Widget buildBody(BuildContext context) {
+    return Column(
+      children: [
+        Expanded(child: super.buildBody(context)),
+        CachedGallerySection(
+          bottomInset: UIConfig.liquidGlassNavContentInset(context),
+        ),
+      ],
+    );
+  }
 
   @override
   PreferredSizeWidget buildAppBar(BuildContext context) {

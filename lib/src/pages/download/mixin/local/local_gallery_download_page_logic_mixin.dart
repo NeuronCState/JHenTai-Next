@@ -7,6 +7,7 @@ import 'package:path/path.dart';
 
 import '../../../../config/ui_config.dart';
 import '../../../../routes/routes.dart';
+import '../../../../service/cached_gallery_service.dart';
 import '../../../../service/local_gallery_service.dart';
 import '../../../../service/storage_service.dart';
 import '../../../../setting/read_setting.dart';
@@ -99,6 +100,7 @@ mixin LocalGalleryDownloadPageLogicMixin on GetxController {
       update([bodyId]);
       toast('${'newGalleryCount'.tr}: ${localGalleryService.allGalleries.length - preCount}');
     });
+    cachedGalleryService.refresh(force: true);
   }
 
   void showSortMenu(BuildContext context) {

@@ -628,8 +628,8 @@ void main() {
         ),
       );
       expect(blocks.map((block) => block['text']), ['First', 'Second']);
-      expect(blocks.first['x'], closeTo(.06, .001));
-      expect(blocks.first['y'], closeTo(.085, .001));
+      expect(blocks.first['x'], closeTo(.02, .001));
+      expect(blocks.first['y'], closeTo(.07, .001));
       expect(
         (blocks.last['x'] as double) + (blocks.last['width'] as double),
         1,

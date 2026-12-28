@@ -45,6 +45,7 @@ import '../utils/proxy_util.dart';
 import '../utils/image_cache_util.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
+import 'cached_gallery_service.dart';
 import 'image_translation_service.dart';
 import 'inference_service.dart';
 import 'jh_service.dart';
@@ -643,6 +644,10 @@ class LanSharingRuntime
   static const Duration pendingRequestTimeout = Duration(seconds: 3);
   static const Duration uploadRequestTimeout = Duration(seconds: 30);
   final Map<String, GalleryImage> _imagePageManifest = {};
+
+  /// Immutable snapshot of locally indexed image-page URLs -> [GalleryImage].
+  Map<String, GalleryImage> get imagePageManifestSnapshot =>
+      Map<String, GalleryImage>.unmodifiable(_imagePageManifest);
   Future<void> _manifestWrite = Future<void>.value();
   late final LanTaskQueue _imageTasks = LanTaskQueue(
     maxConcurrent:
@@ -1174,11 +1179,15 @@ class LanSharingRuntime
 
   /// Fetches a cached image from a LAN peer strictly in memory without writing
   /// any transient file to mobile disk.
+  ///
+  /// When [cacheOnly] is true, skips the fallback RPC (`requestImageCache`)
+  /// so a server-mode peer can never download missing pages from the internet.
   Future<({GalleryImage image, List<int> bytes})?> fetchCachedImageBytes(
     String imagePageHref, {
     String? galleryUrl,
     int? pageIndex,
     String? sourceDeviceId,
+    bool cacheOnly = false,
   }) async {
     if (!_started || !trustService.isEnabled) {
       return null;
@@ -1204,6 +1213,7 @@ class LanSharingRuntime
             pageIndex: pageIndex,
             sourceDeviceId: sourceDeviceId,
             onProgress: onProgress,
+            cacheOnly: cacheOnly,
           );
       if (fetched == null || !_started) {
         return fetched;
@@ -1229,6 +1239,7 @@ class LanSharingRuntime
     required int? pageIndex,
     required String? sourceDeviceId,
     required LanFetchProgress onProgress,
+    bool cacheOnly = false,
   }) async {
     final streamResult = await _fetchImageStreamBytes(
       imagePageHref,
@@ -1237,7 +1248,7 @@ class LanSharingRuntime
       pageIndex: pageIndex,
       sourceDeviceId: sourceDeviceId,
     );
-    if (streamResult != null) {
+    if (streamResult != null || cacheOnly) {
       return streamResult;
     }
     if (LanRequestOptions.current.cancellation?.isCancelled ?? false) {
@@ -4051,6 +4062,10 @@ class LanSharingRuntime
         });
       } else if (operation == 'list_galleries') {
         await _handleV2ListGalleries(channel, deviceId, requestId, message);
+      } else if (operation == 'list_cached_galleries') {
+        await _handleV2ListCachedGalleries(channel, deviceId, requestId, message);
+      } else if (operation == 'cached_gallery_pages') {
+        await _handleV2CachedGalleryPages(channel, deviceId, requestId, message);
       } else if (operation == 'gallery_manifest') {
         await _handleV2GalleryManifest(channel, deviceId, requestId, message);
       } else if (operation == 'cache_image') {
@@ -4681,6 +4696,179 @@ class LanSharingRuntime
       'op': 'list_galleries',
       'ok': true,
       'data': page.toJson(),
+    });
+  }
+
+  Future<void> _handleV2ListCachedGalleries(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    if (device == null ||
+        !device.permissions.contains(LanSharePermission.imageCache)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'list_cached_galleries',
+        'ok': true,
+        'data': const <String, dynamic>{
+          'revision': '',
+          'nextCursor': null,
+          'galleries': <dynamic>[],
+        },
+      });
+      return;
+    }
+
+    final Map<int, Map<int, CachedGalleryPage>> byGid =
+        await collectLocalCachedPagesByGid(
+          manifest: _imagePageManifest,
+          cacheDirectory:
+              _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory,
+          deviceId: trustService.localDeviceId,
+          deviceName: trustService.localDisplayName,
+        );
+    final historyByGid = await loadGalleryHistoryMetadataByGid(gids: byGid.keys);
+    final Set<int> downloadedGids =
+        galleryDownloadService.galleryDownloadInfos.keys.toSet();
+    final List<LanSharedGallerySummary> summaries = [];
+    for (final MapEntry<int, Map<int, CachedGalleryPage>> entry
+        in byGid.entries) {
+      if (downloadedGids.contains(entry.key) || entry.value.isEmpty) {
+        continue;
+      }
+      final history = historyByGid[entry.key];
+      final CachedGalleryPage? first = entry.value[0];
+      summaries.add(
+        LanSharedGallerySummary(
+          deviceId: trustService.localDeviceId,
+          deviceName: trustService.localDisplayName,
+          gid: entry.key,
+          token: history?.galleryUrl.token ?? '',
+          title: history?.title ?? 'Gallery #${entry.key}',
+          galleryUrl: history?.galleryUrl.url ?? '',
+          pageCount: history?.pageCount ?? 0,
+          category: history?.category ?? '',
+          publishTime: history?.publishTime ?? '',
+          coverUrl: history?.coverUrl ?? first?.image.url,
+          cachedCount: entry.value.length,
+          isCachedOnly: true,
+        ),
+      );
+    }
+    summaries.sort((a, b) => b.gid.compareTo(a.gid));
+
+    final String revision =
+        summaries.isEmpty
+            ? ''
+            : sha1
+                .convert(
+                  utf8.encode(
+                    summaries
+                        .map((g) => '${g.gid}:${g.cachedCount}:${g.pageCount}')
+                        .join('|'),
+                  ),
+                )
+                .toString();
+    final Map<String, dynamic> params = Map<String, dynamic>.from(
+      request['params'] as Map? ?? const <String, dynamic>{},
+    );
+    final int cursor = max(0, (params['cursor'] as num?)?.toInt() ?? 0);
+    final int limit = ((params['limit'] as num?)?.toInt() ?? 50).clamp(1, 100);
+    if (cursor == 0 && params['knownRevision'] == revision) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'list_cached_galleries',
+        'ok': true,
+        'data':
+            LanSharedGalleryPage(
+              revision: revision,
+              nextCursor: null,
+              galleries: const [],
+              incremental: true,
+            ).toJson(),
+      });
+      return;
+    }
+    final int end = min(cursor + limit, summaries.length);
+    final LanSharedGalleryPage page = LanSharedGalleryPage(
+      revision: revision,
+      nextCursor: end < summaries.length ? '$end' : null,
+      galleries: summaries.sublist(cursor.clamp(0, summaries.length), end),
+    );
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'list_cached_galleries',
+      'ok': true,
+      'data': page.toJson(),
+    });
+  }
+
+  Future<void> _handleV2CachedGalleryPages(
+    _LanV2SocketChannel channel,
+    String deviceId,
+    String requestId,
+    Map<String, dynamic> request,
+  ) async {
+    final TrustedLanDevice? device = trustService.deviceById(deviceId);
+    final int? gid = ((request['params'] as Map?)?['gid'] as num?)?.toInt();
+    if (device == null ||
+        !device.permissions.contains(LanSharePermission.imageCache) ||
+        gid == null ||
+        gid <= 0) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'cached_gallery_pages',
+        'ok': false,
+      });
+      return;
+    }
+    final Set<int> downloadedGids =
+        galleryDownloadService.galleryDownloadInfos.keys.toSet();
+    if (downloadedGids.contains(gid)) {
+      await channel.send(<String, dynamic>{
+        'type': 'response',
+        'id': requestId,
+        'op': 'cached_gallery_pages',
+        'ok': true,
+        'data': const <String, dynamic>{'pages': <dynamic>[]},
+      });
+      return;
+    }
+    final Map<int, Map<int, CachedGalleryPage>> byGid =
+        await collectLocalCachedPagesByGid(
+          manifest: _imagePageManifest,
+          cacheDirectory:
+              _imageCacheDirectoryOverride ?? extendedImageDiskCacheDirectory,
+          deviceId: trustService.localDeviceId,
+          deviceName: trustService.localDisplayName,
+        );
+    final Map<int, CachedGalleryPage>? pages = byGid[gid];
+    final List<Map<String, dynamic>> payload =
+        pages == null
+            ? const []
+            : (pages.values.toList()
+                  ..sort((a, b) => a.serialNo.compareTo(b.serialNo)))
+                .map(
+                  (p) => LanCachedGalleryPageInfo(
+                    serialNo: p.serialNo,
+                    href: p.href,
+                    image: Map<String, dynamic>.from(p.image.toJson())
+                      ..['path'] = null,
+                  ).toJson(),
+                )
+                .toList();
+    await channel.send(<String, dynamic>{
+      'type': 'response',
+      'id': requestId,
+      'op': 'cached_gallery_pages',
+      'ok': true,
+      'data': <String, dynamic>{'pages': payload},
     });
   }
 
@@ -7496,6 +7684,10 @@ class _WebSocketLanPeerSession
   final LanPendingRequestRegistry<List<LanSharedGallerySummary>>
   _pendingListGalleries;
   final LanPendingRequestRegistry<LanSharedGalleryPage> _pendingGalleryPages;
+  final LanPendingRequestRegistry<LanSharedGalleryPage>
+      _pendingCachedGalleryPages;
+  final LanPendingRequestRegistry<List<LanCachedGalleryPageInfo>>
+      _pendingCachedPages;
   final LanPendingRequestRegistry<LanGalleryManifest?> _pendingManifests;
   final LanPendingRequestRegistry<LanUnifiedStatePayload?> _pendingUnifiedState;
   final LanPendingRequestRegistry<LanApplicationSettingsPayload?>
@@ -7598,6 +7790,16 @@ class _WebSocketLanPeerSession
          timerScheduler: timerScheduler,
          timeout: LanDeviceTrustService.metadataRequestTimeout,
        ),
+       _pendingCachedGalleryPages =
+           LanPendingRequestRegistry<LanSharedGalleryPage>(
+             timerScheduler: timerScheduler,
+             timeout: LanDeviceTrustService.metadataRequestTimeout,
+           ),
+       _pendingCachedPages =
+           LanPendingRequestRegistry<List<LanCachedGalleryPageInfo>>(
+             timerScheduler: timerScheduler,
+             timeout: LanDeviceTrustService.metadataRequestTimeout,
+           ),
        _pendingManifests = LanPendingRequestRegistry<LanGalleryManifest?>(
          timerScheduler: timerScheduler,
          timeout: LanDeviceTrustService.metadataRequestTimeout,
@@ -7789,6 +7991,14 @@ class _WebSocketLanPeerSession
           galleries: <LanSharedGallerySummary>[],
         ),
       );
+      _pendingCachedGalleryPages.completeAll(
+        const LanSharedGalleryPage(
+          revision: '',
+          nextCursor: null,
+          galleries: <LanSharedGallerySummary>[],
+        ),
+      );
+      _pendingCachedPages.completeAll(const <LanCachedGalleryPageInfo>[]);
       _pendingManifests.completeAll(null);
       _pendingStreamUrls.completeAll(null);
       _pendingUnifiedState.completeAll(null);
@@ -7969,6 +8179,8 @@ class _WebSocketLanPeerSession
     'image_stream_url',
     'fetch_url_image',
     'list_galleries',
+    'list_cached_galleries',
+    'cached_gallery_pages',
     'gallery_manifest',
     'page_thumbnail',
     'translation_result',
@@ -8120,6 +8332,81 @@ class _WebSocketLanPeerSession
               nextCursor: null,
               galleries: <LanSharedGallerySummary>[],
             ),
+          ),
+    );
+    return future;
+  }
+
+  @override
+  Future<LanSharedGalleryPage> listCachedGalleriesPage({
+    String? cursor,
+    int limit = 50,
+    String? knownRevision,
+  }) {
+    if (_secureSession == null) {
+      return Future<LanSharedGalleryPage>.value(
+        const LanSharedGalleryPage(
+          revision: '',
+          nextCursor: null,
+          galleries: <LanSharedGallerySummary>[],
+        ),
+      );
+    }
+    final String id = 'cg${++_nextRequestId}';
+    final Future<LanSharedGalleryPage> future = _pendingCachedGalleryPages
+        .register(
+          id,
+          timeoutValue: const LanSharedGalleryPage(
+            revision: '',
+            nextCursor: null,
+            galleries: <LanSharedGallerySummary>[],
+          ),
+        );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'list_cached_galleries',
+        'params': <String, dynamic>{
+          if (cursor != null) 'cursor': int.tryParse(cursor) ?? 0,
+          'limit': limit,
+          if (knownRevision != null) 'knownRevision': knownRevision,
+        },
+      },
+      onError:
+          () => _pendingCachedGalleryPages.complete(
+            id,
+            const LanSharedGalleryPage(
+              revision: '',
+              nextCursor: null,
+              galleries: <LanSharedGallerySummary>[],
+            ),
+          ),
+    );
+    return future;
+  }
+
+  @override
+  Future<List<LanCachedGalleryPageInfo>> fetchCachedGalleryPages(int gid) {
+    if (_secureSession == null) {
+      return Future<List<LanCachedGalleryPageInfo>>.value(
+        const <LanCachedGalleryPageInfo>[],
+      );
+    }
+    final String id = 'cp${++_nextRequestId}';
+    final Future<List<LanCachedGalleryPageInfo>> future = _pendingCachedPages
+        .register(id, timeoutValue: const <LanCachedGalleryPageInfo>[]);
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': id,
+        'op': 'cached_gallery_pages',
+        'params': <String, dynamic>{'gid': gid},
+      },
+      onError:
+          () => _pendingCachedPages.complete(
+            id,
+            const <LanCachedGalleryPageInfo>[],
           ),
     );
     return future;
@@ -9055,6 +9342,17 @@ class _WebSocketLanPeerSession
       // until its timeout fires.
       if (op == 'gallery_manifest') {
         _pendingManifests.complete(id, null);
+      } else if (op == 'list_cached_galleries') {
+        _pendingCachedGalleryPages.complete(
+          id,
+          const LanSharedGalleryPage(
+            revision: '',
+            nextCursor: null,
+            galleries: <LanSharedGallerySummary>[],
+          ),
+        );
+      } else if (op == 'cached_gallery_pages') {
+        _pendingCachedPages.complete(id, const <LanCachedGalleryPageInfo>[]);
       } else if (op == 'image_stream_url') {
         _pendingStreamUrls.complete(id, null);
       } else if (op == 'login_state' || op == 'application_history') {
@@ -9104,6 +9402,25 @@ class _WebSocketLanPeerSession
         Map<String, dynamic>.from(message['data'] as Map? ?? const {}),
       );
       _pendingGalleryPages.complete(id, page);
+    } else if (op == 'list_cached_galleries') {
+      final LanSharedGalleryPage page = LanSharedGalleryPage.fromJson(
+        Map<String, dynamic>.from(message['data'] as Map? ?? const {}),
+      );
+      _pendingCachedGalleryPages.complete(id, page);
+    } else if (op == 'cached_gallery_pages') {
+      final Map<String, dynamic> data = Map<String, dynamic>.from(
+        message['data'] as Map? ?? const {},
+      );
+      final List<LanCachedGalleryPageInfo> pages =
+          (data['pages'] as List? ?? const [])
+              .whereType<Map>()
+              .map(
+                (p) => LanCachedGalleryPageInfo.fromJson(
+                  Map<String, dynamic>.from(p),
+                ),
+              )
+              .toList(growable: false);
+      _pendingCachedPages.complete(id, pages);
     } else if (op == 'gallery_manifest') {
       _pendingManifests.complete(
         id,

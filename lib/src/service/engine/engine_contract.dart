@@ -407,9 +407,15 @@ class OcrEngineRequest extends EngineImageRequest {
 }
 
 class OcrResult {
-  const OcrResult({required this.blocks, this.imageWidth, this.imageHeight});
+  const OcrResult({
+    required this.blocks,
+    this.containers = const <RecognizedTextContainer>[],
+    this.imageWidth,
+    this.imageHeight,
+  });
 
   final List<RecognizedTextBlock> blocks;
+  final List<RecognizedTextContainer> containers;
   final int? imageWidth;
   final int? imageHeight;
 }

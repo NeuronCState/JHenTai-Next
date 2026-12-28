@@ -15,6 +15,14 @@ class GalleryHistoryDao {
         .get();
   }
 
+  static Future<List<GalleryHistoryV2Data>> selectByGids(Iterable<int> gids) {
+    final List<int> list = gids.toList();
+    if (list.isEmpty) {
+      return Future.value(const <GalleryHistoryV2Data>[]);
+    }
+    return (appDb.select(appDb.galleryHistoryV2)..where((tbl) => tbl.gid.isIn(list))).get();
+  }
+
   static Future<List<GalleryHistoryV2Data>> selectByPageIndex(int pageIndex, int pageSize) {
     return (appDb.select(appDb.galleryHistoryV2)
           ..orderBy([

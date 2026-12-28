@@ -217,7 +217,7 @@ class ReadPageImageTranslationOverlay extends StatelessWidget {
                                 textDirection: Directionality.of(context),
                                 backgroundColor:
                                     colorSnapshot.data ?? Colors.white,
-                                backgroundOpacity: opacitySnapshot.data ?? 0.9,
+                                backgroundOpacity: opacitySnapshot.data ?? 0.98,
                               ),
                             ),
                       ),

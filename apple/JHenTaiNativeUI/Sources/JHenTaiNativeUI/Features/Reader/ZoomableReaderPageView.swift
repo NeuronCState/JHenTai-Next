@@ -477,26 +477,203 @@ public struct ZoomableReaderPageView: View {
                 if !rect.isEmpty {
                     let text = block.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !text.isEmpty {
-                        let fontSize = min(18, max(10, rect.height * 0.55))
-                        Text(text)
-                            .font(.system(size: fontSize, weight: .medium))
-                            .foregroundStyle(.black)
-                            .multilineTextAlignment(.center)
-                            .minimumScaleFactor(0.18)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(
-                                Color.white.opacity(0.92),
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .frame(maxWidth: rect.width, maxHeight: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
+                        let isLongParagraph = text.count >= 80 && rect.width > rect.height * 1.4
+                        let isVertical = !isLongParagraph && Self.isVerticalCJK(rect: rect, text: text)
+                        let radius: CGFloat = isLongParagraph
+                            ? 6
+                            : (isVertical ? min(18, rect.width * 0.28) : min(12, min(rect.width, rect.height) * 0.18))
+                        Group {
+                            if isVertical {
+                                VerticalCJKTextView(text: text, rectSize: rect.size)
+                            } else {
+                                let padX: CGFloat = isLongParagraph ? 12 : max(5, rect.width * 0.06)
+                                let padY: CGFloat = isLongParagraph ? 10 : max(3, rect.height * 0.05)
+                                let maxFont: CGFloat = isLongParagraph ? 18 : (rect.height > 48 && rect.width > 200 ? 28 : 22)
+                                let lineHeightMult: CGFloat = isLongParagraph ? 1.38 : 1.24
+                                let fontSize = Self.fitHorizontalFontSize(
+                                    text: text,
+                                    width: max(8, rect.width - padX * 2),
+                                    height: max(8, rect.height - padY * 2),
+                                    minFont: 8,
+                                    maxFont: maxFont,
+                                    lineHeight: lineHeightMult
+                                )
+                                Text(text)
+                                    .font(.system(size: fontSize, weight: .medium))
+                                    .lineSpacing(max(0, fontSize * (lineHeightMult - 1.0)))
+                                    .foregroundStyle(Color(white: 0.05))
+                                    .multilineTextAlignment(isLongParagraph ? .leading : .center)
+                                    .minimumScaleFactor(0.65)
+                                    .padding(.horizontal, padX)
+                                    .padding(.vertical, padY)
+                            }
+                        }
+                        .frame(width: rect.width, height: rect.height)
+                        .clipped()
+                        .background(
+                            Color.white.opacity(0.98),
+                            in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        )
+                        .position(x: rect.midX, y: rect.midY)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .allowsHitTesting(false)
+    }
+
+    static func isVerticalCJK(rect: CGRect, text: String) -> Bool {
+        guard rect.height > rect.width * 1.55 else { return false }
+        let scalars = text.unicodeScalars.filter { !$0.properties.isWhitespace }
+        guard scalars.count >= 2 else { return false }
+        let cjkOrPunct = scalars.filter { s in
+            let v = s.value
+            return (0x3000...0x9fff).contains(v) || (0xff00...0xffef).contains(v) ||
+                s == "♥" || s == "~" || s == "〜" || s == "*" || s == "!" || s == "?"
+        }.count
+        let latin = scalars.filter {
+            (0x0041...0x005a).contains($0.value) || (0x0061...0x007a).contains($0.value)
+        }.count
+        return Double(cjkOrPunct) / Double(scalars.count) >= 0.65 && latin <= 4
+    }
+
+    static func fitHorizontalFontSize(
+        text: String,
+        width: CGFloat,
+        height: CGFloat,
+        minFont: CGFloat = 8,
+        maxFont: CGFloat = 28,
+        lineHeight: CGFloat = 1.24
+    ) -> CGFloat {
+        let safeW = max(1, width)
+        let safeH = max(1, height)
+        var low = minFont
+        var high = max(minFont, maxFont)
+        var best = minFont
+        while low <= high {
+            let mid = (low + high) / 2
+            let estLines = estimatedWrappedLines(text: text, width: safeW, fontSize: mid)
+            let neededH = CGFloat(estLines) * mid * lineHeight
+            if neededH <= safeH {
+                best = mid
+                low = mid + 0.5
+            } else {
+                high = mid - 0.5
+            }
+        }
+        return best
+    }
+
+    private static func estimatedWrappedLines(text: String, width: CGFloat, fontSize: CGFloat) -> Int {
+        var totalLines = 0
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if rawLine.isEmpty {
+                totalLines += 1
+                continue
+            }
+            var curW: CGFloat = 0
+            var lines = 1
+            for s in rawLine.unicodeScalars {
+                let charW: CGFloat
+                let v = s.value
+                if (0x2E80...0x9FFF).contains(v) || (0xFF00...0xFFEF).contains(v) || (0x3000...0x303F).contains(v) {
+                    charW = fontSize * 1.02
+                } else if s.properties.isWhitespace {
+                    charW = fontSize * 0.30
+                } else {
+                    charW = fontSize * 0.58
+                }
+                if curW > 0 && curW + charW > width {
+                    lines += 1
+                    curW = charW
+                } else {
+                    curW += charW
+                }
+            }
+            totalLines += lines
+        }
+        return max(1, totalLines)
+    }
+
+    private struct VerticalCJKTextView: View {
+        let text: String
+        let rectSize: CGSize
+
+        private static let noStart: Set<Character> = ["。", "、", "，", "！", "？", "!", "?", "）", "」", "』", "”", "♥", "~", "〜", "…", "—"]
+        private static let rotateChars: Set<Character> = ["~", "〜", "ー", "—", "…", "（", "）", "(", ")", "「", "」", "『", "』"]
+        private static let cornerPunct: Set<Character> = ["。", "、", "，"]
+
+        var body: some View {
+            let padX = max(4, rectSize.width * 0.08)
+            let padY = max(6, rectSize.height * 0.05)
+            let innerW = max(8, rectSize.width - padX * 2)
+            let innerH = max(8, rectSize.height - padY * 2)
+            let fontSize = Self.fitFontSize(text: text, width: innerW, height: innerH)
+            let cols = Self.layoutColumns(text: text, height: innerH, fontSize: fontSize)
+            let colStep = fontSize * 1.24
+            let stepY = fontSize * 1.06
+
+            HStack(alignment: .top, spacing: max(0, colStep - fontSize)) {
+                ForEach(Array(cols.enumerated().reversed()), id: \.offset) { _, col in
+                    VStack(spacing: max(0, stepY - fontSize)) {
+                        ForEach(Array(col.enumerated()), id: \.offset) { _, ch in
+                            let s = String(ch)
+                            Text(s)
+                                .font(.system(size: fontSize, weight: .medium))
+                                .foregroundStyle(Color(white: 0.05))
+                                .frame(width: fontSize, height: fontSize)
+                                .rotationEffect(Self.rotateChars.contains(ch) ? .degrees(90) : .zero)
+                                .offset(
+                                    x: Self.cornerPunct.contains(ch) ? fontSize * 0.22 : 0,
+                                    y: Self.cornerPunct.contains(ch) ? -fontSize * 0.20 : 0
+                                )
+                        }
+                    }
+                }
+            }
+        }
+
+        private static func layoutColumns(text: String, height: CGFloat, fontSize: CGFloat) -> [[Character]] {
+            let stepY = fontSize * 1.06
+            let maxRows = max(1, Int(floor(height / stepY)))
+            var cols: [[Character]] = [[]]
+            for ch in text {
+                if ch == "\n" {
+                    if !(cols.last?.isEmpty ?? true) { cols.append([]) }
+                    continue
+                }
+                if cols[cols.count - 1].count >= maxRows {
+                    if noStart.contains(ch) {
+                        cols[cols.count - 1].append(ch)
+                        continue
+                    }
+                    cols.append([])
+                }
+                cols[cols.count - 1].append(ch)
+            }
+            return cols.filter { !$0.isEmpty }
+        }
+
+        private static func fitFontSize(text: String, width: CGFloat, height: CGFloat) -> CGFloat {
+            var low: CGFloat = 8
+            var high: CGFloat = 24
+            var best: CGFloat = 8
+            while low <= high {
+                let mid = (low + high) / 2
+                let cols = layoutColumns(text: text, height: height, fontSize: mid)
+                let neededW = CGFloat(cols.count) * mid * 1.24
+                let maxLen = cols.map(\.count).max() ?? 0
+                let neededH = CGFloat(maxLen) * mid * 1.06
+                if neededW <= width + 2 && neededH <= height + mid * 0.35 {
+                    best = mid
+                    low = mid + 0.5
+                } else {
+                    high = mid - 0.5
+                }
+            }
+            return best
+        }
     }
 
     @ViewBuilder

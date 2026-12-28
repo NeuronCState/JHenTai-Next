@@ -122,7 +122,7 @@ class ImageTranslationSetting
   final Rx<Color> translationBackgroundColor = const Color(0xFFFFFFFF).obs;
 
   /// Opacity of the backing plate, independent from the selected color.
-  final RxDouble translationBackgroundOpacity = 0.9.obs;
+  final RxDouble translationBackgroundOpacity = 0.98.obs;
   final RxBool translateSubsequentPages = false.obs;
   final Rx<ContextBatchSize> contextBatchSize = ContextBatchSize.one.obs;
   final Rx<ImageProcessingDisplayMode> imageProcessingDisplayMode =

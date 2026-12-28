@@ -87,6 +87,24 @@ abstract interface class LanPeerSession {
     );
   }
 
+  /// Lists cached-only galleries the peer shares (needs the `imageCache`
+  /// permission on the host side).
+  Future<LanSharedGalleryPage> listCachedGalleriesPage({
+    String? cursor,
+    int limit = 50,
+    String? knownRevision,
+  }) async => const LanSharedGalleryPage(
+    revision: '',
+    nextCursor: null,
+    galleries: <LanSharedGallerySummary>[],
+  );
+
+  /// Lists the cached page entries the peer holds for [gid] (needs the
+  /// `imageCache` permission on the host side).
+  Future<List<LanCachedGalleryPageInfo>> fetchCachedGalleryPages(
+    int gid,
+  ) async => const <LanCachedGalleryPageInfo>[];
+
   /// Asks the peer to download a gallery on this device (LAN remote download).
   /// Returns whether the host accepted the request. Older peers and test
   /// doubles return false (not supported).
@@ -1464,6 +1482,70 @@ class LanDeviceTrustService extends GetxController
       }
     }
     return result;
+  }
+
+  /// Merges the cached-only gallery summaries from every connected trusted peer
+  /// that granted us the `imageCache` permission.
+  Future<List<LanSharedGallerySummary>> listCachedGalleries({
+    String? sourceDeviceId,
+  }) async {
+    final List<LanSharedGallerySummary> result = [];
+    final String? preferred =
+        sourceDeviceId ?? advancedSetting.lanPreferredServerDeviceId.value;
+    await _waitForRecentSession(preferred);
+    final Iterable<MapEntry<String, LanPeerSession>> entries =
+        preferred == null || preferred.isEmpty
+            ? _sessions.entries
+            : _sessions.entries.where((entry) => entry.key == preferred);
+    for (final MapEntry<String, LanPeerSession> entry in entries.toList()) {
+      if (!allowsSync(entry.key, LanSharePermission.imageCache)) {
+        continue;
+      }
+      try {
+        String? cursor;
+        String? revision;
+        do {
+          final LanSharedGalleryPage page = await entry.value
+              .listCachedGalleriesPage(
+                cursor: cursor,
+                limit: 100,
+                knownRevision: revision,
+              )
+              .timeout(metadataRequestTimeout);
+          revision = page.revision;
+          result.addAll(
+            page.galleries.map(
+              (gallery) => gallery.copyWith(deviceId: entry.key),
+            ),
+          );
+          cursor = page.nextCursor;
+        } while (cursor != null);
+      } on Object catch (error) {
+        log.warning('LAN cached gallery list request failed: $error');
+      }
+    }
+    return result;
+  }
+
+  /// Queries a specific peer for the cached image page list of [gid].
+  Future<List<LanCachedGalleryPageInfo>> fetchCachedGalleryPages({
+    required String sourceDeviceId,
+    required int gid,
+  }) async {
+    await _waitForRecentSession(sourceDeviceId);
+    final LanPeerSession? session = _sessions[sourceDeviceId];
+    if (session == null ||
+        !allowsSync(sourceDeviceId, LanSharePermission.imageCache)) {
+      return const [];
+    }
+    try {
+      return await session
+          .fetchCachedGalleryPages(gid)
+          .timeout(metadataRequestTimeout);
+    } on Object catch (error) {
+      log.warning('LAN cached gallery pages request failed: $error');
+      return const [];
+    }
   }
 
   Future<LanGalleryManifest?> fetchGalleryManifest({

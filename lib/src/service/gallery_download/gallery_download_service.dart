@@ -178,7 +178,10 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     _downloadSettingListener?.dispose();
   }
 
-  bool containGallery(int gid) => galleryDownloadInfos.containsKey(gid);
+  final Set<int> _importingGids = <int>{};
+
+  bool containGallery(int gid) =>
+      galleryDownloadInfos.containsKey(gid) || _importingGids.contains(gid);
 
   Future<void> downloadGallery(GalleryDownloadRequest request) async {
     if (containGallery(request.gid)) {
@@ -198,6 +201,172 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     await _startDownloadTask(galleryDownloadInfos[gallery.gid]!);
 
     log.info('Begin to download gallery: ${gallery.title}, original: ${gallery.downloadOriginalImage}');
+  }
+
+  /// Materializes ONLY already-cached pages into local download storage.
+  ///
+  /// When [isComplete] is true, the gallery is saved with status `downloaded`.
+  /// When [isComplete] is false, it is saved with status `paused` and accurate
+  /// per-image status so the user can tap Resume to fetch the remaining pages.
+  Future<bool> importCachedGallery({
+    required GalleryDownloadRequest request,
+    required Map<int, ({GalleryImage image, String? localCachePath, List<int>? bytes})> pages,
+    required bool isComplete,
+  }) async {
+    if (containGallery(request.gid) || pages.isEmpty) {
+      return false;
+    }
+    _importingGids.add(request.gid);
+    try {
+      return await _importCachedGalleryLocked(
+        request: request,
+        pages: pages,
+        isComplete: isComplete,
+      );
+    } finally {
+      _importingGids.remove(request.gid);
+    }
+  }
+
+  Future<bool> _importCachedGalleryLocked({
+    required GalleryDownloadRequest request,
+    required Map<int, ({GalleryImage image, String? localCachePath, List<int>? bytes})> pages,
+    required bool isComplete,
+  }) async {
+    if (galleryDownloadInfos.containsKey(request.gid) || pages.isEmpty) {
+      return false;
+    }
+
+    _ensureDownloadDirExists();
+
+    final DownloadStatus status = isComplete ? DownloadStatus.downloaded : DownloadStatus.paused;
+    final GalleryDownloadedData gallery = _toGalleryDownloadedData(request, status);
+    final io.Directory galleryDir = io.Directory(DownloadPathResolver.computeGalleryDownloadAbsolutePath(gallery));
+    if (!await galleryDir.exists()) {
+      await galleryDir.create(recursive: true);
+    }
+
+    final List<GalleryImage?> restoredImages = List<GalleryImage?>.filled(gallery.pageCount, null);
+    final List<ImageData> imageRows = <ImageData>[];
+
+    for (final MapEntry<int, ({GalleryImage image, String? localCachePath, List<int>? bytes})> entry in pages.entries) {
+      final int serialNo = entry.key;
+      if (serialNo < 0 || serialNo >= gallery.pageCount) {
+        continue;
+      }
+      final GalleryImage sourceImage = entry.value.image;
+      final String downloadUrl = _downloadUrlFor(gallery, sourceImage);
+      final String absPath = DownloadPathResolver.computeImageDownloadAbsolutePath(gallery, downloadUrl, serialNo);
+      final String relPath = DownloadPathResolver.computeImageDownloadRelativePath(gallery, downloadUrl, serialNo);
+      final String tempPath = '$absPath.download';
+
+      try {
+        if (entry.value.localCachePath != null) {
+          final io.File sourceFile = io.File(entry.value.localCachePath!);
+          if (!await sourceFile.exists()) {
+            continue;
+          }
+          await sourceFile.copy(tempPath);
+        } else if (entry.value.bytes != null && entry.value.bytes!.isNotEmpty) {
+          await io.File(tempPath).writeAsBytes(entry.value.bytes!, flush: true);
+        } else {
+          continue;
+        }
+        await FileUtil.moveFileAtomic(tempPath, absPath);
+      } on Object catch (e) {
+        log.warning('Import cached image failed: gid=${gallery.gid}, serialNo=$serialNo', e, true);
+        try {
+          final io.File tempFile = io.File(tempPath);
+          if (await tempFile.exists()) {
+            await tempFile.delete();
+          }
+        } on Object {
+          // Ignore temp cleanup failure.
+        }
+        continue;
+      }
+
+      final GalleryImage savedImage = sourceImage.copyWith(
+        path: relPath,
+        downloadStatus: DownloadStatus.downloaded,
+      );
+      restoredImages[serialNo] = savedImage;
+      imageRows.add(
+        ImageData(
+          gid: gallery.gid,
+          serialNo: serialNo,
+          url: savedImage.url,
+          originalImageUrl: savedImage.originalImageUrl,
+          path: relPath,
+          imageHash: savedImage.imageHash ?? '',
+          downloadStatusIndex: DownloadStatus.downloaded.index,
+        ),
+      );
+    }
+
+    if (imageRows.isEmpty) {
+      return false;
+    }
+
+    final bool finalComplete = isComplete && imageRows.length >= gallery.pageCount;
+    final GalleryDownloadedData finalGallery = gallery.copyWith(
+      downloadStatusIndex: (finalComplete ? DownloadStatus.downloaded : DownloadStatus.paused).index,
+    );
+
+    if (galleryDownloadInfos.containsKey(request.gid)) {
+      return false;
+    }
+
+    final bool saved = await appDb.transaction(() async {
+      await GalleryGroupDao.insertGalleryGroup(GalleryGroupData(groupName: finalGallery.groupName, sortOrder: 0));
+      final int inserted = await GalleryDao.insertGallery(
+        GalleryDownloadedCompanion.insert(
+          gid: Value(finalGallery.gid),
+          token: finalGallery.token,
+          title: finalGallery.title,
+          category: finalGallery.category,
+          pageCount: finalGallery.pageCount,
+          galleryUrl: finalGallery.galleryUrl,
+          oldVersionGalleryUrl: Value(finalGallery.oldVersionGalleryUrl),
+          uploader: Value(finalGallery.uploader),
+          publishTime: finalGallery.publishTime,
+          downloadStatusIndex: finalGallery.downloadStatusIndex,
+          insertTime: finalGallery.insertTime,
+          downloadOriginalImage: Value(finalGallery.downloadOriginalImage),
+          priority: finalGallery.priority,
+          sortOrder: Value(finalGallery.sortOrder),
+          groupName: finalGallery.groupName,
+          tags: Value(finalGallery.tags),
+          tagRefreshTime: Value(finalGallery.tagRefreshTime),
+          sanitizedTitle: Value(finalGallery.sanitizedTitle),
+        ),
+      );
+      if (inserted <= 0) {
+        return false;
+      }
+      await GalleryImageDao.batchInsertImages(imageRows);
+      return true;
+    });
+
+    if (!saved) {
+      return false;
+    }
+
+    _initGalleryInfoInMemoryWithImages(finalGallery, restoredImages);
+    final GalleryDownloadInfo info = galleryDownloadInfos[finalGallery.gid]!;
+    await _flushMetadataSave(info);
+    if (finalComplete) {
+      info.evictImages();
+    }
+    update([
+      galleryCountChangedId,
+      '$galleryDownloadProgressId::${finalGallery.gid}',
+      '$galleryDownloadSuccessId::${finalGallery.gid}',
+    ]);
+    log.info(
+      'Imported cached gallery: ${finalGallery.title} (${imageRows.length}/${finalGallery.pageCount}, complete=$finalComplete)',
+    );
+    return true;
   }
 
   Future<void> _startDownloadTask(GalleryDownloadInfo info) async {
@@ -452,6 +621,11 @@ class GalleryDownloadService extends GetxController with GridBasePageServiceMixi
     GalleryDownloadProgress downloadProgress = galleryDownloadInfo.downloadProgress;
 
     if (downloadProgress.downloadStatus != DownloadStatus.paused) {
+      return;
+    }
+    if (galleryDownloadInfo.galleryUrl.isEmpty) {
+      log.warning('Cannot resume gallery ${gallery.gid} without galleryUrl');
+      snack('error'.tr, 'lanGalleryOpenFailed'.tr, isShort: true);
       return;
     }
 
