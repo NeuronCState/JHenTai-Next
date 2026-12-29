@@ -16,11 +16,11 @@ class PerformanceSetting with JHLifeCircleBeanWithConfigStorage implements JHLif
   /// amount of quality for significantly lower decode time and memory.
   RxBool enableCoverDecodeOptimization = true.obs;
 
-  /// Experimental reader features are opt-in so upgrades preserve the
-  /// existing reader behavior until the user explicitly enables them.
-  RxBool enableReaderEngine2 = false.obs;
+  /// Reader Engine 2.0 and Progressive Image Pipeline are enabled by default;
+  /// Performance Governor stays opt-in.
+  RxBool enableReaderEngine2 = true.obs;
   RxBool enablePerformanceGovernor = false.obs;
-  RxBool enableProgressiveImagePipeline = false.obs;
+  RxBool enableProgressiveImagePipeline = true.obs;
 
   @override
   ConfigEnum get configEnum => ConfigEnum.performanceSetting;

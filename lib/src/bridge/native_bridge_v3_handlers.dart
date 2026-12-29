@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
@@ -70,6 +71,7 @@ import 'package:jhentai/src/service/proxy_core/mihomo_core.dart'
 import 'package:jhentai/src/service/proxy_core/proxy_exit_checker.dart';
 import 'package:jhentai/src/service/proxy_core/proxy_subscription_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
+import 'package:jhentai/src/service/tag_search_order_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
 import 'package:jhentai/src/service/windows_service.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
@@ -97,6 +99,7 @@ import 'package:jhentai/src/utils/jh_response_parser.dart';
 import 'package:jhentai/src/utils/locale_util.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
+import 'package:retry/retry.dart';
 
 typedef NativeBridgeEventEmitter =
     void Function(String type, Map<String, dynamic> payload);
@@ -1107,6 +1110,45 @@ class NativeBridgeV3Handlers {
       tagSetNo: tagSetNo,
     );
     return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleEHGetImageLimits() async {
+    if (!userSetting.hasLoggedIn()) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required to fetch image limits',
+      );
+    }
+    final ({
+      bool isDonator,
+      int? currentConsumption,
+      int? totalLimit,
+      int? resetCost,
+    }) result = await retry(
+      () => ehRequest.requestHomePage(
+        parser: EHSpiderParser.homePage2ImageLimit,
+      ),
+      retryIf: (e) => e is DioException,
+      maxAttempts: 3,
+    );
+    return <String, dynamic>{
+      'isDonator': result.isDonator,
+      'currentConsumption': result.currentConsumption ?? 0,
+      'totalLimit': result.totalLimit ?? 0,
+      'resetCost': result.resetCost ?? 0,
+    };
+  }
+
+  Future<Map<String, dynamic>> handleEHResetImageLimits() async {
+    if (!userSetting.hasLoggedIn()) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required to reset image limits',
+      );
+    }
+    await ehRequest.requestResetImageLimit();
+    final Map<String, dynamic> limits = await handleEHGetImageLimits();
+    return <String, dynamic>{...limits, 'ok': true};
   }
 
   // ---------------------------------------------------------------------------
@@ -4507,7 +4549,15 @@ class NativeBridgeV3Handlers {
         );
         break;
       case 'preference':
-        values = _safeDecodeConfig(preferenceSetting.toConfigString);
+        values = _safeDecodeConfig(preferenceSetting.toConfigString)
+          ..['enableTagZHSearchOrderOptimization'] =
+              preferenceSetting.enableTagZHSearchOrderOptimization.value
+          ..['tagOrderOptimizationState'] =
+              tagSearchOrderOptimizationService.loadingState.value.name
+          ..['tagOrderOptimizationVersion'] =
+              tagSearchOrderOptimizationService.version.value
+          ..['tagOrderOptimizationProgress'] =
+              tagSearchOrderOptimizationService.downloadProgress.value;
         break;
       case 'performance':
         values = _safeDecodeConfig(performanceSetting.toConfigString);
@@ -4917,6 +4967,26 @@ class NativeBridgeV3Handlers {
           );
           updatedKeys.add('enableTagZHTranslation');
         }
+        if (values['enableTagZHSearchOrderOptimization'] is bool) {
+          final bool enable =
+              values['enableTagZHSearchOrderOptimization'] as bool;
+          await preferenceSetting.saveEnableTagZHSearchOrderOptimization(enable);
+          if (enable &&
+              tagSearchOrderOptimizationService.loadingState.value !=
+                  LoadingState.success &&
+              tagSearchOrderOptimizationService.loadingState.value !=
+                  LoadingState.loading) {
+            unawaited(tagSearchOrderOptimizationService.fetchDataFromGithub());
+          }
+          updatedKeys.add('enableTagZHSearchOrderOptimization');
+        }
+        if (values['refreshTagZHSearchOrderOptimization'] == true) {
+          if (tagSearchOrderOptimizationService.loadingState.value !=
+              LoadingState.loading) {
+            unawaited(tagSearchOrderOptimizationService.fetchDataFromGithub());
+          }
+          updatedKeys.add('tagOrderOptimizationState');
+        }
         if (values['showAllGalleryTitles'] is bool) {
           await preferenceSetting.saveShowAllGalleryTitles(
             values['showAllGalleryTitles'] as bool,
@@ -4952,6 +5022,24 @@ class NativeBridgeV3Handlers {
             values['enableCoverDecodeOptimization'] as bool,
           );
           updatedKeys.add('enableCoverDecodeOptimization');
+        }
+        if (values['enableReaderEngine2'] is bool) {
+          await performanceSetting.setEnableReaderEngine2(
+            values['enableReaderEngine2'] as bool,
+          );
+          updatedKeys.add('enableReaderEngine2');
+        }
+        if (values['enablePerformanceGovernor'] is bool) {
+          await performanceSetting.setEnablePerformanceGovernor(
+            values['enablePerformanceGovernor'] as bool,
+          );
+          updatedKeys.add('enablePerformanceGovernor');
+        }
+        if (values['enableProgressiveImagePipeline'] is bool) {
+          await performanceSetting.setEnableProgressiveImagePipeline(
+            values['enableProgressiveImagePipeline'] as bool,
+          );
+          updatedKeys.add('enableProgressiveImagePipeline');
         }
         break;
 

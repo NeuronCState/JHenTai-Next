@@ -3,13 +3,17 @@ import 'package:flutter/scheduler.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/consts/locale_consts.dart';
+import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/setting/performance_setting.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/widget/eh_apple_controls.dart';
-import 'package:jhentai/src/widget/eh_gallery_list_card_.dart';
+import 'package:jhentai/src/widget/eh_image.dart';
+import 'package:jhentai/src/widget/eh_translated_text.dart';
 import 'package:jhentai/src/widget/loading_state_indicator.dart';
 
 import '../base/base_page.dart';
@@ -23,16 +27,17 @@ class HistoryPage extends BasePage {
     bool showTitle = false,
     String? name,
   }) : super(
-          key: key,
-          showMenuButton: showMenuButton,
-          showTitle: showTitle,
-          showJumpButton: true,
-          showScroll2TopButton: true,
-          name: name,
-        );
+         key: key,
+         showMenuButton: showMenuButton,
+         showTitle: showTitle,
+         showJumpButton: true,
+         showScroll2TopButton: true,
+         name: name,
+       );
 
   @override
-  HistoryPageLogic get logic => Get.put<HistoryPageLogic>(HistoryPageLogic(), permanent: true);
+  HistoryPageLogic get logic =>
+      Get.put<HistoryPageLogic>(HistoryPageLogic(), permanent: true);
 
   @override
   HistoryPageState get state => Get.find<HistoryPageLogic>().state;
@@ -48,33 +53,74 @@ class HistoryPage extends BasePage {
 
   @override
   List<Widget> buildAppBarActions() {
+    final ListMode activeMode = logic.currentListMode;
     return [
-      EHAppleIconButton(
-        icon: Icon(
-          state.isTimelineMode ? Icons.view_list_outlined : Icons.timeline,
-          size: 25,
+      PopupMenuButton<ListMode>(
+        tooltip: 'pageListStyle'.tr,
+        initialValue: activeMode,
+        onSelected: logic.selectListMode,
+        itemBuilder: (BuildContext context) => [
+          _buildModeMenuItem(ListMode.timeline, 'historyTimelineMode'.tr, activeMode),
+          _buildModeMenuItem(ListMode.flat, 'flat'.tr, activeMode),
+          _buildModeMenuItem(ListMode.flatWithoutTags, 'flatWithoutTags'.tr, activeMode),
+          _buildModeMenuItem(ListMode.listWithTags, 'listWithTags'.tr, activeMode),
+          _buildModeMenuItem(ListMode.listWithoutTags, 'listWithoutTags'.tr, activeMode),
+          _buildModeMenuItem(ListMode.waterfallFlowSmall, 'waterfallFlowSmall'.tr, activeMode),
+          _buildModeMenuItem(ListMode.waterfallFlowMedium, 'waterfallFlowMedium'.tr, activeMode),
+          _buildModeMenuItem(ListMode.waterfallFlowBig, 'waterfallFlowBig'.tr, activeMode),
+        ],
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+          child: Icon(
+            activeMode == ListMode.timeline ? Icons.timeline : Icons.view_list_outlined,
+            size: 25,
+          ),
         ),
-        tooltip: state.isTimelineMode ? 'historyNormalMode'.tr : 'historyTimelineMode'.tr,
-        onPressed: logic.toggleTimelineMode,
       ),
       const SizedBox(width: 4),
-      EHAppleIconButton(icon: const Icon(Icons.delete_outline_outlined, size: 27), onPressed: logic.handleTapDeleteButton),
+      EHAppleIconButton(
+        icon: const Icon(Icons.delete_outline_outlined, size: 27),
+        onPressed: logic.handleTapDeleteButton,
+      ),
       if (state.galleries.isNotEmpty) const SizedBox(width: 8),
       ...super.buildAppBarActions(),
     ];
   }
 
+  PopupMenuItem<ListMode> _buildModeMenuItem(
+    ListMode mode,
+    String label,
+    ListMode activeMode,
+  ) {
+    final bool selected = mode == activeMode;
+    return PopupMenuItem<ListMode>(
+      value: mode,
+      child: Row(
+        children: [
+          Icon(
+            selected ? Icons.check : null,
+            size: 18,
+          ),
+          const SizedBox(width: 8),
+          Text(label),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget buildGalleryCollection(BuildContext context) {
-    if (!state.isTimelineMode) {
+    if (!logic.isTimelineActive) {
       return super.buildGalleryCollection(context);
     }
     return _buildTimelineCollection(context);
   }
 
   Widget _buildTimelineCollection(BuildContext context) {
-    final List<_TimelineEntry> rows = _buildTimelineEntries(
+    final List<_TimelineDayGroup> groups = _buildTimelineDayGroups(
       state.galleries,
+      state.galleryReadTimes,
+      state.galleryReadDates,
       state.lastReadTimes,
     );
     bool loadMoreScheduled = false;
@@ -83,7 +129,7 @@ class HistoryPage extends BasePage {
       if (state.loadingState != LoadingState.idle ||
           state.refreshState == LoadingState.loading ||
           loadMoreScheduled ||
-          index < rows.length - 4) {
+          index < groups.length - 2) {
         return;
       }
       loadMoreScheduled = true;
@@ -97,234 +143,160 @@ class HistoryPage extends BasePage {
       });
     }
 
-    final ListMode configuredMode =
-        styleSetting.pageListMode[state.route] ?? styleSetting.listMode.value;
-    final ListMode cardMode =
-        (configuredMode == ListMode.listWithTags ||
-                configuredMode == ListMode.flat)
-            ? ListMode.listWithTags
-            : ListMode.listWithoutTags;
-    final bool withTags = cardMode == ListMode.listWithTags;
-
     return SliverList(
       key: const ValueKey('historyTimelineSliver'),
       delegate: SliverChildBuilderDelegate(
         (BuildContext context, int index) {
           scheduleLoadMore(index);
-          final _TimelineEntry entry = rows[index];
-          final Color lineColor = Theme.of(context).dividerColor;
-          final Color accentColor = Theme.of(context).colorScheme.primary;
-
-          if (entry.isHeader) {
-            return _TimelineDateHeader(
-              label: entry.dateLabel!,
-              count: entry.count!,
-              accentColor: accentColor,
-              lineColor: lineColor,
-              isFirst: index == 0,
-            );
-          }
-
-          final Gallery gallery = entry.gallery!;
-          final bool isLast = index == rows.length - 1;
-          final bool nextIsHeader = !isLast && rows[index + 1].isHeader;
-          final DateTime? time = entry.time;
-          final String timeText =
-              time != null && time.millisecondsSinceEpoch > 0
-                  ? '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}'
-                  : '--:--';
-
-          return IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SizedBox(
-                  width: 56,
-                  child: Stack(
-                    alignment: Alignment.topCenter,
-                    children: [
-                      Positioned(
-                        top: 0,
-                        bottom: (isLast || nextIsHeader) ? null : 0,
-                        height: (isLast || nextIsHeader) ? 24 : null,
-                        child: Container(width: 2, color: lineColor),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.only(top: 18),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: BoxDecoration(
-                                color: accentColor.withValues(alpha: 0.8),
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              timeText,
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: UIConfig.galleryCardTextColor(context),
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.only(
-                      right: ThemeConfig.isApple ? 4 : 10,
-                      bottom: 8,
-                    ),
-                    child: EHGalleryListCard(
-                      gallery: gallery,
-                      downloaded:
-                          galleryDownloadService.containGallery(gallery.gid) ||
-                          archiveDownloadService.containArchive(gallery.gid),
-                      listMode: cardMode,
-                      handleTapCard: logic.handleTapGalleryCard,
-                      handleLongPressCard: (g, pos) =>
-                          logic.handleLongPressCard(context, g, position: pos),
-                      handleSecondaryTapCard: (g, pos) =>
-                          logic.handleSecondaryTapCard(context, g, position: pos),
-                      withTags: withTags,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          final _TimelineDayGroup group = groups[index];
+          return _TimelineDayRow(
+            group: group,
+            isFirst: index == 0,
+            isLast: index == groups.length - 1,
+            onTapGallery: logic.handleTapGalleryCard,
+            onLongPressGallery: (Gallery g, Offset pos) =>
+                logic.handleLongPressCard(context, g, position: pos),
+            onSecondaryTapGallery: (Gallery g, Offset pos) =>
+                logic.handleSecondaryTapCard(context, g, position: pos),
           );
         },
-        childCount: rows.length,
+        childCount: groups.length,
       ),
     );
   }
 
-  List<_TimelineEntry> _buildTimelineEntries(
+  List<_TimelineDayGroup> _buildTimelineDayGroups(
     List<Gallery> galleries,
+    List<DateTime> galleryReadTimes,
+    List<String> galleryReadDates,
     Map<int, DateTime> lastReadTimes,
   ) {
     final DateTime now = DateTime.now();
-    final DateTime today = DateTime(now.year, now.month, now.day);
-    final DateTime yesterday = today.subtract(const Duration(days: 1));
+    final String todayKey = formatHistoryReadDate(now);
+    final String yesterdayKey =
+        formatHistoryReadDate(now.subtract(const Duration(days: 1)));
 
-    String formatDayKey(DateTime? dt) {
-      if (dt == null || dt.millisecondsSinceEpoch <= 0) {
+    String formatDayLabel(String dayKey) {
+      if (dayKey.isEmpty) {
         return 'unknownDate'.tr;
       }
-      final DateTime day = DateTime(dt.year, dt.month, dt.day);
-      final String dateStr =
-          '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
-      if (day == today) {
-        return '${'today'.tr} · $dateStr';
+      if (dayKey == todayKey) {
+        return '${'today'.tr} · $dayKey';
       }
-      if (day == yesterday) {
-        return '${'yesterday'.tr} · $dateStr';
+      if (dayKey == yesterdayKey) {
+        return '${'yesterday'.tr} · $dayKey';
       }
-      return dateStr;
+      return dayKey;
     }
 
-    final List<_TimelineEntry> result = [];
-    String? currentLabel;
-    int headerIndex = -1;
-    int groupCount = 0;
+    final List<_TimelineDayGroup> groups = [];
+    final Map<String, int> groupIndexByKey = {};
 
-    for (final Gallery gallery in galleries) {
-      final DateTime? time = lastReadTimes[gallery.gid];
-      final String label = formatDayKey(time);
-      if (label != currentLabel) {
-        if (headerIndex >= 0) {
-          result[headerIndex] = result[headerIndex].withCount(groupCount);
-        }
-        currentLabel = label;
-        headerIndex = result.length;
-        groupCount = 0;
-        result.add(_TimelineEntry.header(label, 0));
+    for (int i = 0; i < galleries.length; i++) {
+      final Gallery gallery = galleries[i];
+      final DateTime? time = i < galleryReadTimes.length
+          ? galleryReadTimes[i]
+          : lastReadTimes[gallery.gid];
+      final String explicitDate =
+          i < galleryReadDates.length ? galleryReadDates[i] : '';
+      final String dayKey = explicitDate.isNotEmpty
+          ? explicitDate
+          : (time != null ? formatHistoryReadDate(time) : '');
+      final String mapKey = dayKey.isEmpty ? 'unknown' : dayKey;
+      final _TimelineGalleryItem item = _TimelineGalleryItem(
+        gallery: gallery,
+        time: time,
+        readDate: dayKey.isEmpty ? null : dayKey,
+      );
+
+      final int? existingIndex = groupIndexByKey[mapKey];
+      if (existingIndex != null) {
+        groups[existingIndex].items.add(item);
+      } else {
+        groupIndexByKey[mapKey] = groups.length;
+        groups.add(
+          _TimelineDayGroup(
+            dateLabel: formatDayLabel(dayKey),
+            items: [item],
+          ),
+        );
       }
-      groupCount++;
-      result.add(_TimelineEntry.item(gallery, time));
     }
-    if (headerIndex >= 0) {
-      result[headerIndex] = result[headerIndex].withCount(groupCount);
-    }
-    return result;
+    return groups;
   }
 }
 
-class _TimelineEntry {
-  final bool isHeader;
-  final String? dateLabel;
-  final int? count;
-  final Gallery? gallery;
+class _TimelineGalleryItem {
+  final Gallery gallery;
   final DateTime? time;
+  final String? readDate;
 
-  const _TimelineEntry._({
-    required this.isHeader,
-    this.dateLabel,
-    this.count,
-    this.gallery,
-    this.time,
+  const _TimelineGalleryItem({
+    required this.gallery,
+    required this.time,
+    required this.readDate,
   });
-
-  factory _TimelineEntry.header(String label, int count) =>
-      _TimelineEntry._(isHeader: true, dateLabel: label, count: count);
-
-  factory _TimelineEntry.item(Gallery gallery, DateTime? time) =>
-      _TimelineEntry._(isHeader: false, gallery: gallery, time: time);
-
-  _TimelineEntry withCount(int count) =>
-      _TimelineEntry.header(dateLabel!, count);
 }
 
-class _TimelineDateHeader extends StatelessWidget {
-  const _TimelineDateHeader({
-    required this.label,
-    required this.count,
-    required this.accentColor,
-    required this.lineColor,
+class _TimelineDayGroup {
+  final String dateLabel;
+  final List<_TimelineGalleryItem> items;
+
+  _TimelineDayGroup({
+    required this.dateLabel,
+    required this.items,
+  });
+}
+
+class _TimelineDayRow extends StatelessWidget {
+  const _TimelineDayRow({
+    required this.group,
     required this.isFirst,
+    required this.isLast,
+    required this.onTapGallery,
+    required this.onLongPressGallery,
+    required this.onSecondaryTapGallery,
   });
 
-  final String label;
-  final int count;
-  final Color accentColor;
-  final Color lineColor;
+  final _TimelineDayGroup group;
   final bool isFirst;
+  final bool isLast;
+  final void Function(Gallery) onTapGallery;
+  final void Function(Gallery, Offset) onLongPressGallery;
+  final void Function(Gallery, Offset) onSecondaryTapGallery;
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 44,
-      child: Row(
-        children: [
-          SizedBox(
-            width: 56,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                if (!isFirst)
-                  Positioned(
-                    top: 0,
-                    bottom: 22,
-                    child: Container(width: 2, color: lineColor),
-                  ),
-                Positioned(
-                  top: 22,
-                  bottom: 0,
-                  child: Container(width: 2, color: lineColor),
-                ),
-                Container(
-                  width: 12,
-                  height: 12,
+    final Color lineColor = Theme.of(context).dividerColor;
+    final Color accentColor = Theme.of(context).colorScheme.primary;
+    final double rightPadding = ThemeConfig.isApple ? 8 : 12;
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final bool isWide = constraints.maxWidth >= 560;
+        if (isWide) {
+          const double dateWidth = 116;
+          const double axisWidth = 24;
+          final double contentWidth =
+              (constraints.maxWidth - dateWidth - axisWidth - rightPadding)
+                  .clamp(120.0, double.infinity);
+          final double cardWidth = contentWidth < 144 ? contentWidth : 144;
+
+          return Stack(
+            children: [
+              Positioned(
+                left: dateWidth + (axisWidth / 2) - 1,
+                top: isFirst ? 20 : 0,
+                bottom: isLast ? null : 0,
+                height: isLast ? 20 : null,
+                child: Container(width: 2, color: lineColor),
+              ),
+              Positioned(
+                left: dateWidth + (axisWidth / 2) - 5,
+                top: 15,
+                child: Container(
+                  width: 10,
+                  height: 10,
                   decoration: BoxDecoration(
                     color: accentColor,
                     shape: BoxShape.circle,
@@ -334,43 +306,336 @@ class _TimelineDateHeader extends StatelessWidget {
                     ),
                   ),
                 ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: Row(
-              children: [
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: Theme.of(context).textTheme.titleMedium?.color,
-                  ),
+              ),
+              Padding(
+                padding: EdgeInsets.only(
+                  right: rightPadding,
+                  bottom: isLast ? 8 : 16,
                 ),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: accentColor.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    '$count',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: dateWidth,
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 8, right: 6),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              group.dateLabel,
+                              textAlign: TextAlign.right,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: Theme.of(context).textTheme.titleMedium?.color,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            _buildCountPill(accentColor),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: axisWidth),
+                    Expanded(
+                      child: Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: group.items
+                            .map(
+                              (item) => _TimelineGalleryCard(
+                                item: item,
+                                cardWidth: cardWidth,
+                                onTap: onTapGallery,
+                                onLongPress: onLongPressGallery,
+                                onSecondaryTap: onSecondaryTapGallery,
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        }
+
+        final double wrapWidth =
+            (constraints.maxWidth - 24).clamp(110.0, double.infinity);
+        final double cardWidth = ((wrapWidth - 8) / 2).clamp(110.0, 148.0);
+
+        return Padding(
+          padding: EdgeInsets.fromLTRB(12, 4, 12, isLast ? 8 : 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 9,
+                    height: 9,
+                    decoration: BoxDecoration(
                       color: accentColor,
+                      shape: BoxShape.circle,
                     ),
                   ),
-                ),
-              ],
-            ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      group.dateLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).textTheme.titleMedium?.color,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  _buildCountPill(accentColor),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: group.items
+                    .map(
+                      (item) => _TimelineGalleryCard(
+                        item: item,
+                        cardWidth: cardWidth,
+                        onTap: onTapGallery,
+                        onLongPress: onLongPressGallery,
+                        onSecondaryTap: onSecondaryTapGallery,
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
           ),
-        ],
+        );
+      },
+    );
+  }
+
+  Widget _buildCountPill(Color accentColor) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: accentColor.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        '${group.items.length}',
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: accentColor,
+        ),
+      ),
+    );
+  }
+}
+
+class _TimelineGalleryCard extends StatelessWidget {
+  const _TimelineGalleryCard({
+    required this.item,
+    required this.cardWidth,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onSecondaryTap,
+  });
+
+  final _TimelineGalleryItem item;
+  final double cardWidth;
+  final void Function(Gallery) onTap;
+  final void Function(Gallery, Offset) onLongPress;
+  final void Function(Gallery, Offset) onSecondaryTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Gallery gallery = item.gallery;
+    final DateTime? time = item.time;
+    final String timeText =
+        time != null && time.millisecondsSinceEpoch > 0
+            ? '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}'
+            : '--:--';
+    final bool downloaded =
+        galleryDownloadService.containGallery(gallery.gid) ||
+        archiveDownloadService.containArchive(gallery.gid);
+    final double coverHeight = cardWidth / 0.72;
+    final Color categoryColor =
+        UIConfig.galleryCategoryColor[gallery.category] ??
+        Theme.of(context).colorScheme.primary;
+    final String langAbbr =
+        LocaleConsts.language2Abbreviation[gallery.language] ?? '';
+
+    return SizedBox(
+      width: cardWidth,
+      child: GestureDetector(
+        onTap: () => onTap(gallery),
+        onLongPressStart: (details) =>
+            onLongPress(gallery, details.globalPosition),
+        onSecondaryTapDown: (details) =>
+            onSecondaryTap(gallery, details.globalPosition),
+        child: Container(
+          decoration: BoxDecoration(
+            color: Theme.of(context)
+                .colorScheme
+                .surfaceContainerHighest
+                .withValues(alpha: 0.42),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          padding: const EdgeInsets.all(6),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: cardWidth - 12,
+                height: coverHeight - 12,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    EHImage(
+                      galleryImage: gallery.cover,
+                      fit: BoxFit.cover,
+                      containerWidth: cardWidth - 12,
+                      containerHeight: coverHeight - 12,
+                      cacheWidth:
+                          performanceSetting.enableCoverDecodeOptimization.isTrue
+                              ? ((cardWidth - 12) *
+                                      MediaQuery.devicePixelRatioOf(context) *
+                                      2)
+                                  .round()
+                                  .clamp(1, 2048)
+                              : null,
+                      cacheHeight:
+                          performanceSetting.enableCoverDecodeOptimization.isTrue
+                              ? ((coverHeight - 12) *
+                                      MediaQuery.devicePixelRatioOf(context) *
+                                      2)
+                                  .round()
+                                  .clamp(1, 2048)
+                              : null,
+                      containerColor:
+                          UIConfig.waterFallFlowCardBackGroundColor(context),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    Positioned(
+                      top: 4,
+                      left: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.62),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          timeText,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (downloaded || langAbbr.isNotEmpty)
+                      Positioned(
+                        bottom: 4,
+                        right: 4,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (downloaded)
+                              Container(
+                                margin: const EdgeInsets.only(right: 3),
+                                padding: const EdgeInsets.all(2),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: const Icon(
+                                  Icons.download,
+                                  size: 10,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            if (langAbbr.isNotEmpty)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: categoryColor,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  langAbbr,
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    color: UIConfig
+                                        .waterFallFlowCardLanguageChipTextColor(
+                                          categoryColor,
+                                        ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 5),
+              EHTranslatedText(
+                gallery.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      gallery.category,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: categoryColor,
+                      ),
+                    ),
+                  ),
+                  if (gallery.pageCount != null)
+                    Text(
+                      '${gallery.pageCount}P',
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: UIConfig.galleryCardTextColor(context),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

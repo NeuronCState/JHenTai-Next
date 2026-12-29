@@ -74,6 +74,9 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
     public var enableTappingToTurnPage: Bool
     public var reverseTurnPageDirection: Bool
     public var enableKeyboardNavigation: Bool
+    public var enableReaderEngine2: Bool
+    public var enablePerformanceGovernor: Bool
+    public var enableProgressiveImagePipeline: Bool
 
     public init(
         readDirection: String = "left2rightSinglePage",
@@ -92,7 +95,10 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         reloadImageBindings: [String] = [],
         enableTappingToTurnPage: Bool = true,
         reverseTurnPageDirection: Bool = false,
-        enableKeyboardNavigation: Bool = true
+        enableKeyboardNavigation: Bool = true,
+        enableReaderEngine2: Bool = true,
+        enablePerformanceGovernor: Bool = false,
+        enableProgressiveImagePipeline: Bool = true
     ) {
         self.readDirection = readDirection
         self.keepScreenAwake = keepScreenAwake
@@ -111,6 +117,9 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         self.enableTappingToTurnPage = enableTappingToTurnPage
         self.reverseTurnPageDirection = reverseTurnPageDirection
         self.enableKeyboardNavigation = enableKeyboardNavigation
+        self.enableReaderEngine2 = enableReaderEngine2
+        self.enablePerformanceGovernor = enablePerformanceGovernor
+        self.enableProgressiveImagePipeline = enableProgressiveImagePipeline
     }
 
     enum CodingKeys: String, CodingKey {
@@ -118,6 +127,7 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         case displayFirstPageAlone, autoModeInterval, enablePageTurnByVolumeKeys, enableDoubleTapToScaleUp
         case readerBackground, doubleTapZoomScale, followSwipe, enablePageTurnAnime, reloadImageBindings
         case enableTappingToTurnPage, reverseTurnPageDirection, enableKeyboardNavigation
+        case enableReaderEngine2, enablePerformanceGovernor, enableProgressiveImagePipeline
     }
 
     public init(from decoder: Decoder) throws {
@@ -139,6 +149,9 @@ public struct ReaderSettingsDTO: Sendable, Equatable, Codable {
         self.enableTappingToTurnPage = try c.decodeIfPresent(Bool.self, forKey: .enableTappingToTurnPage) ?? true
         self.reverseTurnPageDirection = try c.decodeIfPresent(Bool.self, forKey: .reverseTurnPageDirection) ?? false
         self.enableKeyboardNavigation = try c.decodeIfPresent(Bool.self, forKey: .enableKeyboardNavigation) ?? true
+        self.enableReaderEngine2 = try c.decodeIfPresent(Bool.self, forKey: .enableReaderEngine2) ?? true
+        self.enablePerformanceGovernor = try c.decodeIfPresent(Bool.self, forKey: .enablePerformanceGovernor) ?? false
+        self.enableProgressiveImagePipeline = try c.decodeIfPresent(Bool.self, forKey: .enableProgressiveImagePipeline) ?? true
     }
 }
 
@@ -433,4 +446,180 @@ public struct BookmarkGalleryDTO: Sendable, Equatable, Codable, Identifiable {
 
 public struct BookmarkGalleriesResponse: Sendable, Equatable, Codable {
     public let galleries: [BookmarkGalleryDTO]
+}
+
+// MARK: - H@H Download DTOs
+
+public struct GalleryHHArchiveDTO: Sendable, Equatable, Codable, Identifiable {
+    public let resolutionDesc: String
+    public let resolution: String?
+    public let size: String
+    public let cost: String
+
+    public var id: String { "\(resolutionDesc)|\(resolution ?? "nil")" }
+
+    public init(resolutionDesc: String, resolution: String? = nil, size: String, cost: String) {
+        self.resolutionDesc = resolutionDesc
+        self.resolution = resolution
+        self.size = size
+        self.cost = cost
+    }
+}
+
+public struct GalleryHHInfoDTO: Sendable, Equatable, Codable {
+    public let archivePageUrl: String
+    public let gpCount: Int?
+    public let creditCount: Int?
+    public let archives: [GalleryHHArchiveDTO]
+
+    public init(
+        archivePageUrl: String,
+        gpCount: Int? = nil,
+        creditCount: Int? = nil,
+        archives: [GalleryHHArchiveDTO]
+    ) {
+        self.archivePageUrl = archivePageUrl
+        self.gpCount = gpCount
+        self.creditCount = creditCount
+        self.archives = archives
+    }
+}
+
+public struct HHDownloadResultDTO: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let message: String
+
+    public init(ok: Bool, message: String) {
+        self.ok = ok
+        self.message = message
+    }
+}
+
+// MARK: - Torrents & Aria2 BT DTOs
+
+public struct GalleryTorrentDTO: Sendable, Equatable, Codable, Identifiable {
+    public let title: String
+    public let postTime: String
+    public let size: String
+    public let seeds: Int
+    public let peers: Int
+    public let downloads: Int
+    public let uploader: String
+    public let torrentUrl: String
+    public let magnetUrl: String
+    public let outdated: Bool
+
+    public var id: String { "\(torrentUrl)|\(magnetUrl)|\(title)" }
+
+    public var normalizedTorrentUrl: String {
+        torrentUrl.replacingOccurrences(
+            of: "https://exhentai.org/torrent",
+            with: "https://ehtracker.org/get"
+        )
+    }
+
+    public init(
+        title: String,
+        postTime: String,
+        size: String,
+        seeds: Int,
+        peers: Int,
+        downloads: Int,
+        uploader: String,
+        torrentUrl: String,
+        magnetUrl: String,
+        outdated: Bool
+    ) {
+        self.title = title
+        self.postTime = postTime
+        self.size = size
+        self.seeds = seeds
+        self.peers = peers
+        self.downloads = downloads
+        self.uploader = uploader
+        self.torrentUrl = torrentUrl
+        self.magnetUrl = magnetUrl
+        self.outdated = outdated
+    }
+}
+
+public struct GalleryTorrentsResponse: Sendable, Equatable, Codable {
+    public let aria2Available: Bool
+    public let torrents: [GalleryTorrentDTO]
+
+    public init(aria2Available: Bool, torrents: [GalleryTorrentDTO]) {
+        self.aria2Available = aria2Available
+        self.torrents = torrents
+    }
+}
+
+public struct TorrentFileDownloadResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let filePath: String
+
+    public init(ok: Bool, filePath: String) {
+        self.ok = ok
+        self.filePath = filePath
+    }
+}
+
+public struct Aria2TorrentTaskDTO: Sendable, Equatable, Codable, Identifiable {
+    public let gid: String
+    public let title: String
+    public let status: String
+    public let completedBytes: Int64
+    public let totalBytes: Int64
+    public let downloadSpeed: Int64
+    public let saveDir: String
+    public let files: [String]
+    public let errorMessage: String?
+
+    public var id: String { gid }
+
+    public var progress: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(completedBytes) / Double(totalBytes)))
+    }
+
+    public init(
+        gid: String,
+        title: String,
+        status: String,
+        completedBytes: Int64,
+        totalBytes: Int64,
+        downloadSpeed: Int64,
+        saveDir: String,
+        files: [String] = [],
+        errorMessage: String? = nil
+    ) {
+        self.gid = gid
+        self.title = title
+        self.status = status
+        self.completedBytes = completedBytes
+        self.totalBytes = totalBytes
+        self.downloadSpeed = downloadSpeed
+        self.saveDir = saveDir
+        self.files = files
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct TorrentContentDownloadResponse: Sendable, Equatable, Codable {
+    public let ok: Bool
+    public let task: Aria2TorrentTaskDTO
+
+    public init(ok: Bool, task: Aria2TorrentTaskDTO) {
+        self.ok = ok
+        self.task = task
+    }
+}
+
+public struct TorrentTaskListResponse: Sendable, Equatable, Codable {
+    public let aria2Available: Bool
+    public let tasks: [Aria2TorrentTaskDTO]
+
+    public init(aria2Available: Bool, tasks: [Aria2TorrentTaskDTO]) {
+        self.aria2Available = aria2Available
+        self.tasks = tasks
+    }
 }

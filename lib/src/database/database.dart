@@ -70,11 +70,15 @@ class AppDb extends _$AppDb {
   AppDb({QueryExecutor? executor}) : super(executor ?? _openConnection());
 
   @override
-  int get schemaVersion => 27;
+  int get schemaVersion => 28;
 
   @override
   MigrationStrategy get migration {
     return MigrationStrategy(
+      onCreate: (Migrator m) async {
+        await m.createAll();
+        await GalleryHistoryDao.createDailyTableOn(this);
+      },
       beforeOpen: (OpeningDetails details) async {
         await log.info(
           'Database version before: ${details.versionBefore}, now: ${details.versionNow}',
@@ -264,6 +268,32 @@ class AppDb extends _$AppDb {
               );
               if (!hasOriginalImageUrl) {
                 await m.addColumn(image, image.originalImageUrl);
+              }
+            }
+            if (from < 28) {
+              await GalleryHistoryDao.createDailyTableOn(this);
+              final List<QueryRow> rows = await customSelect(
+                'SELECT gid, jsonBody, lastReadTime '
+                'FROM gallery_history_v2 '
+                'WHERE length(lastReadTime) >= 10',
+              ).get();
+              for (final QueryRow row in rows) {
+                final String lastReadTime = row.read<String>('lastReadTime');
+                final String readDate = resolveHistoryReadDate(lastReadTime);
+                if (readDate.isEmpty) {
+                  continue;
+                }
+                await customStatement(
+                  'INSERT OR IGNORE INTO gallery_history_daily '
+                  '(gid, readDate, jsonBody, lastReadTime) '
+                  'VALUES (?, ?, ?, ?)',
+                  <Object?>[
+                    row.read<int>('gid'),
+                    readDate,
+                    row.read<String>('jsonBody'),
+                    lastReadTime,
+                  ],
+                );
               }
             }
           });

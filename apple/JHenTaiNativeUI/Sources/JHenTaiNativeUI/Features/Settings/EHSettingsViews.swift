@@ -7,6 +7,11 @@ public struct EHSettingsView: View {
     @State private var values: [String: JSONValue] = [:]
     @State private var isLoading = true
     @State private var loadError: String?
+    @State private var imageLimits: ImageLimitsDTO?
+    @State private var isLoadingImageLimits = false
+    @State private var isResettingImageLimits = false
+    @State private var imageLimitsError: String?
+    @State private var isConfirmingResetLimits = false
 
     public init(client: JHenTaiBridgeClient) {
         self.client = client
@@ -59,9 +64,91 @@ public struct EHSettingsView: View {
                     isOn: boolBinding("enableTagTranslation", defaultValue: false)
                 )
             }
+
+            Section(l10n.t("imageLimits")) {
+                if !client.bootstrapState.hasLoggedIn {
+                    Text(l10n.t("guest"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(l10n.t("imageLimits"))
+                            if let limits = imageLimits {
+                                if limits.isDonator {
+                                    Text("\(l10n.t("resetCost")) \(limits.resetCost) GP")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(l10n.t("isNotDonator"))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else if let imageLimitsError {
+                                Text(imageLimitsError)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer()
+                        if isLoadingImageLimits || isResettingImageLimits {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if let limits = imageLimits, limits.isDonator {
+                            Text("\(limits.currentConsumption) / \(limits.totalLimit)")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            Task { await loadImageLimits() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isLoadingImageLimits || isResettingImageLimits)
+                    }
+
+                    if let limits = imageLimits, limits.isDonator {
+                        let safeTotal = max(limits.totalLimit, 1)
+                        ProgressView(
+                            value: Double(min(limits.currentConsumption, safeTotal)),
+                            total: Double(safeTotal)
+                        )
+                        Button(role: .destructive) {
+                            isConfirmingResetLimits = true
+                        } label: {
+                            Label(l10n.t("resetImageQuota"), systemImage: "arrow.counterclockwise")
+                        }
+                        .disabled(isLoadingImageLimits || isResettingImageLimits || limits.currentConsumption == 0)
+                    } else if imageLimitsError != nil && !isLoadingImageLimits {
+                        Button(l10n.t("retry")) {
+                            Task { await loadImageLimits() }
+                        }
+                    }
+                }
+            }
         }
         .navigationTitle(l10n.t("ehSettings"))
-        .task { await loadEH() }
+        .alert(
+            l10n.t("resetImageQuota"),
+            isPresented: $isConfirmingResetLimits.gated(by: client.isLocked)
+        ) {
+            Button(l10n.t("cancel"), role: .cancel) {}
+            Button(l10n.t("resetImageQuota"), role: .destructive) {
+                Task { await resetImageLimits() }
+            }
+        } message: {
+            if let limits = imageLimits {
+                Text("\(l10n.t("resetCost")) \(limits.resetCost) GP")
+            }
+        }
+        .task {
+            await loadEH()
+            if client.bootstrapState.hasLoggedIn {
+                await loadImageLimits()
+            }
+        }
     }
 
     private func loadEH() async {
@@ -72,6 +159,30 @@ public struct EHSettingsView: View {
             loadError = nil
         } catch {
             loadError = error.localizedDescription
+        }
+    }
+
+    private func loadImageLimits() async {
+        guard !isLoadingImageLimits else { return }
+        isLoadingImageLimits = true
+        imageLimitsError = nil
+        defer { isLoadingImageLimits = false }
+        do {
+            imageLimits = try await client.getImageLimits()
+        } catch {
+            imageLimitsError = error.localizedDescription
+        }
+    }
+
+    private func resetImageLimits() async {
+        guard !isResettingImageLimits else { return }
+        isResettingImageLimits = true
+        defer { isResettingImageLimits = false }
+        do {
+            imageLimits = try await client.resetImageLimits()
+            imageLimitsError = nil
+        } catch {
+            client.showLocalToast("\(client.t("fetchImageQuotaFailed")): \(error.localizedDescription)")
         }
     }
 

@@ -3062,6 +3062,39 @@ void main() {
         log = previousLog;
       }
     });
+
+    test('preference exposes tag order optimization state and eh.getImageLimits guards auth', () async {
+      final NativeBridgeService service = NativeBridgeService(
+        methodChannel: const MethodChannel('jhentai/test_pref_image_limits'),
+        customEventSink: (_) async {},
+      );
+      try {
+        final Map<String, dynamic> pref = await service.dispatch(
+          NativeBridgeMethod.settingsGetDetailedSection,
+          <String, dynamic>{'section': 'preference'},
+        );
+        final Map<String, dynamic> values =
+            pref['values'] as Map<String, dynamic>;
+        expect(values, contains('enableTagZHSearchOrderOptimization'));
+        expect(values, contains('tagOrderOptimizationState'));
+        expect(values, contains('tagOrderOptimizationVersion'));
+        expect(values, contains('tagOrderOptimizationProgress'));
+
+        if (!userSetting.hasLoggedIn()) {
+          await expectLater(
+            () => service.dispatch(
+              NativeBridgeMethod.ehGetImageLimits,
+              <String, dynamic>{},
+            ),
+            throwsA(
+              isA<PlatformException>().having((e) => e.code, 'code', 'AUTH_REQUIRED'),
+            ),
+          );
+        }
+      } finally {
+        service.dispose();
+      }
+    });
   });
 }
 

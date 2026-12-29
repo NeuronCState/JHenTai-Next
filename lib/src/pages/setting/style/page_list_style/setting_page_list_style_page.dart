@@ -44,6 +44,10 @@ class SettingPageListStylePage extends StatelessWidget {
                         items: [
                           DropdownMenuItem(
                               child: Text('global'.tr), value: null),
+                          if (item.route == Routes.history)
+                            DropdownMenuItem(
+                                child: Text('historyTimelineMode'.tr),
+                                value: ListMode.timeline),
                           DropdownMenuItem(
                               child: Text('flat'.tr), value: ListMode.flat),
                           DropdownMenuItem(

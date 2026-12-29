@@ -9,6 +9,7 @@ import 'package:jhentai/src/model/gallery_image.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/cached_gallery_service.dart';
+import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
 import 'package:jhentai/src/widget/eh_image.dart';
@@ -187,6 +188,19 @@ class _CachedGallerySectionState extends State<CachedGallerySection> {
       CachedGallerySource.mixed => Colors.indigo,
     };
 
+    final ({int daysLeft, bool expired})? expiry = computeCacheExpiryCountdown(
+      cachedAt: entry.earliestLocalCachedAt,
+      retention: networkSetting.effectiveCacheImageExpireDuration,
+    );
+    final String? expiryText =
+        expiry == null
+            ? null
+            : expiry.expired
+            ? 'cacheExpired'.tr
+            : 'cacheExpiresInDays'.trParams({
+              'days': '${expiry.daysLeft}',
+            });
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => _openEntry(entry),
@@ -248,6 +262,32 @@ class _CachedGallerySectionState extends State<CachedGallerySection> {
                             ),
                           ),
                         ),
+                        if (expiryText != null) ...[
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.schedule,
+                            size: 11,
+                            color:
+                                expiry!.expired
+                                    ? Theme.of(context).colorScheme.error
+                                    : UIConfig.downloadPageCardTextColor(
+                                      context,
+                                    ),
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            expiryText,
+                            style: TextStyle(
+                              fontSize: 10,
+                              color:
+                                  expiry.expired
+                                      ? Theme.of(context).colorScheme.error
+                                      : UIConfig.downloadPageCardTextColor(
+                                        context,
+                                      ),
+                            ),
+                          ),
+                        ],
                         if (entry.lanDeviceName != null &&
                             entry.lanDeviceName!.isNotEmpty) ...[
                           const SizedBox(width: 6),
@@ -315,22 +355,40 @@ class _CachedGallerySectionState extends State<CachedGallerySection> {
                 ),
               ),
             ),
-            IconButton(
-              tooltip: 'saveCacheToLocal'.tr,
-              onPressed:
-                  busy ? null : () => service.materializeGallery(entry),
-              icon:
-                  busy
-                      ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                      : Icon(
-                        Icons.save_alt,
-                        size: 22,
-                        color: UIConfig.resumePauseButtonColor(context),
-                      ),
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed:
+                    busy ? null : () => service.materializeGallery(entry),
+                icon:
+                    busy
+                        ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                        : Icon(
+                          Icons.save_alt,
+                          size: 16,
+                          color: UIConfig.resumePauseButtonColor(context),
+                        ),
+                label: Text(
+                  'saveCacheToLocal'.tr,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: UIConfig.resumePauseButtonColor(context),
+                  ),
+                ),
+              ),
             ),
           ],
         ),

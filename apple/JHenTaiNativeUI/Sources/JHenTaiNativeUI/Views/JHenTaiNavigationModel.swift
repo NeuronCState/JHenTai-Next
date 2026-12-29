@@ -135,7 +135,9 @@ extension GalleryDTO {
             publishTime: publishTime,
             isExpunged: isExpunged,
             tags: tags,
-            sourceDeviceId: sourceDeviceId
+            sourceDeviceId: sourceDeviceId,
+            lastReadTime: lastReadTime,
+            readDate: readDate
         )
     }
 }
@@ -153,13 +155,17 @@ struct GalleryListSnapshot {
     let ranklist: RanklistType
     let favCat: Int?
     let scrollOffset: CGFloat
+    /// Filter used to load these pages. Empty when the source has no saved filter.
+    var filterFingerprint: String = ""
+    var filterRevision: Int = 0
     var savedAt = Date()
 }
 
 /// Search tab session. SearchView is removed from the hierarchy when the tab swaps to
 /// `Color.clear`, so this reference type keeps the query, filters, tags, and cursors.
 @MainActor
-public final class SearchSession: ObservableObject {
+public final class SearchSession: ObservableObject, Identifiable {
+    public let id: UUID
     @Published public var queryText = ""
     @Published public var isShowingResults = false
     @Published public var results: [GalleryDTO] = []
@@ -175,13 +181,31 @@ public final class SearchSession: ObservableObject {
     @Published public var useSearchFilters = true
     @Published public var selectedTags: [SavedSearchTag] = []
     @Published public var tagSuggestions: [TagSuggestionItem] = []
+    @Published public var fileSearchRedirectURL: String?
+    @Published public var fileSearchLabel: String?
 
     var requestGeneration = SearchRequestGeneration()
     var loadMoreGeneration = SearchRequestGeneration()
     var suggestionGeneration = SearchRequestGeneration()
     var suggestionTask: Task<Void, Never>?
 
-    public init() {}
+    public init(id: UUID = UUID()) {
+        self.id = id
+    }
+
+    public var tabTitle: String? {
+        if let label = fileSearchLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        let trimmed = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if !selectedTags.isEmpty {
+            return selectedTags.map(\.displayText).joined(separator: " ")
+        }
+        return nil
+    }
 
     /// Keeps `selectedTags` and `filter.tags` in sync. `selectedTags` is the live UI
     /// state; `filter.tags` feeds `hasActiveFilters` and Quick Search save/apply.
@@ -265,16 +289,65 @@ public final class JHenTaiNavigationModel: ObservableObject {
     /// Monotonic revision bumped by every `updateGalleryStatus`. Views snapshot this
     /// before a network load so a stale response cannot clear a newer local update.
     public private(set) var galleryStatusRevision: Int = 0
-    public let searchSession = SearchSession()
+    @Published public var searchSessions: [SearchSession]
+    @Published public var activeSearchSessionID: UUID
+
+    public var searchSession: SearchSession {
+        searchSessions.first(where: { $0.id == activeSearchSessionID }) ?? searchSessions[0]
+    }
 
     /// Not published: only read when a list view is created.
     private var listSnapshots: [GallerySource: GalleryListSnapshot] = [:]
     static let listSnapshotLifetime: TimeInterval = 10 * 60
 
-    public init() {}
+    public init() {
+        let initial = SearchSession()
+        self.searchSessions = [initial]
+        self.activeSearchSessionID = initial.id
+    }
+
+    @discardableResult
+    public func addSearchTab(activate: Bool = true) -> SearchSession {
+        let session = SearchSession()
+        searchSessions.append(session)
+        if activate {
+            activeSearchSessionID = session.id
+        }
+        return session
+    }
+
+    public func selectSearchTab(_ id: UUID) {
+        guard searchSessions.contains(where: { $0.id == id }) else { return }
+        activeSearchSessionID = id
+    }
+
+    public func closeSearchTab(_ id: UUID) {
+        guard let index = searchSessions.firstIndex(where: { $0.id == id }) else { return }
+        if searchSessions.count == 1 {
+            let replacement = SearchSession()
+            searchSessions = [replacement]
+            activeSearchSessionID = replacement.id
+            return
+        }
+        searchSessions.remove(at: index)
+        if activeSearchSessionID == id {
+            let nextIndex = max(0, index - 1)
+            activeSearchSessionID = searchSessions[nextIndex].id
+        }
+    }
+
+    public func closeOtherSearchTabs(keeping id: UUID) {
+        guard let kept = searchSessions.first(where: { $0.id == id }) else { return }
+        searchSessions = [kept]
+        activeSearchSessionID = kept.id
+    }
 
     func saveListSnapshot(_ snapshot: GalleryListSnapshot, for source: GallerySource) {
         listSnapshots[source] = snapshot
+    }
+
+    func clearListSnapshot(for source: GallerySource) {
+        listSnapshots.removeValue(forKey: source)
     }
 
     func listSnapshot(for source: GallerySource, context: String, now: Date = Date()) -> GalleryListSnapshot? {

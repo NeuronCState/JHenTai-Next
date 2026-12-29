@@ -1,4 +1,8 @@
 import SwiftUI
+import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// Pure URL detector for direct E-Hentai / ExHentai gallery (`/g/<gid>/<token>`)
 /// and image page (`/s/<hash>/<gid>-<page>`) links typed into Search.
@@ -191,14 +195,17 @@ public struct SearchFilterState: Sendable, Equatable {
     public static let legacyGameCgKey = "includeGameCG"
 
     public var hasActiveFilters: Bool {
-        searchType != "gallery"
-            || includedCategories.count != Self.allCategories.count
+        searchType != "gallery" || hasActiveFilters(forScope: searchType)
+    }
+
+    public func hasActiveFilters(forScope fixedScope: String) -> Bool {
+        includedCategories.count != Self.allCategories.count
             || onlySearchExpunged
             || minimumRating > 1
             || !pageAtLeast.trimmingCharacters(in: .whitespaces).isEmpty
             || !pageAtMost.trimmingCharacters(in: .whitespaces).isEmpty
             || !language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || searchFavoriteCategoryIndex != nil
+            || (fixedScope == "favorite" && searchFavoriteCategoryIndex != nil)
             || !tags.isEmpty
     }
 
@@ -290,18 +297,163 @@ public struct SearchFilterState: Sendable, Equatable {
     }
 }
 
-/// Native Search view with strict 2-mode state (Discovery/Editing vs Results),
-/// direct EH/EX URL detection, compact wrapping history chips with clear/delete,
+/// Native Search view with multi-tab sessions, strict 2-mode state (Discovery/Editing vs Results),
+/// direct EH/EX URL detection, reverse image search, compact wrapping history chips,
 /// tag autocomplete, native Filter sheet, and Save Quick Search.
 @available(iOS 26.0, macOS 26.0, *)
 public struct SearchView: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @ObservedObject var navModel: JHenTaiNavigationModel
 
+    public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
+        self.client = client
+        self.navModel = navModel
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if navModel.searchSessions.count > 1 {
+                searchTabBar
+                Divider()
+            }
+            SearchTabContentView(
+                client: client,
+                navModel: navModel,
+                session: navModel.searchSession
+            )
+            .id(navModel.activeSearchSessionID)
+        }
+        .onChange(of: navModel.pendingSearchKeyword) { _, pending in
+            guard !pending.isEmpty || navModel.pendingQuickSearchConfig != nil else { return }
+            routePendingSearchToTabIfNeeded()
+        }
+        .onChange(of: navModel.pendingQuickSearchConfig) { _, cfg in
+            guard cfg != nil else { return }
+            routePendingSearchToTabIfNeeded()
+        }
+    }
+
+    private func routePendingSearchToTabIfNeeded() {
+        let pendingKeyword = navModel.pendingSearchKeyword
+        let pendingConfig = navModel.pendingQuickSearchConfig
+        guard !pendingKeyword.isEmpty || pendingConfig != nil else { return }
+        let current = navModel.searchSession
+        if current.isShowingResults {
+            let trimmedCurrent = current.queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPending = pendingKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedCurrent != trimmedPending || pendingConfig != nil {
+                navModel.addSearchTab(activate: true)
+            }
+        }
+    }
+
+    private var searchTabBar: some View {
+        let l10n = client.l10n
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(navModel.searchSessions.enumerated()), id: \.element.id) { idx, tab in
+                    SearchTabChip(
+                        tab: tab,
+                        index: idx,
+                        isActive: tab.id == navModel.activeSearchSessionID,
+                        defaultTitle: l10n.t("searchTabDefaultTitle"),
+                        closeLabel: l10n.t("closeSearchTab"),
+                        closeOthersLabel: l10n.t("closeOtherSearchTabs"),
+                        onSelect: { navModel.selectSearchTab(tab.id) },
+                        onClose: { navModel.closeSearchTab(tab.id) },
+                        onCloseOthers: { navModel.closeOtherSearchTabs(keeping: tab.id) }
+                    )
+                }
+
+                Button {
+                    navModel.addSearchTab(activate: true)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.secondary.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(l10n.t("newSearchTab"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct SearchTabChip: View {
+    @ObservedObject var tab: SearchSession
+    let index: Int
+    let isActive: Bool
+    let defaultTitle: String
+    let closeLabel: String
+    let closeOthersLabel: String
+    let onSelect: () -> Void
+    let onClose: () -> Void
+    let onCloseOthers: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 4) {
+                    if tab.fileSearchRedirectURL != nil {
+                        Image(systemName: "photo")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    Text(tab.tabTitle ?? "\(defaultTitle) \(index + 1)")
+                        .font(.caption.weight(isActive ? .semibold : .medium))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: 150)
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(isActive ? .white.opacity(0.85) : .secondary)
+                    .padding(3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(closeLabel)
+        }
+        .foregroundStyle(isActive ? .white : .primary)
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .padding(.vertical, 5)
+        .background(
+            isActive ? Color.accentColor : Color.secondary.opacity(0.12),
+            in: Capsule()
+        )
+        .contextMenu {
+            Button(role: .destructive, action: onClose) {
+                Label(closeLabel, systemImage: "xmark")
+            }
+            Button(action: onCloseOthers) {
+                Label(closeOthersLabel, systemImage: "xmark.circle")
+            }
+        }
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct SearchTabContentView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    @ObservedObject var navModel: JHenTaiNavigationModel
+
     @Environment(\.duoLayoutMetrics) private var duo
-    @ObservedObject private var session: SearchSession
+    @ObservedObject var session: SearchSession
 
     @State private var suppressQueryChangeReset: Bool = false
+    @State private var isFileImporterPresented: Bool = false
+    @State private var isUploadingFileSearch: Bool = false
+    #if os(iOS)
+    @State private var isPhotosPickerPresented: Bool = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    #endif
     private var listMode: NativeGalleryListMode {
         client.bootstrapState.galleryListMode(for: .search)
     }
@@ -414,10 +566,10 @@ public struct SearchView: View {
         return parts.joined(separator: " ")
     }
 
-    public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
+    init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel, session: SearchSession) {
         self.client = client
         self.navModel = navModel
-        self.session = navModel.searchSession
+        self.session = session
     }
 
     public var body: some View {
@@ -453,6 +605,8 @@ public struct SearchView: View {
             // Strict 2-mode rule: manual editing reveals suggestions/history immediately.
             _ = searchGeneration.begin()
             _ = loadMoreGeneration.begin()
+            session.fileSearchRedirectURL = nil
+            session.fileSearchLabel = nil
             isShowingResults = false
             isSearching = false
             isLoadingMore = false
@@ -516,9 +670,38 @@ public struct SearchView: View {
                             quickSearchName = combinedSearchKeyword
                             isSaveQuickSearchAlertPresented = true
                         } label: {
-                            Label(l10n.t("saveQuickSearch"), systemImage: "star.badge.plus")
+                            Label(l10n.t("saveQuickSearch"), systemImage: "star")
                         }
                     }
+
+                    Button {
+                        navModel.addSearchTab(activate: true)
+                    } label: {
+                        Label(l10n.t("newSearchTab"), systemImage: "plus.square.on.square")
+                    }
+
+                    #if os(iOS)
+                    Menu {
+                        Button {
+                            isPhotosPickerPresented = true
+                        } label: {
+                            Label(l10n.t("pickFromPhotos"), systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            isFileImporterPresented = true
+                        } label: {
+                            Label(l10n.t("pickFromFiles"), systemImage: "doc")
+                        }
+                    } label: {
+                        Label(l10n.t("fileSearch"), systemImage: "photo.badge.magnifyingglass")
+                    }
+                    #else
+                    Button {
+                        isFileImporterPresented = true
+                    } label: {
+                        Label(l10n.t("fileSearch"), systemImage: "photo.badge.magnifyingglass")
+                    }
+                    #endif
 
                     Button {
                         navModel.isQuickSearchPresented = true
@@ -528,6 +711,31 @@ public struct SearchView: View {
                 }
             }
         }
+        .fileImporter(
+            isPresented: $isFileImporterPresented.gated(by: client.isLocked),
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task { await performFileSearch(fileURL: url) }
+            case .failure(let error):
+                client.showLocalToast("\(client.t("fileSearchFailed")): \(error.localizedDescription)")
+            }
+        }
+        #if os(iOS)
+        .photosPicker(
+            isPresented: $isPhotosPickerPresented.gated(by: client.isLocked),
+            selection: $selectedPhotoItem,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItem) { _, item in
+            guard let item else { return }
+            selectedPhotoItem = nil
+            Task { await performFileSearch(photoItem: item) }
+        }
+        #endif
         .sheet(isPresented: $isFilterSheetPresented.gated(by: client.isLocked)) {
             SearchFilterSheet(client: client, filter: $session.filter) {
                 isFilterSheetPresented = false
@@ -913,6 +1121,37 @@ public struct SearchView: View {
         let l10n = client.l10n
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                if let fileLabel = session.fileSearchLabel, session.fileSearchRedirectURL != nil {
+                    HStack(spacing: 8) {
+                        Image(systemName: "photo.badge.magnifyingglass")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tint)
+                        Text("\(l10n.t("fileSearchActive")): \(fileLabel)")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            session.fileSearchRedirectURL = nil
+                            session.fileSearchLabel = nil
+                            results = []
+                            totalCount = nil
+                            nextGid = nil
+                            hasMore = false
+                            isShowingResults = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(l10n.t("clear"))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .jhGlassCard(cornerRadius: 12)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                }
+
                 if let errorMessage, !results.isEmpty {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -1111,7 +1350,8 @@ public struct SearchView: View {
             let response = try await client.fetchGalleryList(
                 source: .search,
                 searchConfig: query,
-                useCacheIfAvailable: useCacheIfAvailable
+                useCacheIfAvailable: useCacheIfAvailable,
+                redirectUrl: session.fileSearchRedirectURL
             )
             guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
             _ = loadMoreGeneration.begin()
@@ -1164,7 +1404,8 @@ public struct SearchView: View {
             let response = try await client.fetchGalleryList(
                 source: .search,
                 nextGid: cursor,
-                searchConfig: activeResultsQuery
+                searchConfig: activeResultsQuery,
+                redirectUrl: session.fileSearchRedirectURL
             )
             guard searchGeneration.accepts(generation), loadMoreGeneration.accepts(pageGeneration),
                   !Task.isCancelled else { return }
@@ -1176,6 +1417,84 @@ public struct SearchView: View {
             guard searchGeneration.accepts(generation), loadMoreGeneration.accepts(pageGeneration),
                   !Task.isCancelled else { return }
             loadMoreError = error.localizedDescription
+        }
+    }
+
+    // MARK: - File Search (Reverse Image Search)
+
+    private func performFileSearch(fileURL: URL) async {
+        let accessed = fileURL.startAccessingSecurityScopedResource()
+        defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
+
+        let fileName = fileURL.lastPathComponent.isEmpty ? "search_image.jpg" : fileURL.lastPathComponent
+        let ext = fileURL.pathExtension.isEmpty ? "jpg" : fileURL.pathExtension
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jhentai_filesearch_\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        do {
+            try FileManager.default.copyItem(at: fileURL, to: tempURL)
+            await runFileSearchUpload(imagePath: tempURL.path, fileName: fileName)
+        } catch {
+            client.showLocalToast("\(client.t("fileSearchFailed")): \(error.localizedDescription)")
+        }
+    }
+
+    #if os(iOS)
+    private func performFileSearch(photoItem: PhotosPickerItem) async {
+        do {
+            guard let data = try await photoItem.loadTransferable(type: Data.self), !data.isEmpty else {
+                client.showLocalToast(client.t("fileSearchFailed"))
+                return
+            }
+            let ext = photoItem.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+            let fileName = "photo_search.\(ext)"
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("jhentai_filesearch_\(UUID().uuidString).\(ext)")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            try data.write(to: tempURL, options: .atomic)
+            await runFileSearchUpload(imagePath: tempURL.path, fileName: fileName)
+        } catch {
+            client.showLocalToast("\(client.t("fileSearchFailed")): \(error.localizedDescription)")
+        }
+    }
+    #endif
+
+    private func runFileSearchUpload(imagePath: String, fileName: String) async {
+        guard !isUploadingFileSearch else { return }
+        let generation = searchGeneration.begin()
+        _ = loadMoreGeneration.begin()
+        isUploadingFileSearch = true
+        isShowingResults = true
+        isSearching = true
+        errorMessage = nil
+        loadMoreError = nil
+        results = []
+        totalCount = nil
+        nextGid = nil
+        hasMore = false
+        defer {
+            isUploadingFileSearch = false
+        }
+
+        do {
+            let response = try await client.fileSearch(imagePath: imagePath, imageName: fileName)
+            guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
+            session.fileSearchRedirectURL = response.redirectUrl
+            session.fileSearchLabel = fileName
+            if !queryText.isEmpty {
+                suppressQueryChangeReset = true
+                queryText = ""
+            }
+            await executeSearch()
+        } catch {
+            guard searchGeneration.accepts(generation), !Task.isCancelled else { return }
+            isSearching = false
+            isShowingResults = false
+            session.fileSearchRedirectURL = nil
+            session.fileSearchLabel = nil
+            errorMessage = "\(client.t("fileSearchFailed")): \(error.localizedDescription)"
+            client.showLocalToast(errorMessage ?? client.t("fileSearchFailed"))
         }
     }
 }
@@ -1209,6 +1528,7 @@ public enum SearchResultsRetention {
 public struct SearchFilterSheet: View {
     @ObservedObject var client: JHenTaiBridgeClient
     @Binding var filter: SearchFilterState
+    public let lockSearchScope: Bool
     public let onApply: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -1217,10 +1537,12 @@ public struct SearchFilterSheet: View {
     public init(
         client: JHenTaiBridgeClient,
         filter: Binding<SearchFilterState>,
+        lockSearchScope: Bool = false,
         onApply: @escaping () -> Void
     ) {
         self.client = client
         self._filter = filter
+        self.lockSearchScope = lockSearchScope
         self.onApply = onApply
         self._draft = State(initialValue: filter.wrappedValue)
     }
@@ -1229,10 +1551,12 @@ public struct SearchFilterSheet: View {
         let l10n = client.l10n
         NavigationStack {
             JHSettingsForm {
-                Section(l10n.t("searchScope")) {
-                    Picker(l10n.t("searchScope"), selection: $draft.searchType) {
-                        ForEach(SearchFilterState.searchScopeOptions) { option in
-                            Text(l10n.t(option.titleKey)).tag(option.value)
+                if !lockSearchScope {
+                    Section(l10n.t("searchScope")) {
+                        Picker(l10n.t("searchScope"), selection: $draft.searchType) {
+                            ForEach(SearchFilterState.searchScopeOptions) { option in
+                                Text(l10n.t(option.titleKey)).tag(option.value)
+                            }
                         }
                     }
                 }
@@ -1293,6 +1617,7 @@ public struct SearchFilterSheet: View {
 
                 Section(l10n.t("language")) {
                     TextField(l10n.t("language"), text: $draft.language)
+                    Toggle(l10n.t("onlySearchExpungedGalleries"), isOn: $draft.onlySearchExpunged)
                 }
 
                 if draft.searchType == "favorite" {
@@ -1311,7 +1636,11 @@ public struct SearchFilterSheet: View {
 
                 Section {
                     Button(l10n.t("resetFilters"), role: .destructive) {
+                        let preservedScope = draft.searchType
                         draft.reset()
+                        if lockSearchScope {
+                            draft.searchType = preservedScope
+                        }
                     }
                 }
             }

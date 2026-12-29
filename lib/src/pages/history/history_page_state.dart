@@ -5,6 +5,8 @@ class HistoryPageState extends OldBasePageState {
   @override
   String get route => Routes.history;
 
-  bool isTimelineMode = false;
+  bool isTimelineMode = true;
   final Map<int, DateTime> lastReadTimes = {};
+  final List<DateTime> galleryReadTimes = [];
+  final List<String> galleryReadDates = [];
 }

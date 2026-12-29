@@ -567,4 +567,5 @@ enum ListMode {
   flat,
   flatWithoutTags,
   waterfallFlowMedium,
+  timeline,
 }

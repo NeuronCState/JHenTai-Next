@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
@@ -256,6 +257,116 @@ class Aria2DownloadEngine implements DownloadEngine {
       return Future<_Daemon>.value(running);
     }
     return _starting ??= _startDaemon().whenComplete(() => _starting = null);
+  }
+
+  Map<String, String> _torrentRpcOptions(
+    Directory saveDir,
+    DownloadProxy proxy,
+  ) {
+    if (proxy.kind == DownloadProxyKind.socks) {
+      throw const DownloadUnsupportedException(
+        'aria2c does not support SOCKS5 proxy; please use an HTTP/mixed proxy or direct connection',
+      );
+    }
+    if (proxy.kind == DownloadProxyKind.unavailable) {
+      throw const DownloadUnsupportedException(
+        'Proxy configuration is unavailable for aria2c torrent task',
+      );
+    }
+    final Map<String, String> options = <String, String>{
+      'dir': saveDir.path,
+      'seed-time': '0',
+      'auto-file-renaming': 'true',
+      'bt-save-metadata': 'true',
+    };
+    if (proxy.kind == DownloadProxyKind.http && proxy.address != null) {
+      options['all-proxy'] = proxy.address!;
+      if (proxy.username != null && proxy.username!.isNotEmpty) {
+        options['all-proxy-user'] = proxy.username!;
+      }
+      if (proxy.password != null && proxy.password!.isNotEmpty) {
+        options['all-proxy-passwd'] = proxy.password!;
+      }
+    }
+    return options;
+  }
+
+  Future<String> addTorrentBytes({
+    required Uint8List torrentBytes,
+    required Directory saveDir,
+    DownloadProxy proxy = const DownloadProxy.environment(),
+  }) async {
+    await saveDir.create(recursive: true);
+    final _Daemon daemon = await _ensureDaemon();
+    final Object? result = await daemon.call('addTorrent', <dynamic>[
+      base64Encode(torrentBytes),
+      <String>[],
+      _torrentRpcOptions(saveDir, proxy),
+    ]);
+    return result.toString();
+  }
+
+  Future<String> addMagnetUri({
+    required String magnetUri,
+    required Directory saveDir,
+    DownloadProxy proxy = const DownloadProxy.environment(),
+  }) async {
+    await saveDir.create(recursive: true);
+    final _Daemon daemon = await _ensureDaemon();
+    final Object? result = await daemon.call('addUri', <dynamic>[
+      <String>[magnetUri],
+      _torrentRpcOptions(saveDir, proxy),
+    ]);
+    return result.toString();
+  }
+
+  Future<Aria2TorrentTaskStatus> tellTorrentStatus(
+    String gid, {
+    String fallbackTitle = '',
+  }) async {
+    final _Daemon daemon = await _ensureDaemon();
+    final Object? result = await daemon.call('tellStatus', <dynamic>[
+      gid,
+      <String>[
+        'gid',
+        'status',
+        'totalLength',
+        'completedLength',
+        'downloadSpeed',
+        'dir',
+        'errorMessage',
+        'bittorrent',
+        'files',
+      ],
+    ]);
+    return Aria2TorrentTaskStatus.fromRpcMap(
+      Map<String, dynamic>.from(result as Map),
+      fallbackTitle: fallbackTitle,
+    );
+  }
+
+  Future<void> pauseGid(String gid) async {
+    final _Daemon daemon = await _ensureDaemon();
+    await daemon.call('pause', <dynamic>[gid]);
+  }
+
+  Future<void> unpauseGid(String gid) async {
+    final _Daemon daemon = await _ensureDaemon();
+    await daemon.call('unpause', <dynamic>[gid]);
+  }
+
+  Future<void> removeGid(String gid) async {
+    final _Daemon daemon = await _ensureDaemon();
+    try {
+      await daemon.call('forceRemove', <dynamic>[gid]);
+    } on _RpcError {
+      // May already be stopped/complete.
+    }
+    try {
+      await daemon.call('removeDownloadResult', <dynamic>[gid]);
+    } on _RpcError {
+      // May already be pruned.
+    }
   }
 
   Future<_Daemon> _startDaemon() async {
@@ -944,4 +1055,84 @@ class _Aria2Job extends DownloadJob {
       _ => DownloadNetworkException(text),
     };
   }
+}
+
+/// Snapshot of a BitTorrent / magnet task managed by `aria2c`.
+class Aria2TorrentTaskStatus {
+  const Aria2TorrentTaskStatus({
+    required this.gid,
+    required this.title,
+    required this.status,
+    required this.completedBytes,
+    required this.totalBytes,
+    required this.downloadSpeed,
+    required this.saveDir,
+    required this.files,
+    this.errorMessage,
+  });
+
+  final String gid;
+  final String title;
+  final String status;
+  final int completedBytes;
+  final int totalBytes;
+  final int downloadSpeed;
+  final String saveDir;
+  final List<String> files;
+  final String? errorMessage;
+
+  factory Aria2TorrentTaskStatus.fromRpcMap(
+    Map<String, dynamic> map, {
+    String fallbackTitle = '',
+  }) {
+    final List<String> files = <String>[];
+    final Object? rawFiles = map['files'];
+    if (rawFiles is List) {
+      for (final Object? entry in rawFiles) {
+        if (entry is Map) {
+          final String path = entry['path']?.toString().trim() ?? '';
+          if (path.isNotEmpty) {
+            files.add(path);
+          }
+        }
+      }
+    }
+
+    String resolvedTitle = '';
+    final Object? bt = map['bittorrent'];
+    if (bt is Map && bt['info'] is Map) {
+      resolvedTitle = (bt['info'] as Map)['name']?.toString().trim() ?? '';
+    }
+    if (resolvedTitle.isEmpty && files.isNotEmpty) {
+      resolvedTitle = p.basename(files.first);
+    }
+    if (resolvedTitle.isEmpty) {
+      resolvedTitle = fallbackTitle;
+    }
+
+    final String rawError = map['errorMessage']?.toString().trim() ?? '';
+    return Aria2TorrentTaskStatus(
+      gid: map['gid']?.toString() ?? '',
+      title: resolvedTitle,
+      status: map['status']?.toString() ?? 'unknown',
+      completedBytes: int.tryParse(map['completedLength']?.toString() ?? '') ?? 0,
+      totalBytes: int.tryParse(map['totalLength']?.toString() ?? '') ?? 0,
+      downloadSpeed: int.tryParse(map['downloadSpeed']?.toString() ?? '') ?? 0,
+      saveDir: map['dir']?.toString() ?? '',
+      files: files,
+      errorMessage: rawError.isEmpty ? null : rawError,
+    );
+  }
+
+  Map<String, dynamic> toBridgeMap() => <String, dynamic>{
+        'gid': gid,
+        'title': title,
+        'status': status,
+        'completedBytes': completedBytes,
+        'totalBytes': totalBytes,
+        'downloadSpeed': downloadSpeed,
+        'saveDir': saveDir,
+        'files': files,
+        if (errorMessage != null) 'errorMessage': errorMessage,
+      };
 }

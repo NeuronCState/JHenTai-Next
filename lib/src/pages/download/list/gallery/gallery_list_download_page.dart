@@ -6,6 +6,7 @@ import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/widget/cached_gallery_section.dart';
+import 'package:jhentai/src/widget/local_gallery_section.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
 import 'package:jhentai/src/pages/download/mixin/gallery/gallery_download_page_mixin.dart';
@@ -336,6 +337,7 @@ class GalleryListDownloadPage extends StatelessWidget
                 ),
           ),
         ),
+        const LocalGallerySection(),
         CachedGallerySection(
           bottomInset: UIConfig.liquidGlassNavContentInset(context),
         ),

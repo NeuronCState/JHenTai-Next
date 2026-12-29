@@ -270,16 +270,12 @@ class SettingPreferencePage extends StatelessWidget {
             preferenceSetting.saveDefaultDownloadTab(newValue!),
         items: [
           DropdownMenuItem(
-            child: Text('download'.tr),
+            child: Text('gallery'.tr),
             value: DownloadPageGalleryType.download,
           ),
           DropdownMenuItem(
             child: Text('archive'.tr),
             value: DownloadPageGalleryType.archive,
-          ),
-          DropdownMenuItem(
-            child: Text('local'.tr),
-            value: DownloadPageGalleryType.local,
           ),
         ],
       ),

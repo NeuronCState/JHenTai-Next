@@ -42,11 +42,68 @@ public struct PerformanceSettingsView: View {
             } footer: {
                 Text(l10n.t("coverDecodeOptimizationHint"))
             }
+
+            Section {
+                performanceFlagToggle(
+                    title: l10n.t("readerEngine2"),
+                    hint: l10n.t("readerEngine2Hint"),
+                    key: "enableReaderEngine2",
+                    defaultValue: true
+                )
+                performanceFlagToggle(
+                    title: l10n.t("progressiveImagePipeline"),
+                    hint: l10n.t("progressiveImagePipelineHint"),
+                    key: "enableProgressiveImagePipeline",
+                    defaultValue: true
+                )
+                performanceFlagToggle(
+                    title: l10n.t("performanceGovernor"),
+                    hint: l10n.t("performanceGovernorHint"),
+                    key: "enablePerformanceGovernor",
+                    defaultValue: false
+                )
+            } header: {
+                Text(l10n.t("readerPerformanceExperiments"))
+            }
         }
         .navigationTitle(l10n.t("performance"))
         .task {
             if let res = try? await client.getDetailedSettingsSection("performance") {
                 values = res.values
+            }
+        }
+    }
+
+    private func performanceFlagToggle(
+        title: String,
+        hint: String,
+        key: String,
+        defaultValue: Bool
+    ) -> some View {
+        Toggle(
+            isOn: Binding(
+                get: { values[key]?.boolValue ?? defaultValue },
+                set: { next in
+                    let previous = values[key]
+                    SettingsWrite.commit(
+                        client: client,
+                        apply: { values[key] = .bool(next) },
+                        restore: { values[key] = previous },
+                        save: {
+                            _ = try await client.updateDetailedSettingsSection(
+                                "performance",
+                                values: [key: .bool(next)]
+                            )
+                        }
+                    )
+                }
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

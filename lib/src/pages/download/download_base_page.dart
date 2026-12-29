@@ -37,6 +37,11 @@ class _DownloadPageState extends State<DownloadPage> {
   void initState() {
     super.initState();
 
+    if (galleryType == DownloadPageGalleryType.local &&
+        !advancedSetting.lanLocalTabAsLan.value) {
+      galleryType = DownloadPageGalleryType.download;
+    }
+
     localConfigService.read(configKey: ConfigEnum.downloadPageBodyType).then((bodyTypeString) {
       if (bodyTypeString != null) {
         bodyType = DownloadPageBodyType.values[int.tryParse(bodyTypeString) ?? 0];
@@ -115,64 +120,75 @@ class DownloadPageSegmentControl extends StatelessWidget {
       fontSize: UIConfig.downloadPageSegmentedTextSize,
       fontWeight: FontWeight.bold,
     );
-    return ThemeConfig.isApple
-        ? Center(
+    return Obx(() {
+      final bool showLanTab = advancedSetting.lanLocalTabAsLan.value;
+      final List<DownloadPageGalleryType> visibleTypes = [
+        DownloadPageGalleryType.download,
+        DownloadPageGalleryType.archive,
+        if (showLanTab) DownloadPageGalleryType.local,
+      ];
+      final DownloadPageGalleryType effectiveType =
+          visibleTypes.contains(galleryType)
+              ? galleryType
+              : DownloadPageGalleryType.download;
+      final int selectedIndex = visibleTypes.indexOf(effectiveType);
+
+      String labelFor(DownloadPageGalleryType type) => switch (type) {
+        DownloadPageGalleryType.download => 'gallery'.tr,
+        DownloadPageGalleryType.archive => 'archive'.tr,
+        DownloadPageGalleryType.local => 'lanGallery'.tr,
+      };
+
+      return ThemeConfig.isApple
+          ? Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                // Keep the segmented control compact so the AppBar centers it
-                // instead of clamping a full-width control against the trailing
-                // actions (which pushes it to the right).
-                maxWidth: DownloadPageGalleryType.values.length *
+                maxWidth:
+                    visibleTypes.length *
                         UIConfig.downloadPageSegmentedControlWidth +
                     40,
               ),
               child: GlassSegmentedControl(
-                selectedIndex: galleryType.index,
+                selectedIndex: selectedIndex,
                 segments: [
-                  for (final type in DownloadPageGalleryType.values)
-                    GlassSegment(label: type.name.tr),
+                  for (final type in visibleTypes)
+                    GlassSegment(label: labelFor(type)),
                 ],
                 selectedTextStyle: segmentTextStyle,
                 unselectedTextStyle: segmentTextStyle,
-                onSegmentSelected: (index) =>
-                    DownloadPageBodyTypeChangeNotification(
-                      galleryType: DownloadPageGalleryType.values[index],
+                onSegmentSelected:
+                    (index) => DownloadPageBodyTypeChangeNotification(
+                      galleryType: visibleTypes[index],
                     ).dispatch(context),
               ),
             ),
           )
-        : CupertinoSlidingSegmentedControl<DownloadPageGalleryType>(
-            groupValue: galleryType,
+          : CupertinoSlidingSegmentedControl<DownloadPageGalleryType>(
+            groupValue: effectiveType,
             padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 3),
             children: {
-              DownloadPageGalleryType.download: SizedBox(
-                width: UIConfig.downloadPageSegmentedControlWidth,
-                child: Center(
-                  child: Text(
-                    'download'.tr,
-                    style: segmentTextStyle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+              for (final type in visibleTypes)
+                type: SizedBox(
+                  width:
+                      type == DownloadPageGalleryType.download
+                          ? UIConfig.downloadPageSegmentedControlWidth
+                          : null,
+                  child: Center(
+                    child: Text(
+                      labelFor(type),
+                      style: segmentTextStyle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
-              ),
-              DownloadPageGalleryType.archive: Text(
-                'archive'.tr,
-                style: segmentTextStyle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              DownloadPageGalleryType.local: Text(
-                'local'.tr,
-                style: segmentTextStyle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
             },
-            onValueChanged: (value) =>
-                DownloadPageBodyTypeChangeNotification(galleryType: value!)
-                    .dispatch(context),
+            onValueChanged:
+                (value) => DownloadPageBodyTypeChangeNotification(
+                  galleryType: value!,
+                ).dispatch(context),
           );
+    });
   }
 }
 

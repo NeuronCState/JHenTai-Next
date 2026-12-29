@@ -44,6 +44,10 @@ import '../pages/download/grid/mixin/grid_download_page_service_mixin.dart';
 import '../utils/archive_util.dart';
 import '../utils/file_util.dart';
 import '../utils/snack_util.dart';
+import 'engine/aria2_downloader.dart';
+import 'engine/download/app_download_proxy.dart';
+import 'engine/download/download_engine.dart' hide DownloadStatus;
+import 'engine/download/selecting_download_engine.dart';
 import 'gallery_download/download_path_resolver.dart';
 import 'gallery_download/gallery_download_service.dart';
 import 'jh_service.dart';
@@ -195,6 +199,8 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
 
       archiveDownloadInfo.cancelToken.cancel();
       archiveDownloadInfo.cancelToken = CancelToken();
+      await archiveDownloadInfo.aria2Handle?.cancel(keepPartial: true);
+      archiveDownloadInfo.aria2Handle = null;
       await archiveDownloadInfo.downloadTask?.pause();
       final Completer? completer = archiveDownloadInfo.downloadCompleter;
       if (completer != null && !completer.isCompleted) {
@@ -244,6 +250,14 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
       archiveDownloadInfo.downloadUrl = null;
       archiveDownloadInfo.cancelToken.cancel();
       archiveDownloadInfo.cancelToken = CancelToken();
+      await archiveDownloadInfo.aria2Handle?.cancel(keepPartial: false);
+      archiveDownloadInfo.aria2Handle = null;
+      final DownloadEngine nativeEngine = SelectingDownloadEngine.shared.native;
+      if (nativeEngine is Aria2DownloadEngine) {
+        await nativeEngine.discardPartial(
+          File('${computePackingFileDownloadPath(archive)}.download'),
+        );
+      }
       // Pause the in-flight j_downloader task BEFORE dropping the reference, so
       // the download actually stops and does not keep writing an orphaned
       // .jdtemp file in the background.
@@ -768,7 +782,7 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
   Future<void> _tryWakeWaitingTasks() async {
     int currentActiveIsolateCount = archiveDownloadInfos.values
         .where((a) => a.archiveStatus == ArchiveStatus.downloading)
-        .fold(0, (previousValue, a) => previousValue + a.downloadTask!.activeIsolateCount);
+        .fold(0, (previousValue, a) => previousValue + (a.downloadTask?.activeIsolateCount ?? 0));
     if (currentActiveIsolateCount >= _maxIsolateCountsTotal) {
       return;
     }
@@ -779,7 +793,8 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
 
     for (ArchiveDownloadedData a in waitingArchives) {
       ArchiveDownloadInfo archiveDownloadInfo = archiveDownloadInfos[a.gid]!;
-      if (currentActiveIsolateCount + archiveDownloadInfo.downloadTask!.isolateCount <= _maxIsolateCountsTotal) {
+      final int needed = archiveDownloadInfo.downloadTask?.isolateCount ?? 0;
+      if (currentActiveIsolateCount + needed <= _maxIsolateCountsTotal) {
         log.download('Archive ${a.title} gain isolates.');
         await _updateArchiveStatus(a.gid, ArchiveStatus.downloading);
         downloadArchive(a, resume: true);
@@ -1098,6 +1113,35 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
 
     await _updateArchiveStatus(archive.gid, ArchiveStatus.downloading);
 
+    final String tempPackingPath = '${computePackingFileDownloadPath(archive)}.download';
+    final DownloadEngine nativeEngine = SelectingDownloadEngine.shared.native;
+    if (!Platform.isIOS &&
+        !Platform.isAndroid &&
+        nativeEngine is Aria2DownloadEngine &&
+        archiveDownloadInfo.downloadTask == null &&
+        !File('$tempPackingPath.jdtemp').existsSync()) {
+      final Uri uri = Uri.parse(archiveDownloadInfo.downloadUrl!);
+      final File tempTarget = File(tempPackingPath);
+      final DownloadRequest request = DownloadRequest(
+        uris: <Uri>[uri],
+        targetFile: tempTarget,
+        proxy: appDownloadProxyFor(uri),
+        maxConnections: downloadSetting.archiveDownloadIsolateCount.value.clamp(1, 16),
+      );
+      if (nativeEngine.supports(request) && await nativeEngine.isAvailable()) {
+        final bool fallbackToJDownloader = await _doDownloadArchiveViaAria2(
+          archive,
+          archiveDownloadInfo,
+          nativeEngine,
+          request,
+          archive429RetryTimes: archive429RetryTimes,
+        );
+        if (!fallbackToJDownloader) {
+          return;
+        }
+      }
+    }
+
     final JDownloadTask task;
     try {
       task = archiveDownloadInfo.downloadTask ??= _generateDownloadTask(archiveDownloadInfo.downloadUrl!, archive);
@@ -1119,8 +1163,13 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
             .map((e) => e.value)
             .fold(
               0,
-              (previousValue, a) =>
-                  previousValue + (a.downloadTask!.activeIsolateCount > 0 ? a.downloadTask!.activeIsolateCount : a.downloadTask!.isolateCount),
+              (previousValue, a) {
+                final JDownloadTask? t = a.downloadTask;
+                if (t == null) {
+                  return previousValue;
+                }
+                return previousValue + (t.activeIsolateCount > 0 ? t.activeIsolateCount : t.isolateCount);
+              },
             );
         if (currentActiveIsolateCount + task.isolateCount > _maxIsolateCountsTotal) {
           log.download('Archive ${archive.title} is waiting isolates...');
@@ -1205,6 +1254,92 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
     return _updateArchiveStatus(archive.gid, ArchiveStatus.downloaded);
   }
 
+  /// Returns `true` only when aria2 could not run this request and the caller
+  /// should fall back to `j_downloader`.
+  Future<bool> _doDownloadArchiveViaAria2(
+    ArchiveDownloadedData archive,
+    ArchiveDownloadInfo archiveDownloadInfo,
+    Aria2DownloadEngine engine,
+    DownloadRequest request, {
+    int archive429RetryTimes = 0,
+  }) async {
+    final int initialBytes = await engine.partialBytes(request.targetFile);
+    archiveDownloadInfo.speedComputer
+      ..resetDownloadedBytes(initialBytes)
+      ..start();
+    log.download('Download archive via built-in aria2: ${archive.title}, partial: $initialBytes');
+
+    final DownloadHandle handle = engine.start(request);
+    archiveDownloadInfo.aria2Handle = handle;
+    final StreamSubscription<DownloadProgress> sub = handle.progress.listen((DownloadProgress p) {
+      final int? total = p.totalBytes;
+      if (total != null && total > 0 && archiveDownloadInfo.size != total) {
+        archiveDownloadInfo.size = total;
+        unawaited(_updateArchiveInDatabase(archive.gid));
+      }
+      archiveDownloadInfo.speedComputer.downloadedBytes = p.receivedBytes;
+      update(['$archiveSpeedComputerId::${archive.gid}']);
+    });
+
+    try {
+      await handle.result;
+    } on DownloadCancelledException {
+      return false;
+    } on DownloadUnsupportedException catch (e) {
+      log.download('Built-in aria2 unsupported for archive ${archive.title}, fallback to j_downloader: $e');
+      return true;
+    } on DownloadHttpException catch (e) {
+      if (e.statusCode == 410 || e.statusCode == 404) {
+        await _check410Or404Reason(archiveDownloadInfo.downloadUrl!, archive);
+        return false;
+      }
+      if (e.statusCode == 429) {
+        if (archive429RetryTimes < _maxArchive429RetryTimes) {
+          final int backoffSeconds = 1 << (archive429RetryTimes + 1);
+          log.download(
+              'Archive ${archive.title} is rate limited (429), retry in ${backoffSeconds}s (${archive429RetryTimes + 1}/$_maxArchive429RetryTimes)');
+          await Future.delayed(Duration(seconds: backoffSeconds));
+          if (!_isTaskInStatus(archive.gid, [ArchiveStatus.parsedDownloadUrl, ArchiveStatus.downloading])) {
+            return false;
+          }
+          await _doDownloadArchiveViaMultiIsolate(archive, archive429RetryTimes: archive429RetryTimes + 1);
+          return false;
+        }
+        log.download('${'429Hints'.tr} Archive: ${archive.title}');
+        snack('archiveError'.tr, '429Hints'.tr, isShort: true);
+        await pauseDownloadArchive(archive.gid);
+        return false;
+      }
+      log.download('Download archive via aria2 failed: ${archive.title}, reason: $e');
+      snack('archiveError'.tr, e.toString(), isShort: true);
+      await pauseDownloadArchive(archive.gid);
+      return false;
+    } on Exception catch (e) {
+      log.download('Download archive via aria2 failed: ${archive.title}, reason: $e');
+      snack('archiveError'.tr, e.toString(), isShort: true);
+      await pauseDownloadArchive(archive.gid);
+      return false;
+    } finally {
+      await sub.cancel();
+      archiveDownloadInfo.aria2Handle = null;
+    }
+
+    log.download('Download archive success (aria2): ${archive.title}, original: ${archive.isOriginal}');
+    try {
+      await FileUtil.moveFileAtomic(request.targetFile.path, computePackingFileDownloadPath(archive));
+    } on Exception catch (e, st) {
+      log.error('Move archive packing file failed: ${archive.title}', e, st);
+      log.uploadError(e, extraInfos: {'archive': archive});
+      snack('archiveError'.tr, '${'failedToDealWith'.tr}:${archive.title}', isShort: true);
+      await pauseDownloadArchive(archive.gid);
+      return false;
+    }
+
+    archiveDownloadInfo.speedComputer.dispose();
+    await _updateArchiveStatus(archive.gid, ArchiveStatus.downloaded);
+    return false;
+  }
+
   Future<void> _unpackingArchive(ArchiveDownloadedData archive) async {
     ArchiveDownloadInfo archiveDownloadInfo = archiveDownloadInfos[archive.gid]!;
     if (!_isTaskInStatus(archive.gid, [ArchiveStatus.downloaded, ArchiveStatus.unpacking])) {
@@ -1224,7 +1359,7 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
       snack('unpackingArchiveError'.tr, '${'failedToDealWith'.tr}:${archive.title}', isShort: true);
 
       archiveDownloadInfo.archiveStatus = ArchiveStatus.downloading;
-      await archiveDownloadInfo.downloadTask!.dispose();
+      await archiveDownloadInfo.downloadTask?.dispose();
       archiveDownloadInfo.downloadTask = null;
       await _deletePackingFileInDisk(archive);
       return pauseDownloadArchive(archive.gid);
@@ -1409,13 +1544,18 @@ class ArchiveDownloadService extends GetxController with GridBasePageServiceMixi
   }
 
   Future<void> _deletePackingFileInDisk(ArchiveDownloadedData archive) async {
+    final String tempPath = '${computePackingFileDownloadPath(archive)}.download';
+    final DownloadEngine nativeEngine = SelectingDownloadEngine.shared.native;
+    if (nativeEngine is Aria2DownloadEngine) {
+      await nativeEngine.discardPartial(File(tempPath));
+    }
     for (final String filePath in [
       computePackingFileDownloadPath(archive),
-      '${computePackingFileDownloadPath(archive)}.download',
+      tempPath,
       // j_downloader's in-progress / copy temp files can be large; clean them
       // too so a cancelled archive does not leak hundreds of MB on disk.
-      '${computePackingFileDownloadPath(archive)}.download.jdtemp',
-      '${computePackingFileDownloadPath(archive)}.download.jdcopy',
+      '$tempPath.jdtemp',
+      '$tempPath.jdcopy',
     ]) {
       File file = File(filePath);
       if (await file.exists()) {
@@ -1457,6 +1597,8 @@ class ArchiveDownloadInfo {
   CancelToken cancelToken;
 
   JDownloadTask? downloadTask;
+
+  DownloadHandle? aria2Handle;
 
   Completer? downloadCompleter;
 

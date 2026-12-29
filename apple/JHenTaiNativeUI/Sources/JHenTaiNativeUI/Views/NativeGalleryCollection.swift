@@ -53,13 +53,14 @@ enum NativeGalleryWaterfall {
 struct NativeGalleryCollection: View {
     let galleries: [GalleryDTO]
     let mode: NativeGalleryListMode
+    var l10n: JHL10n? = nil
     let onOpen: (GalleryDTO) -> Void
     let onAppear: (GalleryDTO) -> Void
-    /// Starts from the last measured width, so a new page does not lay out twice.
-    @State private var availableWidth: CGFloat = NativeGalleryCollection.lastMeasuredWidth
+    /// Long-press on iOS and right-click on macOS. Used by history to delete one item.
+    var onDelete: ((GalleryDTO) -> Void)? = nil
+    /// Measured per view instance so narrow/wide windows never overwrite each other.
+    @State private var availableWidth: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static var lastMeasuredWidth: CGFloat = 0
 
     var body: some View {
         Group {
@@ -83,6 +84,7 @@ struct NativeGalleryCollection: View {
                             }
                             .onTapGesture { onOpen(gallery) }
                             .onAppear { onAppear(gallery) }
+                            .modifier(GalleryDeleteContextMenu(gallery: gallery, l10n: l10n, onDelete: onDelete))
                     }
                 }
             } else {
@@ -103,6 +105,7 @@ struct NativeGalleryCollection: View {
                                     }
                                     .onTapGesture { onOpen(gallery) }
                                     .onAppear { onAppear(gallery) }
+                                    .modifier(GalleryDeleteContextMenu(gallery: gallery, l10n: l10n, onDelete: onDelete))
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -114,7 +117,6 @@ struct NativeGalleryCollection: View {
         .animation(reduceMotion ? nil : .snappy, value: mode)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
             guard width > 0 else { return }
-            Self.lastMeasuredWidth = width
             if needsUpdate(for: width) { availableWidth = width }
         }
     }
@@ -122,9 +124,31 @@ struct NativeGalleryCollection: View {
     /// The width only decides the column count; ignoring other changes keeps window
     /// resizing from re-rendering every card.
     private func needsUpdate(for width: CGFloat) -> Bool {
-        availableWidth <= 0 || NativeGalleryListMode.allCases.contains {
+        availableWidth <= 0 || NativeGalleryListMode.availableModes(for: .gallery).contains {
             $0.columnCount(availableWidth: width) != $0.columnCount(availableWidth: availableWidth)
                 || $0.listColumnCount(availableWidth: width) != $0.listColumnCount(availableWidth: availableWidth)
+        }
+    }
+}
+
+/// Long-press on iOS and right-click on macOS. No-ops when delete is unavailable.
+@available(iOS 26.0, macOS 26.0, *)
+private struct GalleryDeleteContextMenu: ViewModifier {
+    let gallery: GalleryDTO
+    let l10n: JHL10n?
+    let onDelete: ((GalleryDTO) -> Void)?
+
+    func body(content: Content) -> some View {
+        if let onDelete, let l10n {
+            content.contextMenu {
+                Button(role: .destructive) {
+                    onDelete(gallery)
+                } label: {
+                    Label(l10n.t("delete"), systemImage: "trash")
+                }
+            }
+        } else {
+            content
         }
     }
 }

@@ -47,6 +47,7 @@ import 'package:jhentai/src/service/super_resolution_service.dart';
 import 'package:jhentai/src/setting/eh_setting.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
+import 'package:jhentai/src/setting/performance_setting.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/setting/read_setting.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
@@ -116,6 +117,10 @@ class NativeReaderSession {
 
   /// The page the online prefetches are arranged around.
   int? prefetchCenter;
+
+  /// Optional per-session throttle overrides from Reader Performance Governor.
+  int? prefetchRadiusOverride;
+  int? maxConcurrentPrefetchesOverride;
 
   /// Pages whose image address is fetched ahead, nearest first.
   final List<int> pendingAddressPages = <int>[];
@@ -304,6 +309,11 @@ class NativeReaderSessionManager {
           nativeReadPrefs?['reverseTurnPageDirection'] ?? false,
       'enableKeyboardNavigation':
           nativeReadPrefs?['enableKeyboardNavigation'] ?? true,
+      'enableReaderEngine2': performanceSetting.enableReaderEngine2.value,
+      'enablePerformanceGovernor':
+          performanceSetting.enablePerformanceGovernor.value,
+      'enableProgressiveImagePipeline':
+          performanceSetting.enableProgressiveImagePipeline.value,
     };
   }
 
@@ -1818,13 +1828,35 @@ class NativeReaderSessionManager {
 
     final bool preferSuperRes = args['preferSuperResolution'] == true;
     final int? currentPage = (args['currentPage'] as num?)?.toInt();
+    final int? maxRadiusArg = (args['maxRadius'] as num?)?.toInt();
+    final int? maxConcurrentArg = (args['maxConcurrent'] as num?)?.toInt();
+    final bool engine2Enabled = performanceSetting.enableReaderEngine2.value;
+    final int effectiveRadius =
+        !engine2Enabled
+            ? 1
+            : (maxRadiusArg != null
+                ? maxRadiusArg.clamp(0, _prefetchRadius)
+                : _prefetchRadius);
+    final int effectiveMaxConcurrent =
+        maxConcurrentArg != null
+            ? maxConcurrentArg.clamp(1, _maxConcurrentPrefetches)
+            : _maxConcurrentPrefetches;
+    session.prefetchRadiusOverride = effectiveRadius;
+    session.maxConcurrentPrefetchesOverride = effectiveMaxConcurrent;
+
+    if (effectiveRadius == 0) {
+      session.pendingPrefetchPages.clear();
+      session.prefetchCenter = null;
+      return <String, dynamic>{'scheduled': 0};
+    }
+
     final bool aroundCurrent =
         session.source == 'online' && currentPage != null && !preferSuperRes;
     final requested = <int>{};
     for (final Object? raw in <Object?>[
       // Nearest first, in both directions.
       if (aroundCurrent)
-        for (int d = 1; d <= _prefetchRadius; d++) ...<int>[
+        for (int d = 1; d <= effectiveRadius; d++) ...<int>[
           currentPage + d,
           currentPage - d,
         ],
@@ -1978,14 +2010,14 @@ class NativeReaderSessionManager {
   bool _hasPrefetchSlot(NativeReaderSession session) {
     final Set<int> active = session.activePrefetchPages;
     final int? center = session.prefetchCenter;
+    final int radius = session.prefetchRadiusOverride ?? _prefetchRadius;
+    final int maxConcurrent =
+        session.maxConcurrentPrefetchesOverride ?? _maxConcurrentPrefetches;
     final int nearby =
         center == null
             ? active.length
-            : active
-                .where((int page) => (page - center).abs() <= _prefetchRadius)
-                .length;
-    return nearby < _maxConcurrentPrefetches &&
-        active.length < _maxPrefetchesAfterJump;
+            : active.where((int page) => (page - center).abs() <= radius).length;
+    return nearby < maxConcurrent && active.length < _maxPrefetchesAfterJump;
   }
 
   void _drainPrefetchPages(NativeReaderSession session) {

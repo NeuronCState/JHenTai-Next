@@ -49,6 +49,7 @@ class CachedGalleryPage {
   final GalleryImage image;
   final bool isLocal;
   final String? localFilePath;
+  final DateTime? cachedAt;
   final String? deviceId;
   final String? deviceName;
 
@@ -58,9 +59,30 @@ class CachedGalleryPage {
     required this.image,
     required this.isLocal,
     this.localFilePath,
+    this.cachedAt,
     this.deviceId,
     this.deviceName,
   });
+}
+
+/// Computes remaining cache retention days from [cachedAt] and [retention]
+/// (e.g. `networkSetting.effectiveCacheImageExpireDuration`). Returns `null`
+/// when [cachedAt] is unavailable (such as LAN-only caches).
+({int daysLeft, bool expired})? computeCacheExpiryCountdown({
+  required DateTime? cachedAt,
+  required Duration retention,
+  DateTime? now,
+}) {
+  if (cachedAt == null) {
+    return null;
+  }
+  final DateTime current = now ?? DateTime.now();
+  final Duration remaining = cachedAt.add(retention).difference(current);
+  if (remaining <= Duration.zero) {
+    return (daysLeft: 0, expired: true);
+  }
+  final int daysLeft = (remaining.inSeconds / Duration.secondsPerDay).ceil();
+  return (daysLeft: daysLeft, expired: false);
 }
 
 class CachedGalleryEntry {
@@ -113,6 +135,20 @@ class CachedGalleryEntry {
   });
 
   bool get hasLocalCache => pages.values.any((page) => page.isLocal);
+
+  /// Earliest local cache file timestamp (this page expires first).
+  DateTime? get earliestLocalCachedAt {
+    DateTime? earliest;
+    for (final CachedGalleryPage page in pages.values) {
+      if (!page.isLocal || page.cachedAt == null) {
+        continue;
+      }
+      if (earliest == null || page.cachedAt!.isBefore(earliest)) {
+        earliest = page.cachedAt;
+      }
+    }
+    return earliest;
+  }
 
   CachedGallerySource get source {
     final bool local = hasLocalCache;
@@ -228,6 +264,11 @@ Future<Map<int, Map<int, CachedGalleryPage>>> collectLocalCachedPagesByGid({
     if (size <= 0) {
       continue;
     }
+    final DateTime rawModified = await file.lastModified().catchError(
+      (_) => DateTime.fromMillisecondsSinceEpoch(0),
+    );
+    final DateTime? cachedAt =
+        rawModified.millisecondsSinceEpoch > 0 ? rawModified : null;
     final Map<int, CachedGalleryPage> pages = byGid.putIfAbsent(
       parsed.gid,
       () => <int, CachedGalleryPage>{},
@@ -240,6 +281,7 @@ Future<Map<int, Map<int, CachedGalleryPage>>> collectLocalCachedPagesByGid({
         image: entry.value,
         isLocal: true,
         localFilePath: file.path,
+        cachedAt: cachedAt,
         deviceId: deviceId,
         deviceName: deviceName,
       ),

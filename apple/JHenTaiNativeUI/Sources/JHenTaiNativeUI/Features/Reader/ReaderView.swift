@@ -84,6 +84,10 @@ public struct ReaderView: View {
     @State private var enableTappingToTurnPage: Bool = true
     @State private var reverseTurnPageDirection: Bool = false
     @State private var enableKeyboardNavigation: Bool = true
+    @State private var enableReaderEngine2: Bool = true
+    @State private var enablePerformanceGovernor: Bool = false
+    @State private var enableProgressiveImagePipeline: Bool = true
+    @StateObject private var performanceGovernor = ReaderPerformanceGovernor()
     @State private var preferSuperResolution: Bool = false
     /// True only while a page or batch translation request is in flight.
     @State private var preferTranslation: Bool = false
@@ -730,6 +734,7 @@ public struct ReaderView: View {
         .onDisappear {
             sessionLifetime.viewAlive = false
             sessionLifetime.openTask?.cancel()
+            performanceGovernor.stop()
             stopAutoTurn()
             autoSpeakTask?.cancel()
             autoSpeakTask = nil
@@ -1348,7 +1353,7 @@ public struct ReaderView: View {
     ) -> some View {
         let tapHandler: ((ReaderTapZone) -> Void)? = handleTapLocally ? { zone in handleTapZone(zone) } : nil
         let source = thumbnailSource(for: index, includePageImage: false)
-        let preview = source.isAvailable ? imageLoader?.cachedImage(
+        let preview = (enableProgressiveImagePipeline && source.isAvailable) ? imageLoader?.cachedImage(
             url: source.url, localPath: source.localPath,
             maxPixelSize: ReaderThumbnailSource.detailPixelSize, spriteCropRect: source.spriteCropRect
         ) ?? imageLoader?.cachedImage(
@@ -2332,6 +2337,14 @@ public struct ReaderView: View {
             enableTappingToTurnPage = settings.enableTappingToTurnPage
             reverseTurnPageDirection = settings.reverseTurnPageDirection
             enableKeyboardNavigation = settings.enableKeyboardNavigation
+            enableReaderEngine2 = settings.enableReaderEngine2
+            enablePerformanceGovernor = settings.enablePerformanceGovernor
+            enableProgressiveImagePipeline = settings.enableProgressiveImagePipeline
+            if enablePerformanceGovernor {
+                performanceGovernor.start()
+            } else {
+                performanceGovernor.stop()
+            }
             hasLoadedSessionSettings = true
             let resolvedMode = resolvedBaseMode.effectiveMode(for: volumeKeyContext.duo ?? duo, smartAutoSpread: smartAutoSpread)
             let targetIndex = normalizedPageIndex(
@@ -2370,9 +2383,11 @@ public struct ReaderView: View {
             }
             let selectedPage = currentPage
             let savedPages = sortedBookmarkPages.filter { $0 != selectedPage }
-            thumbnailWarmingTask = Task(priority: .utility) {
-                await warmThumbnails(around: [selectedPage], sessionID: opened.sessionId)
-                await warmThumbnails(around: savedPages, sessionID: opened.sessionId)
+            if enableProgressiveImagePipeline {
+                thumbnailWarmingTask = Task(priority: .utility) {
+                    await warmThumbnails(around: [selectedPage], sessionID: opened.sessionId)
+                    await warmThumbnails(around: savedPages, sessionID: opened.sessionId)
+                }
             }
         } catch {
             guard !Task.isCancelled, lifetime.viewAlive else { return }
@@ -2465,16 +2480,34 @@ public struct ReaderView: View {
         // Immutable, because the concurrent loads below read it.
         let visible = spread
 
-        let upcoming = ReaderBookmarkNavigation.forwardPrefetchPages(
-            after: visible.max() ?? page, totalPages: totalPages
+        let effectiveRadius = enableReaderEngine2
+            ? (enablePerformanceGovernor ? performanceGovernor.prefetchRadius : 3)
+            : 1
+        let effectiveMaxConcurrent = enablePerformanceGovernor
+            ? performanceGovernor.maxConcurrentPrefetches
+            : 2
+        let effectiveWarmCount = enableReaderEngine2
+            ? (enablePerformanceGovernor ? performanceGovernor.warmPageCount : 3)
+            : 0
+
+        let upcoming = Array(
+            ReaderBookmarkNavigation.forwardPrefetchPages(
+                after: visible.max() ?? page, totalPages: totalPages
+            ).prefix(max(0, effectiveRadius))
         )
         // A LAN device sends pages for free, so both reading directions are kept
         // ready. Super-resolution is not free: it stays with the pages ahead.
-        let prefetchTargets = session?.source == "lan" && !preferSuperResolution
-            ? ReaderBookmarkNavigation.outwardPages(around: page, totalPages: totalPages, radius: 3)
+        let prefetchTargets = (session?.source == "lan" && !preferSuperResolution && effectiveRadius > 0)
+            ? ReaderBookmarkNavigation.outwardPages(around: page, totalPages: totalPages, radius: effectiveRadius)
                 .filter { !visible.contains($0) }
             : upcoming
-        async let prefetch: Void = prefetchOnlinePages(prefetchTargets, for: page, sessionID: sessionId)
+        async let prefetch: Void = prefetchOnlinePages(
+            prefetchTargets,
+            for: page,
+            sessionID: sessionId,
+            maxRadius: effectiveRadius,
+            maxConcurrent: effectiveMaxConcurrent
+        )
 
         if visible.count == 2 {
             let (left, right) = (visible[0], visible[1])
@@ -2488,40 +2521,44 @@ public struct ReaderView: View {
         await prefetch
         guard !Task.isCancelled, session?.sessionId == sessionId, currentPage == page else { return }
         pageWarmingTask?.cancel()
-        let useSuperResolution = preferSuperResolution
-        #if os(iOS)
-        let warmTargets = useSuperResolution ? Array(upcoming.prefix(1)) : upcoming
-        #else
-        let warmTargets = upcoming
-        #endif
-        pageWarmingTask = Task(priority: .utility) {
-            // Warm in reading order and keep only one speculative decode in flight.
-            for idx in warmTargets {
-                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
-                let dto: ReaderPageImageDTO
-                if case .loaded(let loaded) = pageStates[idx] {
-                    dto = loaded
-                } else {
-                    if inFlightPages[idx] != nil || pagesAwaitingTranslation[idx] != nil { continue }
-                    guard let fetched = try? await client.getReaderPageImage(
-                        sessionId: sessionId, pageIndex: idx, preferSuperResolution: useSuperResolution
-                    ) else { continue }
+        if effectiveWarmCount > 0 {
+            let useSuperResolution = preferSuperResolution
+            #if os(iOS)
+            let warmTargets = useSuperResolution
+                ? Array(upcoming.prefix(1))
+                : Array(upcoming.prefix(effectiveWarmCount))
+            #else
+            let warmTargets = Array(upcoming.prefix(effectiveWarmCount))
+            #endif
+            pageWarmingTask = Task(priority: .utility) {
+                // Warm in reading order and keep only one speculative decode in flight.
+                for idx in warmTargets {
                     guard !Task.isCancelled, session?.sessionId == sessionId else { return }
-                    dto = fetched
-                    if let b64 = fetched.imageBase64, !b64.isEmpty,
-                       let data = Data(base64Encoded: b64) {
-                        await imageLoader?.storeMemoryImageBytes(data, forKey: fetched.filePath)
-                    }
-                    if case .loaded = pageStates[idx] {
-                        // Keep the existing loaded state if the foreground loader finished first.
+                    let dto: ReaderPageImageDTO
+                    if case .loaded(let loaded) = pageStates[idx] {
+                        dto = loaded
                     } else {
-                        pageStates[idx] = .loaded(fetched)
+                        if inFlightPages[idx] != nil || pagesAwaitingTranslation[idx] != nil { continue }
+                        guard let fetched = try? await client.getReaderPageImage(
+                            sessionId: sessionId, pageIndex: idx, preferSuperResolution: useSuperResolution
+                        ) else { continue }
+                        guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                        dto = fetched
+                        if let b64 = fetched.imageBase64, !b64.isEmpty,
+                           let data = Data(base64Encoded: b64) {
+                            await imageLoader?.storeMemoryImageBytes(data, forKey: fetched.filePath)
+                        }
+                        if case .loaded = pageStates[idx] {
+                            // Keep the existing loaded state if the foreground loader finished first.
+                        } else {
+                            pageStates[idx] = .loaded(fetched)
+                        }
                     }
+                    guard !Task.isCancelled, session?.sessionId == sessionId else { return }
+                    _ = await imageLoader?.loadImage(
+                        url: nil, localPath: dto.filePath, maxPixelSize: ZoomableReaderPageView.decodePixelLimit(for: dto)
+                    )
                 }
-                guard !Task.isCancelled, session?.sessionId == sessionId else { return }
-                _ = await imageLoader?.loadImage(
-                    url: nil, localPath: dto.filePath, maxPixelSize: ZoomableReaderPageView.decodePixelLimit(for: dto)
-                )
             }
         }
         ensureVisibleAndAdjacentLoaded(for: page)
@@ -2577,15 +2614,23 @@ public struct ReaderView: View {
         }
     }
 
-    private func prefetchOnlinePages(_ indices: [Int], for page: Int, sessionID: String) async {
+    private func prefetchOnlinePages(
+        _ indices: [Int],
+        for page: Int,
+        sessionID: String,
+        maxRadius: Int? = nil,
+        maxConcurrent: Int? = nil
+    ) async {
         guard !Task.isCancelled, session?.sessionId == sessionID,
               let source = session?.source, (source == "online" || source == "lan"),
-              page == currentPage, !indices.isEmpty else { return }
+              page == currentPage, !indices.isEmpty || maxRadius == 0 else { return }
         _ = try? await client.prefetchReaderPages(
             sessionId: sessionID,
             pageIndices: indices,
             preferSuperResolution: preferSuperResolution,
-            currentPage: page
+            currentPage: page,
+            maxRadius: maxRadius,
+            maxConcurrent: maxConcurrent
         )
     }
 

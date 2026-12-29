@@ -91,6 +91,8 @@ public struct GalleryDetailView: View {
         case rating
         case coverViewer
         case archive
+        case hhDownload
+        case torrents
 
         var id: String { rawValue }
     }
@@ -260,6 +262,7 @@ public struct GalleryDetailView: View {
             case .archive:
                 ArchiveDownloadOptionsSheet(
                     client: client,
+                    gallery: gallery,
                     initialTotalCredits: detail?.totalAvailableCredits,
                     initialTotalGp: detail?.totalAvailableGp,
                     initialPreferredAccount: detail?.preferredArchiveAccount,
@@ -268,6 +271,21 @@ public struct GalleryDetailView: View {
                         Task { await triggerArchiveDownload(isOriginal: isOriginal, useArchiveBot: useArchiveBot) }
                     }
                 )
+            case .hhDownload:
+                NavigationStack {
+                    HHDownloadContentView(client: client, gallery: gallery) {
+                        activeSheet = nil
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(client.t("cancel")) { activeSheet = nil }
+                        }
+                    }
+                }
+                .jhSettingsSheet()
+                .presentationDetents([.medium])
+            case .torrents:
+                GalleryTorrentsSheet(client: client, gallery: gallery)
             }
         }
         .task { await client.refreshLanStatus() }
@@ -405,7 +423,12 @@ public struct GalleryDetailView: View {
                         }
                         Label("\(shownFavoriteCount ?? detail.favoriteCount)", systemImage: "heart")
                         if !detail.torrentCount.isEmpty && detail.torrentCount != "0" {
-                            Label(detail.torrentCount, systemImage: "arrow.down.doc")
+                            Button {
+                                activeSheet = .torrents
+                            } label: {
+                                Label(detail.torrentCount, systemImage: "arrow.down.doc")
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .font(.caption2)
@@ -549,6 +572,19 @@ public struct GalleryDetailView: View {
                             }
                         }
                         #endif
+                        Divider()
+                        Button {
+                            activeSheet = .hhDownload
+                        } label: {
+                            Label(client.t("hhDownload"), systemImage: "server.rack")
+                        }
+                        if let detail, !detail.torrentCount.isEmpty && detail.torrentCount != "0" {
+                            Button {
+                                activeSheet = .torrents
+                            } label: {
+                                Label("\(client.t("torrentsCount")) (\(detail.torrentCount))", systemImage: "arrow.down.doc")
+                            }
+                        }
                     } label: {
                         Image(systemName: "arrow.down.circle")
                             .font(.body.weight(.semibold))
@@ -1581,6 +1617,7 @@ public struct CommentsSheetView: View {
 @available(iOS 26.0, macOS 26.0, *)
 private struct ArchiveDownloadOptionsSheet: View {
     @ObservedObject var client: JHenTaiBridgeClient
+    let gallery: GalleryDTO
     let initialTotalCredits: Int?
     let initialTotalGp: Int?
     let initialPreferredAccount: String?
@@ -1633,6 +1670,14 @@ private struct ArchiveDownloadOptionsSheet: View {
                     } label: {
                         Label(l10n.t("downloadArchiveBot"), systemImage: "bolt.circle")
                     }
+
+                    NavigationLink {
+                        HHDownloadContentView(client: client, gallery: gallery) {
+                            dismiss()
+                        }
+                    } label: {
+                        Label(l10n.t("hhDownload"), systemImage: "server.rack")
+                    }
                 }
             }
             .navigationTitle(l10n.t("archive"))
@@ -1652,5 +1697,460 @@ private struct ArchiveDownloadOptionsSheet: View {
                 pool = loaded
             }
         }
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct HHDownloadContentView: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let gallery: GalleryDTO
+    let onDone: () -> Void
+
+    @State private var hhInfo: GalleryHHInfoDTO?
+    @State private var isLoading = true
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let l10n = client.l10n
+        Group {
+            if isLoading && hhInfo == nil {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, hhInfo == nil {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button(l10n.t("retry")) {
+                        Task { await loadHHInfo() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let hhInfo {
+                JHSettingsForm {
+                    if hhInfo.gpCount != nil || hhInfo.creditCount != nil {
+                        Section(l10n.t("accountPool")) {
+                            LabeledContent(l10n.t("accountPoolTotalSpendable")) {
+                                Text("\(hhInfo.creditCount.map { $0.formatted() } ?? "—") \(l10n.t("accountPoolCredits")) · \(hhInfo.gpCount.map { $0.formatted() } ?? "—") \(l10n.t("accountPoolGP"))")
+                                    .font(.subheadline.monospacedDigit())
+                            }
+                        }
+                    }
+
+                    Section {
+                        ForEach(hhInfo.archives) { archive in
+                            Button {
+                                guard let resolution = archive.resolution else { return }
+                                Task { await startDownload(archivePageUrl: hhInfo.archivePageUrl, resolution: resolution) }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(archive.resolutionDesc)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(archive.resolution == nil ? .secondary : .primary)
+                                        Text(archive.size.replacingOccurrences(of: " ", with: ""))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(archive.resolution == nil ? l10n.t("hhResolutionUnavailable") : archive.cost)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .disabled(archive.resolution == nil || isSubmitting)
+                        }
+                    } header: {
+                        Text(l10n.t("hhDownload"))
+                    } footer: {
+                        Text(l10n.t("hhDownloadHint"))
+                    }
+                }
+            }
+        }
+        .navigationTitle(l10n.t("hhDownload"))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            await loadHHInfo()
+        }
+    }
+
+    private func loadHHInfo() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            hhInfo = try await client.getGalleryHHInfo(
+                gid: gallery.gid,
+                token: gallery.token,
+                galleryUrl: gallery.galleryUrl
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func startDownload(archivePageUrl: String, resolution: String) async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        do {
+            let result = try await client.startGalleryHHDownload(
+                archivePageUrl: archivePageUrl,
+                resolution: resolution
+            )
+            client.showLocalToast(result.message)
+            onDone()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+private struct GalleryTorrentsSheet: View {
+    @ObservedObject var client: JHenTaiBridgeClient
+    let gallery: GalleryDTO
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    @State private var torrents: [GalleryTorrentDTO] = []
+    @State private var tasks: [Aria2TorrentTaskDTO] = []
+    @State private var aria2Available: Bool = false
+    @State private var isLoading: Bool = true
+    @State private var busyKey: String?
+    @State private var errorMessage: String?
+
+    private var latestTorrents: [GalleryTorrentDTO] {
+        torrents.filter { !$0.outdated }
+    }
+
+    private var outdatedTorrents: [GalleryTorrentDTO] {
+        torrents.filter(\.outdated)
+    }
+
+    var body: some View {
+        let l10n = client.l10n
+        NavigationStack {
+            Group {
+                if isLoading && torrents.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorMessage, torrents.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text(errorMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button(l10n.t("retry")) {
+                            Task { await loadAll() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if torrents.isEmpty && tasks.isEmpty {
+                    ContentUnavailableView(l10n.t("noTorrents"), systemImage: "arrow.down.doc")
+                } else {
+                    JHSettingsForm {
+                        #if os(macOS)
+                        if !aria2Available {
+                            Section {
+                                Label(l10n.t("aria2UnavailableHint"), systemImage: "info.circle")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        #endif
+
+                        if !tasks.isEmpty {
+                            Section(l10n.t("torrentTasks")) {
+                                ForEach(tasks) { task in
+                                    torrentTaskRow(task, l10n: l10n)
+                                }
+                            }
+                        }
+
+                        if !latestTorrents.isEmpty {
+                            Section(l10n.t("latestTorrents")) {
+                                ForEach(latestTorrents) { torrent in
+                                    torrentRow(torrent, l10n: l10n)
+                                }
+                            }
+                        }
+
+                        if !outdatedTorrents.isEmpty {
+                            Section(l10n.t("outdatedTorrents")) {
+                                ForEach(outdatedTorrents) { torrent in
+                                    torrentRow(torrent, l10n: l10n)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(l10n.t("torrentsCount"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(l10n.t("cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await loadAll() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(isLoading)
+                }
+            }
+        }
+        .jhSettingsSheet()
+        .presentationDetents([.medium, .large])
+        .task {
+            await loadAll()
+        }
+        .task(id: tasks.map { "\($0.gid):\($0.status)" }.joined(separator: ",")) {
+            guard tasks.contains(where: { $0.status == "active" || $0.status == "waiting" }) else {
+                return
+            }
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            await refreshTasks()
+        }
+    }
+
+    private func torrentTaskRow(_ task: Aria2TorrentTaskDTO, l10n: JHL10n) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(task.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Spacer()
+                Text(task.status)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            if task.totalBytes > 0 {
+                ProgressView(value: task.progress)
+            }
+
+            HStack(spacing: 8) {
+                Text("\(formatBytes(task.completedBytes)) / \(formatBytes(task.totalBytes))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if task.downloadSpeed > 0 {
+                    Text("\(formatBytes(task.downloadSpeed))/s")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tint)
+                }
+                Spacer()
+                if task.status == "active" || task.status == "waiting" {
+                    Button {
+                        Task { await controlTask(task.gid, action: "pause") }
+                    } label: {
+                        Image(systemName: "pause.circle")
+                    }
+                    .buttonStyle(.borderless)
+                } else if task.status == "paused" {
+                    Button {
+                        Task { await controlTask(task.gid, action: "resume") }
+                    } label: {
+                        Image(systemName: "play.circle")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                #if os(macOS)
+                if !task.saveDir.isEmpty {
+                    Button {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: task.saveDir)
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.borderless)
+                    .help(l10n.t("revealInFinder"))
+                }
+                #endif
+                Button(role: .destructive) {
+                    Task { await controlTask(task.gid, action: "remove") }
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+            }
+
+            if let errorMessage = task.errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func torrentRow(_ torrent: GalleryTorrentDTO, l10n: JHL10n) -> some View {
+        let isBusy = busyKey == torrent.id
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(torrent.title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(torrent.outdated ? .secondary : .primary)
+
+            HStack(spacing: 10) {
+                Label("\(torrent.seeds)/\(torrent.peers)", systemImage: "person.2")
+                Label("\(torrent.downloads)", systemImage: "arrow.down")
+                Text(torrent.size)
+                if !torrent.postTime.isEmpty {
+                    Text(torrent.postTime)
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            HStack(spacing: 8) {
+                #if os(macOS)
+                if aria2Available {
+                    Button {
+                        Task { await startAria2ContentDownload(torrent) }
+                    } label: {
+                        Label(l10n.t("downloadTorrentResources"), systemImage: "bolt.horizontal.circle.fill")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+                #endif
+
+                Button {
+                    Task { await downloadTorrentFile(torrent) }
+                } label: {
+                    Label(l10n.t("downloadTorrentFile"), systemImage: "arrow.down.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy)
+
+                Button {
+                    copyMagnet(torrent.magnetUrl)
+                } label: {
+                    Label(l10n.t("copyMagnetLink"), systemImage: "link")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let url = URL(string: torrent.normalizedTorrentUrl) {
+                    Button {
+                        openURL(url)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel(l10n.t("openExternally"))
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func loadAll() async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let res = try await client.getGalleryTorrents(gid: gallery.gid, token: gallery.token)
+            torrents = res.torrents
+            aria2Available = res.aria2Available
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        await refreshTasks()
+    }
+
+    private func refreshTasks() async {
+        if let res = try? await client.listTorrentTasks() {
+            aria2Available = res.aria2Available
+            tasks = res.tasks
+        }
+    }
+
+    private func downloadTorrentFile(_ torrent: GalleryTorrentDTO) async {
+        busyKey = torrent.id
+        defer { busyKey = nil }
+        do {
+            let res = try await client.downloadTorrentFile(
+                torrentUrl: torrent.torrentUrl,
+                title: torrent.title,
+                gid: gallery.gid
+            )
+            client.showLocalToast("\(client.t("torrentFileSaved")): \((res.filePath as NSString).lastPathComponent)")
+            #if os(macOS)
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: res.filePath)])
+            #endif
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func startAria2ContentDownload(_ torrent: GalleryTorrentDTO) async {
+        busyKey = torrent.id
+        defer { busyKey = nil }
+        do {
+            _ = try await client.downloadTorrentContent(
+                title: torrent.title,
+                torrentUrl: torrent.torrentUrl,
+                magnetUrl: torrent.magnetUrl,
+                gid: gallery.gid
+            )
+            client.showLocalToast(client.t("torrentTaskStarted"))
+            await refreshTasks()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func controlTask(_ gid: String, action: String) async {
+        do {
+            _ = try await client.controlTorrentTask(gid: gid, action: action)
+            await refreshTasks()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func copyMagnet(_ magnet: String) {
+        guard !magnet.isEmpty else { return }
+        #if os(iOS)
+        UIPasteboard.general.string = magnet
+        #elseif os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(magnet, forType: .string)
+        #endif
+        client.showLocalToast(client.t("magnetCopied"))
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 }

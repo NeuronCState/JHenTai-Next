@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/lan_application_settings.dart';
@@ -73,6 +74,10 @@ class _TestHistoryService extends HistoryService {
   @override
   Future<List<GalleryHistoryV2Data>> getLatest10000RawHistory() async =>
       const <GalleryHistoryV2Data>[];
+
+  @override
+  Future<List<GalleryHistoryDailyData>> getLatest10000RawDailyHistory() async =>
+      const <GalleryHistoryDailyData>[];
 
   @override
   void notifyHistoryChanged() {}
@@ -523,6 +528,78 @@ void main() {
       expect(exportedProgress.updatedAt.toUtc(), day8);
       expect(exportedProgress.value['index'], 20);
       expect(progressA.applied['999'], 20);
+    },
+  );
+
+  test(
+    'daily history sync merges same-day reads by latest time and keeps different days',
+    () {
+      final DateTime day7Morning = DateTime.utc(2026, 12, 7, 3, 0);
+      final DateTime day7Night = DateTime.utc(2026, 12, 7, 21, 0);
+      final DateTime day8Morning = DateTime.utc(2026, 12, 8, 8, 0);
+
+      final List<LanUnifiedRecord> mergedDay7 = LanUnifiedStateMerger.merge(
+        <LanUnifiedRecord>[
+          LanUnifiedRecord(
+            type: LanUnifiedRecordType.galleryHistory,
+            key: '101::2026-12-07',
+            updatedAt: day7Morning,
+            tombstone: false,
+            value: const <String, dynamic>{
+              'gid': 101,
+              'readDate': '2026-12-07',
+              'jsonBody': '{"title":"A-morning"}',
+            },
+            sourceDeviceId: 'phone',
+          ),
+        ],
+        <LanUnifiedRecord>[
+          LanUnifiedRecord(
+            type: LanUnifiedRecordType.galleryHistory,
+            key: '101::2026-12-07',
+            updatedAt: day7Night,
+            tombstone: false,
+            value: const <String, dynamic>{
+              'gid': 101,
+              'readDate': '2026-12-07',
+              'jsonBody': '{"title":"A-night"}',
+            },
+            sourceDeviceId: 'desktop',
+          ),
+        ],
+      );
+
+      expect(mergedDay7, hasLength(1));
+      expect(mergedDay7.single.key, '101::2026-12-07');
+      expect(mergedDay7.single.updatedAt, day7Night);
+      expect(mergedDay7.single.value['jsonBody'], '{"title":"A-night"}');
+
+      final List<LanUnifiedRecord> mergedDay8 = LanUnifiedStateMerger.merge(
+        mergedDay7,
+        <LanUnifiedRecord>[
+          LanUnifiedRecord(
+            type: LanUnifiedRecordType.galleryHistory,
+            key: '101::2026-12-08',
+            updatedAt: day8Morning,
+            tombstone: false,
+            value: const <String, dynamic>{
+              'gid': 101,
+              'readDate': '2026-12-08',
+              'jsonBody': '{"title":"A-day8"}',
+            },
+            sourceDeviceId: 'phone',
+          ),
+        ],
+      );
+
+      expect(mergedDay8, hasLength(2));
+      expect(
+        mergedDay8.map((r) => '${r.key}@${r.updatedAt.toIso8601String()}').toSet(),
+        <String>{
+          '101::2026-12-07@2026-12-07T21:00:00.000Z',
+          '101::2026-12-08@2026-12-08T08:00:00.000Z',
+        },
+      );
     },
   );
 }

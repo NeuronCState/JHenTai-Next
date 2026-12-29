@@ -80,7 +80,9 @@ public extension JHenTaiBridgeClient {
         pageIndices: [Int],
         preferSuperResolution: Bool = false,
         preferTranslation: Bool = false,
-        currentPage: Int? = nil
+        currentPage: Int? = nil,
+        maxRadius: Int? = nil,
+        maxConcurrent: Int? = nil
     ) async throws -> ReaderPrefetchResponse {
         var args: [String: any Sendable] = [
             "sessionId": sessionId,
@@ -89,6 +91,8 @@ public extension JHenTaiBridgeClient {
             "preferTranslation": preferTranslation,
         ]
         if let currentPage { args["currentPage"] = currentPage }
+        if let maxRadius { args["maxRadius"] = maxRadius }
+        if let maxConcurrent { args["maxConcurrent"] = maxConcurrent }
         let box = try await transport.invoke(method: "reader.prefetchPages", arguments: args)
         return try box.decode(ReaderPrefetchResponse.self)
     }
@@ -256,6 +260,86 @@ public extension JHenTaiBridgeClient {
         if let useArchiveBot { args["useArchiveBot"] = useArchiveBot }
         let box = try await transport.invoke(method: "details.startArchiveDownload", arguments: args)
         return try box.decode(StartDownloadResponse.self)
+    }
+
+    func getGalleryHHInfo(
+        gid: Int,
+        token: String,
+        galleryUrl: String? = nil,
+        archivePageUrl: String? = nil
+    ) async throws -> GalleryHHInfoDTO {
+        var args: [String: any Sendable] = [
+            "gid": gid,
+            "token": token,
+        ]
+        if let galleryUrl { args["galleryUrl"] = galleryUrl }
+        if let archivePageUrl, !archivePageUrl.isEmpty { args["archivePageUrl"] = archivePageUrl }
+        let box = try await transport.invoke(method: "details.getHHInfo", arguments: args)
+        return try box.decode(GalleryHHInfoDTO.self)
+    }
+
+    func startGalleryHHDownload(
+        archivePageUrl: String,
+        resolution: String
+    ) async throws -> HHDownloadResultDTO {
+        let box = try await transport.invoke(
+            method: "details.startHHDownload",
+            arguments: [
+                "archivePageUrl": archivePageUrl,
+                "resolution": resolution,
+            ]
+        )
+        return try box.decode(HHDownloadResultDTO.self)
+    }
+
+    func getGalleryTorrents(gid: Int, token: String) async throws -> GalleryTorrentsResponse {
+        let box = try await transport.invoke(
+            method: "details.getTorrents",
+            arguments: ["gid": gid, "token": token]
+        )
+        return try box.decode(GalleryTorrentsResponse.self)
+    }
+
+    func downloadTorrentFile(
+        torrentUrl: String,
+        title: String,
+        gid: Int? = nil
+    ) async throws -> TorrentFileDownloadResponse {
+        var args: [String: any Sendable] = [
+            "torrentUrl": torrentUrl,
+            "title": title,
+        ]
+        if let gid { args["gid"] = gid }
+        let box = try await transport.invoke(method: "details.downloadTorrentFile", arguments: args)
+        return try box.decode(TorrentFileDownloadResponse.self)
+    }
+
+    func downloadTorrentContent(
+        title: String,
+        torrentUrl: String? = nil,
+        magnetUrl: String? = nil,
+        gid: Int? = nil
+    ) async throws -> TorrentContentDownloadResponse {
+        var args: [String: any Sendable] = ["title": title]
+        if let torrentUrl, !torrentUrl.isEmpty { args["torrentUrl"] = torrentUrl }
+        if let magnetUrl, !magnetUrl.isEmpty { args["magnetUrl"] = magnetUrl }
+        if let gid { args["gid"] = gid }
+        let box = try await transport.invoke(method: "details.downloadTorrentContent", arguments: args)
+        return try box.decode(TorrentContentDownloadResponse.self)
+    }
+
+    func listTorrentTasks() async throws -> TorrentTaskListResponse {
+        let box = try await transport.invoke(method: "torrent.listTasks", arguments: [:])
+        return try box.decode(TorrentTaskListResponse.self)
+    }
+
+    @discardableResult
+    func controlTorrentTask(gid: String, action: String) async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(
+            method: "torrent.controlTask",
+            arguments: ["gid": gid, "action": action]
+        )
+        return try box.decode(SimpleOKResponse.self)
     }
 
     // MARK: - Download Management & Search v2 RPCs

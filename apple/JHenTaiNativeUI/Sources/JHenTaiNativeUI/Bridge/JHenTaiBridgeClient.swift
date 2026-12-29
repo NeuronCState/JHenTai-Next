@@ -472,7 +472,9 @@ public final class JHenTaiBridgeClient: ObservableObject {
         category: String? = nil,
         favcat: Int? = nil,
         searchConfig: [String: JSONValue]? = nil,
-        useCacheIfAvailable: Bool = true
+        useCacheIfAvailable: Bool = true,
+        timeline: Bool? = nil,
+        redirectUrl: String? = nil
     ) async throws -> GalleryListResponse {
         var args: [String: any Sendable] = [
             "source": source.rawValue,
@@ -484,12 +486,47 @@ public final class JHenTaiBridgeClient: ObservableObject {
         if let ranklistType { args["ranklistType"] = ranklistType.rawValue }
         if let category { args["category"] = category }
         if let favcat { args["favcat"] = favcat }
+        if let timeline { args["timeline"] = timeline }
+        if let redirectUrl, !redirectUrl.isEmpty { args["redirectUrl"] = redirectUrl }
         if let searchConfig {
             args["searchConfig"] = searchConfig.compactMapValues(\.sendableFoundationValue)
         }
 
         let box = try await transport.invoke(method: "gallery.fetchList", arguments: args)
         return try box.decode(GalleryListResponse.self, decoder: decoder)
+    }
+
+    public func fileSearch(imagePath: String, imageName: String? = nil) async throws -> FileSearchResponse {
+        var args: [String: any Sendable] = ["imagePath": imagePath]
+        if let imageName, !imageName.isEmpty {
+            args["imageName"] = imageName
+        }
+        let box = try await transport.invoke(method: "gallery.fileSearch", arguments: args)
+        return try box.decode(FileSearchResponse.self, decoder: decoder)
+    }
+
+    public func getListFilter(source: GallerySource) async throws -> ListFilterResponse {
+        let box = try await transport.invoke(
+            method: "gallery.getListFilter",
+            arguments: ["source": source.rawValue]
+        )
+        return try box.decode(ListFilterResponse.self, decoder: decoder)
+    }
+
+    @discardableResult
+    public func saveListFilter(
+        source: GallerySource,
+        searchConfig: [String: JSONValue]
+    ) async throws -> ListFilterResponse {
+        let sanitized = searchConfig.compactMapValues(\.sendableFoundationValue)
+        let box = try await transport.invoke(
+            method: "gallery.saveListFilter",
+            arguments: [
+                "source": source.rawValue,
+                "searchConfig": sanitized,
+            ]
+        )
+        return try box.decode(ListFilterResponse.self, decoder: decoder)
     }
 
     public func getQuickSearches() async throws -> [QuickSearchItem] {

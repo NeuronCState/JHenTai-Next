@@ -4,6 +4,18 @@ import Foundation
 public enum NativeGalleryListMode: String, CaseIterable, Identifiable, Sendable {
     case flat, flatWithoutTags, listWithTags, listWithoutTags
     case waterfallFlowBig, waterfallFlowMedium, waterfallFlowSmall
+    case timeline
+
+    public static func availableModes(for source: GallerySource) -> [NativeGalleryListMode] {
+        let base: [NativeGalleryListMode] = [
+            .flat, .flatWithoutTags, .listWithTags, .listWithoutTags,
+            .waterfallFlowBig, .waterfallFlowMedium, .waterfallFlowSmall,
+        ]
+        if source == .history {
+            return [.timeline] + base
+        }
+        return base
+    }
 
     public var id: String { rawValue }
     public var isList: Bool {
@@ -26,6 +38,7 @@ public enum NativeGalleryListMode: String, CaseIterable, Identifiable, Sendable 
         case .waterfallFlowBig: return "waterfallLarge"
         case .waterfallFlowMedium: return "waterfallMedium"
         case .waterfallFlowSmall: return "waterfallSmall"
+        case .timeline: return "historyTimelineMode"
         default: return rawValue
         }
     }
@@ -67,8 +80,12 @@ public extension GallerySource {
 public extension NativeBootstrapState {
     func galleryListMode(for source: GallerySource) -> NativeGalleryListMode {
         if let override = pageListMode?[source.styleRoute],
-           let mode = NativeGalleryListMode(rawValue: override) {
+           let mode = NativeGalleryListMode(rawValue: override),
+           (source == .history || mode != .timeline) {
             return mode
+        }
+        if source == .history {
+            return .timeline
         }
         return NativeGalleryListMode(rawValue: listMode) ?? .waterfallFlowBig
     }

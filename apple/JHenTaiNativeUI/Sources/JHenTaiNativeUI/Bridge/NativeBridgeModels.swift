@@ -373,6 +373,8 @@ public struct GalleryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
     public let language: String?
     public let uploader: String?
     public let publishTime: String
+    public let lastReadTime: String?
+    public let readDate: String?
     public let isExpunged: Bool
     public let tags: [TagDTO]
 
@@ -399,7 +401,9 @@ public struct GalleryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
         publishTime: String = "",
         isExpunged: Bool = false,
         tags: [TagDTO] = [],
-        sourceDeviceId: String? = nil
+        sourceDeviceId: String? = nil,
+        lastReadTime: String? = nil,
+        readDate: String? = nil
     ) {
         self.sourceDeviceId = sourceDeviceId
         self.gid = gid
@@ -420,6 +424,8 @@ public struct GalleryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
         self.language = language
         self.uploader = uploader
         self.publishTime = publishTime
+        self.lastReadTime = lastReadTime
+        self.readDate = readDate
         self.isExpunged = isExpunged
         self.tags = tags
     }
@@ -484,6 +490,24 @@ public struct QuickSearchItem: Sendable, Equatable, Codable, Identifiable {
     public let searchConfig: [String: JSONValue]
 
     public var id: String { name }
+}
+
+public struct FileSearchResponse: Sendable, Equatable, Codable {
+    public let redirectUrl: String
+
+    public init(redirectUrl: String) {
+        self.redirectUrl = redirectUrl
+    }
+}
+
+public struct ListFilterResponse: Sendable, Equatable, Codable {
+    public let source: String
+    public let searchConfig: [String: JSONValue]
+
+    public init(source: String, searchConfig: [String: JSONValue]) {
+        self.source = source
+        self.searchConfig = searchConfig
+    }
 }
 
 public struct QuickSearchListResponse: Sendable, Equatable, Codable {

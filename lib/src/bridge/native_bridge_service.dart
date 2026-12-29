@@ -14,11 +14,14 @@ import 'package:jhentai/src/bridge/native_reader_session_manager.dart';
 import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/consts/jh_consts.dart';
 import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/l18n/locale_text.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/gallery_comment.dart';
 import 'package:jhentai/src/model/gallery_detail.dart';
+import 'package:jhentai/src/model/gallery_hh_info.dart';
 import 'package:jhentai/src/model/gallery_history_model.dart';
+import 'package:jhentai/src/model/gallery_torrent.dart';
 import 'package:jhentai/src/model/gallery_page.dart';
 import 'package:jhentai/src/model/gallery_thumbnail.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
@@ -38,12 +41,14 @@ import 'package:jhentai/src/service/image_translation_service.dart';
 import 'package:jhentai/src/model/lan_device_trust.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/service/search_history_service.dart';
 import 'package:jhentai/src/service/tag_translation_service.dart';
+import 'package:jhentai/src/service/torrent_download_service.dart';
 import 'package:jhentai/src/service/windows_service.dart';
 import 'package:jhentai/src/setting/advanced_setting.dart';
 import 'package:jhentai/src/setting/archive_bot_setting.dart';
@@ -62,6 +67,7 @@ import 'package:jhentai/src/utils/convert_util.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/eh_spider_parser.dart';
 import 'package:jhentai/src/utils/locale_util.dart';
+import 'package:path/path.dart' as p;
 
 NativeBridgeService nativeBridgeService = NativeBridgeService();
 
@@ -561,6 +567,12 @@ class NativeBridgeService {
       // Gallery & Search
       case NativeBridgeMethod.galleryFetchList:
         return _handleGalleryFetchList(args);
+      case NativeBridgeMethod.galleryFileSearch:
+        return _handleGalleryFileSearch(args);
+      case NativeBridgeMethod.galleryGetListFilter:
+        return _handleGetListFilter(args);
+      case NativeBridgeMethod.gallerySaveListFilter:
+        return _handleSaveListFilter(args);
       case NativeBridgeMethod.galleryGetQuickSearches:
         return _handleGetQuickSearches();
       case NativeBridgeMethod.galleryGetSearchHistory:
@@ -571,6 +583,10 @@ class NativeBridgeService {
         return _handleClearSearchHistory();
       case NativeBridgeMethod.galleryDeleteSearchHistoryItem:
         return _handleDeleteSearchHistoryItem(args);
+      case NativeBridgeMethod.galleryClearHistory:
+        return _handleClearHistory();
+      case NativeBridgeMethod.galleryDeleteHistoryItem:
+        return _handleDeleteHistoryItem(args);
       case NativeBridgeMethod.gallerySaveQuickSearch:
         return _handleSaveQuickSearch(args);
       case NativeBridgeMethod.galleryDeleteQuickSearch:
@@ -595,6 +611,20 @@ class NativeBridgeService {
         return _handleDetailsStartDownload(args);
       case NativeBridgeMethod.detailsStartArchiveDownload:
         return _handleDetailsStartArchiveDownload(args);
+      case NativeBridgeMethod.detailsGetHHInfo:
+        return _handleDetailsGetHHInfo(args);
+      case NativeBridgeMethod.detailsStartHHDownload:
+        return _handleDetailsStartHHDownload(args);
+      case NativeBridgeMethod.detailsGetTorrents:
+        return _handleDetailsGetTorrents(args);
+      case NativeBridgeMethod.detailsDownloadTorrentFile:
+        return _handleDetailsDownloadTorrentFile(args);
+      case NativeBridgeMethod.detailsDownloadTorrentContent:
+        return _handleDetailsDownloadTorrentContent(args);
+      case NativeBridgeMethod.torrentListTasks:
+        return _handleTorrentListTasks();
+      case NativeBridgeMethod.torrentControlTask:
+        return _handleTorrentControlTask(args);
 
       case NativeBridgeMethod.bookmarksListGalleries:
         return v3Handlers.handleBookmarksListGalleries();
@@ -708,6 +738,10 @@ class NativeBridgeService {
         return v3Handlers.handleEHUpdateTagSet(args);
       case NativeBridgeMethod.ehDeleteTagSet:
         return v3Handlers.handleEHDeleteTagSet(args);
+      case NativeBridgeMethod.ehGetImageLimits:
+        return v3Handlers.handleEHGetImageLimits();
+      case NativeBridgeMethod.ehResetImageLimits:
+        return v3Handlers.handleEHResetImageLimits();
 
       // Blocking Rules (v3)
       case NativeBridgeMethod.blockingGetRules:
@@ -1194,13 +1228,45 @@ class NativeBridgeService {
         : null;
 
     if (source == 'history') {
+      final bool timeline = args['timeline'] == true;
+      if (timeline) {
+        final int totalPages = await historyService.getTimelinePageCount();
+        final List<
+          ({GalleryHistoryModel model, DateTime lastReadTime, String readDate})
+        > entries = await historyService.getTimelineEntriesByPageIndex(pageIndex);
+        final bool hasMore = pageIndex + 1 < totalPages;
+        return <String, dynamic>{
+          'source': source,
+          'galleries': entries
+              .map(
+                (entry) => galleryHistoryToBridgeMap(
+                  entry.model,
+                  lastReadTime: entry.lastReadTime,
+                  readDate: entry.readDate,
+                ),
+              )
+              .toList(),
+          'prevGid': pageIndex > 0 ? (pageIndex - 1).toString() : null,
+          'nextGid': hasMore ? (pageIndex + 1).toString() : null,
+          'totalCount': null,
+          'totalCountDisplay': null,
+          'hasMore': hasMore,
+        };
+      }
       final int totalPages = await historyService.getPageCount();
-      final List<GalleryHistoryModel> items =
-          await historyService.getByPageIndex(pageIndex);
+      final List<({GalleryHistoryModel model, DateTime lastReadTime})> entries =
+          await historyService.getEntriesByPageIndex(pageIndex);
       final bool hasMore = pageIndex + 1 < totalPages;
       return <String, dynamic>{
         'source': source,
-        'galleries': items.map(galleryHistoryToBridgeMap).toList(),
+        'galleries': entries
+            .map(
+              (entry) => galleryHistoryToBridgeMap(
+                entry.model,
+                lastReadTime: entry.lastReadTime,
+              ),
+            )
+            .toList(),
         'prevGid': pageIndex > 0 ? (pageIndex - 1).toString() : null,
         'nextGid': hasMore ? (pageIndex + 1).toString() : null,
         'totalCount': null,
@@ -1252,18 +1318,43 @@ class NativeBridgeService {
         break;
     }
 
-    final SearchConfig searchConfig = parseBridgeSearchConfig(
-      rawSearchConfig,
-      defaultSearchType: defaultType,
-      categoryFilter: category,
-    );
-    if (source == 'favorite' && args['favcat'] is num) {
-      searchConfig.searchFavoriteCategoryIndex =
-          (args['favcat'] as num).toInt();
+    final SearchConfig searchConfig;
+    if (rawSearchConfig == null &&
+        _listFilterSubConfigKey(source) != null) {
+      final SearchConfig saved =
+          await _loadSavedListSearchConfig(source, defaultType);
+      searchConfig = category != null && category.trim().isNotEmpty
+          ? parseBridgeSearchConfig(
+              searchConfigToBridgeMap(saved),
+              defaultSearchType: defaultType,
+              categoryFilter: category,
+            )
+          : saved;
+    } else {
+      searchConfig = parseBridgeSearchConfig(
+        rawSearchConfig,
+        defaultSearchType: defaultType,
+        categoryFilter: category,
+      );
     }
+    if (source == 'favorite') {
+      if (args['favcat'] is num) {
+        searchConfig.searchFavoriteCategoryIndex =
+            (args['favcat'] as num).toInt();
+      } else if (args.containsKey('favcat') && args['favcat'] == null) {
+        searchConfig.searchFavoriteCategoryIndex = null;
+      }
+    }
+
+    final String? rawRedirectUrl = args['redirectUrl']?.toString().trim();
+    final String? redirectUrl =
+        (rawRedirectUrl != null && rawRedirectUrl.isNotEmpty)
+            ? rawRedirectUrl
+            : null;
 
     final GalleryPageInfo pageInfo =
         await ehRequest.requestGalleryPage<GalleryPageInfo>(
+      url: redirectUrl,
       prevGid: prevGid,
       nextGid: nextGid,
       searchConfig: searchConfig,
@@ -1272,6 +1363,7 @@ class NativeBridgeService {
     );
 
     if (source == 'search' &&
+        redirectUrl == null &&
         searchConfig.keyword != null &&
         searchConfig.keyword!.trim().isNotEmpty) {
       unawaited(searchHistoryService.writeHistory(searchConfig.keyword!.trim()));
@@ -1288,6 +1380,141 @@ class NativeBridgeService {
       'totalCount': parseBridgeTotalCount(totalCountDisplay),
       'totalCountDisplay': totalCountDisplay,
       'hasMore': pageInfo.nextGid != null,
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleGalleryFileSearch(
+    Map<String, dynamic> args,
+  ) async {
+    final String imagePath = args['imagePath']?.toString().trim() ?? '';
+    if (imagePath.isEmpty || !File(imagePath).existsSync()) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'gallery.fileSearch requires an existing imagePath',
+      );
+    }
+    final String rawName = args['imageName']?.toString().trim() ?? '';
+    final String imageName =
+        rawName.isNotEmpty ? rawName : p.basename(imagePath);
+    final String redirectUrl = await ehRequest.requestLookup<String>(
+      imagePath: imagePath,
+      imageName: imageName,
+      parser: EHSpiderParser.imageLookup2RedirectUrl,
+    );
+    return <String, dynamic>{'redirectUrl': redirectUrl};
+  }
+
+  String? _listFilterSubConfigKey(String source) {
+    switch (source) {
+      case 'gallery':
+        return 'GalleryPageLogic';
+      case 'watched':
+        return 'WatchedPageLogic';
+      case 'favorite':
+        return 'FavoritePageLogic';
+      default:
+        return null;
+    }
+  }
+
+  SearchType _listFilterSearchType(String source) {
+    switch (source) {
+      case 'watched':
+        return SearchType.watched;
+      case 'favorite':
+        return SearchType.favorite;
+      case 'gallery':
+      default:
+        return SearchType.gallery;
+    }
+  }
+
+  Future<SearchConfig> _loadSavedListSearchConfig(
+    String source,
+    SearchType defaultType,
+  ) async {
+    final String? primaryKey = _listFilterSubConfigKey(source);
+    if (primaryKey == null) {
+      return SearchConfig(searchType: defaultType);
+    }
+    try {
+      String? raw = await localConfigService.read(
+        configKey: ConfigEnum.searchConfig,
+        subConfigKey: primaryKey,
+      );
+      if ((raw == null || raw.isEmpty) && source == 'gallery') {
+        raw = await localConfigService.read(
+          configKey: ConfigEnum.searchConfig,
+          subConfigKey: 'DashboardPageLogic',
+        );
+      }
+      if (raw != null && raw.isNotEmpty) {
+        final Object? decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final SearchConfig config =
+              SearchConfig.fromJson(coerceBridgeMap(decoded));
+          config.searchType = defaultType;
+          return config;
+        }
+      }
+    } catch (_) {
+      // Uninitialized localConfigService or malformed legacy JSON: use default.
+    }
+    return SearchConfig(searchType: defaultType);
+  }
+
+  Future<Map<String, dynamic>> _handleGetListFilter(
+    Map<String, dynamic> args,
+  ) async {
+    final String source = (args['source']?.toString() ?? '').toLowerCase();
+    if (_listFilterSubConfigKey(source) == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message:
+            'gallery.getListFilter requires source in [gallery, watched, favorite]',
+      );
+    }
+    final SearchConfig config = await _loadSavedListSearchConfig(
+      source,
+      _listFilterSearchType(source),
+    );
+    return <String, dynamic>{
+      'source': source,
+      'searchConfig': searchConfigToBridgeMap(config),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleSaveListFilter(
+    Map<String, dynamic> args,
+  ) async {
+    final String source = (args['source']?.toString() ?? '').toLowerCase();
+    final String? primaryKey = _listFilterSubConfigKey(source);
+    if (primaryKey == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message:
+            'gallery.saveListFilter requires source in [gallery, watched, favorite]',
+      );
+    }
+    final SearchType defaultType = _listFilterSearchType(source);
+    final Map<String, dynamic>? rawConfig =
+        args['searchConfig'] is Map ? coerceBridgeMap(args['searchConfig']) : null;
+    SearchConfig config = parseBridgeSearchConfig(
+      rawConfig,
+      defaultSearchType: defaultType,
+    );
+    if (source == 'watched' || source == 'favorite') {
+      config = config.copyWith(keyword: '', tags: []);
+    }
+    await localConfigService.write(
+      configKey: ConfigEnum.searchConfig,
+      subConfigKey: primaryKey,
+      value: jsonEncode(config),
+    );
+    return <String, dynamic>{
+      'ok': true,
+      'source': source,
+      'searchConfig': searchConfigToBridgeMap(config),
     };
   }
 
@@ -1354,6 +1581,32 @@ class NativeBridgeService {
       await searchHistoryService.deleteHistory(item);
     }
     return <String, dynamic>{'ok': matching.isNotEmpty};
+  }
+
+  Future<Map<String, dynamic>> _handleClearHistory() async {
+    await historyService.deleteAll();
+    return <String, dynamic>{'ok': true};
+  }
+
+  Future<Map<String, dynamic>> _handleDeleteHistoryItem(
+    Map<String, dynamic> args,
+  ) async {
+    final dynamic rawGid = args['gid'];
+    final int? gid = rawGid is num
+        ? rawGid.toInt()
+        : int.tryParse(rawGid?.toString() ?? '');
+    if (gid == null) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'gallery.deleteHistoryItem requires gid',
+      );
+    }
+    final String? readDate = args['readDate']?.toString();
+    final bool deleted = await historyService.delete(
+      gid,
+      readDate: (readDate != null && readDate.isNotEmpty) ? readDate : null,
+    );
+    return <String, dynamic>{'ok': deleted};
   }
 
   Future<Map<String, dynamic>> _handleSaveQuickSearch(
@@ -1929,6 +2182,185 @@ class NativeBridgeService {
       'gid': gid,
       'group': group,
     };
+  }
+
+  Future<String> _resolveArchivePageUrlForHH(Map<String, dynamic> args) async {
+    final String? direct = args['archivePageUrl']?.toString().trim();
+    if (direct != null && direct.isNotEmpty) {
+      return direct;
+    }
+    final String galleryUrl = _resolveGalleryUrl(args);
+    final ({GalleryDetail galleryDetails, String apikey}) parsed =
+        await ehRequest.requestDetailPage(
+      galleryUrl: galleryUrl,
+      thumbnailsPageIndex: 0,
+      parser: EHSpiderParser.detailPage2GalleryAndDetailAndApikey,
+    );
+    return parsed.galleryDetails.archivePageUrl;
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsGetHHInfo(
+    Map<String, dynamic> args,
+  ) async {
+    if (!userSetting.hasLoggedIn()) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required for H@H download',
+      );
+    }
+    final String archivePageUrl = await _resolveArchivePageUrlForHH(args);
+    final GalleryHHInfo hhInfo = await ehRequest.get<GalleryHHInfo>(
+      url: archivePageUrl,
+      parser: EHSpiderParser.archivePage2HHInfo,
+    );
+    return <String, dynamic>{
+      'archivePageUrl': archivePageUrl,
+      'gpCount': hhInfo.gpCount,
+      'creditCount': hhInfo.creditCount,
+      'archives': hhInfo.archives
+          .map(
+            (a) => <String, dynamic>{
+              'resolutionDesc': a.resolutionDesc,
+              'resolution': a.resolution,
+              'size': a.size,
+              'cost': a.cost,
+            },
+          )
+          .toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsStartHHDownload(
+    Map<String, dynamic> args,
+  ) async {
+    if (!userSetting.hasLoggedIn()) {
+      throw PlatformException(
+        code: 'AUTH_REQUIRED',
+        message: 'Login required for H@H download',
+      );
+    }
+    final String resolution = args['resolution']?.toString().trim() ?? '';
+    if (resolution.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.startHHDownload requires resolution',
+      );
+    }
+    final String archivePageUrl = await _resolveArchivePageUrlForHH(args);
+    final String result = await ehRequest.requestHHDownload<String>(
+      url: archivePageUrl,
+      resolution: resolution,
+      parser: EHSpiderParser.downloadHHPage2Result,
+    );
+    return <String, dynamic>{'ok': true, 'message': result};
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsGetTorrents(
+    Map<String, dynamic> args,
+  ) async {
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String? token = args['token']?.toString();
+    if (gid == null || token == null || token.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.getTorrents requires gid and token',
+      );
+    }
+    final List<GalleryTorrent> torrents =
+        await ehRequest.requestTorrentPage<List<GalleryTorrent>>(
+      gid,
+      token,
+      EHSpiderParser.torrentPage2GalleryTorrent,
+    );
+    final bool aria2Available = await torrentDownloadService.isAria2Available();
+    return <String, dynamic>{
+      'aria2Available': aria2Available,
+      'torrents': torrents
+          .map(
+            (GalleryTorrent t) => <String, dynamic>{
+              'title': t.title,
+              'postTime': t.postTime,
+              'size': t.size,
+              'seeds': t.seeds,
+              'peers': t.peers,
+              'downloads': t.downloads,
+              'uploader': t.uploader,
+              'torrentUrl': t.torrentUrl,
+              'magnetUrl': t.magnetUrl,
+              'outdated': t.outdated,
+            },
+          )
+          .toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsDownloadTorrentFile(
+    Map<String, dynamic> args,
+  ) async {
+    final String torrentUrl = args['torrentUrl']?.toString().trim() ?? '';
+    final String title = args['title']?.toString().trim() ?? '';
+    if (torrentUrl.isEmpty || title.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'details.downloadTorrentFile requires torrentUrl and title',
+      );
+    }
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final String filePath = await torrentDownloadService.downloadTorrentFile(
+      torrentUrl: torrentUrl,
+      title: title,
+      galleryId: gid,
+    );
+    return <String, dynamic>{'ok': true, 'filePath': filePath};
+  }
+
+  Future<Map<String, dynamic>> _handleDetailsDownloadTorrentContent(
+    Map<String, dynamic> args,
+  ) async {
+    final String title = args['title']?.toString().trim() ?? '';
+    final String? torrentUrl = args['torrentUrl']?.toString().trim();
+    final String? magnetUrl = args['magnetUrl']?.toString().trim();
+    if (title.isEmpty ||
+        ((torrentUrl == null || torrentUrl.isEmpty) &&
+            (magnetUrl == null || magnetUrl.isEmpty))) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message:
+            'details.downloadTorrentContent requires title and torrentUrl or magnetUrl',
+      );
+    }
+    final int? gid = (args['gid'] as num?)?.toInt();
+    final status = await torrentDownloadService.startTorrentContentDownload(
+      title: title,
+      torrentUrl: torrentUrl,
+      magnetUrl: magnetUrl,
+      galleryId: gid,
+    );
+    return <String, dynamic>{'ok': true, 'task': status.toBridgeMap()};
+  }
+
+  Future<Map<String, dynamic>> _handleTorrentListTasks() async {
+    final bool aria2Available = await torrentDownloadService.isAria2Available();
+    final tasks = await torrentDownloadService.listTasks();
+    return <String, dynamic>{
+      'aria2Available': aria2Available,
+      'tasks': tasks.map((t) => t.toBridgeMap()).toList(),
+    };
+  }
+
+  Future<Map<String, dynamic>> _handleTorrentControlTask(
+    Map<String, dynamic> args,
+  ) async {
+    final String gid = args['gid']?.toString().trim() ?? '';
+    final String action = args['action']?.toString().trim() ?? '';
+    if (gid.isEmpty || action.isEmpty) {
+      throw PlatformException(
+        code: 'INVALID_ARGS',
+        message: 'torrent.controlTask requires gid and action',
+      );
+    }
+    await torrentDownloadService.controlTask(gid, action);
+    return <String, dynamic>{'ok': true};
   }
 
   // ---------------------------------------------------------------------------

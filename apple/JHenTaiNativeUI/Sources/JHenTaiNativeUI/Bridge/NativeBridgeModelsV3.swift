@@ -288,6 +288,25 @@ public struct TagSetsResponse: Sendable, Equatable, Codable {
     public let tags: [TagSetEntryDTO]
 }
 
+public struct ImageLimitsDTO: Sendable, Equatable, Codable {
+    public let isDonator: Bool
+    public let currentConsumption: Int
+    public let totalLimit: Int
+    public let resetCost: Int
+
+    public init(
+        isDonator: Bool,
+        currentConsumption: Int,
+        totalLimit: Int,
+        resetCost: Int
+    ) {
+        self.isDonator = isDonator
+        self.currentConsumption = currentConsumption
+        self.totalLimit = totalLimit
+        self.resetCost = resetCost
+    }
+}
+
 // MARK: - Blocking Rules v3 DTOs
 
 public struct BlockingRuleDTO: Sendable, Equatable, Hashable, Codable, Identifiable {

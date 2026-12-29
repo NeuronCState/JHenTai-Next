@@ -34,18 +34,19 @@ void main() {
       await db.customSelect('SELECT 1').getSingle();
 
       final version = await db.customSelect('PRAGMA user_version').getSingle();
-      expect(version.data['user_version'], 27);
+      expect(version.data['user_version'], 28);
 
       final tables =
           await db
               .customSelect(
                 "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name IN ('smart_cache_stat', 'reader_bookmark')",
+                "AND name IN ('smart_cache_stat', 'reader_bookmark', 'gallery_history_daily')",
               )
               .get();
       expect(tables.map((row) => row.data['name']).toSet(), {
         'smart_cache_stat',
         'reader_bookmark',
+        'gallery_history_daily',
       });
 
       final imageColumns =

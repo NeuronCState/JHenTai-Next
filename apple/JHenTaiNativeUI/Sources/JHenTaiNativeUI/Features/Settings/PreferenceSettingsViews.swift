@@ -154,6 +154,7 @@ public struct PreferenceSettingsView: View {
 
             Section(l10n.t("settingSecGallery")) {
                 preferenceToggle("enableTagZHTranslation")
+                tagOrderOptimizationRow(l10n: l10n)
                 preferenceToggle("showAllGalleryTitles")
                 preferenceToggle("showComments")
             }
@@ -194,6 +195,102 @@ public struct PreferenceSettingsView: View {
             )
         )
         .disabled(values.isEmpty)
+    }
+
+    private func tagOrderOptimizationRow(l10n: JHL10n) -> some View {
+        let status = values["tagOrderOptimizationState"]?.stringValue ?? "idle"
+        let version = values["tagOrderOptimizationVersion"]?.stringValue ?? ""
+        let progress = values["tagOrderOptimizationProgress"]?.stringValue ?? ""
+        let isEnabled = values["enableTagZHSearchOrderOptimization"]?.boolValue ?? false
+
+        let subtitle: String = {
+            if status == "loading" {
+                return "\(l10n.t("downloadTagTranslationHint"))\(progress)"
+            }
+            if status == "success", !version.isEmpty {
+                return "\(l10n.t("version")): \(version)"
+            }
+            if status == "error" {
+                return l10n.t("downloadFailed")
+            }
+            return l10n.t("zhTagSearchOrderOptimizationHint")
+        }()
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l10n.t("zhTagSearchOrderOptimization"))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(status == "error" ? .red : .secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            if status == "loading" {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button {
+                    refreshTagOrderOptimization()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(values.isEmpty)
+            }
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { isEnabled },
+                    set: { next in
+                        let previous = values["enableTagZHSearchOrderOptimization"]
+                        SettingsWrite.commit(
+                            client: client,
+                            apply: { values["enableTagZHSearchOrderOptimization"] = .bool(next) },
+                            restore: { values["enableTagZHSearchOrderOptimization"] = previous },
+                            save: {
+                                try await client.updateDetailedSettingsSection(
+                                    "preference",
+                                    values: ["enableTagZHSearchOrderOptimization": .bool(next)]
+                                )
+                            }
+                        )
+                        if next && status != "success" {
+                            Task { await pollTagOrderOptimizationStatus() }
+                        }
+                    }
+                )
+            )
+            .labelsHidden()
+            .disabled(values.isEmpty)
+        }
+    }
+
+    private func refreshTagOrderOptimization() {
+        Task {
+            do {
+                _ = try await client.updateDetailedSettingsSection(
+                    "preference",
+                    values: ["refreshTagZHSearchOrderOptimization": .bool(true)]
+                )
+                await pollTagOrderOptimizationStatus()
+            } catch {
+                client.showLocalToast(error.localizedDescription)
+            }
+        }
+    }
+
+    private func pollTagOrderOptimizationStatus() async {
+        for _ in 0..<20 {
+            if let res = try? await client.getDetailedSettingsSection("preference") {
+                values = res.values
+                let state = res.values["tagOrderOptimizationState"]?.stringValue ?? "idle"
+                if state != "loading" {
+                    return
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+            if Task.isCancelled { return }
+        }
     }
 
     private func loadPreference() async {

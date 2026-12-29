@@ -8,6 +8,7 @@ import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/model/gallery.dart';
 import 'package:jhentai/src/model/gallery_comment.dart';
 import 'package:jhentai/src/model/gallery_detail.dart';
+import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
 import 'package:jhentai/src/model/gallery_history_model.dart';
 import 'package:jhentai/src/model/gallery_tag.dart';
 import 'package:jhentai/src/model/gallery_thumbnail.dart';
@@ -56,12 +57,17 @@ class NativeBridgeMethod {
 
   // Gallery & Search
   static const String galleryFetchList = 'gallery.fetchList';
+  static const String galleryFileSearch = 'gallery.fileSearch';
+  static const String galleryGetListFilter = 'gallery.getListFilter';
+  static const String gallerySaveListFilter = 'gallery.saveListFilter';
   static const String galleryGetQuickSearches = 'gallery.getQuickSearches';
   static const String galleryGetSearchHistory = 'gallery.getSearchHistory';
   static const String galleryGetTagSuggestions = 'gallery.getTagSuggestions';
   static const String galleryClearSearchHistory = 'gallery.clearSearchHistory';
   static const String galleryDeleteSearchHistoryItem =
       'gallery.deleteSearchHistoryItem';
+  static const String galleryClearHistory = 'gallery.clearHistory';
+  static const String galleryDeleteHistoryItem = 'gallery.deleteHistoryItem';
   static const String gallerySaveQuickSearch = 'gallery.saveQuickSearch';
   static const String galleryDeleteQuickSearch = 'gallery.deleteQuickSearch';
 
@@ -76,6 +82,15 @@ class NativeBridgeMethod {
   static const String detailsStartDownload = 'details.startDownload';
   static const String detailsStartArchiveDownload =
       'details.startArchiveDownload';
+  static const String detailsGetHHInfo = 'details.getHHInfo';
+  static const String detailsStartHHDownload = 'details.startHHDownload';
+  static const String detailsGetTorrents = 'details.getTorrents';
+  static const String detailsDownloadTorrentFile =
+      'details.downloadTorrentFile';
+  static const String detailsDownloadTorrentContent =
+      'details.downloadTorrentContent';
+  static const String torrentListTasks = 'torrent.listTasks';
+  static const String torrentControlTask = 'torrent.controlTask';
 
   // Reader (v2)
   static const String bookmarksListGalleries = 'bookmarks.listGalleries';
@@ -137,6 +152,8 @@ class NativeBridgeMethod {
   static const String ehGetTagSets = 'eh.getTagSets';
   static const String ehUpdateTagSet = 'eh.updateTagSet';
   static const String ehDeleteTagSet = 'eh.deleteTagSet';
+  static const String ehGetImageLimits = 'eh.getImageLimits';
+  static const String ehResetImageLimits = 'eh.resetImageLimits';
 
   // Blocking Rules (v3)
   static const String blockingGetRules = 'blocking.getRules';
@@ -312,7 +329,17 @@ Map<String, dynamic> galleryToBridgeMap(Gallery gallery) {
   };
 }
 
-Map<String, dynamic> galleryHistoryToBridgeMap(GalleryHistoryModel history) {
+Map<String, dynamic> galleryHistoryToBridgeMap(
+  GalleryHistoryModel history, {
+  DateTime? lastReadTime,
+  String? readDate,
+}) {
+  final bool hasValidTime =
+      lastReadTime != null && lastReadTime.millisecondsSinceEpoch > 0;
+  final String? resolvedReadDate =
+      (readDate != null && readDate.isNotEmpty)
+          ? readDate
+          : (hasValidTime ? formatHistoryReadDate(lastReadTime) : null);
   return <String, dynamic>{
     'gid': history.galleryUrl.gid,
     'token': history.galleryUrl.token,
@@ -332,6 +359,8 @@ Map<String, dynamic> galleryHistoryToBridgeMap(GalleryHistoryModel history) {
     'language': history.language,
     'uploader': history.uploader,
     'publishTime': history.publishTime,
+    'lastReadTime': hasValidTime ? lastReadTime.toIso8601String() : null,
+    'readDate': resolvedReadDate?.isEmpty == true ? null : resolvedReadDate,
     'isExpunged': history.isExpunged,
     'tags': history.tags
         .map((String rawTag) {

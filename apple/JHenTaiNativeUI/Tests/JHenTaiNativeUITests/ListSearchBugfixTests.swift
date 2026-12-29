@@ -176,7 +176,9 @@ struct ListSearchBugfixTests {
         GalleryStatusBroadcast.register(nav)
         let original = GalleryDTO(
             gid: 42, token: "t", galleryUrl: "https://e-hentai.org/g/42/t/",
-            title: "G", category: "Misc", coverUrl: "", rating: 3, hasRated: false, isFavorite: false
+            title: "G", category: "Misc", coverUrl: "", rating: 3, hasRated: false, isFavorite: false,
+            lastReadTime: "2026-12-08T08:15:00+08:00",
+            readDate: "2026-12-08"
         )
         GalleryStatusBroadcast.apply(gid: 42) { overlay in
             overlay.isFavorite = true
@@ -194,6 +196,8 @@ struct ListSearchBugfixTests {
         #expect(displayed.favoriteTagIndex == 2)
         #expect(displayed.favoriteTagName == "Slot")
         #expect(displayed.title == "G")
+        #expect(displayed.lastReadTime == "2026-12-08T08:15:00+08:00")
+        #expect(displayed.readDate == "2026-12-08")
     }
 
     @Test("Search scope picker excludes the local-only history source")
@@ -318,6 +322,155 @@ struct ListSearchBugfixTests {
         #expect(list.contains("navModel.clearGalleryStatusOverlays("))
         #expect(search.contains("navModel.clearGalleryStatusOverlays("))
         #expect(search.contains("SearchResultsRetention.keepsPreviousResults("))
+    }
+
+    @Test("History defaults to timeline mode and includes timeline only for history")
+    func historyTimelineListModeDefaults() {
+        let state = NativeBootstrapState(
+            themeMode: "system",
+            locale: "zh_CN",
+            hasLoggedIn: true,
+            site: "EH",
+            listMode: "waterfallFlowBig",
+            pageListMode: nil
+        )
+        #expect(state.galleryListMode(for: .history) == .timeline)
+        #expect(state.galleryListMode(for: .gallery) == .waterfallFlowBig)
+        #expect(NativeGalleryListMode.availableModes(for: .history).first == .timeline)
+        #expect(!NativeGalleryListMode.availableModes(for: .gallery).contains(.timeline))
+    }
+
+    @Test("History timeline groups per day and keeps same gallery across different days")
+    func historyTimelineGrouping() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12, minute: 0))!
+        let l10n = JHL10n(locale: "zh_CN")
+
+        let day8A = GalleryDTO(
+            gid: 101,
+            token: "aaa",
+            galleryUrl: "https://e-hentai.org/g/101/aaa/",
+            title: "Gallery A",
+            category: "Doujinshi",
+            coverUrl: "",
+            lastReadTime: "2026-12-08T08:15:00+08:00",
+            readDate: "2026-12-08"
+        )
+        let day8B = GalleryDTO(
+            gid: 102,
+            token: "bbb",
+            galleryUrl: "https://e-hentai.org/g/102/bbb/",
+            title: "Gallery B",
+            category: "Manga",
+            coverUrl: "",
+            lastReadTime: "2026-12-08T06:00:00+08:00",
+            readDate: "2026-12-08"
+        )
+        let day7A = GalleryDTO(
+            gid: 101,
+            token: "aaa",
+            galleryUrl: "https://e-hentai.org/g/101/aaa/",
+            title: "Gallery A",
+            category: "Doujinshi",
+            coverUrl: "",
+            lastReadTime: "2026-12-07T21:30:00+08:00",
+            readDate: "2026-12-07"
+        )
+        let unknown = GalleryDTO(
+            gid: 103,
+            token: "ccc",
+            galleryUrl: "https://e-hentai.org/g/103/ccc/",
+            title: "Unknown",
+            category: "Misc",
+            coverUrl: ""
+        )
+
+        let groups = HistoryTimelineGrouping.group(
+            galleries: [day8A, day8B, day7A, unknown],
+            l10n: l10n,
+            now: now,
+            calendar: calendar
+        )
+        #expect(groups.count == 3)
+        #expect(groups[0].dayKey == "2026-12-08")
+        #expect(groups[0].dateLabel == "今天 · 2026-12-08")
+        #expect(groups[0].items.count == 2)
+        #expect(groups[1].dayKey == "2026-12-07")
+        #expect(groups[1].dateLabel == "昨天 · 2026-12-07")
+        #expect(groups[1].items.count == 1)
+        #expect(groups[0].items[0].id != groups[1].items[0].id)
+        #expect(groups[2].dayKey == "unknown")
+        #expect(groups[2].dateLabel == "未知日期")
+        #expect(groups[2].items[0].timeText == "--:--")
+    }
+
+    @Test("GalleryDTO decodes with and without lastReadTime and readDate")
+    func galleryDTODecodeOptionalHistoryFields() throws {
+        let withFields = """
+        {"gid":1,"token":"a","galleryUrl":"https://e-hentai.org/g/1/a/","title":"T","category":"Misc","coverUrl":"","rating":4.0,"hasRated":false,"isFavorite":false,"publishTime":"","isExpunged":false,"tags":[],"lastReadTime":"2026-12-07T21:00:00+08:00","readDate":"2026-12-07"}
+        """
+        let decodedA = try JSONDecoder().decode(GalleryDTO.self, from: Data(withFields.utf8))
+        #expect(decodedA.lastReadTime == "2026-12-07T21:00:00+08:00")
+        #expect(decodedA.readDate == "2026-12-07")
+
+        let withoutFields = """
+        {"gid":2,"token":"b","galleryUrl":"https://e-hentai.org/g/2/b/","title":"T2","category":"Misc","coverUrl":"","rating":3.0,"hasRated":false,"isFavorite":false,"publishTime":"","isExpunged":false,"tags":[]}
+        """
+        let decodedB = try JSONDecoder().decode(GalleryDTO.self, from: Data(withoutFields.utf8))
+        #expect(decodedB.lastReadTime == nil)
+        #expect(decodedB.readDate == nil)
+    }
+
+    @Test("GalleryListView wires timeline dropdown, timeline fetch flag, and clear history alert")
+    func galleryListViewHistoryTimelineWiring() throws {
+        let list = try source("Views/GalleryListView.swift")
+        #expect(list.contains("NativeGalleryListMode.availableModes(for: source)"))
+        #expect(list.contains("timeline: source == .history ? isHistoryTimelineMode : nil"))
+        #expect(list.contains("client.clearHistory()"))
+        #expect(list.contains("l10n.t(\"clearHistoryHint\")"))
+        #expect(list.contains("HistoryTimelineView("))
+        #expect(list.contains("deleteHistoryGallery"))
+        #expect(list.contains("onDelete: source == .history"))
+    }
+
+    @Test("List filter request keeps saved tags and reloads when a restored snapshot used another filter")
+    func listFilterKeepsTagsAndInvalidatesStaleSnapshot() throws {
+        var filter = SearchFilterState()
+        filter.searchType = "watched"
+        filter.apply(searchConfig: [
+            "searchType": .string("watched"),
+            "minimumRating": .int(4),
+            "tags": .array([
+                .object([
+                    "namespace": .string("artist"),
+                    "key": .string("test artist"),
+                    "tagName": .string("Test Artist"),
+                ]),
+            ]),
+        ])
+        filter.searchType = "watched"
+        let config = filter.toSearchConfig(keyword: "", tags: filter.tags, includeHiddenFilters: true)
+        #expect(config["tags"] != nil)
+        #expect(SavedSearchTag.decodeJSON(config["tags"]).map(\.key) == ["test artist"])
+
+        let empty = ListFilterFingerprint.make(
+            SearchFilterState().toSearchConfig(keyword: "", tags: [], includeHiddenFilters: true)
+        )
+        let saved = ListFilterFingerprint.make(config)
+        #expect(!saved.isEmpty)
+        #expect(empty != saved)
+
+        let list = try source("Views/GalleryListView.swift")
+        #expect(list.contains("tags: effective.tags"))
+        #expect(!list.contains("tags: []"))
+        #expect(list.contains("lastLoadedFilterFingerprint == fingerprint"))
+        #expect(list.contains("lastLoadedFilterFingerprint != fingerprint"))
+
+        let collection = try source("Views/NativeGalleryCollection.swift")
+        #expect(collection.contains("GalleryDeleteContextMenu"))
+        #expect(collection.contains(".contextMenu"))
+        #expect(collection.contains("onDelete(gallery)"))
     }
 
     private func source(_ path: String) throws -> String {

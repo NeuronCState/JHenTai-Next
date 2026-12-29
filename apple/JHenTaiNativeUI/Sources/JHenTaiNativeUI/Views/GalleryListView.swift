@@ -1,5 +1,16 @@
 import SwiftUI
 
+enum ListFilterFingerprint {
+    static func make(_ config: [String: JSONValue]?) -> String {
+        guard let config else { return "" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(config),
+              let text = String(data: data, encoding: .utf8) else { return "" }
+        return text
+    }
+}
+
 /// Adaptive Gallery list/grid view supporting Home, Popular, Ranklist, Watched, Favorite, and History.
 @available(iOS 26.0, macOS 26.0, *)
 public struct GalleryListView: View {
@@ -21,14 +32,44 @@ public struct GalleryListView: View {
     @State private var pageGeneration = SearchRequestGeneration()
     @State private var selectedRanklist: RanklistType = .allTime
     @State private var selectedFavCat: Int? = nil
+    @State private var isConfirmingClearHistory: Bool = false
     @State private var lastLoadedFilterKey: String? = nil
+    @State private var lastLoadedFilterFingerprint: String? = nil
+    @State private var listFilter = SearchFilterState()
+    @State private var hasLoadedSavedFilter: Bool = false
+    @State private var filterRevision: Int = 0
+    @State private var isFilterSheetPresented: Bool = false
     /// Task id whose data is on screen; coming back to it must not reload the first page.
     @State private var loadedTaskID: String?
     @State private var scrollPosition = ScrollPosition()
     @State private var scrollTracker = GalleryListScrollTracker()
 
+    private var supportsSavedFilter: Bool {
+        source == .gallery || source == .watched || source == .favorite
+    }
+
+    private var activeListSearchConfig: [String: JSONValue]? {
+        guard supportsSavedFilter else { return nil }
+        var effective = listFilter
+        effective.searchType = source.rawValue
+        if source == .favorite {
+            effective.searchFavoriteCategoryIndex = selectedFavCat
+        }
+        return effective.toSearchConfig(keyword: "", tags: effective.tags, includeHiddenFilters: true)
+    }
+
+    /// Stable encoding of the filter that would be sent with the next list request.
+    private var currentFilterFingerprint: String {
+        ListFilterFingerprint.make(activeListSearchConfig)
+    }
+
+    private var isHistoryTimelineMode: Bool {
+        source == .history && listMode == .timeline
+    }
+
     private var filterKey: String {
-        "\(source.rawValue)-\(selectedRanklist.rawValue)-\(selectedFavCat.map(String.init) ?? "all")"
+        let modeKey = isHistoryTimelineMode ? "timeline" : "normal"
+        return "\(source.rawValue)-\(modeKey)-\(selectedRanklist.rawValue)-\(selectedFavCat.map(String.init) ?? "all")-f\(filterRevision)"
     }
 
     private var taskID: String { "\(filterKey)-\(sourceRefreshRevision)" }
@@ -61,6 +102,8 @@ public struct GalleryListView: View {
             _selectedRanklist = State(initialValue: snapshot.ranklist)
             _selectedFavCat = State(initialValue: snapshot.favCat)
             _lastLoadedFilterKey = State(initialValue: snapshot.filterKey)
+            _lastLoadedFilterFingerprint = State(initialValue: snapshot.filterFingerprint)
+            _filterRevision = State(initialValue: snapshot.filterRevision)
             _loadedTaskID = State(initialValue: snapshot.taskID)
             _scrollTracker = State(initialValue: GalleryListScrollTracker(restoring: snapshot))
         }
@@ -84,7 +127,9 @@ public struct GalleryListView: View {
                 hasMore: hasMore,
                 ranklist: selectedRanklist,
                 favCat: selectedFavCat,
-                scrollOffset: scrollTracker.offset
+                scrollOffset: scrollTracker.offset,
+                filterFingerprint: lastLoadedFilterFingerprint ?? currentFilterFingerprint,
+                filterRevision: filterRevision
             ),
             for: source
         )
@@ -138,14 +183,32 @@ public struct GalleryListView: View {
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 12) {
-                            NativeGalleryCollection(
-                                galleries: galleries.map(navModel.displayGallery),
-                                mode: listMode,
-                                onOpen: { navModel.openGallery($0) },
-                                onAppear: { triggerLoadMoreIfNeeded(current: $0) }
-                            )
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
+                            if isHistoryTimelineMode {
+                                HistoryTimelineView(
+                                    galleries: galleries.map(navModel.displayGallery),
+                                    l10n: l10n,
+                                    onOpen: { navModel.openGallery($0) },
+                                    onAppear: { triggerLoadMoreIfNeeded(current: $0) },
+                                    onDelete: { item in
+                                        Task { await deleteHistoryItem(item) }
+                                    }
+                                )
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                            } else {
+                                NativeGalleryCollection(
+                                    galleries: galleries.map(navModel.displayGallery),
+                                    mode: listMode,
+                                    l10n: l10n,
+                                    onOpen: { navModel.openGallery($0) },
+                                    onAppear: { triggerLoadMoreIfNeeded(current: $0) },
+                                    onDelete: source == .history
+                                        ? { gallery in Task { await deleteHistoryGallery(gallery) } }
+                                        : nil
+                                )
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                            }
 
                             if isLoadingMore {
                                 ProgressView()
@@ -241,6 +304,15 @@ public struct GalleryListView: View {
             #endif
             if showsListToolbar {
                 ToolbarItemGroup(placement: .automatic) {
+                    if source == .history {
+                        Button(role: .destructive) {
+                            isConfirmingClearHistory = true
+                        } label: {
+                            Label(l10n.t("deleteAll"), systemImage: "trash")
+                        }
+                        .disabled(galleries.isEmpty || isLoading)
+                    }
+
                     Button {
                         Task { await loadInitial(useCacheIfAvailable: false) }
                     } label: {
@@ -248,6 +320,19 @@ public struct GalleryListView: View {
                     }
                     .disabled(isLoading)
                     .symbolEffect(.rotate, isActive: isLoading)
+
+                    if supportsSavedFilter {
+                        Button {
+                            isFilterSheetPresented = true
+                        } label: {
+                            Label(
+                                l10n.t("filter"),
+                                systemImage: listFilter.hasActiveFilters(forScope: source.rawValue)
+                                    ? "line.3.horizontal.decrease.circle.fill"
+                                    : "line.3.horizontal.decrease.circle"
+                            )
+                        }
+                    }
 
                     Button {
                         navModel.isQuickSearchPresented = true
@@ -267,22 +352,70 @@ public struct GalleryListView: View {
                             }
                         }
                     )) {
-                        ForEach(NativeGalleryListMode.allCases) { mode in
+                        ForEach(NativeGalleryListMode.availableModes(for: source)) { mode in
                             Text(l10n.t(mode.titleKey)).tag(mode)
                         }
                     } label: {
-                        Label(l10n.t("pageListStyle"), systemImage: listMode.isList ? "list.bullet" : "square.grid.2x2")
+                        Label(
+                            l10n.t("pageListStyle"),
+                            systemImage: listMode == .timeline
+                                ? "calendar.day.timeline.left"
+                                : (listMode.isList ? "list.bullet" : "square.grid.2x2")
+                        )
                     }
                     .pickerStyle(.menu)
                 }
             }
         }
+        .alert(
+            l10n.t("deleteAll"),
+            isPresented: $isConfirmingClearHistory.gated(by: client.isLocked)
+        ) {
+            Button(l10n.t("cancel"), role: .cancel) {}
+            Button(l10n.t("deleteAll"), role: .destructive) {
+                Task { await clearAllHistory() }
+            }
+        } message: {
+            Text(l10n.t("clearHistoryHint"))
+        }
+        .sheet(isPresented: $isFilterSheetPresented.gated(by: client.isLocked)) {
+            SearchFilterSheet(
+                client: client,
+                filter: $listFilter,
+                lockSearchScope: true
+            ) {
+                isFilterSheetPresented = false
+                listFilter.searchType = source.rawValue
+                if source == .favorite {
+                    selectedFavCat = listFilter.searchFavoriteCategoryIndex
+                }
+                if let cfg = activeListSearchConfig {
+                    Task { _ = try? await client.saveListFilter(source: source, searchConfig: cfg) }
+                }
+                filterRevision += 1
+            }
+        }
         .onAppear { GalleryStatusBroadcast.register(navModel) }
         .onDisappear { saveSnapshot() }
         .task(id: taskID) {
+            if supportsSavedFilter && !hasLoadedSavedFilter {
+                if let saved = try? await client.getListFilter(source: source) {
+                    listFilter.apply(searchConfig: saved.searchConfig)
+                    listFilter.searchType = source.rawValue
+                    if source == .favorite && selectedFavCat == nil {
+                        selectedFavCat = listFilter.searchFavoriteCategoryIndex
+                    }
+                }
+                hasLoadedSavedFilter = true
+            }
             // Runs again on every return from a detail page or another sidebar item.
-            if loadedTaskID == taskID, !galleries.isEmpty { return }
-            if lastLoadedFilterKey != filterKey {
+            // Saved filters are applied above, so a restored snapshot must match that
+            // filter; otherwise the unfiltered pages would stay on screen.
+            let fingerprint = currentFilterFingerprint
+            if loadedTaskID == taskID, !galleries.isEmpty, lastLoadedFilterFingerprint == fingerprint {
+                return
+            }
+            if lastLoadedFilterKey != filterKey || lastLoadedFilterFingerprint != fingerprint {
                 galleries = []
                 nextGid = nil
                 hasMore = false
@@ -291,7 +424,7 @@ public struct GalleryListView: View {
                 scrollTracker.pendingOffset = nil
                 lastLoadedFilterKey = filterKey
             }
-            await loadInitial(useCacheIfAvailable: source != .history)
+            await loadInitial(useCacheIfAvailable: source != .history && filterRevision == 0)
         }
     }
 
@@ -301,10 +434,18 @@ public struct GalleryListView: View {
             HStack(spacing: 8) {
                 favFilterChip(title: l10n.t("allFavorites"), isSelected: selectedFavCat == nil) {
                     selectedFavCat = nil
+                    listFilter.searchFavoriteCategoryIndex = nil
+                    if hasLoadedSavedFilter, let cfg = activeListSearchConfig {
+                        Task { _ = try? await client.saveListFilter(source: source, searchConfig: cfg) }
+                    }
                 }
                 ForEach(0..<min(10, names.count), id: \.self) { idx in
                     favFilterChip(title: names[idx], isSelected: selectedFavCat == idx) {
                         selectedFavCat = idx
+                        listFilter.searchFavoriteCategoryIndex = idx
+                        if hasLoadedSavedFilter, let cfg = activeListSearchConfig {
+                            Task { _ = try? await client.saveListFilter(source: source, searchConfig: cfg) }
+                        }
                     }
                 }
             }
@@ -345,12 +486,15 @@ public struct GalleryListView: View {
                 pageIndex: source == .ranklist || source == .history ? 0 : nil,
                 ranklistType: source == .ranklist ? selectedRanklist : nil,
                 favcat: source == .favorite ? selectedFavCat : nil,
-                useCacheIfAvailable: useCacheIfAvailable
+                searchConfig: activeListSearchConfig,
+                useCacheIfAvailable: useCacheIfAvailable,
+                timeline: source == .history ? isHistoryTimelineMode : nil
             )
             guard refreshGeneration.accepts(generation), !Task.isCancelled else { return }
             _ = pageGeneration.begin()
-            galleries = response.galleries.uniqueGalleries()
+            galleries = deduplicated(response.galleries)
             loadedTaskID = requestedTaskID
+            lastLoadedFilterFingerprint = currentFilterFingerprint
             nextGid = response.nextGid
             pageIndex = 0
             hasMore = response.hasMore
@@ -400,11 +544,13 @@ public struct GalleryListView: View {
                 nextGid: nextGid,
                 pageIndex: (source == .ranklist || source == .history) ? nextPage : nil,
                 ranklistType: source == .ranklist ? selectedRanklist : nil,
-                favcat: source == .favorite ? selectedFavCat : nil
+                favcat: source == .favorite ? selectedFavCat : nil,
+                searchConfig: activeListSearchConfig,
+                timeline: source == .history ? isHistoryTimelineMode : nil
             )
             guard refreshGeneration.accepts(generation), pageGeneration.accepts(page),
                   !Task.isCancelled else { return }
-            let newItems = response.galleries.uniqueGalleries(excluding: Set(galleries.map(\.id)))
+            let newItems = deduplicated(response.galleries, excluding: galleries)
             galleries.append(contentsOf: newItems)
             nextGid = response.nextGid
             pageIndex = nextPage
@@ -414,6 +560,64 @@ public struct GalleryListView: View {
             guard refreshGeneration.accepts(generation), pageGeneration.accepts(page),
                   !Task.isCancelled else { return }
             loadMoreError = error.localizedDescription
+        }
+    }
+
+    private func deduplicated(_ items: [GalleryDTO], excluding existing: [GalleryDTO] = []) -> [GalleryDTO] {
+        if isHistoryTimelineMode {
+            var seen = Set(existing.map(HistoryTimelineGrouping.dedupeKey))
+            return items.filter { seen.insert(HistoryTimelineGrouping.dedupeKey(for: $0)).inserted }
+        }
+        return items.uniqueGalleries(excluding: Set(existing.map(\.id)))
+    }
+
+    private func clearAllHistory() async {
+        do {
+            let result = try await client.clearHistory()
+            if result.ok {
+                galleries = []
+                nextGid = nil
+                pageIndex = 0
+                hasMore = false
+                errorMessage = nil
+                loadMoreError = nil
+                navModel.clearListSnapshot(for: source)
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func deleteHistoryItem(_ item: HistoryTimelineItem) async {
+        do {
+            let result = try await client.deleteHistoryItem(gid: item.gallery.gid, readDate: item.readDate)
+            if result.ok {
+                galleries.removeAll { HistoryTimelineGrouping.dedupeKey(for: $0) == item.id }
+                if galleries.isEmpty {
+                    navModel.clearListSnapshot(for: source)
+                } else {
+                    saveSnapshot()
+                }
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    /// Normal history mode keeps one row per gallery, so delete by gid only.
+    private func deleteHistoryGallery(_ gallery: GalleryDTO) async {
+        do {
+            let result = try await client.deleteHistoryItem(gid: gallery.gid)
+            if result.ok {
+                galleries.removeAll { $0.gid == gallery.gid }
+                if galleries.isEmpty {
+                    navModel.clearListSnapshot(for: source)
+                } else {
+                    saveSnapshot()
+                }
+            }
+        } catch {
+            client.showLocalToast(error.localizedDescription)
         }
     }
 }

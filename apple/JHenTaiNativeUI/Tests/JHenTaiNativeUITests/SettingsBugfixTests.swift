@@ -157,4 +157,31 @@ struct SettingsBugfixTests {
         #expect(korean.t("bookmarks") != english.t("bookmarks"))
         #expect(korean.t("changeAppPassword") == "앱 비밀번호 변경")
     }
+
+    @Test func imageLimitsDTODecodesAndSettingsWireNewFeatures() throws {
+        let json = """
+        {"isDonator":true,"currentConsumption":42,"totalLimit":5000,"resetCost":20}
+        """
+        let limits = try JSONDecoder().decode(ImageLimitsDTO.self, from: Data(json.utf8))
+        #expect(limits.isDonator)
+        #expect(limits.currentConsumption == 42)
+        #expect(limits.totalLimit == 5000)
+        #expect(limits.resetCost == 20)
+
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let preference = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Features/Settings/PreferenceSettingsViews.swift"),
+            encoding: .utf8
+        )
+        #expect(preference.contains("enableTagZHSearchOrderOptimization"))
+        #expect(preference.contains("refreshTagZHSearchOrderOptimization"))
+
+        let eh = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Features/Settings/EHSettingsViews.swift"),
+            encoding: .utf8
+        )
+        #expect(eh.contains("client.getImageLimits()"))
+        #expect(eh.contains("client.resetImageLimits()"))
+    }
 }

@@ -270,4 +270,40 @@ void main() {
       expect(legacyDecoded.isCachedOnly, isFalse);
     });
   });
+
+  group('computeCacheExpiryCountdown', () {
+    test('returns null when cachedAt is unavailable', () {
+      expect(
+        computeCacheExpiryCountdown(
+          cachedAt: null,
+          retention: const Duration(days: 7),
+        ),
+        isNull,
+      );
+    });
+
+    test('computes rounded-up remaining days and expired state', () {
+      final DateTime now = DateTime(2026, 12, 29, 12, 0);
+      final fresh = computeCacheExpiryCountdown(
+        cachedAt: now.subtract(const Duration(hours: 12)),
+        retention: const Duration(days: 7),
+        now: now,
+      );
+      expect(fresh, (daysLeft: 7, expired: false));
+
+      final almost = computeCacheExpiryCountdown(
+        cachedAt: now.subtract(const Duration(days: 6, hours: 18)),
+        retention: const Duration(days: 7),
+        now: now,
+      );
+      expect(almost, (daysLeft: 1, expired: false));
+
+      final expired = computeCacheExpiryCountdown(
+        cachedAt: now.subtract(const Duration(days: 8)),
+        retention: const Duration(days: 7),
+        now: now,
+      );
+      expect(expired, (daysLeft: 0, expired: true));
+    });
+  });
 }

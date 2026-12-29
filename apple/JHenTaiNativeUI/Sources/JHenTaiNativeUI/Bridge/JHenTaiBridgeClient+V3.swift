@@ -109,6 +109,17 @@ public extension JHenTaiBridgeClient {
         return try box.decode(SimpleOKResponse.self)
     }
 
+    func getImageLimits() async throws -> ImageLimitsDTO {
+        let box = try await transport.invoke(method: "eh.getImageLimits", arguments: [:])
+        return try box.decode(ImageLimitsDTO.self)
+    }
+
+    @discardableResult
+    func resetImageLimits() async throws -> ImageLimitsDTO {
+        let box = try await transport.invoke(method: "eh.resetImageLimits", arguments: [:])
+        return try box.decode(ImageLimitsDTO.self)
+    }
+
     // MARK: - Blocking Rules v3 RPCs
 
     func getBlockingRules() async throws -> [BlockingRuleGroupDTO] {
@@ -709,6 +720,23 @@ public extension JHenTaiBridgeClient {
         let box = try await transport.invoke(
             method: "gallery.deleteSearchHistoryItem",
             arguments: ["rawKeyword": rawKeyword]
+        )
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func clearHistory() async throws -> SimpleOKResponse {
+        let box = try await transport.invoke(method: "gallery.clearHistory", arguments: [:])
+        return try box.decode(SimpleOKResponse.self)
+    }
+
+    @discardableResult
+    func deleteHistoryItem(gid: Int, readDate: String? = nil) async throws -> SimpleOKResponse {
+        var args: [String: any Sendable] = ["gid": gid]
+        if let readDate, !readDate.isEmpty { args["readDate"] = readDate }
+        let box = try await transport.invoke(
+            method: "gallery.deleteHistoryItem",
+            arguments: args
         )
         return try box.decode(SimpleOKResponse.self)
     }

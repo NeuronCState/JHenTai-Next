@@ -156,12 +156,15 @@ class LanUnifiedStateService extends GetxController
         payload.records,
       );
       final List<GalleryHistoryV2Data> galleries = <GalleryHistoryV2Data>[];
+      final List<GalleryHistoryDailyData> dailyGalleries =
+          <GalleryHistoryDailyData>[];
       final Set<String> updatedBookmarkGalleries = <String>{};
       for (final LanUnifiedRecord record in merged) {
         try {
           await _materializeRecord(
             record,
             galleries,
+            dailyGalleries,
             updatedBookmarkGalleries: updatedBookmarkGalleries,
           );
         } on Object catch (error) {
@@ -172,6 +175,9 @@ class LanUnifiedStateService extends GetxController
       }
       if (galleries.isNotEmpty) {
         await GalleryHistoryDao.batchReplaceHistory(galleries);
+      }
+      if (dailyGalleries.isNotEmpty) {
+        await GalleryHistoryDao.batchUpsertDailyHistory(dailyGalleries);
       }
       for (final String galleryKey in updatedBookmarkGalleries) {
         await _readerBookmarkService.load(galleryKey);
@@ -472,6 +478,24 @@ class LanUnifiedStateService extends GetxController
         ),
       );
     }
+    final List<GalleryHistoryDailyData> dailyHistories =
+        await _historyService.getLatest10000RawDailyHistory();
+    for (final GalleryHistoryDailyData daily in dailyHistories) {
+      records.add(
+        LanUnifiedRecord(
+          type: LanUnifiedRecordType.galleryHistory,
+          key: '${daily.gid}::${daily.readDate}',
+          updatedAt: _parseTime(daily.lastReadTime),
+          tombstone: false,
+          value: <String, dynamic>{
+            'gid': daily.gid,
+            'readDate': daily.readDate,
+            'jsonBody': daily.jsonBody,
+          },
+          sourceDeviceId: sourceDeviceId,
+        ),
+      );
+    }
     final List<LocalConfig> progress = await _localConfigService
         .readWithAllSubKeys(configKey: ConfigEnum.readIndexRecord);
     for (final LocalConfig item in progress) {
@@ -557,27 +581,65 @@ class LanUnifiedStateService extends GetxController
 
   Future<void> _materializeRecord(
     LanUnifiedRecord record,
-    List<GalleryHistoryV2Data> galleries, {
+    List<GalleryHistoryV2Data> galleries,
+    List<GalleryHistoryDailyData> dailyGalleries, {
     required Set<String> updatedBookmarkGalleries,
   }) async {
     if (record.type == LanUnifiedRecordType.galleryHistory) {
-      final int? gid = int.tryParse(record.key);
-      final String? jsonBody = record.value['jsonBody'] as String?;
-      if (gid == null || (jsonBody == null && !record.tombstone)) {
-        throw const FormatException('Invalid gallery history record');
-      }
-      if (record.tombstone) {
-        await GalleryHistoryDao.deleteHistory(gid);
+      final int sepIndex = record.key.indexOf('::');
+      if (sepIndex > 0) {
+        final int? gid = int.tryParse(record.key.substring(0, sepIndex));
+        final String readDate = record.key.substring(sepIndex + 2);
+        final String? jsonBody = record.value['jsonBody'] as String?;
+        if (gid == null ||
+            readDate.isEmpty ||
+            (jsonBody == null && !record.tombstone)) {
+          throw const FormatException('Invalid daily gallery history record');
+        }
+        if (record.tombstone) {
+          await GalleryHistoryDao.deleteDailyHistory(gid, readDate);
+        } else {
+          dailyGalleries.add(
+            GalleryHistoryDailyData(
+              gid: gid,
+              readDate: readDate,
+              jsonBody: jsonBody!,
+              lastReadTime: record.updatedAt.toLocal().toString(),
+            ),
+          );
+        }
       } else {
-        galleries.add(
-          GalleryHistoryV2Data(
-            gid: gid,
-            jsonBody: jsonBody!,
-            // Match HistoryService.record()'s local DateTime.toString() format
-            // so SQLite lexicographical ordering stays consistent across records.
-            lastReadTime: record.updatedAt.toLocal().toString(),
-          ),
-        );
+        final int? gid = int.tryParse(record.key);
+        final String? jsonBody = record.value['jsonBody'] as String?;
+        if (gid == null || (jsonBody == null && !record.tombstone)) {
+          throw const FormatException('Invalid gallery history record');
+        }
+        if (record.tombstone) {
+          await GalleryHistoryDao.deleteHistory(gid);
+        } else {
+          final DateTime localTime = record.updatedAt.toLocal();
+          final String timestamp = localTime.toString();
+          galleries.add(
+            GalleryHistoryV2Data(
+              gid: gid,
+              jsonBody: jsonBody!,
+              // Match HistoryService.record()'s local DateTime.toString() format
+              // so SQLite lexicographical ordering stays consistent across records.
+              lastReadTime: timestamp,
+            ),
+          );
+          final String readDate = formatHistoryReadDate(localTime);
+          if (readDate.isNotEmpty) {
+            dailyGalleries.add(
+              GalleryHistoryDailyData(
+                gid: gid,
+                readDate: readDate,
+                jsonBody: jsonBody,
+                lastReadTime: timestamp,
+              ),
+            );
+          }
+        }
       }
     } else if (record.type == LanUnifiedRecordType.readProgress) {
       if (record.tombstone) {

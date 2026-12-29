@@ -163,14 +163,14 @@ public struct PageListStyleSettingsView: View {
         JHSettingsForm {
             Section(l10n.t("defaultGalleryListMode")) {
                 Picker(l10n.t("defaultGalleryListMode"), selection: modeBinding(for: nil)) {
-                    modeOptions
+                    modeOptions(for: nil)
                 }
             }
             Section(l10n.t("pageListStyle")) {
                 ForEach(sources) { source in
                     Picker(l10n.sourceTitle(source), selection: modeBinding(for: source)) {
                         Text(l10n.t("global")).tag("global")
-                        modeOptions
+                        modeOptions(for: source)
                     }
                 }
             }
@@ -179,8 +179,8 @@ public struct PageListStyleSettingsView: View {
         .navigationTitle(l10n.t("pageListStyle"))
     }
 
-    private var modeOptions: some View {
-        ForEach(NativeGalleryListMode.allCases) { mode in
+    private func modeOptions(for source: GallerySource?) -> some View {
+        ForEach(NativeGalleryListMode.availableModes(for: source ?? .gallery)) { mode in
             Text(client.t(mode.titleKey)).tag(mode.rawValue)
         }
     }
