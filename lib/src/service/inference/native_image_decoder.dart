@@ -1,7 +1,7 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/services.dart';
 import 'package:image/image.dart' as image;
 
 /// Cross-platform native image decoder powered by Flutter's built-in C++ Skia
@@ -124,6 +124,14 @@ Future<
   })?
 >
 _decodeRgbaWithSkia(Uint8List bytes, {int? maxLongEdge}) async {
+  // `dart:ui` codecs (`ImmutableBuffer`, `ImageDescriptor`, `Codec`) rely on
+  // Flutter's root UI isolate (`UIDartState` / `tonic::DartWrappable`).
+  // Calling `ImmutableBuffer.dispose()` on a background `DartWorker` isolate
+  // crashes the process with SIGSEGV (`EXC_BAD_ACCESS` in
+  // `tonic::DartWrappable::ClearDartWrapper`). Guard via `RootIsolateToken`.
+  if (RootIsolateToken.instance == null) {
+    return null;
+  }
   int? targetWidth;
   int? targetHeight;
   int originalWidth = 0;

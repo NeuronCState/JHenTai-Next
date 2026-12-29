@@ -107,6 +107,30 @@ void main() {
       expect(decoded.height, 40);
     });
 
+    test('decodeImageFast and decodeRgbFast safely skip dart:ui in background isolates', () async {
+      final img.Image src = img.Image(width: 120, height: 80, numChannels: 3);
+      for (int y = 0; y < src.height; y++) {
+        for (int x = 0; x < src.width; x++) {
+          src.setPixelRgb(x, y, x * 2, y * 3, (x + y) & 0xff);
+        }
+      }
+      final Uint8List encoded = img.encodePng(src);
+      final ({int width, int height})? decoded = await Isolate.run(() async {
+        final img.Image? res = await decodeImageFast(encoded, maxLongEdge: 60);
+        if (res == null) {
+          return null;
+        }
+        return (width: res.width, height: res.height);
+      });
+      final Object? rgb = await Isolate.run(
+        () => decodeRgbFast(encoded, maxLongEdge: 60),
+      );
+      expect(decoded, isNotNull);
+      expect(decoded!.width, 60);
+      expect(decoded.height, 40);
+      expect(rgb, isNull);
+    });
+
     test('AudioPcmDecoder.resolveFfmpegExecutable finds bundled bin/ffmpeg', () async {
       final Directory tmp = Directory.systemTemp.createTempSync('jht_ffmpeg_');
       try {
