@@ -4220,6 +4220,52 @@ class LanSharingRuntime
           message,
           sessionArtifacts,
         );
+      } else if (operation == 'sync_permissions') {
+        final Map<String, dynamic> params = Map<String, dynamic>.from(
+          message['params'] as Map? ?? const {},
+        );
+        final List<dynamic> rawPerms =
+            params['permissions'] is List
+                ? params['permissions'] as List<dynamic>
+                : const <dynamic>[];
+        final bool peerIsLite =
+            trustService.discoveredPeers
+                .cast<LanDiscoveredPeer?>()
+                .firstWhere(
+                  (LanDiscoveredPeer? p) => p?.deviceId == deviceId,
+                  orElse: () => null,
+                )
+                ?.isLiteEdition ==
+            true;
+        final bool disableAi = isLiteEdition || peerIsLite;
+        final Set<LanSharePermission> parsed = <LanSharePermission>{};
+        for (final dynamic item in rawPerms) {
+          final String name = item?.toString().trim() ?? '';
+          for (final LanSharePermission perm in LanSharePermission.values) {
+            if (perm.name == name) {
+              if (!disableAi || !perm.isAiFeature) {
+                parsed.add(perm);
+              }
+              break;
+            }
+          }
+        }
+        if (parsed.isNotEmpty) {
+          await trustService.applySyncedPermissions(
+            deviceId,
+            parsed,
+            syncSelectionReviewed: true,
+          );
+        }
+        await channel.send(<String, dynamic>{
+          'type': 'response',
+          'id': requestId,
+          'op': operation,
+          'ok': parsed.isNotEmpty,
+          'data': <String, dynamic>{
+            'permissions': parsed.map((p) => p.name).toList(growable: false),
+          },
+        });
       } else if (operation == 'list_ai_models') {
         if (!_hasAnyPermission(deviceId, const {
           LanSharePermission.ocrCompute,
@@ -7661,6 +7707,7 @@ class _WebSocketLanPeerSession
         LanComputeArtifactSession,
         LanComputeSession,
         LanModelManagementSession,
+        LanPermissionSyncSession,
         LanEndpointSession,
         LanProbeableSession,
         LanTokenRotationSession {
@@ -8529,6 +8576,30 @@ class _WebSocketLanPeerSession
   }
 
   @override
+  Future<bool> pushSyncPermissions(Set<LanSharePermission> permissions) async {
+    if (_secureSession == null || permissions.isEmpty) {
+      return false;
+    }
+    final String reqId = 'sp${++_nextRequestId}';
+    final Future<bool> future = _pendingDownloads.register(
+      reqId,
+      timeoutValue: false,
+    );
+    _sendSecureRequest(
+      <String, dynamic>{
+        'type': 'request',
+        'id': reqId,
+        'op': 'sync_permissions',
+        'params': <String, dynamic>{
+          'permissions': permissions.map((p) => p.name).toList(growable: false),
+        },
+      },
+      onError: () => _pendingDownloads.complete(reqId, false),
+    );
+    return future;
+  }
+
+  @override
   Future<bool> requestDownloadModel({
     required String id,
     required String area,
@@ -9392,7 +9463,8 @@ class _WebSocketLanPeerSession
           op == 'push_account_pool' ||
           op == 'download_ai_model' ||
           op == 'delete_ai_model' ||
-          op == 'select_ai_model') {
+          op == 'select_ai_model' ||
+          op == 'sync_permissions') {
         _pendingDownloads.complete(id, false);
       }
       return;
@@ -9625,7 +9697,8 @@ class _WebSocketLanPeerSession
         op == 'push_account_pool' ||
         op == 'download_ai_model' ||
         op == 'delete_ai_model' ||
-        op == 'select_ai_model') {
+        op == 'select_ai_model' ||
+        op == 'sync_permissions') {
       _pendingDownloads.complete(id, true);
     }
   }

@@ -148,6 +148,7 @@ public enum NativeBridgeError: Error, LocalizedError, Sendable {
     private static let messageKeys: [String: String] = [
         "LITE_EDITION": "bridgeErrorLiteEdition",
         "LAN_HOST_REQUIRED": "bridgeErrorLanHostRequired",
+        "LAN_MODEL_REJECTED": "bridgeErrorLanModelRejected",
         "NOT_FOUND": "bridgeErrorNotFound",
         "INVALID_ARGS": "bridgeErrorInvalidArgs",
         "UNSUPPORTED": "bridgeErrorUnsupported",

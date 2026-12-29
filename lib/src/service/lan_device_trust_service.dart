@@ -219,6 +219,10 @@ abstract interface class LanComputeArtifactSession {
   Future<List<int>?> getComputeArtifact({required String hash});
 }
 
+abstract interface class LanPermissionSyncSession {
+  Future<bool> pushSyncPermissions(Set<LanSharePermission> permissions);
+}
+
 abstract interface class LanModelManagementSession {
   Future<List<Map<String, dynamic>>?> listRemoteModels();
 
@@ -2585,6 +2589,47 @@ class LanDeviceTrustService extends GetxController
       _retryAttempts.remove(deviceId);
       await disconnect(deviceId);
     }
+  }
+
+  Future<bool> pushSyncPermissions(
+    String deviceId,
+    Set<LanSharePermission> permissions,
+  ) async {
+    final LanPeerSession? session = _sessions[deviceId];
+    if (session is! LanPermissionSyncSession) {
+      return false;
+    }
+    try {
+      return await (session as LanPermissionSyncSession).pushSyncPermissions(
+        permissions,
+      );
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Updates persisted permissions from an authenticated peer's sync choice
+  /// without tearing down the active session that carried the request.
+  Future<void> applySyncedPermissions(
+    String deviceId,
+    Set<LanSharePermission> permissions, {
+    bool syncSelectionReviewed = true,
+  }) async {
+    final TrustedLanDevice? existing = deviceById(deviceId);
+    if (existing == null) {
+      return;
+    }
+    final TrustedLanDevice updated = existing.copyWith(
+      permissions: Set.unmodifiable(permissions),
+      syncSelectionReviewed: syncSelectionReviewed,
+    );
+    await _repository.updateDevice(updated);
+    _replaceDevice(updated);
+    log.info(
+      'LAN permissions synced from $deviceId: '
+      '${permissions.map((p) => p.name).join(',')}',
+    );
+    update([devicesChangedId, connectionId(deviceId)]);
   }
 
   /// Updates only the granted capability set. Revoking a capability closes

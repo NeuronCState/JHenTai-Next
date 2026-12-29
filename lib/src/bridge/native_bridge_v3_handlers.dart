@@ -2547,6 +2547,7 @@ class NativeBridgeV3Handlers {
         syncSelectionReviewed: true,
       );
       await lanDeviceTrustService.handlePeerDiscovered(peer, connectNow: true);
+      unawaited(lanDeviceTrustService.pushSyncPermissions(peerId, permissions));
       return <String, dynamic>{'ok': true};
     }
     await lanDeviceTrustService.trustDiscoveredDevice(
@@ -2554,6 +2555,9 @@ class NativeBridgeV3Handlers {
       permissions: permissions,
       syncSelectionReviewed: reviewSyncOptions,
     );
+    if (reviewSyncOptions) {
+      unawaited(lanDeviceTrustService.pushSyncPermissions(peerId, permissions));
+    }
     return <String, dynamic>{'ok': true};
   }
 
@@ -2638,6 +2642,14 @@ class NativeBridgeV3Handlers {
         requestId: matching.requestId,
         acceptInsecureLegacy: args['acceptInsecureLegacy'] == true,
       );
+      if (args['reviewSyncOptions'] == true && permissions.isNotEmpty) {
+        unawaited(
+          lanDeviceTrustService.pushSyncPermissions(
+            matching.peer.deviceId,
+            permissions,
+          ),
+        );
+      }
     } else {
       lanDeviceTrustService.declineIncomingPairing(
         matching.peer.deviceId,
@@ -3996,10 +4008,16 @@ class NativeBridgeV3Handlers {
   }
 
   /// Most often the host has not granted this device model management.
-  PlatformException _remoteModelRejected() => PlatformException(
-    code: 'LAN_MODEL_REJECTED',
-    message: 'lanModelRequestRejected'.tr,
-  );
+  PlatformException _remoteModelRejected() {
+    final String translated = 'lanModelRequestRejected'.tr;
+    return PlatformException(
+      code: 'LAN_MODEL_REJECTED',
+      message:
+          translated == 'lanModelRequestRejected'
+              ? 'The host declined. Allow "Model management" for this device on the host.'
+              : translated,
+    );
+  }
 
   Future<Map<String, dynamic>> handleAIDeleteModel(
     Map<String, dynamic> args,
