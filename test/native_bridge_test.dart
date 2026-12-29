@@ -1739,6 +1739,7 @@ void main() {
             errorMessage: code,
           );
           final page = await manager.getPageImage(args);
+          expect(translation.lastForce, isFalse);
           expect(page['filePath'], original.path);
           expect(page['isTranslated'], isFalse);
           expect(page['translationError'], code);
@@ -3095,6 +3096,66 @@ void main() {
         service.dispose();
       }
     });
+
+    test('reader forceRetranslate bypasses translation and inpainting cache without forceRefresh', () async {
+      final Directory dir = await Directory.systemTemp.createTemp(
+        'jhentai-retranslate-test-',
+      );
+      addTearDown(() async {
+        if (dir.existsSync()) {
+          await dir.delete(recursive: true);
+        }
+      });
+      await File(p.join(dir.path, 'page.jpg')).writeAsString('source');
+      final translation = _FixtureTranslation()
+        ..result = const ImageTranslationResult(
+          status: ImageTranslationStatus.success,
+          imageWidth: 100,
+          imageHeight: 100,
+          translatedText: '你好',
+          blocks: [
+            RecognizedTextBlock(
+              text: 'hello',
+              confidence: 1,
+              left: 0,
+              top: 0,
+              width: 10,
+              height: 10,
+            ),
+          ],
+        );
+      final repair = _FixtureInpainting()
+        ..path = p.join(dir.path, 'repaired.png')
+        ..embeddedPath = p.join(dir.path, 'embedded.png');
+      final manager = NativeReaderSessionManager(
+        imageResolver: NativeImageResolver(
+          cacheDirectoryProvider: () async => dir,
+        ),
+        translationService: translation,
+        inpaintingService: repair,
+        bookmarkLoader: (_) async => [],
+      );
+      final opened = await manager.openSession({
+        'source': 'local',
+        'localPath': dir.path,
+      });
+      final previousMode =
+          imageTranslationSetting.imageProcessingDisplayMode.value;
+      imageTranslationSetting.imageProcessingDisplayMode.value =
+          ImageProcessingDisplayMode.repairedBackgroundEmbeddedText;
+      addTearDown(() {
+        imageTranslationSetting.imageProcessingDisplayMode.value = previousMode;
+      });
+      await manager.getPageImage({
+        'sessionId': opened['sessionId'],
+        'pageIndex': 0,
+        'preferTranslation': true,
+        'forceRefresh': false,
+        'forceRetranslate': true,
+      });
+      expect(translation.lastForce, isTrue);
+      expect(repair.lastForce, isTrue);
+    });
   });
 }
 
@@ -3121,6 +3182,7 @@ class _FixtureTranslation extends ImageTranslationService {
   final started = Completer<String>();
   Completer<void>? pending;
   String? cancelledKey;
+  bool? lastForce;
 
   @override
   String get configurationKey => 'fixture';
@@ -3133,6 +3195,7 @@ class _FixtureTranslation extends ImageTranslationService {
     ImageTranslationRequest request, {
     bool force = false,
   }) async {
+    lastForce = force;
     final gate = pending;
     if (gate != null) {
       started.complete(request.cacheKey);
@@ -3151,6 +3214,7 @@ class _FixtureInpainting extends ImageInpaintingService {
   String? path;
   String? embeddedPath;
   ImageTranslationResult? receivedTranslation;
+  bool? lastForce;
 
   @override
   Future<InpaintingResult> detectAndRepair({
@@ -3161,6 +3225,7 @@ class _FixtureInpainting extends ImageInpaintingService {
     bool force = false,
     bool Function()? isCancelled,
   }) async {
+    lastForce = force;
     receivedTranslation = translation;
     return InpaintingResult(
       status: path == null ? InpaintingStatus.failed : InpaintingStatus.success,

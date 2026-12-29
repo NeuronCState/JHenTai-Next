@@ -143,4 +143,59 @@ void main() {
       ]),
     );
   });
+
+  test('Big-LaMa INT8 inpainting manifest pins verified ModelScope artifact', () {
+    final OnnxModelManifest manifest = OnnxModelStore.manifests.singleWhere(
+      (OnnxModelManifest item) =>
+          item.id == OnnxModelStore.bigLamaInt8InpaintManifestId,
+    );
+
+    expect(manifest.kind, 'inpaint');
+    expect(manifest.availableSources, <OnnxModelSource>[
+      OnnxModelSource.modelScope,
+    ]);
+    expect(manifest.files, hasLength(1));
+    expect(manifest.files.single.fileName, 'agit-sqrtmid.onnx');
+    expect(manifest.files.single.sizeBytes, 65722413);
+    expect(
+      manifest.files.single.sha256,
+      '5075643b6d700eb318994be7a7d6b350e44bf28a0631a25b66ce56f79c94d670',
+    );
+    expect(
+      OnnxModelStore.instance
+          .manifestsOfKind('inpaint')
+          .map((OnnxModelManifest item) => item.id),
+      containsAll(<String>[
+        OnnxModelStore.miganInpaintManifestId,
+        OnnxModelStore.bigLamaInt8InpaintManifestId,
+      ]),
+    );
+  });
+
+  test('Image-Adaptive 3D LUT manifest pins verified HF mirror files', () {
+    final OnnxModelManifest manifest = OnnxModelStore.manifests.singleWhere(
+      (OnnxModelManifest item) =>
+          item.id == OnnxModelStore.adaptive3dLutManifestId,
+    );
+
+    expect(manifest.kind, 'colorEnhancement');
+    expect(manifest.availableSources, <OnnxModelSource>[
+      OnnxModelSource.huggingFace,
+    ]);
+    expect(manifest.files, hasLength(2));
+    final OnnxModelFile classifier = manifest.files.singleWhere(
+      (f) => f.id == 'classifier',
+    );
+    final OnnxModelFile luts = manifest.files.singleWhere((f) => f.id == 'luts');
+    expect(classifier.sizeBytes, 1084765);
+    expect(
+      classifier.sha256,
+      '8f29f082017c1864de6757b1f180c5cae6c1bff087163926305c03db5a403de9',
+    );
+    expect(luts.sizeBytes, 1293756);
+    expect(
+      luts.sha256,
+      '6df8549b6e5ccce9a6f93ef1799b5b1020e7b4426746ddbc5ca17685046dbe2d',
+    );
+  });
 }

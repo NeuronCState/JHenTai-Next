@@ -121,6 +121,7 @@ public final class ReaderPerformanceGovernor: ObservableObject {
     }
 
     public func recordFrameDuration(ms: Double) {
+        let oldTier = tier
         if ms > Self.slowFrameThresholdMs {
             consecutiveSmoothFrames = 0
             consecutiveSlowFrames += 1
@@ -143,6 +144,18 @@ public final class ReaderPerformanceGovernor: ObservableObject {
         } else {
             // Neutral frame (between 18ms and 24ms) gently breaks streaks without flipping tiers.
             consecutiveSlowFrames = max(0, consecutiveSlowFrames - 1)
+        }
+        if tier != oldTier {
+            NativePerfMonitor.shared.logCustomEvent(
+                "READER_GOVERNOR",
+                details: String(
+                    format: "tier=%@->%@ lastFrameMs=%.1f prefetchRadius=%d",
+                    String(describing: oldTier),
+                    String(describing: tier),
+                    ms,
+                    prefetchRadius
+                )
+            )
         }
     }
 }

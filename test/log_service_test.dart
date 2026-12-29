@@ -20,6 +20,20 @@ void main() {
 
       await service.info('second');
       expect(await logDirectory.exists(), isTrue);
+
+      await service.perf('FRAME_HITCH test=true');
+      final List<File> files =
+          logDirectory.listSync().whereType<File>().toList();
+      final File perfFile = files.firstWhere(
+        (File f) => f.path.endsWith('_flutter_perf.log'),
+      );
+      final String perfContent = await perfFile.readAsString();
+      expect(perfContent, contains('pid:$pid'));
+      expect(perfContent, contains('iso:'));
+      expect(perfContent, contains('FRAME_HITCH test=true'));
+
+      await service.clear();
+      expect(await logDirectory.exists(), isFalse);
     } finally {
       await service.clear();
       if (await temp.exists()) {

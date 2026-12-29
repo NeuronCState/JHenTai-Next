@@ -58,6 +58,7 @@ public extension JHenTaiBridgeClient {
         preferSuperResolution: Bool = false,
         preferTranslation: Bool = false,
         forceRefresh: Bool = false,
+        forceRetranslate: Bool = false,
         requestGeneration: Int? = nil
     ) async throws -> ReaderPageImageDTO {
         var args: [String: any Sendable] = [
@@ -67,6 +68,9 @@ public extension JHenTaiBridgeClient {
             "preferTranslation": preferTranslation,
             "forceRefresh": forceRefresh,
         ]
+        if forceRetranslate {
+            args["forceRetranslate"] = true
+        }
         if let requestGeneration {
             args["requestGeneration"] = requestGeneration
         }
@@ -432,6 +436,15 @@ public extension JHenTaiBridgeClient {
     func refreshLocalGalleries() async throws -> RefreshLocalGalleriesResponse {
         let box = try await transport.invoke(method: "download.refreshLocalGalleries", arguments: [:])
         return try box.decode(RefreshLocalGalleriesResponse.self)
+    }
+
+    @discardableResult
+    func materializeCachedGallery(gid: Int) async throws -> Bool {
+        let box = try await transport.invoke(
+            method: "download.materializeCachedGallery",
+            arguments: ["gid": gid]
+        )
+        return (box.dictionary?["ok"] as? Bool) ?? false
     }
 
     func searchDownloads(

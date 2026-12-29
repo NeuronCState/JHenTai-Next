@@ -35,6 +35,7 @@ import 'package:jhentai/src/service/app_release_update/release_asset_matcher.dar
 import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
+import 'package:jhentai/src/service/cached_gallery_service.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/history_service.dart';
 import 'package:jhentai/src/service/image_translation_service.dart';
@@ -520,6 +521,7 @@ class NativeBridgeService {
           windowService.isSilentModeActive,
       'isOS26Plus': StyleSetting.isAppleOS26Plus,
       'isLiteEdition': isLiteEdition,
+      'logDirPath': log.logDirPath,
       'site': ehSetting.site.value,
       'listMode': styleSetting.listMode.value.name,
       'pageListMode': styleSetting.pageListMode
@@ -662,6 +664,8 @@ class NativeBridgeService {
         return readerSessionManager.setContinuousTranslation(args);
       case NativeBridgeMethod.readerPrepareTranslation:
         return readerSessionManager.prepareTranslation(args);
+      case NativeBridgeMethod.readerPredictColorLut:
+        return v3Handlers.handleReaderPredictColorLut(args);
       case NativeBridgeMethod.readerCancelPageLoad:
         return readerSessionManager.cancelPageLoad(args);
       case NativeBridgeMethod.readerExtractPageSpeechText:
@@ -706,6 +710,8 @@ class NativeBridgeService {
         return _handleDownloadRefreshLocalGalleries();
       case NativeBridgeMethod.downloadSearchDownloads:
         return _handleDownloadSearchDownloads(args);
+      case NativeBridgeMethod.downloadMaterializeCachedGallery:
+        return _handleDownloadMaterializeCachedGallery(args);
 
       // Settings
       case NativeBridgeMethod.settingsGetSnapshot:
@@ -2399,6 +2405,23 @@ class NativeBridgeService {
         )
         .toList();
 
+    List<Map<String, dynamic>> cachedGalleries = const <Map<String, dynamic>>[];
+    try {
+      await cachedGalleryService.refresh();
+      final Duration retention = networkSetting.effectiveCacheImageExpireDuration;
+      cachedGalleries =
+          cachedGalleryService.entries
+              .map(
+                (CachedGalleryEntry entry) => cachedGalleryToBridgeMap(
+                  entry,
+                  retention: retention,
+                ),
+              )
+              .toList();
+    } on Object {
+      // CachedGalleryService may not be initialized in isolated unit tests.
+    }
+
     final Set<String> groups = <String>{
       ...galleryDownloadService.allGroups,
       ...archiveDownloadService.allGroups,
@@ -2408,8 +2431,30 @@ class NativeBridgeService {
       'galleries': galleries,
       'archives': archives,
       'localGalleries': localGalleries,
+      'cachedGalleries': cachedGalleries,
       'groups': groups.toList(),
     };
+  }
+
+  Future<Map<String, dynamic>> _handleDownloadMaterializeCachedGallery(
+    Map<String, dynamic> args,
+  ) async {
+    final int gid = _requireGid(
+      args,
+      NativeBridgeMethod.downloadMaterializeCachedGallery,
+    );
+    CachedGalleryEntry? match =
+        cachedGalleryService.entries.firstWhereOrNull((e) => e.gid == gid);
+    if (match == null) {
+      await cachedGalleryService.refresh(force: true);
+      match =
+          cachedGalleryService.entries.firstWhereOrNull((e) => e.gid == gid);
+    }
+    if (match == null) {
+      return <String, dynamic>{'ok': false, 'gid': gid};
+    }
+    final bool ok = await cachedGalleryService.materializeGallery(match);
+    return <String, dynamic>{'ok': ok, 'gid': gid};
   }
 
   int _requireGid(Map<String, dynamic> args, String method) {

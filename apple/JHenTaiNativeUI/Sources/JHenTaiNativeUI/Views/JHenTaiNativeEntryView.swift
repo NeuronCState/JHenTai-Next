@@ -59,11 +59,17 @@ public struct JHenTaiNativeEntryView: View {
                     Task { await imageLoader.clearCache() }
                 }
                 .onDisappear {
+                    NativePerfMonitor.shared.stop()
                     Task { await imageLoader.invalidatePendingLoads() }
                 }
                 .onAppear {
+                    NativePerfMonitor.shared.configure(logDirectoryPath: bridgeClient.bootstrapState.logDirPath)
+                    NativePerfMonitor.shared.start()
                     bridgeClient.start()
                     onClientReady?(bridgeClient)
+                }
+                .onReceive(bridgeClient.$bootstrapState) { state in
+                    NativePerfMonitor.shared.configure(logDirectoryPath: state.logDirPath)
                 }
             } else {
                 let l10n = bridgeClient.l10n
@@ -339,11 +345,26 @@ public struct JHenTaiRootView: View {
         .animation(.easeInOut(duration: 0.20), value: client.isLocked)
         .animation(.easeInOut(duration: 0.24), value: navModel.activeReaderRequest?.id)
         .onChange(of: scenePhase) { _, newPhase in
+            NativePerfMonitor.shared.setActive(newPhase == .active)
             #if os(iOS)
             noteScenePhase(newPhase)
             #endif
             if newPhase == .active {
                 Task { await client.refreshLanStatus() }
+            }
+        }
+        .onChange(of: navModel.selectedDestination) { _, newDest in
+            if let req = navModel.activeReaderRequest {
+                NativePerfMonitor.shared.updateContext("reader:gid=\(req.gid.map(String.init) ?? "local")")
+            } else {
+                NativePerfMonitor.shared.updateContext("dest=\(newDest.rawValue)")
+            }
+        }
+        .onChange(of: navModel.activeReaderRequest?.id) { _, _ in
+            if let req = navModel.activeReaderRequest {
+                NativePerfMonitor.shared.updateContext("reader:gid=\(req.gid.map(String.init) ?? "local")")
+            } else {
+                NativePerfMonitor.shared.updateContext("dest=\(navModel.selectedDestination.rawValue)")
             }
         }
         #if os(iOS)

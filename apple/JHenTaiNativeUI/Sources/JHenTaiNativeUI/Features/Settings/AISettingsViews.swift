@@ -569,6 +569,15 @@ public struct ImageTranslationSettingsView: View {
                     }
 
                     if displayMode == "repairedBackgroundEmbeddedText" {
+                        let selectedInpaintModel = values["inpaintingModelId"]?.stringValue ?? "migan-pipeline-v2"
+                        Picker(
+                            l10n.t("inpaintingModel"),
+                            selection: stringBinding("inpaintingModelId", defaultValue: "migan-pipeline-v2")
+                        ) {
+                            Text(l10n.t("inpaintingModelMigan")).tag("migan-pipeline-v2")
+                            Text(l10n.t("inpaintingModelBigLamaInt8")).tag("biglama-int8")
+                        }
+
                         let inpaintingDetector = values["inpaintingDetectionEngine"]?.stringValue ?? "ctd"
                         Picker(
                             l10n.t("inpaintingDetector"),
@@ -585,10 +594,10 @@ public struct ImageTranslationSettingsView: View {
                         }
 
                         let inpaintModels = models.filter { model in
-                            guard model.area == "inpaint" else { return false }
+                            guard model.area == "inpaint" || model.area == "detection" else { return false }
                             let id = model.id.lowercased()
-                            if id.contains("migan") {
-                                return true
+                            if model.area == "inpaint" {
+                                return id == selectedInpaintModel.lowercased()
                             }
                             if inpaintingDetector == "ppocrV6DetSmall" {
                                 return id.contains("ppocr-v6-det")

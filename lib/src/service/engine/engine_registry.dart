@@ -293,9 +293,14 @@ class EngineRegistry {
     );
     final OnnxVisionInpaintingEngine miganInference =
         OnnxVisionInpaintingEngine(runner: visionRunner);
+    final OnnxVisionBigLamaInpaintingEngine bigLamaInference =
+        OnnxVisionBigLamaInpaintingEngine(runner: visionRunner);
     registerInpaint(
       inpaintEngine ??
           MiganOnnxInpaintEngineAdapter(resolver: () => miganInference),
+    );
+    registerInpaint(
+      BigLamaInt8OnnxInpaintEngineAdapter(resolver: () => bigLamaInference),
     );
     final OnnxModelCatalog onnxCatalog = OnnxModelCatalog();
     final OnnxModelDownloadManager onnxDownloads = OnnxModelDownloadManager();

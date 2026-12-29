@@ -184,4 +184,31 @@ struct SettingsBugfixTests {
         #expect(eh.contains("client.getImageLimits()"))
         #expect(eh.contains("client.resetImageLimits()"))
     }
+
+    @Test func downloadsMergesGalleriesAndLocalIntoOneSegment() throws {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            #expect(DownloadsView.Segment.allCases == [.galleries, .archives, .bookmarks])
+        }
+
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let downloads = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Views/DownloadsView.swift"),
+            encoding: .utf8
+        )
+        #expect(downloads.contains("localDeviceGalleries"))
+        #expect(!downloads.contains("case local = \"Local\""))
+    }
+
+    @Test func inpaintModelsFilterIncludesDetectionAreaForCtd() throws {
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let aiSettings = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Features/Settings/AISettingsViews.swift"),
+            encoding: .utf8
+        )
+        #expect(aiSettings.contains("model.area == \"inpaint\" || model.area == \"detection\""))
+        #expect(aiSettings.contains("inpaintingModelId"))
+        #expect(aiSettings.contains("biglama-int8"))
+    }
 }

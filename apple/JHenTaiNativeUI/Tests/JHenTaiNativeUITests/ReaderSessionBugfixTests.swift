@@ -252,6 +252,59 @@ struct ReaderSessionBugfixTests {
         #expect(merged.translatedImagePath == "/translated.png")
     }
 
+    @Test("forceRetranslate is forwarded from ReaderView through the bridge without forceRefresh")
+    func forceRetranslateBridgeForwarding() throws {
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let bridge = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Bridge/JHenTaiBridgeClient+V2.swift"),
+            encoding: .utf8
+        )
+        #expect(bridge.contains("forceRetranslate: Bool = false"))
+        #expect(bridge.contains("args[\"forceRetranslate\"] = true"))
+
+        let reader = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Features/Reader/ReaderView.swift"),
+            encoding: .utf8
+        )
+        #expect(reader.contains("forceRetranslate: retranslate"))
+        #expect(reader.contains("where index >= startPage"))
+        #expect(reader.contains("where page >= startPage"))
+    }
+
+    @Test("Adaptive 3D LUT cube builder and Core Image EDR switches are wired")
+    func adaptive3DLUTAndCoreImageEDR() throws {
+        let dim = ReaderColorEnhancer.lutDimension
+        let entries = dim * dim * dim
+        let basis = [Float](repeating: 0.5, count: 3 * 3 * entries)
+        let cubeData = try #require(
+            ReaderColorEnhancer.buildColorCubeData(basisLuts: basis, weights: [1.0, 0.0, 0.0])
+        )
+        #expect(cubeData.count == entries * 4 * MemoryLayout<Float>.stride)
+
+        let decoded = try JSONDecoder().decode(
+            Adaptive3DLUTPredictionDTO.self,
+            from: Data(#"{"ready":true,"weights":[0.6,0.3,0.1],"lutsPath":"/tmp/luts.bin"}"#.utf8)
+        )
+        #expect(decoded.ready)
+        #expect(decoded.weights == [0.6, 0.3, 0.1])
+
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let reader = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Features/Reader/ReaderView.swift"),
+            encoding: .utf8
+        )
+        #expect(reader.contains("Toggle(isOn: $enableAdaptive3DLUT)"))
+        #expect(reader.contains("Toggle(isOn: $enableCoreImageEDR)"))
+
+        let pageView = try String(
+            contentsOf: package.appendingPathComponent("Sources/JHenTaiNativeUI/Features/Reader/ZoomableReaderPageView.swift"),
+            encoding: .utf8
+        )
+        #expect(pageView.contains(".allowedDynamicRange(enableCoreImageEDR ? .high : .standard)"))
+    }
+
     @Test("Auto-turn stops on the final two-page spread instead of spinning forever")
     func autoTurnStopsOnFinalTwoPageSpread() {
         // totalPages 9 with cover-alone: last spread is [7, 8] (lead 7). A raw

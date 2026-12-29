@@ -7075,6 +7075,7 @@ class LanSharingRuntime
       if (_imageCacheDirectoryOverride == null) {
         smartCacheService.recordImageAccess(path.basename(file.path));
       }
+      unawaited(_scheduleHostNextPagesPrefetch(href));
       return LanSharedImage(
         image: image.toJson(),
         bytes: await file.readAsBytes(),
@@ -7106,6 +7107,7 @@ class LanSharingRuntime
             }
           }
           log.debug('LAN server mode cached: ${_canonicalImagePageKey(href)}');
+          unawaited(_scheduleHostNextPagesPrefetch(href));
           return LanSharedImage(image: image.toJson(), bytes: bytes);
         } on Object catch (error, stack) {
           log.warning('LAN server mode cache write failed: $error');
@@ -7115,6 +7117,90 @@ class LanSharingRuntime
     }
     log.debug('LAN image cache miss: ${_canonicalImagePageKey(href)}');
     return null;
+  }
+
+  final Set<String> _hostPrefetchInFlight = <String>{};
+
+  /// When acting as a LAN host, proactively fetch and cache the next 2 pages
+  /// of the gallery in the background so peer page turns hit disk immediately.
+  Future<void> _scheduleHostNextPagesPrefetch(String servedHref) async {
+    if (_imageCacheDirectoryOverride != null ||
+        (!advancedSetting.lanServerMode.value &&
+            !advancedSetting.lanActAsServer.value)) {
+      return;
+    }
+    final String? cacheDirectory = extendedImageDiskCacheDirectory;
+    if (cacheDirectory == null) {
+      return;
+    }
+    final GalleryImagePageUrl? parsed = GalleryImagePageUrl.tryParse(servedHref);
+    if (parsed == null) {
+      return;
+    }
+    final List<String> nextHrefs = <String>[];
+    for (final int offset in const <int>[1, 2]) {
+      final int targetPageNo = parsed.pageNo + offset;
+      for (final String key in _imagePageManifest.keys) {
+        final GalleryImagePageUrl? candidate = GalleryImagePageUrl.tryParse(key);
+        if (candidate != null &&
+            candidate.gid == parsed.gid &&
+            candidate.pageNo == targetPageNo) {
+          nextHrefs.add(key);
+          break;
+        }
+      }
+    }
+    for (final String nextHref in nextHrefs) {
+      if (!_hostPrefetchInFlight.add(nextHref)) {
+        continue;
+      }
+      unawaited(
+        _prefetchSingleHostImage(nextHref, cacheDirectory).whenComplete(
+          () => _hostPrefetchInFlight.remove(nextHref),
+        ),
+      );
+    }
+  }
+
+  Future<void> _prefetchSingleHostImage(
+    String href,
+    String cacheDirectory,
+  ) async {
+    try {
+      final GalleryImage? image = _imagePageManifest[href];
+      if (image == null) {
+        return;
+      }
+      final String effectiveUrl = effectiveEHImageUrl(image.url);
+      final File? existing = await findCompatibleImageCacheFile(
+        directory: cacheDirectory,
+        url: effectiveUrl,
+      );
+      if (existing != null) {
+        return;
+      }
+      final List<int>? bytes = await _downloadImageBytes(effectiveUrl);
+      if (bytes == null || bytes.isEmpty) {
+        return;
+      }
+      final String cacheKey = normalizedImageCacheKey(effectiveUrl);
+      final File target = File(path.join(cacheDirectory, cacheKey));
+      await target.parent.create(recursive: true);
+      final File temporary = File(
+        '${target.path}.lan-pre-${DateTime.now().microsecondsSinceEpoch}',
+      );
+      try {
+        await temporary.writeAsBytes(bytes, flush: true);
+        await temporary.rename(target.path);
+      } finally {
+        if (await temporary.exists()) {
+          await temporary.delete();
+        }
+      }
+      log.debug('LAN host prefetched: $href');
+    } on Object {
+      // Best-effort background prefetch.
+    }
   }
 
   /// Fetches an image's bytes over the network (used by server mode to pull a

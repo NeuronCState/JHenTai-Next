@@ -83,7 +83,8 @@ struct GalleryZoomNavigationTests {
         let lan = try source("Features/Settings/NetworkAndLanViews.swift")
         #expect(lan.contains("GalleryGridCard(gallery: gallery)\n                                .galleryZoomSource(id: gallery.id, cornerRadius: 18)"))
         let downloads = try source("Views/DownloadsView.swift")
-        #expect(downloads.contains("downloadedGalleryRow(item)\n                        .galleryZoomSource(id: item.id)"))
+        #expect(downloads.contains("downloadedGalleryRow(item)"))
+        #expect(downloads.contains(".galleryZoomSource(id: item.id)"))
 
         let modifier = try source("Environment/GalleryZoomEnvironment.swift")
         #expect(modifier.contains("@Environment(\\.galleryZoomNamespace)"))

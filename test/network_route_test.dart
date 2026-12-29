@@ -10,6 +10,7 @@ import 'package:jhentai/src/network/physical_network.dart';
 import 'package:jhentai/src/network/adaptive_concurrency.dart';
 import 'package:jhentai/src/network/fronted_certificate_verifier.dart';
 import 'package:jhentai/src/network/network_route.dart';
+import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/network/route_race.dart';
 import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/service/proxy_core/mihomo_core.dart';
@@ -684,6 +685,86 @@ void main() {
         answers[1].complete('second');
         clock.flushMicrotasks();
       });
+    });
+  });
+
+  group('ImageRouteService auto-demotion', () {
+    test('demotes failing, stalled, and consistently slow exits then recovers', () {
+      final service = ImageRouteService();
+      final DateTime t0 = DateTime(2026, 12, 29, 16, 0);
+
+      // Single fast success resets streak.
+      service.recordLaneOutcome(
+        'node-a',
+        ok: false,
+        elapsed: const Duration(seconds: 2),
+        now: t0,
+        replan: false,
+      );
+      expect(service.isDemoted('node-a', now: t0), isFalse);
+      service.recordLaneOutcome(
+        'node-a',
+        ok: true,
+        elapsed: const Duration(seconds: 1),
+        now: t0,
+        replan: false,
+      );
+      service.recordLaneOutcome(
+        'node-a',
+        ok: false,
+        elapsed: const Duration(seconds: 2),
+        now: t0,
+        replan: false,
+      );
+      expect(service.isDemoted('node-a', now: t0), isFalse);
+
+      // Second consecutive failure demotes immediately.
+      service.recordLaneOutcome(
+        'node-a',
+        ok: false,
+        elapsed: const Duration(seconds: 2),
+        now: t0,
+        replan: false,
+      );
+      expect(service.isDemoted('node-a', now: t0), isTrue);
+
+      // Single severe stall (>= 10s failure) demotes immediately.
+      service.recordLaneOutcome(
+        'node-b',
+        ok: false,
+        elapsed: const Duration(seconds: 12),
+        now: t0,
+        replan: false,
+      );
+      expect(service.isDemoted('node-b', now: t0), isTrue);
+
+      // Three consecutive slow images (>= 3.5s) demote.
+      for (int i = 0; i < 2; i++) {
+        service.recordLaneOutcome(
+          'node-c',
+          ok: true,
+          elapsed: const Duration(milliseconds: 4200),
+          now: t0,
+          replan: false,
+        );
+        expect(service.isDemoted('node-c', now: t0), isFalse);
+      }
+      service.recordLaneOutcome(
+        'node-c',
+        ok: true,
+        elapsed: const Duration(milliseconds: 4200),
+        now: t0,
+        replan: false,
+      );
+      expect(service.isDemoted('node-c', now: t0), isTrue);
+
+      // After cooldown expires, node recovers automatically.
+      final DateTime afterCooldown = t0.add(
+        ImageRouteService.demoteCooldown + const Duration(seconds: 1),
+      );
+      expect(service.isDemoted('node-a', now: afterCooldown), isFalse);
+      expect(service.isDemoted('node-b', now: afterCooldown), isFalse);
+      expect(service.isDemoted('node-c', now: afterCooldown), isFalse);
     });
   });
 }

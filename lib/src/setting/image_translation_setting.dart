@@ -129,6 +129,7 @@ class ImageTranslationSetting
       ImageProcessingDisplayMode.overlay.obs;
   final Rx<InpaintingDetectionEngine> inpaintingDetectionEngine =
       InpaintingDetectionEngine.ctd.obs;
+  final RxString inpaintingModelId = OnnxModelStore.miganInpaintManifestId.obs;
 
   /// Whether to auto-translate gallery titles and comments as they appear on
   /// screen. This currently requires Apple on-device translation, independent
@@ -249,6 +250,13 @@ class ImageTranslationSetting
               engine.name == config['inpaintingDetectionEngine'],
           orElse: () => InpaintingDetectionEngine.ctd,
         );
+    final Object? rawInpaintingModel = config['inpaintingModelId'];
+    if (rawInpaintingModel is String &&
+        (rawInpaintingModel == OnnxModelStore.miganInpaintManifestId ||
+            rawInpaintingModel ==
+                OnnxModelStore.bigLamaInt8InpaintManifestId)) {
+      inpaintingModelId.value = rawInpaintingModel;
+    }
     if (translatorEngine.value == ImageTranslationEngine.appleOnDevice) {
       contextBatchSize.value = ContextBatchSize.one;
     }
@@ -311,6 +319,7 @@ class ImageTranslationSetting
     'contextBatchSize': contextBatchSize.value.name,
     'imageProcessingDisplayMode': imageProcessingDisplayMode.value.name,
     'inpaintingDetectionEngine': inpaintingDetectionEngine.value.name,
+    'inpaintingModelId': inpaintingModelId.value,
     'autoTranslateGalleryText': autoTranslateGalleryText.value,
   });
 
@@ -459,6 +468,15 @@ class ImageTranslationSetting
     InpaintingDetectionEngine value,
   ) async {
     inpaintingDetectionEngine.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveInpaintingModelId(String value) async {
+    if (value != OnnxModelStore.miganInpaintManifestId &&
+        value != OnnxModelStore.bigLamaInt8InpaintManifestId) {
+      return;
+    }
+    inpaintingModelId.value = value;
     await saveBeanConfig();
   }
 

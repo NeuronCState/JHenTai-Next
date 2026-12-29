@@ -359,9 +359,24 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
             '[Route] image via ${route.id}: host=${uri.host}, ok=false, bytes=$bytes, elapsed=${elapsed.inMilliseconds}ms',
           );
         }
+        if (succeeded != null && route.id.startsWith('lane-')) {
+          final int? laneIndex = int.tryParse(route.id.substring(5));
+          if (laneIndex != null) {
+            onLaneOutcome?.call(
+              laneIndex,
+              ok: succeeded,
+              elapsed: elapsed,
+            );
+          }
+        }
       },
     );
   }
+
+  /// Optional observer invoked after each image request on a proxy lane so
+  /// slow or unstable exit nodes can be automatically rotated out.
+  void Function(int laneIndex, {required bool ok, required Duration elapsed})?
+  onLaneOutcome;
 
   void _startRoutePolling() {
     _routePoll?.cancel();

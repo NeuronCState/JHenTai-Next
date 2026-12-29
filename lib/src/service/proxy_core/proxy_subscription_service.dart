@@ -413,6 +413,8 @@ class ProxySubscriptionService extends ChangeNotifier
     notifyListeners();
   }
 
+  String? nodeNameForLane(int index) => _laneNodes[index];
+
   /// The provider may have removed nodes since the last check.
   void _offerExits(MihomoCore core) {
     final Set<String> known = <String>{
@@ -448,6 +450,20 @@ class ProxySubscriptionService extends ChangeNotifier
         throw const _Failure(ProxySubscriptionError.needsCheck);
       }
       _laneCore = core;
+      ehRequest.onLaneOutcome = (
+        int laneIndex, {
+        required bool ok,
+        required Duration elapsed,
+      }) {
+        final String? nodeName = _laneNodes[laneIndex];
+        if (nodeName != null) {
+          imageRouteService.recordLaneOutcome(
+            nodeName,
+            ok: ok,
+            elapsed: elapsed,
+          );
+        }
+      };
       _offerExits(core);
       await _applyLanes(core);
     } on Object {
@@ -631,6 +647,7 @@ class ProxySubscriptionService extends ChangeNotifier
       return;
     }
     _laneCore = null;
+    ehRequest.onLaneOutcome = null;
     _retestChecker?.cancel();
     _laneNodes.clear();
     imageRouteService.setExits(const <ProxyNodeResult>[]);

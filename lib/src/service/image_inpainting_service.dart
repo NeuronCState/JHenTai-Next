@@ -348,11 +348,20 @@ class ImageInpaintingService extends GetxController
     return result;
   }
 
+  String get _activeInpaintManifestId =>
+      imageTranslationSetting.inpaintingModelId.value ==
+              OnnxModelStore.bigLamaInt8InpaintManifestId
+          ? OnnxModelStore.bigLamaInt8InpaintManifestId
+          : OnnxModelStore.miganInpaintManifestId;
+
+  String get _activeInpaintEngineId =>
+      _activeInpaintManifestId == OnnxModelStore.bigLamaInt8InpaintManifestId
+          ? 'onnx-biglama-int8-inpaint'
+          : 'onnx-migan-inpaint';
+
   String get _inpaintModelFingerprint =>
-      engineRegistry.modelCatalog
-          .find(OnnxModelStore.miganInpaintManifestId)
-          ?.fingerprint ??
-      OnnxModelStore.miganInpaintManifestId;
+      engineRegistry.modelCatalog.find(_activeInpaintManifestId)?.fingerprint ??
+      _activeInpaintManifestId;
 
   Future<InpaintingResult> repair({
     required String requestKey,
@@ -421,7 +430,7 @@ class ImageInpaintingService extends GetxController
       return const InpaintingResult(status: InpaintingStatus.canceled);
     }
     final InpaintEngine? engine = engineRegistry.findInpaint(
-      'onnx-migan-inpaint',
+      _activeInpaintEngineId,
     );
     if (engine == null || !engine.isReady) {
       return _fail(requestKey, 'inpaint_not_ready', sourceHash: sourceHash);

@@ -172,9 +172,52 @@ class OnnxVisionWorker {
     required InferenceCancellationToken cancellationToken,
     required InferenceSessionSafetyConfig safetyConfig,
     InferenceProgressCallback? onProgress,
+  }) => _inpaintWithOp(
+    op: 'migan',
+    model: model,
+    providers: providers,
+    inputPath: inputPath,
+    outputPath: outputPath,
+    polygonMasks: polygonMasks,
+    cancellationToken: cancellationToken,
+    safetyConfig: safetyConfig,
+    onProgress: onProgress,
+  );
+
+  Future<void> inpaintBigLama({
+    required MiganOnnxModelInfo model,
+    required List<ort.OrtProvider> providers,
+    required String inputPath,
+    required String outputPath,
+    required List<PolygonMask> polygonMasks,
+    required InferenceCancellationToken cancellationToken,
+    required InferenceSessionSafetyConfig safetyConfig,
+    InferenceProgressCallback? onProgress,
+  }) => _inpaintWithOp(
+    op: 'biglama_int8',
+    model: model,
+    providers: providers,
+    inputPath: inputPath,
+    outputPath: outputPath,
+    polygonMasks: polygonMasks,
+    cancellationToken: cancellationToken,
+    safetyConfig: safetyConfig,
+    onProgress: onProgress,
+  );
+
+  Future<void> _inpaintWithOp({
+    required String op,
+    required MiganOnnxModelInfo model,
+    required List<ort.OrtProvider> providers,
+    required String inputPath,
+    required String outputPath,
+    required List<PolygonMask> polygonMasks,
+    required InferenceCancellationToken cancellationToken,
+    required InferenceSessionSafetyConfig safetyConfig,
+    InferenceProgressCallback? onProgress,
   }) async {
     await _invoke(
-      op: 'migan',
+      op: op,
       payload: <String, dynamic>{
         'modelPath': model.modelPath,
         'fingerprint': model.fingerprint,
@@ -532,6 +575,50 @@ class OnnxVisionIsolateRunner {
     );
   });
 
+  Future<void> inpaintBigLama({
+    required String inputPath,
+    required String outputPath,
+    required List<PolygonMask> polygonMasks,
+    required InferenceCancellationToken cancellationToken,
+    InferenceProgressCallback? onProgress,
+  }) => _queue.run(() async {
+    final String manifestId = OnnxModelStore.bigLamaInt8InpaintManifestId;
+    final MiganOnnxModelInfo model = _bigLamaModel();
+    final List<ort.OrtProvider> primaryProviders = inpaintingProviderResolver();
+    final InferenceSessionSafetyConfig primarySafety =
+        inpaintingSafetyConfigResolver(model.fingerprint);
+    final OnnxVisionWorker worker = await _ensureWorker();
+    await runOnnxWithCpuFallback<void>(
+      primaryProviders: primaryProviders,
+      primarySafetyConfig: primarySafety,
+      modelHash: model.fingerprint,
+      onAcceleratorStarted: onInpaintingCanaryStarted,
+      onAcceleratorSucceeded: onInpaintingCanarySucceeded,
+      onAcceleratorFailed: onInpaintingCanaryFailed,
+      resetAcceleratedSessions: worker.closeSessions,
+      isCancelledError: (Object error) => error is InferenceCancelledException,
+      throwIfCancelled: cancellationToken.throwIfCancelled,
+      attempt: ({required providers, required safetyConfig}) async {
+        cancellationToken.throwIfCancelled();
+        if (model.modelPath == null ||
+            !isModelReady(manifestId) ||
+            providers.isEmpty) {
+          throw InferenceNotReadyException(manifestId);
+        }
+        return worker.inpaintBigLama(
+          model: model,
+          providers: providers,
+          inputPath: inputPath,
+          outputPath: outputPath,
+          polygonMasks: polygonMasks,
+          cancellationToken: cancellationToken,
+          safetyConfig: safetyConfig,
+          onProgress: onProgress,
+        );
+      },
+    );
+  });
+
   Future<void> closeSessions() async {
     final OnnxVisionWorker? worker = _worker;
     if (worker != null) {
@@ -616,6 +703,46 @@ class OnnxVisionIsolateRunner {
       fingerprint: OnnxModelStore.instance.fingerprintOf(id) ?? '',
     );
   }
+
+  MiganOnnxModelInfo _bigLamaModel() {
+    final String id = OnnxModelStore.bigLamaInt8InpaintManifestId;
+    return MiganOnnxModelInfo(
+      modelPath: OnnxModelStore.instance.manifestFilePaths(id)?['model'],
+      fingerprint: OnnxModelStore.instance.fingerprintOf(id) ?? '',
+    );
+  }
+}
+
+/// [InpaintingInferenceEngine] implementation for Big-LaMa INT8 backed by
+/// [OnnxVisionIsolateRunner].
+class OnnxVisionBigLamaInpaintingEngine implements InpaintingInferenceEngine {
+  OnnxVisionBigLamaInpaintingEngine({required OnnxVisionIsolateRunner runner})
+    : _runner = runner;
+
+  final OnnxVisionIsolateRunner _runner;
+
+  @override
+  String get displayName => 'ONNX · Big-LaMa INT8 (Worker)';
+
+  @override
+  bool get isReady =>
+      _runner.isModelReady(OnnxModelStore.bigLamaInt8InpaintManifestId) &&
+      _runner.inpaintingProviderResolver().isNotEmpty;
+
+  @override
+  Future<void> inpaint({
+    required String inputPath,
+    required String outputPath,
+    required List<PolygonMask> polygonMasks,
+    InferenceCancellationToken? cancellationToken,
+    void Function(double progress)? onProgress,
+  }) => _runner.inpaintBigLama(
+    inputPath: inputPath,
+    outputPath: outputPath,
+    polygonMasks: polygonMasks,
+    cancellationToken: cancellationToken ?? InferenceCancellationToken(),
+    onProgress: onProgress,
+  );
 }
 
 /// [InpaintingInferenceEngine] implementation backed by [OnnxVisionIsolateRunner].
@@ -670,6 +797,7 @@ Future<void> onnxVisionWorkerMain((ui.RootIsolateToken, SendPort) args) async {
       case 'ppocr_det':
       case 'bubble':
       case 'migan':
+      case 'biglama_int8':
         final int id = message['id'] as int;
         final SendPort reply = message['reply'] as SendPort;
         final InferenceCancellationToken cancelToken =
@@ -843,7 +971,7 @@ Future<void> _handleVisionTask(
               .toList(growable: false),
         },
       });
-    } else if (op == 'migan') {
+    } else if (op == 'migan' || op == 'biglama_int8') {
       final List<PolygonMask> masks =
           ((message['masks'] as List?) ?? const <dynamic>[])
               .cast<Map<dynamic, dynamic>>()
@@ -862,17 +990,28 @@ Future<void> _handleVisionTask(
                 ),
               )
               .toList(growable: false);
-      final MiganOnnxInpaintingInferenceEngine engine =
-          MiganOnnxInpaintingInferenceEngine(
-            runtime: runtime,
-            providerResolver: () => providers,
-            safetyConfig: safetyConfig,
-            modelResolver:
-                () => MiganOnnxModelInfo(
-                  modelPath: modelPath,
-                  fingerprint: fingerprint,
-                ),
-          );
+      final InpaintingInferenceEngine engine =
+          op == 'biglama_int8'
+              ? BigLamaInt8OnnxInpaintingInferenceEngine(
+                runtime: runtime,
+                providerResolver: () => providers,
+                safetyConfig: safetyConfig,
+                modelResolver:
+                    () => MiganOnnxModelInfo(
+                      modelPath: modelPath,
+                      fingerprint: fingerprint,
+                    ),
+              )
+              : MiganOnnxInpaintingInferenceEngine(
+                runtime: runtime,
+                providerResolver: () => providers,
+                safetyConfig: safetyConfig,
+                modelResolver:
+                    () => MiganOnnxModelInfo(
+                      modelPath: modelPath,
+                      fingerprint: fingerprint,
+                    ),
+              );
       await engine.inpaint(
         inputPath: message['inputPath'] as String,
         outputPath: message['outputPath'] as String,

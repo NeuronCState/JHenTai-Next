@@ -314,7 +314,8 @@ class _DartJob extends DownloadJob {
         response.headers.value(HttpHeaders.contentRangeHeader),
       );
       discardResponse(response);
-      return response.statusCode == HttpStatus.partialContent
+      return (response.statusCode == HttpStatus.partialContent ||
+              (response.statusCode == HttpStatus.ok && range?.total != null))
           ? range?.total
           : null;
     } on DownloadInterrupted {
@@ -534,10 +535,14 @@ class _DartJob extends DownloadJob {
           !_ignoreValidators &&
           sameResource &&
           state.validator.differsFrom(validator);
-      if (status == HttpStatus.partialContent) {
-        final ContentRange? got = ContentRange.parse(
-          response.headers.value(HttpHeaders.contentRangeHeader),
-        );
+      final ContentRange? got =
+          (status == HttpStatus.partialContent || status == HttpStatus.ok)
+              ? ContentRange.parse(
+                response.headers.value(HttpHeaders.contentRangeHeader),
+              )
+              : null;
+      if (status == HttpStatus.partialContent ||
+          (status == HttpStatus.ok && got != null)) {
         if (got == null || got.start != offset) {
           throw const _Retry(DownloadNetworkException('bad Content-Range'));
         }

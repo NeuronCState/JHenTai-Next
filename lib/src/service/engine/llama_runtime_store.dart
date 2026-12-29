@@ -287,8 +287,10 @@ class LlamaRuntimeStore {
         'llama.cpp runtime download failed: HTTP ${error.statusCode}',
         uri: selected.url,
       );
-    } on DownloadChecksumException {
-      throw StateError('llama.cpp runtime SHA-256 mismatch.');
+    } on DownloadChecksumException catch (error) {
+      throw StateError(
+        'llama.cpp runtime integrity check failed: ${error.message}',
+      );
     } on DownloadException catch (error) {
       throw StateError('llama.cpp runtime download failed: ${error.message}');
     } finally {

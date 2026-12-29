@@ -976,18 +976,33 @@ class InferenceService extends GetxController
                 InferenceProbeTensor(<int>[1, 3, bubble, bubble]),
               ],
             ),
-      InferenceDomain.inpainting => target(
-        OnnxModelStore.miganInpaintManifestId,
-        'model',
-        const <InferenceProbeTensor>[
-          InferenceProbeTensor(
-            <int>[1, 3, 512, 512],
-            name: 'image',
-            uint8: true,
-          ),
-          InferenceProbeTensor(<int>[1, 1, 512, 512], name: 'mask', uint8: true),
-        ],
-      ),
+      InferenceDomain.inpainting =>
+        imageTranslationSetting.inpaintingModelId.value ==
+                OnnxModelStore.bigLamaInt8InpaintManifestId
+            ? target(
+              OnnxModelStore.bigLamaInt8InpaintManifestId,
+              'model',
+              const <InferenceProbeTensor>[
+                InferenceProbeTensor(<int>[1, 3, 512, 512], name: 'image'),
+                InferenceProbeTensor(<int>[1, 1, 512, 512], name: 'mask'),
+              ],
+            )
+            : target(
+              OnnxModelStore.miganInpaintManifestId,
+              'model',
+              const <InferenceProbeTensor>[
+                InferenceProbeTensor(
+                  <int>[1, 3, 512, 512],
+                  name: 'image',
+                  uint8: true,
+                ),
+                InferenceProbeTensor(
+                  <int>[1, 1, 512, 512],
+                  name: 'mask',
+                  uint8: true,
+                ),
+              ],
+            ),
     };
   }
 
@@ -1046,7 +1061,8 @@ class InferenceService extends GetxController
     InferenceDomain.ocr => imageTranslationSetting.onnxModelId.value,
     InferenceDomain.superResolution => superResolutionSetting.onnxModelId.value,
     InferenceDomain.detection => OnnxModelStore.ctdDetectionManifestId,
-    InferenceDomain.inpainting => OnnxModelStore.miganInpaintManifestId,
+    InferenceDomain.inpainting =>
+      imageTranslationSetting.inpaintingModelId.value,
   };
 
   List<String> _modelPathsFor(InferenceDomain domain) {

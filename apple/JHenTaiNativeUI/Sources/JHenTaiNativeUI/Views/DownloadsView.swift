@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Segmented Downloads manager (Galleries / Archives / Local) with live progress updates,
+/// Segmented Downloads manager (Galleries + Local + LAN / Archives / Bookmarks) with live progress updates,
 /// group filters, pause/resume/retry/redownload/delete/move-group actions, local refresh,
 /// Reader launch, and dedicated `DownloadSearchView`.
 @available(iOS 26.0, macOS 26.0, *)
@@ -8,7 +8,6 @@ public struct DownloadsView: View {
     public enum Segment: String, CaseIterable, Identifiable {
         case galleries = "Galleries"
         case archives = "Archives"
-        case local = "Local"
         case bookmarks = "Bookmarks"
 
         public var id: String { rawValue }
@@ -66,6 +65,7 @@ public struct DownloadsView: View {
     @State private var pendingDeleteGallery: DownloadedGalleryDTO?
     @State private var pendingReDownloadGallery: DownloadedGalleryDTO?
     @State private var pendingDeleteArchive: DownloadedArchiveDTO?
+    @State private var materializingCachedGids: Set<Int> = []
 
     public init(client: JHenTaiBridgeClient, navModel: JHenTaiNavigationModel) {
         self.client = client
@@ -80,7 +80,6 @@ public struct DownloadsView: View {
             Picker(l10n.t("download"), selection: $segment) {
                 Text(l10n.t("galleries")).tag(Segment.galleries)
                 Text(l10n.t("archives")).tag(Segment.archives)
-                Text(l10n.t("local")).tag(Segment.local)
                 Text(l10n.t("bookmarks")).tag(Segment.bookmarks)
             }
             .pickerStyle(.segmented)
@@ -149,6 +148,18 @@ public struct DownloadsView: View {
                                         Text(l10n.t("downloadReadFilter_\(filter.rawValue)")).tag(filter)
                                     }
                                 }
+                                if !summary.localGalleries.isEmpty {
+                                    Picker(l10n.t("sortBy"), selection: $localSort) {
+                                        Text(l10n.t("sortByName")).tag(LocalSort.name)
+                                        Text(l10n.t("sortByLastModified")).tag(LocalSort.lastModified)
+                                    }
+                                }
+                                Button {
+                                    Task { await refreshLocal() }
+                                } label: {
+                                    Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
+                                }
+                                .disabled(isRefreshingLocal)
                             }
 
                             if !groups.isEmpty {
@@ -168,26 +179,6 @@ public struct DownloadsView: View {
                                     : "line.3.horizontal.decrease.circle.fill"
                             )
                         }
-                    } else if segment == .local {
-                        Menu {
-                            Picker(l10n.t("sortBy"), selection: $localSort) {
-                                Text(l10n.t("sortByName")).tag(LocalSort.name)
-                                Text(l10n.t("sortByLastModified")).tag(LocalSort.lastModified)
-                            }
-                        } label: {
-                            Label(l10n.t("sortBy"), systemImage: "arrow.up.arrow.down")
-                        }
-                        Button {
-                            Task { await refreshLocal() }
-                        } label: {
-                            if isRefreshingLocal {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Label(l10n.t("scanLocalGalleries"), systemImage: "arrow.clockwise")
-                            }
-                        }
-                        .disabled(isRefreshingLocal)
                     }
                 }
             }
@@ -240,7 +231,7 @@ public struct DownloadsView: View {
         }
         .task { await loadSummary() }
         .task(id: segment) {
-            if segment == .local { await loadLanGalleries() }
+            if segment == .galleries { await loadLanGalleries() }
             if segment == .bookmarks { await loadBookmarkGalleries() }
         }
         .onReceive(client.$lastSettingsChange) { change in
@@ -250,7 +241,7 @@ public struct DownloadsView: View {
             lanEnabled = false
             hasTrustedLanPeers = false
             lanError = false
-            if segment == .local { Task { await loadLanGalleries() } }
+            if segment == .galleries { Task { await loadLanGalleries() } }
         }
         .onChange(of: navModel.activeReaderRequest?.id) { _, requestID in
             guard requestID == nil else { return }
@@ -267,13 +258,22 @@ public struct DownloadsView: View {
         let l10n = client.l10n
         switch segment {
         case .galleries:
-            let items = sortedGalleries(summary.galleries.filter { item in
+            let downloadedItems = sortedGalleries(summary.galleries.filter { item in
                 guard selectedGroup == nil || item.group == selectedGroup else { return false }
                 guard readFilter != .all else { return true }
                 let status = client.liveDownloadProgress(kind: "gallery", gid: item.gid, summaryStatus: item.status)?.status ?? item.status
                 return status == "downloaded" && ((item.readIndex != nil) == (readFilter == .read))
             })
-            if items.isEmpty {
+            let localItems = summary.localGalleries.sorted { lhs, rhs in
+                let left = lhs.modifiedMillis ?? 0
+                let right = rhs.modifiedMillis ?? 0
+                if localSort == .lastModified && left != right { return left > right }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
+            let cachedItems = summary.cachedGalleries ?? []
+            let hasOtherSections = !localItems.isEmpty || !cachedItems.isEmpty || !lanGroups.isEmpty || lanError
+
+            if downloadedItems.isEmpty && localItems.isEmpty && cachedItems.isEmpty && lanGroups.isEmpty && !lanError {
                 ScrollView {
                     ContentUnavailableView(
                         l10n.t("noDownloadedGalleries"),
@@ -282,42 +282,137 @@ public struct DownloadsView: View {
                     )
                     .padding(.top, 48)
                 }
-                .refreshable { await loadSummary() }
-            } else {
-                List(items) { item in
-                    downloadedGalleryRow(item)
-                        .galleryZoomSource(id: item.id)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            navModel.openReader(
-                                ReaderLaunchRequest(
-                                    source: .downloaded,
-                                    gid: item.gid,
-                                    token: item.token,
-                                    title: item.title,
-                                    pageCount: item.pageCount
-                                )
-                            )
-                        }
-                        .contextMenu {
-                            galleryContextMenu(item)
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                pendingDeleteGallery = item
-                            } label: {
-                                Label(l10n.t("delete"), systemImage: "trash")
-                            }
-                            Button {
-                                customGroupName = item.group
-                                moveGroupTarget = item
-                            } label: {
-                                Label(l10n.t("group"), systemImage: "folder")
-                            }
-                            .tint(.indigo)
-                        }
+                .refreshable {
+                    await loadSummary()
+                    await loadLanGalleries()
                 }
-                .refreshable { await loadSummary() }
+            } else {
+                List {
+                    if !downloadedItems.isEmpty {
+                        Section {
+                            ForEach(downloadedItems) { item in
+                                downloadedGalleryRow(item)
+                                    .galleryZoomSource(id: item.id)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        navModel.openReader(
+                                            ReaderLaunchRequest(
+                                                source: .downloaded,
+                                                gid: item.gid,
+                                                token: item.token,
+                                                title: item.title,
+                                                pageCount: item.pageCount
+                                            )
+                                        )
+                                    }
+                                    .contextMenu {
+                                        galleryContextMenu(item)
+                                    }
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        Button(role: .destructive) {
+                                            pendingDeleteGallery = item
+                                        } label: {
+                                            Label(l10n.t("delete"), systemImage: "trash")
+                                        }
+                                        Button {
+                                            customGroupName = item.group
+                                            moveGroupTarget = item
+                                        } label: {
+                                            Label(l10n.t("group"), systemImage: "folder")
+                                        }
+                                        .tint(.indigo)
+                                    }
+                            }
+                        } header: {
+                            if hasOtherSections {
+                                Text("\(l10n.t("galleries")) (\(downloadedItems.count))")
+                            }
+                        }
+                    }
+
+                    if !localItems.isEmpty {
+                        Section("\(l10n.t("localDeviceGalleries")) (\(localItems.count))") {
+                            ForEach(localItems) { item in
+                                Button {
+                                    navModel.openReader(ReaderLaunchRequest(
+                                        source: .local, localPath: item.path,
+                                        title: item.title, pageCount: item.pageCount
+                                    ))
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        EHNativeImage(url: nil, localPath: item.coverPath, maxPixelSize: 220)
+                                            .frame(width: 64, height: 90)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                            Text(item.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                        .foregroundStyle(.primary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if !cachedItems.isEmpty {
+                        Section("\(l10n.t("cachedGalleries")) (\(cachedItems.count))") {
+                            ForEach(cachedItems) { item in
+                                cachedGalleryRow(item)
+                            }
+                        }
+                    }
+
+                    ForEach(lanGroups) { group in
+                        Section("\(client.t("lanSharedGalleries")) · \(group.name)") {
+                            ForEach(group.galleries) { gallery in
+                                Button {
+                                    navModel.openReader(ReaderLaunchRequest(
+                                        source: .lan, sourceDeviceId: gallery.sourceDeviceId ?? group.id,
+                                        gid: gallery.gid, token: gallery.token, galleryUrl: gallery.galleryUrl,
+                                        title: gallery.title, pageCount: gallery.pageCount
+                                    ))
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        EHNativeImage(url: gallery.coverUrl, localPath: gallery.coverPath, galleryId: gallery.gid, maxPixelSize: 220)
+                                            .frame(width: 64, height: 90)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(gallery.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                            Text("\(gallery.pageCount ?? 0) \(client.t("pagesUnit"))")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        .foregroundStyle(.primary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if lanError {
+                        Section {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(client.t("unableToLoad"))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Button(client.t("retry")) {
+                                    Task { await loadLanGalleries() }
+                                }
+                            }
+                        }
+                    } else if lanEnabled && lanGroups.isEmpty {
+                        Section {
+                            Text(client.t(hasTrustedLanPeers ? "lanNoSharedGalleries" : "lanNoConnectedPeers"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .refreshable {
+                    await loadSummary()
+                    await loadLanGalleries()
+                }
             }
 
         case .archives:
@@ -361,85 +456,9 @@ public struct DownloadsView: View {
                 .refreshable { await loadSummary() }
             }
 
-        case .local:
-            localContent
         case .bookmarks:
             bookmarksContent
         }
-    }
-
-    private var localContent: some View {
-        List {
-            Section(client.t("localDeviceGalleries")) {
-                if summary.localGalleries.isEmpty {
-                    Text(client.t("noLocalGalleries")).foregroundStyle(.secondary)
-                }
-                ForEach(summary.localGalleries.sorted { lhs, rhs in
-                    let left = lhs.modifiedMillis ?? 0
-                    let right = rhs.modifiedMillis ?? 0
-                    if localSort == .lastModified && left != right { return left > right }
-                    return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
-                }) { item in
-                    Button {
-                        navModel.openReader(ReaderLaunchRequest(source: .local, localPath: item.path,
-                            title: item.title, pageCount: item.pageCount))
-                    } label: {
-                        HStack(spacing: 12) {
-                            EHNativeImage(url: nil, localPath: item.coverPath, maxPixelSize: 220)
-                                .frame(width: 64, height: 90)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                Text(item.path).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            .foregroundStyle(.primary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            ForEach(lanGroups) { group in
-                Section("\(client.t("lanSharedGalleries")) · \(group.name)") {
-                    ForEach(group.galleries) { gallery in
-                        Button {
-                            navModel.openReader(ReaderLaunchRequest(
-                                source: .lan, sourceDeviceId: gallery.sourceDeviceId ?? group.id,
-                                gid: gallery.gid, token: gallery.token, galleryUrl: gallery.galleryUrl,
-                                title: gallery.title, pageCount: gallery.pageCount
-                            ))
-                        } label: {
-                            HStack(spacing: 12) {
-                                EHNativeImage(url: gallery.coverUrl, localPath: gallery.coverPath, galleryId: gallery.gid, maxPixelSize: 220)
-                                    .frame(width: 64, height: 90)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(gallery.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                    Text("\(gallery.pageCount ?? 0) \(client.t("pagesUnit"))")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                .foregroundStyle(.primary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-            if lanError {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(client.t("unableToLoad"))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Button(client.t("retry")) {
-                            Task { await loadLanGalleries() }
-                        }
-                    }
-                }
-            } else if lanEnabled && lanGroups.isEmpty {
-                Text(client.t(hasTrustedLanPeers ? "lanNoSharedGalleries" : "lanNoConnectedPeers")).font(.footnote).foregroundStyle(.secondary)
-            }
-        }
-        .refreshable { await refreshLocal() }
     }
 
     private var bookmarksContent: some View {
@@ -1073,6 +1092,126 @@ public struct DownloadsView: View {
             client.showLocalToast(error.localizedDescription)
         }
         await lanRefresh
+    }
+
+    @ViewBuilder
+    private func cachedGalleryRow(_ item: CachedGalleryDTO) -> some View {
+        let l10n = client.l10n
+        let total = item.pageCount > 0 ? item.pageCount : item.cachedCount
+        let isSaving = materializingCachedGids.contains(item.gid) || (item.isMaterializing ?? false)
+        let sourceLabel: String = {
+            switch item.source {
+            case "lan": return l10n.t("cachedSourceLan")
+            case "mixed": return l10n.t("cachedSourceMixed")
+            default: return l10n.t("cachedSourceLocal")
+            }
+        }()
+
+        HStack(spacing: 12) {
+            EHNativeImage(
+                url: item.coverUrl,
+                localPath: item.coverPath,
+                galleryId: item.gid,
+                maxPixelSize: 220
+            )
+            .frame(width: 64, height: 90)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .foregroundStyle(.primary)
+
+                HStack(spacing: 6) {
+                    Text("\(item.cachedCount)/\(total)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text(sourceLabel)
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    if item.expired == true {
+                        Text(l10n.t("cacheExpired"))
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else if let daysLeft = item.daysLeft {
+                        Text(
+                            l10n.t("cacheExpiresInDays")
+                                .replacingOccurrences(of: "{days}", with: String(daysLeft))
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                if !item.isComplete && total > 0 {
+                    ProgressView(value: Double(min(item.cachedCount, total)), total: Double(total))
+                        .tint(.accentColor)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { await materializeCachedGallery(item) }
+            } label: {
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Label(l10n.t("saveCachedToLocal"), systemImage: "square.and.arrow.down")
+                        .labelStyle(.titleAndIcon)
+                        .font(.caption)
+                }
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .disabled(isSaving)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            navModel.openReader(
+                ReaderLaunchRequest(
+                    source: .online,
+                    sourceDeviceId: item.lanDeviceId,
+                    gid: item.gid,
+                    token: item.token,
+                    galleryUrl: item.galleryUrl,
+                    title: item.title,
+                    pageCount: total
+                )
+            )
+        }
+        .contextMenu {
+            Button {
+                Task { await materializeCachedGallery(item) }
+            } label: {
+                Label(
+                    isSaving ? l10n.t("savingToLocal") : l10n.t("saveCachedToLocal"),
+                    systemImage: "square.and.arrow.down"
+                )
+            }
+            .disabled(isSaving)
+        }
+    }
+
+    private func materializeCachedGallery(_ item: CachedGalleryDTO) async {
+        guard !materializingCachedGids.contains(item.gid) else { return }
+        materializingCachedGids.insert(item.gid)
+        defer { materializingCachedGids.remove(item.gid) }
+        do {
+            let ok = try await client.materializeCachedGallery(gid: item.gid)
+            if ok {
+                client.showLocalToast(client.t("savedToLocal"))
+            }
+            await loadSummary()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
     }
 }
 

@@ -17,6 +17,7 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
   /// Removing an entry under `lock` is what
   /// grants the right to resume it, so each is resumed exactly once.
   private var pendingInvocations: [UUID: CheckedContinuation<BridgeBox, any Error>] = [:]
+  private var pendingRpcMeta: [UUID: (method: String, token: UUID)] = [:]
   private var isShutDown = false
   private var hostEventHandler: (@MainActor @Sendable (String, [String: Any]) -> Void)?
 
@@ -48,14 +49,17 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
     let sanitizedArgs: Any? = arguments.map { Self.sanitizeForFlutter($0) }
     let argsBox = BridgeBox(sanitizedArgs)
     let id = UUID()
+    let rpcToken = NativePerfMonitor.shared.beginBridgeRPC(method: method)
     return try await withCheckedThrowingContinuation { continuation in
       lock.lock()
       if isShutDown {
         lock.unlock()
+        NativePerfMonitor.shared.endBridgeRPC(rpcToken, method: method, error: "ENGINE_SHUT_DOWN")
         continuation.resume(throwing: Self.shutDownError)
         return
       }
       pendingInvocations[id] = continuation
+      pendingRpcMeta[id] = (method: method, token: rpcToken)
       lock.unlock()
 
       let channel = self.methodChannel
@@ -102,9 +106,14 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
     lock.lock()
     isShutDown = true
     let waiting = Array(pendingInvocations.values)
+    let waitingMeta = Array(pendingRpcMeta.values)
     pendingInvocations.removeAll()
+    pendingRpcMeta.removeAll()
     lock.unlock()
 
+    for meta in waitingMeta {
+      NativePerfMonitor.shared.endBridgeRPC(meta.token, method: meta.method, error: "ENGINE_SHUT_DOWN")
+    }
     for continuation in waiting {
       continuation.resume(throwing: Self.shutDownError)
     }
@@ -120,7 +129,17 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
   private func finishInvocation(_ id: UUID, with result: Result<BridgeBox, any Error>) {
     lock.lock()
     let continuation = pendingInvocations.removeValue(forKey: id)
+    let meta = pendingRpcMeta.removeValue(forKey: id)
     lock.unlock()
+    if let meta {
+      let errorSummary: String?
+      if case .failure(let error) = result {
+        errorSummary = String(describing: error)
+      } else {
+        errorSummary = nil
+      }
+      NativePerfMonitor.shared.endBridgeRPC(meta.token, method: meta.method, error: errorSummary)
+    }
     continuation?.resume(with: result)
   }
 
@@ -195,6 +214,10 @@ final class FlutterBridgeTransport: NSObject, NativeBridgeTransport, @unchecked 
   }
 
   private func handleIncomingEvent(_ message: Any?) {
+    if let dict = message as? [String: Any],
+       let type = dict["type"] as? String {
+      NativePerfMonitor.shared.recordBridgeEvent(type: type)
+    }
     let box = BridgeBox(message)
     lock.lock()
     let activeContinuations = Array(continuations.values)

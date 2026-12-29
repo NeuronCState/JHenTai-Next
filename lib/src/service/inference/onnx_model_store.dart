@@ -60,6 +60,8 @@ class OnnxModelStore extends GetxController {
   static const String spanX4ManifestId = 'span-x4-nomosuni';
 
   static const String miganInpaintManifestId = 'migan-pipeline-v2';
+  static const String bigLamaInt8InpaintManifestId = 'biglama-int8';
+  static const String adaptive3dLutManifestId = 'image-adaptive-3dlut';
   static const String ctdDetectionManifestId = 'comic-text-detector-beta-0.3';
   static const String ppocrDetDetectionManifestId =
       'ppocr-v6-det-small-detection';
@@ -686,6 +688,66 @@ class OnnxModelStore extends GetxController {
       ],
     ),
     OnnxModelManifest(
+      id: bigLamaInt8InpaintManifestId,
+      kind: 'inpaint',
+      version: 'Feng94-agit-sqrtmid-int8',
+      displayName: 'Big-LaMa INT8（高质量文字背景修复）',
+      description: '62.7 MB · Big-LaMa 静态 INT8 量化修复模型（ModelScope），彩页与网点还原更佳',
+      licenseName: 'Apache-2.0',
+      licenseUrl:
+          'https://www.modelscope.cn/models/Feng94/video-subtitle-removal-int8',
+      sourceProjectUrl:
+          'https://huggingface.co/AUXOUT-TEAM/agit-lama-inpainting',
+      files: [
+        OnnxModelFile(
+          id: 'model',
+          fileName: 'agit-sqrtmid.onnx',
+          sizeBytes: 65722413,
+          sha256:
+              '5075643b6d700eb318994be7a7d6b350e44bf28a0631a25b66ce56f79c94d670',
+          urls: {
+            OnnxModelSource.modelScope:
+                'https://www.modelscope.cn/models/Feng94/video-subtitle-removal-int8/resolve/master/agit-sqrtmid.onnx',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
+      id: adaptive3dLutManifestId,
+      kind: 'colorEnhancement',
+      version: 'square-zero-labs-srgb-2026-07',
+      displayName: 'Image-Adaptive 3D LUT（色彩与明暗增强）',
+      description: '2.3 MB · 自适应 3D 色彩查找表（Apache-2.0），实时优化彩图明暗与饱和度',
+      licenseName: 'Apache-2.0',
+      licenseUrl:
+          'https://huggingface.co/square-zero-labs/image_adaptive_3dlut',
+      sourceProjectUrl: 'https://github.com/HuiZeng/Image-Adaptive-3DLUT',
+      files: [
+        OnnxModelFile(
+          id: 'classifier',
+          fileName: 'image_adaptive_3dlut_classifier_srgb.onnx',
+          sizeBytes: 1084765,
+          sha256:
+              '8f29f082017c1864de6757b1f180c5cae6c1bff087163926305c03db5a403de9',
+          urls: {
+            OnnxModelSource.huggingFace:
+                'https://hf-mirror.com/square-zero-labs/image_adaptive_3dlut/resolve/main/image_adaptive_3dlut_classifier_srgb.onnx?download=true',
+          },
+        ),
+        OnnxModelFile(
+          id: 'luts',
+          fileName: 'image_adaptive_3dlut_luts_srgb.bin',
+          sizeBytes: 1293756,
+          sha256:
+              '6df8549b6e5ccce9a6f93ef1799b5b1020e7b4426746ddbc5ca17685046dbe2d',
+          urls: {
+            OnnxModelSource.huggingFace:
+                'https://hf-mirror.com/square-zero-labs/image_adaptive_3dlut/resolve/main/image_adaptive_3dlut_luts_srgb.bin?download=true',
+          },
+        ),
+      ],
+    ),
+    OnnxModelManifest(
       id: asrWhisperTinyManifestId,
       kind: 'asr',
       version: 'openai-whisper-tiny-hybrid-int8',
@@ -1128,8 +1190,10 @@ class OnnxModelStore extends GetxController {
       onReceived(file.sizeBytes);
     } on DownloadCancelledException {
       throw cancelled();
-    } on DownloadChecksumException {
-      throw StateError('model SHA-256 mismatch: ${file.fileName}');
+    } on DownloadChecksumException catch (error) {
+      throw StateError(
+        'model integrity check failed for ${file.fileName}: ${error.message}',
+      );
     } on DownloadHttpException catch (error) {
       final RequestOptions options = RequestOptions(path: '$url');
       throw DioException(

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -28,6 +29,7 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   Logger? _verboseFileLogger;
   Logger? _warningFileLogger;
   Logger? _downloadFileLogger;
+  Logger? _perfFileLogger;
 
   LogPrinter devPrinter = PrettyPrinter(
     stackTraceBeginIndex: 0,
@@ -48,6 +50,8 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
 
   @override
   Future<void> doInitBean() async {
+    await _initLogDir();
+
     PlatformDispatcher.instance.onError = (error, stack) {
       if (error is NotUploadException) {
         return true;
@@ -130,6 +134,14 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     _downloadFileLogger?.t(msg, stackTrace: StackTrace.empty);
   }
 
+  Future<void> perf(Object msg) async {
+    await _initLogger();
+    if (kDebugMode) {
+      _consoleLogger?.d(msg, stackTrace: StackTrace.empty);
+    }
+    _perfFileLogger?.i(msg, stackTrace: StackTrace.empty);
+  }
+
   Future<void> uploadError(
     dynamic throwable, {
     dynamic stackTrace,
@@ -162,10 +174,12 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     await _verboseFileLogger?.close();
     await _warningFileLogger?.close();
     await _downloadFileLogger?.close();
+    await _perfFileLogger?.close();
 
     _verboseFileLogger = null;
     _warningFileLogger = null;
     _downloadFileLogger = null;
+    _perfFileLogger = null;
 
     if (await Directory(logDirPath!).exists()) {
       await Directory(logDirPath!).delete(recursive: true);
@@ -304,12 +318,20 @@ class LogService with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
         ),
       );
     }
+    _perfFileLogger ??= Logger(
+      printer: prodPrinterWithoutBox,
+      filter: ProductionFilter(),
+      output: FileOutput(
+        file: File(path.join(logDirPath!, '${fileName}_flutter_perf.log')),
+      ),
+    );
 
     await Future.wait([
       _consoleLogger!.init,
       _verboseFileLogger!.init,
       if (_warningFileLogger != null) _warningFileLogger!.init,
       if (_downloadFileLogger != null) _downloadFileLogger!.init,
+      if (_perfFileLogger != null) _perfFileLogger!.init,
     ]);
   }
 }
@@ -329,9 +351,11 @@ class _TimestampedSimplePrinter extends LogPrinter {
   List<String> log(LogEvent event) {
     final String ts = DateFormat('HH:mm:ss.SSS').format(event.time);
     final String level = _labelFor(event.level);
-    final List<String> lines = <String>['$ts [$level] ${event.message}'];
+    final String iso = Isolate.current.debugName ?? 'unknown';
+    final String prefix = '$ts [$level] [pid:$pid iso:$iso]';
+    final List<String> lines = <String>['$prefix ${event.message}'];
     if (event.error != null) {
-      lines.add('$ts [$level] error: ${event.error}');
+      lines.add('$prefix error: ${event.error}');
     }
     final StackTrace? stack = event.stackTrace;
     if (stack != null && stack != StackTrace.empty) {

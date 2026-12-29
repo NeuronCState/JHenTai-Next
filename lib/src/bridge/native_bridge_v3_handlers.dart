@@ -7,7 +7,9 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_onnxruntime/flutter_onnxruntime.dart' as ort;
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
+import 'package:image/image.dart' as img;
 import 'package:jhentai/src/consts/eh_consts.dart';
 import 'package:jhentai/src/network/network_route.dart';
 import 'package:jhentai/src/service/account_pool/account_pool_service.dart';
@@ -55,7 +57,9 @@ import 'package:jhentai/src/service/engine/model_catalog.dart';
 import 'package:jhentai/src/service/fish_audio_speech_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/service/history_service.dart';
+import 'package:jhentai/src/service/inference/native_image_decoder.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
+import 'package:jhentai/src/service/inference/onnx_runtime.dart';
 import 'package:jhentai/src/service/lan_compute_protocol.dart';
 import 'package:jhentai/src/service/lan_compute_runtime.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
@@ -1149,6 +1153,133 @@ class NativeBridgeV3Handlers {
     await ehRequest.requestResetImageLimit();
     final Map<String, dynamic> limits = await handleEHGetImageLimits();
     return <String, dynamic>{...limits, 'ok': true};
+  }
+
+  Future<Map<String, dynamic>> handleReaderPredictColorLut(
+    Map<String, dynamic> args,
+  ) async {
+    final String imagePath = args['imagePath']?.toString() ?? '';
+    if (imagePath.isEmpty) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+      };
+    }
+    final OnnxModelStore store = OnnxModelStore.instance;
+    final OnnxModelInstallState? installState =
+        store.installStates[OnnxModelStore.adaptive3dLutManifestId];
+    final Map<String, String>? paths =
+        store.manifestFilePaths(OnnxModelStore.adaptive3dLutManifestId);
+    final String? classifierPath = paths?['classifier'];
+    final String? lutsPath = paths?['luts'];
+    if (installState != OnnxModelInstallState.ready ||
+        classifierPath == null ||
+        lutsPath == null ||
+        !File(classifierPath).existsSync() ||
+        !File(lutsPath).existsSync()) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+      };
+    }
+    final File imageFile = File(imagePath);
+    if (!await imageFile.exists()) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+      };
+    }
+
+    final Uint8List bytes = await imageFile.readAsBytes();
+    final img.Image? decoded = await decodeImageFast(bytes);
+    if (decoded == null) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+      };
+    }
+    final img.Image resized = img.copyResize(
+      img.bakeOrientation(decoded),
+      width: 256,
+      height: 256,
+      interpolation: img.Interpolation.linear,
+    );
+    const int plane = 256 * 256;
+    final Float32List input = Float32List(plane * 3);
+    for (int y = 0; y < 256; y++) {
+      for (int x = 0; x < 256; x++) {
+        final img.Pixel pixel = resized.getPixel(x, y);
+        final int idx = y * 256 + x;
+        input[idx] = pixel.r / 255.0;
+        input[plane + idx] = pixel.g / 255.0;
+        input[plane * 2 + idx] = pixel.b / 255.0;
+      }
+    }
+
+    final OnnxRuntime runtime = OnnxRuntime.instance;
+    if (!runtime.isAvailable) {
+      await runtime.initialize();
+    }
+    final String fingerprint =
+        store.fingerprintOf(OnnxModelStore.adaptive3dLutManifestId) ??
+        OnnxModelStore.adaptive3dLutManifestId;
+    final ort.OrtSession? session = await runtime.session(
+      classifierPath,
+      modelFingerprint: fingerprint,
+      providers: const <ort.OrtProvider>[ort.OrtProvider.CPU],
+      intraOpNumThreads: 1,
+      interOpNumThreads: 1,
+    );
+    if (session == null) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+      };
+    }
+    final ort.OrtValue inputTensor = await ort.OrtValue.fromList(
+      input,
+      const <int>[1, 3, 256, 256],
+    );
+    Map<String, ort.OrtValue>? outputs;
+    try {
+      outputs = await runtime.run(session, <String, ort.OrtValue>{
+        'input': inputTensor,
+      });
+      final ort.OrtValue? result =
+          outputs['weights'] ??
+          (outputs.isNotEmpty ? outputs.values.first : null);
+      if (result == null) {
+        return const <String, dynamic>{
+          'ready': false,
+          'modelId': OnnxModelStore.adaptive3dLutManifestId,
+        };
+      }
+      final List<dynamic> flat = await result.asFlattenedList();
+      if (flat.length < 3) {
+        return const <String, dynamic>{
+          'ready': false,
+          'modelId': OnnxModelStore.adaptive3dLutManifestId,
+        };
+      }
+      final List<double> weights = <double>[
+        (flat[0] as num).toDouble(),
+        (flat[1] as num).toDouble(),
+        (flat[2] as num).toDouble(),
+      ];
+      return <String, dynamic>{
+        'ready': true,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+        'weights': weights,
+        'lutsPath': lutsPath,
+      };
+    } finally {
+      if (outputs != null) {
+        for (final ort.OrtValue output in outputs.values) {
+          await output.dispose();
+        }
+      }
+      await inputTensor.dispose();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -3641,6 +3772,8 @@ class NativeBridgeV3Handlers {
         return 'detection';
       case 'asr':
         return 'asr';
+      case 'colorEnhancement':
+        return 'colorEnhancement';
       case 'inpaint':
       default:
         return 'inpaint';

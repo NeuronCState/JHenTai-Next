@@ -31,6 +31,7 @@ import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/service/log.dart';
 import 'package:jhentai/src/service/path_service.dart';
+import 'package:jhentai/src/service/perf_monitor_service.dart';
 import 'package:jhentai/src/service/quick_search_service.dart';
 import 'package:jhentai/src/service/read_progress_service.dart';
 import 'package:jhentai/src/service/schedule_service.dart';
@@ -96,6 +97,7 @@ List<JHLifeCircleBean> lifeCircleBeans = [
   readProgressService,
   log,
   pathService,
+  perfMonitorService,
   quickSearchService,
   scheduleService,
   searchHistoryService,

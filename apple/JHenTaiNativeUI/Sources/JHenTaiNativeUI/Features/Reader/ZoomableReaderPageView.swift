@@ -58,9 +58,14 @@ public struct ZoomableReaderPageView: View {
     public let enableInternalZoom: Bool
     public let onExternalDoubleTapZoom: (() -> Void)?
     public let viewportWidth: CGFloat?
+    public let enableAdaptive3DLUT: Bool
+    public let enableCoreImageEDR: Bool
+    public let predictColorLut: ((String) async -> Adaptive3DLUTPredictionDTO?)?
 
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var cgImage: CGImage?
+    @State private var enhancedImage: CGImage?
+    @State private var enhancedKey: String?
     @State private var decodedPath: String?
     @State private var decodeFailed = false
     @State private var decodeAttempt = 0
@@ -107,7 +112,10 @@ public struct ZoomableReaderPageView: View {
         onAspectRatioResolved: ((CGFloat) -> Void)? = nil,
         enableInternalZoom: Bool = true,
         onExternalDoubleTapZoom: (() -> Void)? = nil,
-        viewportWidth: CGFloat? = nil
+        viewportWidth: CGFloat? = nil,
+        enableAdaptive3DLUT: Bool = false,
+        enableCoreImageEDR: Bool = false,
+        predictColorLut: ((String) async -> Adaptive3DLUTPredictionDTO?)? = nil
     ) {
         let fallback = JHL10n()
         self.pageIndex = pageIndex
@@ -136,6 +144,9 @@ public struct ZoomableReaderPageView: View {
         self.enableInternalZoom = enableInternalZoom
         self.onExternalDoubleTapZoom = onExternalDoubleTapZoom
         self.viewportWidth = viewportWidth
+        self.enableAdaptive3DLUT = enableAdaptive3DLUT
+        self.enableCoreImageEDR = enableCoreImageEDR
+        self.predictColorLut = predictColorLut
     }
 
     public var body: some View {
@@ -181,6 +192,50 @@ public struct ZoomableReaderPageView: View {
                 }
             }
         }
+        .task(id: enhancementTaskKey) {
+            guard enableAdaptive3DLUT || enableCoreImageEDR,
+                  let sourceImage = cgImage,
+                  let activePath = decodedPath else {
+                enhancedImage = nil
+                enhancedKey = nil
+                return
+            }
+            let key = "\(activePath)|\(sourceImage.width)x\(sourceImage.height)|lut=\(enableAdaptive3DLUT)|edr=\(enableCoreImageEDR)"
+            if enhancedKey == key, enhancedImage != nil { return }
+            let pred: Adaptive3DLUTPredictionDTO?
+            if enableAdaptive3DLUT, let predictColorLut {
+                pred = await predictColorLut(activePath)
+            } else {
+                pred = nil
+            }
+            guard !Task.isCancelled else { return }
+            let useLut = enableAdaptive3DLUT
+            let useEdr = enableCoreImageEDR
+            let output = await Task.detached(priority: .userInitiated) {
+                ReaderColorEnhancer.shared.enhance(
+                    cgImage: sourceImage,
+                    cacheKey: key,
+                    apply3DLUT: useLut,
+                    lutPrediction: pred,
+                    applyCoreImageEDR: useEdr
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            enhancedImage = output
+            enhancedKey = key
+        }
+    }
+
+    private var enhancementTaskKey: String {
+        guard enableAdaptive3DLUT || enableCoreImageEDR, let decodedPath else { return "none" }
+        return "\(decodedPath)|\(enableAdaptive3DLUT)|\(enableCoreImageEDR)"
+    }
+
+    private func displayCGImage(for raw: CGImage) -> CGImage {
+        if (enableAdaptive3DLUT || enableCoreImageEDR), let enhancedImage {
+            return enhancedImage
+        }
+        return raw
     }
 
     // MARK: - Paged (Single / Double) Surface
@@ -207,8 +262,9 @@ public struct ZoomableReaderPageView: View {
                             horizontalAlignment: horizontalAlignment
                         )
                         ZStack(alignment: .topLeading) {
-                            Image(decorative: cgImage, scale: 1.0)
+                            Image(decorative: displayCGImage(for: cgImage), scale: 1.0)
                                 .resizable()
+                                .allowedDynamicRange(enableCoreImageEDR ? .high : .standard)
                                 .frame(width: fittedRect.width, height: fittedRect.height)
                                 .position(x: fittedRect.midX, y: fittedRect.midY)
 
@@ -358,8 +414,9 @@ public struct ZoomableReaderPageView: View {
     }
 
     private func continuousImage(_ image: CGImage, decodedPath activeDecodedPath: String, dto: ReaderPageImageDTO, size: CGSize) -> some View {
-        Image(decorative: image, scale: 1.0)
+        Image(decorative: displayCGImage(for: image), scale: 1.0)
             .resizable()
+            .allowedDynamicRange(enableCoreImageEDR ? .high : .standard)
             .scaledToFit()
             .frame(width: size.width, height: size.height)
             .overlay {

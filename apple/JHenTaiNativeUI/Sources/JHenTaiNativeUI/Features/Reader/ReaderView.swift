@@ -89,6 +89,9 @@ public struct ReaderView: View {
     @State private var enableProgressiveImagePipeline: Bool = true
     @StateObject private var performanceGovernor = ReaderPerformanceGovernor()
     @State private var preferSuperResolution: Bool = false
+    @AppStorage("jhentai.reader.adaptive3DLUT") private var enableAdaptive3DLUT: Bool = false
+    @AppStorage("jhentai.reader.coreImageEDR") private var enableCoreImageEDR: Bool = false
+    @State private var isDownloadingAdaptive3DLUT: Bool = false
     /// True only while a page or batch translation request is in flight.
     @State private var preferTranslation: Bool = false
     @State private var showTranslationOverlay: Bool = true
@@ -1396,7 +1399,12 @@ public struct ReaderView: View {
             onExternalDoubleTapZoom: {
                 toggleViewportDoubleTapZoom()
             },
-            viewportWidth: viewportWidth
+            viewportWidth: viewportWidth,
+            enableAdaptive3DLUT: enableAdaptive3DLUT,
+            enableCoreImageEDR: enableCoreImageEDR,
+            predictColorLut: client.isLiteEdition ? nil : { path in
+                try? await client.predictColorLut(imagePath: path)
+            }
         )
     }
 
@@ -1421,13 +1429,28 @@ public struct ReaderView: View {
     @ViewBuilder
     private var readerToolbarTrailingItems: some View {
 
-        // 1. Super-Resolution dropdown (no color change)
-        if !client.isLiteEdition {
-            Menu {
+        // 1. Super-Resolution & Color Enhancement dropdown (no color change)
+        Menu {
+            if !client.isLiteEdition {
                 Toggle(isOn: $preferSuperResolution) {
                     Label(client.t("superResolution"), systemImage: "wand.and.stars")
                 }
 
+                Toggle(isOn: $enableAdaptive3DLUT) {
+                    Label(client.t("adaptive3DLUT"), systemImage: "cube.transparent")
+                }
+                .onChange(of: enableAdaptive3DLUT) { _, enabled in
+                    if enabled {
+                        Task { await ensureAdaptive3DLUTModelInstalled() }
+                    }
+                }
+            }
+
+            Toggle(isOn: $enableCoreImageEDR) {
+                Label(client.t("coreImageEDR"), systemImage: "sun.max.fill")
+            }
+
+            if !client.isLiteEdition {
                 Divider()
 
                 Toggle(isOn: $showSuperResFloatingBall) {
@@ -1439,12 +1462,12 @@ public struct ReaderView: View {
                 } label: {
                     Label(client.t("settings"), systemImage: "gearshape")
                 }
-            } label: {
-                Image(systemName: "wand.and.stars")
-                    .foregroundStyle(Color.primary)
             }
-            .accessibilityLabel(client.t("superResolution"))
+        } label: {
+            Image(systemName: "wand.and.stars")
+                .foregroundStyle(Color.primary)
         }
+        .accessibilityLabel(client.t("superResolution"))
 
         // 2. Translation dropdown (no color change)
         Menu {
@@ -2684,6 +2707,7 @@ public struct ReaderView: View {
                 preferSuperResolution: useSuperRes,
                 preferTranslation: useTranslation,
                 forceRefresh: forceRefresh,
+                forceRetranslate: retranslate,
                 requestGeneration: seq
             )
         }
@@ -3328,10 +3352,12 @@ public struct ReaderView: View {
     }
 
     private func retranslateAfterImageSettingsChange() {
+        let visiblePages = activeMode.isDoublePage ? currentVisibleActionPages : [currentPage]
+        let startPage = visiblePages.min() ?? currentPage
         if isTranslationOn {
-            // Only the pages being read are redone now, the others when they
+            // Only the pages being read and forward are redone now, the others when they
             // come up again.
-            for (index, state) in pageStates {
+            for (index, state) in pageStates where index >= startPage {
                 if case .loaded(let dto) = state, dto.isTranslated { staleTranslations.insert(index) }
             }
             translationAttempts = ReaderTranslationAttempts()
@@ -3344,18 +3370,21 @@ public struct ReaderView: View {
         }
         var targets: [Int] = []
         var seen: Set<Int> = []
-        for page in currentVisibleActionPages where seen.insert(page).inserted {
+        for page in visiblePages where page >= startPage && seen.insert(page).inserted {
             if case .loaded(let dto) = pageStates[page], dto.isTranslated {
                 targets.append(page)
             }
         }
-        for page in pageStates.keys.sorted() where seen.insert(page).inserted {
+        for page in pageStates.keys.sorted() where page >= startPage && seen.insert(page).inserted {
             if case .loaded(let dto) = pageStates[page], dto.isTranslated {
                 targets.append(page)
             }
         }
-        for page in translatingPages.sorted() where seen.insert(page).inserted {
+        for page in translatingPages.sorted() where page >= startPage && seen.insert(page).inserted {
             targets.append(page)
+        }
+        if targets.isEmpty {
+            targets = visiblePages.isEmpty ? [currentPage] : visiblePages
         }
         guard !targets.isEmpty else { return }
         translationBatchID = UUID()
@@ -3368,6 +3397,24 @@ public struct ReaderView: View {
         // "already loaded" short-circuit would make this a no-op. Force a fresh
         // translation request for the new configuration.
         startBatchTranslation(targets: targets, retranslate: true)
+    }
+
+    private func ensureAdaptive3DLUTModelInstalled() async {
+        guard !client.isLiteEdition, !isDownloadingAdaptive3DLUT else { return }
+        if let activePath = pageStates[currentPage]?.loadedFilePath,
+           let status = try? await client.predictColorLut(imagePath: activePath),
+           status.ready {
+            return
+        }
+        isDownloadingAdaptive3DLUT = true
+        defer { isDownloadingAdaptive3DLUT = false }
+        client.showLocalToast(client.t("downloadingAdaptive3DLUT"))
+        do {
+            _ = try await client.downloadAIModel(id: "image-adaptive-3dlut", area: "colorEnhancement")
+            client.showLocalToast(client.t("adaptive3DLUTReady"))
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
     }
 
     private func enhanceVisiblePagesInPlace() {

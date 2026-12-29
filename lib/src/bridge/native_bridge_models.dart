@@ -15,6 +15,7 @@ import 'package:jhentai/src/model/gallery_thumbnail.dart';
 import 'package:jhentai/src/model/search_config.dart';
 import 'package:jhentai/src/pages/ranklist/ranklist_page_state.dart';
 import 'package:jhentai/src/service/archive_download_service.dart';
+import 'package:jhentai/src/service/cached_gallery_service.dart';
 import 'package:jhentai/src/service/gallery_download/download_path_resolver.dart';
 import 'package:jhentai/src/service/gallery_download/gallery_download_service.dart';
 import 'package:jhentai/src/service/local_gallery_service.dart';
@@ -109,6 +110,7 @@ class NativeBridgeMethod {
   static const String readerSetContinuousTranslation =
       'reader.setContinuousTranslation';
   static const String readerPrepareTranslation = 'reader.prepareTranslation';
+  static const String readerPredictColorLut = 'reader.predictColorLut';
   static const String readerExtractPageSpeechText =
       'reader.extractPageSpeechText';
 
@@ -131,6 +133,8 @@ class NativeBridgeMethod {
   static const String downloadRefreshLocalGalleries =
       'download.refreshLocalGalleries';
   static const String downloadSearchDownloads = 'download.searchDownloads';
+  static const String downloadMaterializeCachedGallery =
+      'download.materializeCachedGallery';
 
   // Settings
   static const String settingsGetSnapshot = 'settings.getSnapshot';
@@ -771,4 +775,34 @@ Map<String, List<Map<String, dynamic>>> tagMapToBridgeMap(
     out[k] = v.map(galleryTagToBridgeMap).toList();
   });
   return out;
+}
+
+/// Converts a [CachedGalleryEntry] to a JSON-safe bridge map for SwiftUI.
+Map<String, dynamic> cachedGalleryToBridgeMap(
+  CachedGalleryEntry entry, {
+  required Duration retention,
+}) {
+  final ({int daysLeft, bool expired})? countdown = computeCacheExpiryCountdown(
+    cachedAt: entry.earliestLocalCachedAt,
+    retention: retention,
+  );
+  return <String, dynamic>{
+    'gid': entry.gid,
+    'token': entry.token,
+    'title': entry.title,
+    'galleryUrl': entry.galleryUrl,
+    'category': entry.category,
+    'pageCount': entry.pageCount,
+    'cachedCount': entry.cachedCount,
+    'isComplete': entry.isComplete,
+    'source': entry.source.name,
+    'coverUrl': entry.coverImage?.url,
+    'coverPath': entry.pages[0]?.localFilePath,
+    'lanDeviceId': entry.lanDeviceId,
+    'lanDeviceName': entry.lanDeviceName,
+    'daysLeft': countdown?.daysLeft,
+    'expired': countdown?.expired ?? false,
+    'isMaterializing':
+        cachedGalleryService.materializingGids.contains(entry.gid),
+  };
 }

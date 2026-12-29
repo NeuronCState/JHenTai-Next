@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/setting/image_translation_setting.dart';
 import 'package:jhentai/src/utils/image_text_grouping.dart';
@@ -291,10 +292,7 @@ class LlamaServerTranslationEngine
           modelId,
           model.artifacts.first.id,
         );
-        final String? mmprojPath =
-            model.imageProjectorArtifactId == null
-                ? null
-                : _store.artifactPath(modelId, model.imageProjectorArtifactId!);
+        const String? mmprojPath = null;
         return await _withResidentServer<TranslationResult>(
           executable: executable,
           modelPath: modelPath,
@@ -914,32 +912,19 @@ class LlamaServerTranslationEngine
     return jsonDecode(body);
   }
 
+  @visibleForTesting
+  Future<dynamic> messageContentForTesting(
+    String prompt,
+    TranslationEngineRequest request,
+    ModelDescriptor model,
+  ) => _messageContent(prompt, request, model);
+
   Future<dynamic> _messageContent(
     String prompt,
     TranslationEngineRequest request,
     ModelDescriptor model,
   ) async {
-    if (request.imagePath == null) {
-      return prompt;
-    }
-    if (!model.supportsImages || model.imageProjectorArtifactId == null) {
-      throw const EngineException(
-        code: 'image_model_required',
-        message: 'The selected GGUF has no verified image projector.',
-        engineId: 'llama-server-translation',
-      );
-    }
-    final File image = File(request.imagePath!);
-    final List<int> bytes = await image.readAsBytes();
-    return <Map<String, dynamic>>[
-      <String, dynamic>{'type': 'text', 'text': prompt},
-      <String, dynamic>{
-        'type': 'image_url',
-        'image_url': <String, String>{
-          'url': 'data:${_mimeType(image.path)};base64,${base64Encode(bytes)}',
-        },
-      },
-    ];
+    return prompt;
   }
 
   String? _contentFromResponse(dynamic data) {
@@ -1006,18 +991,4 @@ class LlamaServerTranslationEngine
 
   bool get _isDesktop =>
       Platform.isLinux || Platform.isMacOS || Platform.isWindows;
-
-  String _mimeType(String path) {
-    switch (path.toLowerCase().split('.').last) {
-      case 'jpg':
-      case 'jpeg':
-        return 'image/jpeg';
-      case 'webp':
-        return 'image/webp';
-      case 'gif':
-        return 'image/gif';
-      default:
-        return 'image/png';
-    }
-  }
 }

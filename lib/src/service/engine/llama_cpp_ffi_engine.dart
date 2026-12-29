@@ -531,20 +531,11 @@ class LlamaCppFfiTranslationEngine
           context.cancellation.throwIfCancelled();
           return _runtime.generate(
             modelPath: _store.artifactPath(modelId, model.artifacts.first.id),
-            mmprojPath:
-                model.imageProjectorArtifactId == null
-                    ? null
-                    : _store.artifactPath(
-                      modelId,
-                      model.imageProjectorArtifactId!,
-                    ),
+            mmprojPath: null,
             instruction: prompt.instruction,
             prompt: prompt.prompt,
             maxOutputTokens: _maxOutputTokens(prompt.sourceLines.length),
-            imagePath:
-                model.supportsImages && model.imageProjectorArtifactId != null
-                    ? request.imagePath
-                    : null,
+            imagePath: null,
             modelId: modelId,
             enableThinking: request.configuration['thinking'] == true,
           );

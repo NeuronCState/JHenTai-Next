@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:ui';
 
 import 'package:flutter/scheduler.dart';
+
+import 'log.dart';
 
 enum ReaderPerformanceMode { balanced, constrained }
 
@@ -148,7 +151,18 @@ class ReaderPerformanceGovernor {
     if (_policy.mode == policy.mode) {
       return;
     }
+    final ReaderPerformanceMode previousMode = _policy.mode;
     _policy = policy;
+    try {
+      unawaited(
+        log.perf(
+          'READER_GOVERNOR mode=${previousMode.name}->${policy.mode.name} '
+          'lookAhead=${policy.lookAhead}',
+        ),
+      );
+    } on Object {
+      // Ignore if LogService is not initialized in standalone unit tests.
+    }
     onPolicyChanged(policy);
   }
 }

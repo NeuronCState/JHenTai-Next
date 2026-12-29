@@ -28,6 +28,7 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
     public var encryptedPassword: String?
     public var silentModeActive: Bool?
     public var isLiteEdition: Bool?
+    public var logDirPath: String?
 
     public var effectiveUseNativeAppleUI: Bool {
         useNativeAppleUI ?? appleVisualStyle
@@ -57,7 +58,8 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         supportBiometricAuth: Bool? = nil,
         encryptedPassword: String? = nil,
         silentModeActive: Bool? = nil,
-        isLiteEdition: Bool? = nil
+        isLiteEdition: Bool? = nil,
+        logDirPath: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.ready = ready
@@ -83,6 +85,7 @@ public struct NativeBootstrapState: Sendable, Equatable, Codable {
         self.encryptedPassword = encryptedPassword
         self.silentModeActive = silentModeActive
         self.isLiteEdition = isLiteEdition
+        self.logDirPath = logDirPath
     }
 
     public var appLockPolicy: AppLockPolicy {
@@ -682,16 +685,89 @@ public struct LocalGalleryDTO: Sendable, Equatable, Hashable, Codable, Identifia
     public var id: String { path }
 }
 
+public struct CachedGalleryDTO: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let gid: Int
+    public let token: String
+    public let title: String
+    public let galleryUrl: String
+    public let category: String
+    public let pageCount: Int
+    public let cachedCount: Int
+    public let isComplete: Bool
+    public let source: String
+    public let coverUrl: String?
+    public let coverPath: String?
+    public let lanDeviceId: String?
+    public let lanDeviceName: String?
+    public let daysLeft: Int?
+    public let expired: Bool?
+    public let isMaterializing: Bool?
+
+    public var id: Int { gid }
+
+    public init(
+        gid: Int,
+        token: String,
+        title: String,
+        galleryUrl: String,
+        category: String = "",
+        pageCount: Int,
+        cachedCount: Int,
+        isComplete: Bool,
+        source: String = "local",
+        coverUrl: String? = nil,
+        coverPath: String? = nil,
+        lanDeviceId: String? = nil,
+        lanDeviceName: String? = nil,
+        daysLeft: Int? = nil,
+        expired: Bool? = nil,
+        isMaterializing: Bool? = nil
+    ) {
+        self.gid = gid
+        self.token = token
+        self.title = title
+        self.galleryUrl = galleryUrl
+        self.category = category
+        self.pageCount = pageCount
+        self.cachedCount = cachedCount
+        self.isComplete = isComplete
+        self.source = source
+        self.coverUrl = coverUrl
+        self.coverPath = coverPath
+        self.lanDeviceId = lanDeviceId
+        self.lanDeviceName = lanDeviceName
+        self.daysLeft = daysLeft
+        self.expired = expired
+        self.isMaterializing = isMaterializing
+    }
+}
+
 public struct DownloadSummaryDTO: Sendable, Equatable, Codable {
     public let galleries: [DownloadedGalleryDTO]
     public let archives: [DownloadedArchiveDTO]
     public let localGalleries: [LocalGalleryDTO]
+    public let cachedGalleries: [CachedGalleryDTO]?
     public let groups: [String]
+
+    public init(
+        galleries: [DownloadedGalleryDTO],
+        archives: [DownloadedArchiveDTO],
+        localGalleries: [LocalGalleryDTO],
+        cachedGalleries: [CachedGalleryDTO]? = nil,
+        groups: [String]
+    ) {
+        self.galleries = galleries
+        self.archives = archives
+        self.localGalleries = localGalleries
+        self.cachedGalleries = cachedGalleries
+        self.groups = groups
+    }
 
     public static let empty = DownloadSummaryDTO(
         galleries: [],
         archives: [],
         localGalleries: [],
+        cachedGalleries: [],
         groups: []
     )
 }

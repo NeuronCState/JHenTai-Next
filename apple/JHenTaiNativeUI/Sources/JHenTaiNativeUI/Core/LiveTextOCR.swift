@@ -149,7 +149,7 @@ public enum LiveTextOCR {
       return ["en", "fr", "de", "es", "it", "pt", "nl", "id", "ro", "vi",
               "pl", "fi", "da", "sv", "ca", "hr", "tr", "no", "cs", "hu"].contains(prefix)
     }
-    let fullLines: [OcrLineItem]
+    let docFullLines: [OcrLineItem]
     if explicitLangs.isEmpty && !refinedLangs.isEmpty && !initialFullLines.isEmpty {
       // Re-run full-page pass with the detected script language so auto mode
       // cannot emit cross-script hallucinations (e.g. Simplified Chinese inside
@@ -162,9 +162,49 @@ public enum LiveTextOCR {
         languages: [targetLang],
         automaticallyDetect: false
       )
-      fullLines = refinedFull.isEmpty ? initialFullLines : refinedFull
+      docFullLines = refinedFull.isEmpty ? initialFullLines : refinedFull
     } else {
-      fullLines = initialFullLines
+      docFullLines = initialFullLines
+    }
+
+    // RecognizeDocumentsRequest can degrade badly on white-with-black-outline
+    // narration over complex artwork (dropping lines and returning low-confidence
+    // gibberish). For Latin pages, cross-check with VNRecognizeTextRequest and
+    // prefer whichever yields clearly higher confidence without losing text.
+    let fullLines: [OcrLineItem]
+    if isLatinPage {
+      let targetLang = refinedLangs.isEmpty ? "en-US" : normalizeVNLanguage(refinedLangs[0])
+      let vnRaw = runVNRecognize(on: workingImage, languages: [targetLang], automaticallyDetect: false)
+      let vnFullLines: [OcrLineItem] = vnRaw.compactMap { (rawText, conf, box) in
+        let cleaned = cleanBubbleLineText(rawText)
+        guard !cleaned.isEmpty else { return nil }
+        let rect = CGRect(
+          x: Double(box.minX * upright.width),
+          y: Double((1 - box.maxY) * upright.height),
+          width: Double(box.width * upright.width),
+          height: Double(box.height * upright.height)
+        )
+        return OcrLineItem(
+          text: cleaned,
+          confidence: conf,
+          rect: rect,
+          isVertical: rect.height > rect.width * 1.4
+        )
+      }
+      let docAvg = averageConfidence(docFullLines)
+      let vnAvg = averageConfidence(vnFullLines)
+      let docChars = docFullLines.reduce(0) { $0 + $1.text.count }
+      let vnChars = vnFullLines.reduce(0) { $0 + $1.text.count }
+      if !vnFullLines.isEmpty &&
+          (docFullLines.isEmpty ||
+           (vnAvg >= docAvg + 0.12 && Double(vnChars) >= Double(docChars) * 0.70) ||
+           (docAvg < 0.70 && vnAvg >= docAvg + 0.05 && vnFullLines.count >= docFullLines.count)) {
+        fullLines = vnFullLines
+      } else {
+        fullLines = docFullLines
+      }
+    } else {
+      fullLines = docFullLines
     }
 
     var finalLines: [OcrLineItem] = []
@@ -305,18 +345,87 @@ public enum LiveTextOCR {
 
     // Step 4: Recover uncovered full-page text (open-edge caption boxes, title,
     // borderless side notes, afterword paragraphs, English bubbles without closed borders).
+    //
+    // Guard against translucent/tinted speech bubbles where white CCL only
+    // captures a small bright patch behind a single word (e.g. "thrilled",
+    // "little", "can still"). If a full-page line spans substantially wider
+    // than a detected container, drop the partial fragment container and keep
+    // the intact full-page line instead of chopping the sentence into pieces.
+    var fragmentContainerIndices = Set<Int>()
+    for item in fullLines {
+      let itemArea = item.rect.width * item.rect.height
+      guard itemArea > 0 else { continue }
+      for (cIdx, container) in finalContainers.enumerated() {
+        let inter = container.rect.insetBy(dx: -4, dy: -4).intersection(item.rect)
+        if inter.isNull { continue }
+        let interArea = inter.width * inter.height
+        let containerArea = container.rect.width * container.rect.height
+        if interArea >= 0.50 * containerArea &&
+            item.rect.width >= container.rect.width * 1.18 &&
+            itemArea >= containerArea * 1.18 {
+          fragmentContainerIndices.insert(cIdx)
+        }
+      }
+    }
+    if !fragmentContainerIndices.isEmpty {
+      var dropLineIndices = Set<Int>()
+      for cIdx in fragmentContainerIndices {
+        for bIdx in finalContainers[cIdx].blockIndices {
+          dropLineIndices.insert(bIdx)
+        }
+      }
+      var indexRemap: [Int: Int] = [:]
+      var keptLines: [OcrLineItem] = []
+      for (oldIdx, line) in finalLines.enumerated() where !dropLineIndices.contains(oldIdx) {
+        indexRemap[oldIdx] = keptLines.count
+        keptLines.append(line)
+      }
+      var keptContainers: [OcrContainerItem] = []
+      var keptCovered: [CGRect] = []
+      for (cIdx, container) in finalContainers.enumerated() where !fragmentContainerIndices.contains(cIdx) {
+        let remapped = container.blockIndices.compactMap { indexRemap[$0] }
+        if !remapped.isEmpty {
+          keptContainers.append(OcrContainerItem(
+            blockIndices: remapped,
+            rect: container.rect,
+            confidence: container.confidence
+          ))
+          if cIdx < coveredBubbleRects.count {
+            keptCovered.append(coveredBubbleRects[cIdx])
+          }
+        }
+      }
+      finalLines = keptLines
+      finalContainers = keptContainers
+      coveredBubbleRects = keptCovered
+    }
+
+    let fullHeights = fullLines.map { Double($0.rect.height) }.sorted()
+    let medianLineHeight = fullHeights.isEmpty ? 0.0 : fullHeights[fullHeights.count / 2]
+
     var uncovered: [OcrLineItem] = []
     for item in fullLines {
+      let itemArea = item.rect.width * item.rect.height
       let insideBubble = coveredBubbleRects.contains { bubbleRect in
-        let inter = bubbleRect.insetBy(dx: -4, dy: -4).intersection(item.rect)
+        let expanded = bubbleRect.insetBy(dx: -4, dy: -4)
+        let inter = expanded.intersection(item.rect)
         if inter.isNull { return false }
-        let minArea = min(bubbleRect.width * bubbleRect.height, item.rect.width * item.rect.height)
-        return bubbleRect.insetBy(dx: -4, dy: -4).contains(CGPoint(x: item.rect.midX, y: item.rect.midY)) ||
-          (minArea > 0 && inter.width * inter.height >= 0.30 * minArea)
+        if expanded.contains(CGPoint(x: item.rect.midX, y: item.rect.midY)) &&
+            item.rect.width <= bubbleRect.width * 1.25 {
+          return true
+        }
+        return itemArea > 0 && inter.width * inter.height >= 0.50 * itemArea
       }
       if !insideBubble {
         let cleaned = cleanBubbleLineText(item.text)
-        if !cleaned.isEmpty && !isGiantHandDrawnSFX(cleaned, rect: item.rect, isJapanese: isJapanese) {
+        if !cleaned.isEmpty && !isGiantHandDrawnSFX(
+          cleaned,
+          rect: item.rect,
+          isJapanese: isJapanese,
+          imageSize: upright,
+          medianLineHeight: medianLineHeight,
+          isUnboxed: true
+        ) {
           uncovered.append(OcrLineItem(
             text: cleaned,
             confidence: item.confidence,
@@ -597,8 +706,19 @@ public enum LiveTextOCR {
     // Normalize Cyrillic homoglyphs leaked by Vision on stylized ALL-CAPS Latin
     // comic fonts (e.g. "ВАСКИР" -> "BACKUP", "НИН!?" -> "HUH!?", "АННН!!" -> "AHHH!!").
     if isLatinPage {
+      let isVietnamese = refinedLangs.contains {
+        let l = $0.lowercased()
+        return l == "vi" || l.hasPrefix("vi-")
+      }
       for i in finalLines.indices {
         finalLines[i].text = normalizeLatinHomoglyphs(finalLines[i].text)
+        if !isVietnamese {
+          // Black-outlined English double quotes (") are frequently misread by
+          // Vision as Vietnamese `ạ` (U+1EA1) / `Ạ` (U+1EA0).
+          finalLines[i].text = finalLines[i].text
+            .replacingOccurrences(of: "ạ", with: "\"")
+            .replacingOccurrences(of: "Ạ", with: "\"")
+        }
       }
     }
 
@@ -1404,20 +1524,54 @@ public enum LiveTextOCR {
   }
 
   /// Rejects giant hand-drawn Katakana/ASCII sound effects drawn directly over
-  /// artwork (e.g. "ドドドドド", "パアング", "スカード", "スズ", "ワー") so they
-  /// never collide with speech bubbles or cover half the page.
-  private static func isGiantHandDrawnSFX(_ text: String, rect: CGRect, isJapanese: Bool) -> Bool {
-    guard isJapanese else { return false }
-    let area = rect.width * rect.height
-    guard area >= 42000 || (rect.width >= 230 && rect.height >= 160) || rect.height >= 450 else {
+  /// artwork (e.g. "ドドドドド", "パアング", "スカード", "スズ", "ワー", or
+  /// stylized English SFX like "RUMBLE...", "BOOM!", "CRACK!") so they never
+  /// collide with speech bubbles or cover half the page.
+  static func isGiantHandDrawnSFX(
+    _ text: String,
+    rect: CGRect,
+    isJapanese: Bool,
+    imageSize: CGSize = .zero,
+    medianLineHeight: Double = 0,
+    isUnboxed: Bool = false
+  ) -> Bool {
+    if isJapanese {
+      let area = rect.width * rect.height
+      guard area >= 42000 || (rect.width >= 230 && rect.height >= 160) || rect.height >= 450 else {
+        return false
+      }
+      let compact = text.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+      guard compact.count <= 6 else { return false }
+      let hasHiraganaOrHan = compact.unicodeScalars.contains {
+        (0x3040...0x309f).contains($0.value) || (0x3400...0x9fff).contains($0.value)
+      }
+      return !hasHiraganaOrHan
+    }
+
+    // For non-Japanese (Latin/English) pages, only filter giant unboxed
+    // single-token ALL-CAPS SFX (e.g. "RUMBLE...", "FUMBLE...", "BOOM!").
+    // Keeping this scoped to unboxed lines avoids dropping shouted dialogue
+    // inside speech bubbles (e.g. "STOP!!", "WAIT!").
+    guard isUnboxed else { return false }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else {
       return false
     }
-    let compact = text.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
-    guard compact.count <= 6 else { return false }
-    let hasHiraganaOrHan = compact.unicodeScalars.contains {
-      (0x3040...0x309f).contains($0.value) || (0x3400...0x9fff).contains($0.value)
+    let trailingPunct = CharacterSet(charactersIn: ".…!?~♪♡♥★☆-–—'\"")
+    let core = trimmed.trimmingCharacters(in: trailingPunct)
+    let letters = core.unicodeScalars.filter { CharacterSet.uppercaseLetters.contains($0) }
+    guard !letters.isEmpty, letters.count <= 14 else { return false }
+    let validCore = core.unicodeScalars.allSatisfy {
+      CharacterSet.uppercaseLetters.contains($0) ||
+      CharacterSet(charactersIn: "-'’").contains($0)
     }
-    return !hasHiraganaOrHan
+    guard validCore else { return false }
+
+    let area = rect.width * rect.height
+    let imageArea = imageSize.width * imageSize.height
+    let isHugeArea = area >= 42000 || (imageArea > 0 && area >= imageArea * 0.04)
+    let isOversizedHeight = medianLineHeight > 0 && rect.height >= max(90.0, medianLineHeight * 2.5)
+    return isHugeArea || isOversizedHeight
   }
 
   private static func averageConfidence(_ lines: [OcrLineItem]) -> Double {

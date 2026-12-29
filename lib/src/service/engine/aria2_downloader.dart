@@ -701,14 +701,12 @@ class _Aria2Job extends DownloadJob {
           if (status == HttpStatus.partialContent ||
               status == HttpStatus.ok) {
             final bool ranges = status == HttpStatus.partialContent;
+            final ContentRange? contentRange = ContentRange.parse(
+              response.headers.value(HttpHeaders.contentRangeHeader),
+            );
             final int? total =
-                ranges
-                    ? ContentRange.parse(
-                      response.headers.value(HttpHeaders.contentRangeHeader),
-                    )?.total
-                    : response.contentLength >= 0
-                    ? response.contentLength
-                    : null;
+                contentRange?.total ??
+                (response.contentLength >= 0 ? response.contentLength : null);
             if (total != null &&
                 request.expectedSize != null &&
                 total != request.expectedSize) {

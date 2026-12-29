@@ -94,6 +94,9 @@ class ImageRouteService extends ChangeNotifier
     with JHLifeCircleBeanErrorCatch
     implements JHLifeCircleBean {
   static const Duration retestInterval = Duration(hours: 2);
+  static const Duration demoteCooldown = Duration(minutes: 5);
+  static const Duration slowImageThreshold = Duration(milliseconds: 3500);
+  static const Duration severeStallThreshold = Duration(seconds: 10);
 
   Map<NetworkRoute, ProxyNodeResult> results =
       const <NetworkRoute, ProxyNodeResult>{};
@@ -102,6 +105,8 @@ class ImageRouteService extends ChangeNotifier
   ImageRoutePlan plan = const ImageRoutePlan();
 
   List<ProxyNodeResult> _exits = const <ProxyNodeResult>[];
+  final Map<String, DateTime> _demotedExits = <String, DateTime>{};
+  final Map<String, int> _slowOrFailStreak = <String, int>{};
   ProxyExitChecker? _checker;
   Timer? _pending;
   int _run = 0;
@@ -167,6 +172,57 @@ class ImageRouteService extends ChangeNotifier
     refresh();
   }
 
+  /// Whether [nodeName] is temporarily demoted due to repeated failures or slow
+  /// image fetches.
+  bool isDemoted(String nodeName, {DateTime? now}) {
+    final DateTime? until = _demotedExits[nodeName];
+    if (until == null) {
+      return false;
+    }
+    if (!until.isAfter(now ?? DateTime.now())) {
+      _demotedExits.remove(nodeName);
+      return false;
+    }
+    return true;
+  }
+
+  /// Records a real image request outcome on a proxy exit node and hot-swaps
+  /// it out of the active plan if it is failing or consistently slow.
+  void recordLaneOutcome(
+    String nodeName, {
+    required bool ok,
+    required Duration elapsed,
+    DateTime? now,
+    bool replan = true,
+  }) {
+    final DateTime current = now ?? DateTime.now();
+    _demotedExits.removeWhere((_, DateTime until) => !until.isAfter(current));
+    if (ok && elapsed < slowImageThreshold) {
+      _slowOrFailStreak.remove(nodeName);
+      return;
+    }
+    final int streak = (_slowOrFailStreak[nodeName] ?? 0) + 1;
+    _slowOrFailStreak[nodeName] = streak;
+
+    final bool shouldDemote =
+        (!ok && elapsed >= severeStallThreshold) ||
+        (!ok && streak >= 2) ||
+        (elapsed >= slowImageThreshold && streak >= 3);
+    if (!shouldDemote || isDemoted(nodeName, now: current)) {
+      return;
+    }
+    _demotedExits[nodeName] = current.add(demoteCooldown);
+    _slowOrFailStreak.remove(nodeName);
+    log.warning(
+      '[Route] demoting slow/unstable exit $nodeName '
+      '(ok=$ok, elapsed=${elapsed.inMilliseconds}ms, streak=$streak) '
+      'for ${demoteCooldown.inMinutes}m',
+    );
+    if (replan) {
+      update();
+    }
+  }
+
   void refresh() {
     update();
     unawaited(_checkNetwork());
@@ -184,13 +240,20 @@ class ImageRouteService extends ChangeNotifier
   /// Chooses again from what is already known.
   void update() {
     final List<NetworkRoute> routes = localRoutes;
+    final DateTime now = DateTime.now();
+    final List<ProxyNodeResult> healthyExits = <ProxyNodeResult>[
+      for (final ProxyNodeResult exit in _exits)
+        if (!isDemoted(exit.node.name, now: now)) exit,
+    ];
+    final List<ProxyNodeResult> candidateExits =
+        healthyExits.isNotEmpty ? healthyExits : _exits;
     plan =
         _hasChoice
             ? planImageRoutes(
               local: <NetworkRoute, ProxyNodeResult?>{
                 for (final NetworkRoute route in routes) route: results[route],
               },
-              exits: _exits,
+              exits: candidateExits,
               count: networkSetting.routeConcurrency.value,
             )
             : ImageRoutePlan(

@@ -120,6 +120,14 @@ public extension JHenTaiBridgeClient {
         return try box.decode(ImageLimitsDTO.self)
     }
 
+    func predictColorLut(imagePath: String) async throws -> Adaptive3DLUTPredictionDTO {
+        let box = try await transport.invoke(
+            method: "reader.predictColorLut",
+            arguments: ["imagePath": imagePath]
+        )
+        return try box.decode(Adaptive3DLUTPredictionDTO.self)
+    }
+
     // MARK: - Blocking Rules v3 RPCs
 
     func getBlockingRules() async throws -> [BlockingRuleGroupDTO] {

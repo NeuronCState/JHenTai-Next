@@ -307,6 +307,25 @@ public struct ImageLimitsDTO: Sendable, Equatable, Codable {
     }
 }
 
+public struct Adaptive3DLUTPredictionDTO: Sendable, Equatable, Codable {
+    public let ready: Bool
+    public let weights: [Double]?
+    public let lutsPath: String?
+    public let modelId: String?
+
+    public init(
+        ready: Bool,
+        weights: [Double]? = nil,
+        lutsPath: String? = nil,
+        modelId: String? = nil
+    ) {
+        self.ready = ready
+        self.weights = weights
+        self.lutsPath = lutsPath
+        self.modelId = modelId
+    }
+}
+
 // MARK: - Blocking Rules v3 DTOs
 
 public struct BlockingRuleDTO: Sendable, Equatable, Hashable, Codable, Identifiable {

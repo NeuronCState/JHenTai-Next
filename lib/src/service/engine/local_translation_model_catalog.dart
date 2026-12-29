@@ -109,21 +109,19 @@ class LocalTranslationModelCatalog extends ModelCatalog {
       version: 'Qwen3.5-2B-Uncensored-HauhauCS-Aggressive@cafbddc/Q4_K_M',
       displayName: 'Qwen3.5 2B Uncensored · Q4_K_M',
       description:
-          'HauhauCS Q4 GGUF with an explicitly published F16 image projector; image execution is gated on both files.',
+          'HauhauCS Q4 GGUF for text-only OCR-based local translation.',
       licenseName: 'Apache-2.0',
       licenseUrl:
           'https://hf-mirror.com/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive',
       sourceProjectUrl:
           'https://hf-mirror.com/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive',
-      quantization: 'Q4_K_M + projector F16',
+      quantization: 'Q4_K_M',
       languages: <String>['English', '中文', 'Multilingual (model card tags)'],
-      supportsImages: true,
-      minimumMemoryHint: '约 3 GB；图片模式还需 projector，建议设备内存 ≥ 6 GB',
+      supportsImages: false,
+      minimumMemoryHint: '约 3 GB，建议设备内存 ≥ 6 GB',
       recommendedDeviceRamBytes: 6 * 1024 * 1024 * 1024,
-      imageProjectorArtifactId: 'mmproj-f16',
       runtimeRequirements: <String>[
-        'llama.cpp multimodal support with --mmproj',
-        'Both the main GGUF and mmproj GGUF must pass SHA-256 validation',
+        'Main GGUF must pass SHA-256 validation',
       ],
       artifacts: <ModelArtifactDescriptor>[
         ModelArtifactDescriptor(
@@ -141,21 +139,6 @@ class LocalTranslationModelCatalog extends ModelCatalog {
             ),
           ],
         ),
-        ModelArtifactDescriptor(
-          id: 'mmproj-f16',
-          fileName: 'mmproj-Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-f16.gguf',
-          sizeBytes: 0,
-          sizeLabel: '668 MB (upstream rounded display)',
-          sha256:
-              'a86ac75fbd9a11d1883c688969d88a11d3d24a729cc7e181833fd2e1b3865c9d',
-          sources: <ModelSourceDescriptor>[
-            ModelSourceDescriptor(
-              id: 'huggingface',
-              url:
-                  'https://huggingface.co/HauhauCS/Qwen3.5-2B-Uncensored-HauhauCS-Aggressive/resolve/cafbddc/mmproj-Qwen3.5-2B-Uncensored-HauhauCS-Aggressive-f16.gguf?download=true',
-            ),
-          ],
-        ),
       ],
       engineIds: <String>['llama-server-translation', 'llama-ffi-translation'],
     ),
@@ -165,21 +148,19 @@ class LocalTranslationModelCatalog extends ModelCatalog {
       version: 'Qwen3.5-4B-Uncensored-HauhauCS-Aggressive@55e05ab/Q4_K_M',
       displayName: 'Qwen3.5 4B Uncensored · Q4_K_M',
       description:
-          'HauhauCS Q4 GGUF with an explicitly published BF16 image projector; image execution is gated on both files.',
+          'HauhauCS Q4 GGUF for text-only OCR-based local translation.',
       licenseName: 'Apache-2.0',
       licenseUrl:
           'https://hf-mirror.com/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive',
       sourceProjectUrl:
           'https://hf-mirror.com/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive',
-      quantization: 'Q4_K_M + projector BF16',
+      quantization: 'Q4_K_M',
       languages: <String>['English', '中文', 'Multilingual (model card tags)'],
-      supportsImages: true,
-      minimumMemoryHint: '约 5 GB；图片模式还需 projector，建议设备内存 ≥ 8 GB',
+      supportsImages: false,
+      minimumMemoryHint: '约 5 GB，建议设备内存 ≥ 8 GB',
       recommendedDeviceRamBytes: 8 * 1024 * 1024 * 1024,
-      imageProjectorArtifactId: 'mmproj-bf16',
       runtimeRequirements: <String>[
-        'llama.cpp multimodal support with --mmproj',
-        'Both the main GGUF and mmproj GGUF must pass SHA-256 validation',
+        'Main GGUF must pass SHA-256 validation',
       ],
       artifacts: <ModelArtifactDescriptor>[
         ModelArtifactDescriptor(
@@ -194,22 +175,6 @@ class LocalTranslationModelCatalog extends ModelCatalog {
               id: 'huggingface',
               url:
                   'https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/55e05ab/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf?download=true',
-            ),
-          ],
-        ),
-        ModelArtifactDescriptor(
-          id: 'mmproj-bf16',
-          fileName:
-              'mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf',
-          sizeBytes: 0,
-          sizeLabel: '676 MB (upstream rounded display)',
-          sha256:
-              'a1e32e86ea99aa7a56f3dcfe7e63c1d0be9439d31fd07087099f15bc0fda0f22',
-          sources: <ModelSourceDescriptor>[
-            ModelSourceDescriptor(
-              id: 'huggingface',
-              url:
-                  'https://huggingface.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive/resolve/c124469/mmproj-Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-BF16.gguf?download=true',
             ),
           ],
         ),

@@ -439,8 +439,10 @@ class GgufModelStore {
       onProgress(plan.totalBytes);
     } on DownloadCancelledException {
       throw const GgufModelDownloadCancelled();
-    } on DownloadChecksumException {
-      throw StateError('SHA-256 mismatch for ${plan.artifact.fileName}.');
+    } on DownloadChecksumException catch (error) {
+      throw StateError(
+        'Integrity check failed for ${plan.artifact.fileName}: ${error.message}',
+      );
     } on DownloadException catch (error) {
       throw StateError(
         'Failed to download ${plan.artifact.fileName}: ${error.message}',

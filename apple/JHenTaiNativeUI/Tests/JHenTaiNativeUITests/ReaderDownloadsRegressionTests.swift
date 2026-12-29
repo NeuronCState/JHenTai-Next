@@ -96,6 +96,52 @@ struct ReaderDownloadsRegressionTests {
         #expect(client.liveDownloadProgress(kind: "gallery", gid: 1, summaryStatus: "downloaded") == nil)
     }
 
+    @Test("DownloadSummaryDTO decodes both with and without cachedGalleries")
+    func downloadSummaryDecodesCachedGalleries() throws {
+        let withoutCached = Data("""
+        {
+          "galleries": [],
+          "archives": [],
+          "localGalleries": [],
+          "groups": ["default"]
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(DownloadSummaryDTO.self, from: withoutCached)
+        #expect(decodedLegacy.cachedGalleries == nil)
+        #expect(decodedLegacy.groups == ["default"])
+
+        let withCached = Data("""
+        {
+          "galleries": [],
+          "archives": [],
+          "localGalleries": [],
+          "cachedGalleries": [
+            {
+              "gid": 12345,
+              "token": "tok",
+              "title": "Cached Title",
+              "galleryUrl": "https://e-hentai.org/g/12345/tok/",
+              "category": "Manga",
+              "pageCount": 10,
+              "cachedCount": 6,
+              "isComplete": false,
+              "source": "local",
+              "daysLeft": 5,
+              "expired": false
+            }
+          ],
+          "groups": []
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(DownloadSummaryDTO.self, from: withCached)
+        let cached = try #require(decoded.cachedGalleries?.first)
+        #expect(cached.gid == 12345)
+        #expect(cached.cachedCount == 6)
+        #expect(cached.pageCount == 10)
+        #expect(cached.source == "local")
+        #expect(cached.daysLeft == 5)
+    }
+
     @Test("A new search generation rejects both a previous search and its pagination")
     func searchGenerations() {
         var requests = SearchRequestGeneration()

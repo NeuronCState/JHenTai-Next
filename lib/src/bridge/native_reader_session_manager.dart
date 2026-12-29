@@ -240,8 +240,8 @@ class NativeReaderSessionManager {
     this.lanPageLoader,
     this.lanThumbnailLoader,
     LanSharingRuntime? lanRuntime,
-    Duration lanImageTimeout = const Duration(seconds: 5),
-    Duration lanSlowBackoff = const Duration(seconds: 30),
+    Duration lanImageTimeout = const Duration(seconds: 12),
+    Duration lanSlowBackoff = const Duration(seconds: 15),
     Duration retryDelay = const Duration(milliseconds: 350),
     Future<GalleryImage> Function(String href, bool forceRefresh)?
     onlineImagePageLoader,
@@ -721,6 +721,8 @@ class NativeReaderSessionManager {
     final bool preferSuperRes = args['preferSuperResolution'] == true;
     final bool preferTranslation = args['preferTranslation'] == true;
     final bool forceRefresh = args['forceRefresh'] == true;
+    final bool forceRetranslate = args['forceRetranslate'] == true;
+    final bool forceTranslation = forceRefresh || forceRetranslate;
 
     String? resolvedPath;
     String? imageUrl;
@@ -1156,7 +1158,7 @@ class NativeReaderSessionManager {
         _translationOwner = session.sessionId;
         _activeTranslationKey = request.cacheKey;
         try {
-          await _translationService.translate(request, force: forceRefresh);
+          await _translationService.translate(request, force: forceTranslation);
           if (!_isOpen(session)) {
             return;
           }
@@ -1195,7 +1197,7 @@ class NativeReaderSessionManager {
                       imageBytes: inputBytes,
                       sourceHash: sourceHash,
                       translation: tr,
-                      force: forceRefresh,
+                      force: forceTranslation,
                     );
                 if (remoteRepair != null && remoteRepair.bytes.isNotEmpty) {
                   translatedImagePath =
@@ -1215,7 +1217,7 @@ class NativeReaderSessionManager {
                     requestKey: request.cacheKey,
                     sourcePath: input,
                     translation: tr,
-                    force: forceRefresh,
+                    force: forceTranslation,
                     isCancelled: () => repairTimedOut || !_isOpen(session),
                   )
                   .whenComplete(
