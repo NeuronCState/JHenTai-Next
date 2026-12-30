@@ -888,20 +888,7 @@ private struct SearchTabContentView: View {
                                     .accessibilityLabel("\(l10n.t("removeTag")) \(tag.displayText)")
                                     .contextMenu {
                                         Button {
-                                            if let index = selectedTags.firstIndex(where: { $0.id == tag.id }) {
-                                                let namespace = tag.namespace.hasPrefix("-")
-                                                    ? String(tag.namespace.dropFirst()) : "-" + tag.namespace
-                                                let edited = SavedSearchTag(namespace: namespace, key: tag.key,
-                                                                           translatedNamespace: tag.translatedNamespace,
-                                                                           tagName: tag.tagName)
-                                                var tags = selectedTags
-                                                if selectedTags.contains(where: { $0.id == edited.id }) {
-                                                    tags.remove(at: index)
-                                                } else {
-                                                    tags[index] = edited
-                                                }
-                                                session.setSelectedTags(tags)
-                                            }
+                                            session.setSelectedTags(SearchTagComposerHelper.toggleExcludeTag(tag, in: selectedTags))
                                         } label: {
                                             Label(l10n.t(tag.namespace.hasPrefix("-") ? "includeSearchTag" : "excludeSearchTag"),
                                                   systemImage: tag.namespace.hasPrefix("-") ? "plus.circle" : "minus.circle")
@@ -952,9 +939,7 @@ private struct SearchTabContentView: View {
                                             session.setSelectedTags(selectedTags + [savedCandidate])
                                         }
                                         // Clear the partial token from queryText so user can keep picking tags
-                                        var parts = queryText.split(separator: " ").map(String.init)
-                                        if !parts.isEmpty { parts.removeLast() }
-                                        queryText = parts.joined(separator: " ")
+                                        queryText = SearchTagComposerHelper.removeLastToken(from: queryText)
                                         tagSuggestions = []
                                     } label: {
                                         VStack(alignment: .leading, spacing: 2) {
@@ -1264,13 +1249,12 @@ private struct SearchTabContentView: View {
         session.suggestionTask?.cancel()
         let generation = session.suggestionGeneration.begin()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
+        guard let lastToken = SearchTagComposerHelper.suggestionQuery(from: trimmed),
               SearchURLDetector.detectDirectGallery(in: trimmed) == nil,
               !SearchURLDetector.isImagePageURL(trimmed) else {
             tagSuggestions = []
             return
         }
-        let lastToken = trimmed.split(separator: " ").last.map(String.init) ?? trimmed
         session.suggestionTask = Task {
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled, session.suggestionGeneration.accepts(generation) else { return }
@@ -1663,6 +1647,83 @@ public struct SearchFilterSheet: View {
     }
 }
 
+/// Pure helpers for composing multi-tag queries shared by `SearchTabContentView` and `QuickSearchSheet`.
+public enum SearchTagComposerHelper {
+    /// Extracts the last whitespace-delimited token for live tag autocomplete.
+    public static func suggestionQuery(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed.split(whereSeparator: { $0.isWhitespace }).last.map(String.init)
+    }
+
+    /// Removes the last whitespace-delimited token after picking a tag candidate.
+    public static func removeLastToken(from text: String) -> String {
+        var parts = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !parts.isEmpty else { return "" }
+        parts.removeLast()
+        return parts.joined(separator: " ")
+    }
+
+    /// Adds `tag` if absent or removes it if already selected (matched by `id`).
+    public static func toggleTag(_ tag: SavedSearchTag, in tags: [SavedSearchTag]) -> [SavedSearchTag] {
+        if tags.contains(where: { $0.id == tag.id }) {
+            return tags.filter { $0.id != tag.id }
+        }
+        return tags + [tag]
+    }
+
+    /// Toggles the leading `-` exclude prefix on a selected tag's namespace.
+    public static func toggleExcludeTag(_ tag: SavedSearchTag, in tags: [SavedSearchTag]) -> [SavedSearchTag] {
+        guard let index = tags.firstIndex(where: { $0.id == tag.id }) else {
+            return tags
+        }
+        let nextNamespace = tag.namespace.hasPrefix("-")
+            ? String(tag.namespace.dropFirst())
+            : "-" + tag.namespace
+        let edited = SavedSearchTag(
+            namespace: nextNamespace,
+            key: tag.key,
+            translatedNamespace: tag.translatedNamespace,
+            tagName: tag.tagName
+        )
+        var next = tags
+        if next.contains(where: { $0.id == edited.id }) {
+            next.remove(at: index)
+        } else {
+            next[index] = edited
+        }
+        return next
+    }
+
+    /// Resolves the quick search title: uses the custom input when provided,
+    /// otherwise derives a readable name from selected tags and keyword.
+    public static func resolvedName(
+        inputName: String,
+        keyword: String,
+        tags: [SavedSearchTag]
+    ) -> String {
+        let trimmedName = inputName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        var parts = tags.map { ($0.namespace.hasPrefix("-") ? "−" : "") + $0.displayText }
+        let trimmedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKeyword.isEmpty {
+            parts.append(trimmedKeyword)
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// Encodes the quick search keyword and selected tags into a Dart `SearchConfig` map.
+    public static func buildSearchConfig(
+        keyword: String,
+        tags: [SavedSearchTag]
+    ) -> [String: JSONValue] {
+        let trimmedKeyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SearchFilterState().toSearchConfig(keyword: trimmedKeyword, tags: tags)
+    }
+}
+
 /// Sheet displaying saved Quick Searches from Dart (`gallery.getQuickSearches`).
 @available(iOS 26.0, macOS 26.0, *)
 public struct QuickSearchSheet: View {
@@ -1673,6 +1734,14 @@ public struct QuickSearchSheet: View {
     @State private var items: [QuickSearchItem] = []
     @State private var isLoading = true
     @State private var loadError: String?
+    @State private var isCreating = false
+    @State private var newName = ""
+    @State private var newKeyword = ""
+    @State private var selectedTags: [SavedSearchTag] = []
+    @State private var tagSuggestions: [TagSuggestionItem] = []
+    @State private var suggestionTask: Task<Void, Never>?
+    @State private var suggestionGeneration = SearchRequestGeneration()
+    @State private var isSaving = false
 
     public init(
         client: JHenTaiBridgeClient,
@@ -1683,71 +1752,54 @@ public struct QuickSearchSheet: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            Group {
-                if isLoading {
-                    ProgressView(client.t("loading"))
-                } else if let loadError {
-                    ContentUnavailableView {
-                        Label(client.t("unableToLoad"), systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(loadError)
-                    } actions: {
-                        Button(client.t("retry")) {
-                            Task { await reload() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else if items.isEmpty {
-                    ContentUnavailableView(
-                        client.t("noQuickSearches"),
-                        systemImage: "sparkle.magnifyingglass",
-                        description: Text(client.t("searchHint"))
-                    )
-                } else {
-                    List {
-                        ForEach(items) { item in
-                            Button {
-                                onSelectItem(item)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.name)
-                                        .font(.headline)
-                                    if let keyword = item.searchConfig["keyword"]?.stringValue, !keyword.isEmpty {
-                                        Text(keyword)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .onDelete { offsets in
-                            let snapshot = items
-                            let targets = offsets.map { items[$0] }
-                            items.remove(atOffsets: offsets)
-                            Task {
-                                var failed = false
-                                for target in targets {
-                                    do {
-                                        _ = try await client.deleteQuickSearch(name: target.name)
-                                    } catch {
-                                        failed = true
-                                        client.showLocalToast("\(client.t("deleteQuickSearchFailed")): \(error.localizedDescription)")
-                                    }
-                                }
-                                if failed {
-                                    if let fresh = try? await client.getQuickSearches() {
-                                        items = fresh
-                                    } else {
-                                        items = snapshot
-                                    }
-                                }
-                            }
+        #if os(macOS)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(client.t("quickSearch"))
+                    .font(.headline)
+                Spacer()
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        isCreating.toggle()
+                        if !isCreating {
+                            clearComposerState()
                         }
                     }
+                } label: {
+                    Label(client.t("addQuickSearch"), systemImage: isCreating ? "xmark" : "plus")
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(client.t("close")) {
+                    dismiss()
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            if isCreating {
+                createPanel
+                Divider()
+            }
+
+            sheetBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minWidth: 460, idealWidth: 520, minHeight: 380, idealHeight: 500)
+        .task { await reload() }
+        .onDisappear { suggestionTask?.cancel() }
+        #else
+        NavigationStack {
+            VStack(spacing: 0) {
+                if isCreating {
+                    createPanel
+                    Divider()
+                }
+                sheetBody
             }
             .navigationTitle(client.t("quickSearch"))
             .toolbar {
@@ -1756,11 +1808,359 @@ public struct QuickSearchSheet: View {
                         dismiss()
                     }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            isCreating.toggle()
+                            if !isCreating {
+                                clearComposerState()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: isCreating ? "xmark" : "plus")
+                    }
+                    .accessibilityLabel(client.t("addQuickSearch"))
+                }
             }
         }
         .jhSettingsSheet()
         .presentationDetents([.medium, .large])
         .task { await reload() }
+        .onDisappear { suggestionTask?.cancel() }
+        #endif
+    }
+
+    private var canSaveNewQuickSearch: Bool {
+        let hasKeyword = !newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !isSaving && (hasKeyword || !selectedTags.isEmpty)
+    }
+
+    private var createPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(client.t("quickSearchName"), text: $newName)
+                .textFieldStyle(.roundedBorder)
+            TextField(client.t("quickSearchKeyword"), text: $newKeyword)
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: newKeyword) { _, value in
+                    scheduleTagSuggestions(for: value)
+                }
+
+            if !selectedTags.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("\(client.t("selectedTags")) (\(selectedTags.count))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(client.t("clear")) {
+                            withAnimation(.snappy(duration: 0.15)) {
+                                selectedTags = []
+                            }
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(selectedTags) { tag in
+                                Button {
+                                    withAnimation(.snappy(duration: 0.15)) {
+                                        selectedTags = SearchTagComposerHelper.toggleTag(tag, in: selectedTags)
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text((tag.namespace.hasPrefix("-") ? "−" : "") + tag.displayText)
+                                            .font(.caption.weight(.semibold))
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9, weight: .bold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.accentColor, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(client.t("removeTag")) \(tag.displayText)")
+                                .contextMenu {
+                                    Button {
+                                        withAnimation(.snappy(duration: 0.15)) {
+                                            selectedTags = SearchTagComposerHelper.toggleExcludeTag(tag, in: selectedTags)
+                                        }
+                                    } label: {
+                                        Label(
+                                            client.t(tag.namespace.hasPrefix("-") ? "includeSearchTag" : "excludeSearchTag"),
+                                            systemImage: tag.namespace.hasPrefix("-") ? "plus.circle" : "minus.circle"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !tagSuggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(client.t("tagSuggestions"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(tagSuggestions.enumerated()), id: \.element.id) { idx, item in
+                                let candidate = SavedSearchTag(
+                                    namespace: item.namespace,
+                                    key: item.key,
+                                    translatedNamespace: item.translatedNamespace,
+                                    tagName: item.tagName
+                                )
+                                let isSelected = selectedTags.contains(where: { $0.id == candidate.id })
+
+                                Button {
+                                    selectCandidate(candidate)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(item.translatedNamespace ?? item.namespace)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                                Text(item.tagName ?? item.key)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                            }
+                                            if let intro = item.intro, !intro.isEmpty {
+                                                Text(intro)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
+                                            .font(.subheadline)
+                                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx + 1 < tagSuggestions.count {
+                                    Divider().padding(.leading, 10)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 165)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button(client.t("cancel")) {
+                    clearComposerState()
+                    isCreating = false
+                }
+                .controlSize(.small)
+                Button(client.t("save")) {
+                    Task { await saveNewQuickSearch() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!canSaveNewQuickSearch)
+            }
+        }
+        .padding(14)
+        .background(Color.secondary.opacity(0.06))
+    }
+
+    @ViewBuilder
+    private var sheetBody: some View {
+        if isLoading {
+            ProgressView(client.t("loading"))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let loadError {
+            ContentUnavailableView {
+                Label(client.t("unableToLoad"), systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(loadError)
+            } actions: {
+                Button(client.t("retry")) {
+                    Task { await reload() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else if items.isEmpty {
+            ContentUnavailableView {
+                Label(client.t("noQuickSearches"), systemImage: "sparkle.magnifyingglass")
+            } description: {
+                Text(client.t("searchHint"))
+            } actions: {
+                if !isCreating {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            isCreating = true
+                        }
+                    } label: {
+                        Label(client.t("addQuickSearch"), systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        } else {
+            List {
+                ForEach(items) { item in
+                    let savedTags = SavedSearchTag.decodeJSON(item.searchConfig["tags"])
+                    let keyword = item.searchConfig["keyword"]?.stringValue?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    HStack(spacing: 10) {
+                        Button {
+                            onSelectItem(item)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.name)
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                if !keyword.isEmpty {
+                                    Text(keyword)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                if !savedTags.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 4) {
+                                            ForEach(savedTags) { tag in
+                                                Text((tag.namespace.hasPrefix("-") ? "−" : "") + tag.displayText)
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        #if os(macOS)
+                        Button(role: .destructive) {
+                            Task { await deleteItems([item]) }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(client.t("delete"))
+                        #endif
+                    }
+                }
+                .onDelete { offsets in
+                    let targets = offsets.map { items[$0] }
+                    Task { await deleteItems(targets) }
+                }
+            }
+        }
+    }
+
+    private func scheduleTagSuggestions(for text: String) {
+        suggestionTask?.cancel()
+        let generation = suggestionGeneration.begin()
+        guard let query = SearchTagComposerHelper.suggestionQuery(from: text) else {
+            tagSuggestions = []
+            return
+        }
+        suggestionTask = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, suggestionGeneration.accepts(generation) else { return }
+            do {
+                let suggestions = try await client.getTagSuggestions(query: query, limit: 15)
+                guard !Task.isCancelled, suggestionGeneration.accepts(generation) else { return }
+                tagSuggestions = suggestions
+            } catch {
+                guard !Task.isCancelled, suggestionGeneration.accepts(generation) else { return }
+            }
+        }
+    }
+
+    private func selectCandidate(_ candidate: SavedSearchTag) {
+        withAnimation(.snappy(duration: 0.15)) {
+            if !selectedTags.contains(where: { $0.id == candidate.id }) {
+                selectedTags.append(candidate)
+            }
+            newKeyword = SearchTagComposerHelper.removeLastToken(from: newKeyword)
+            tagSuggestions = []
+        }
+    }
+
+    private func clearComposerState() {
+        suggestionTask?.cancel()
+        newName = ""
+        newKeyword = ""
+        selectedTags = []
+        tagSuggestions = []
+    }
+
+    private func saveNewQuickSearch() async {
+        let finalName = SearchTagComposerHelper.resolvedName(
+            inputName: newName,
+            keyword: newKeyword,
+            tags: selectedTags
+        )
+        let config = SearchTagComposerHelper.buildSearchConfig(
+            keyword: newKeyword,
+            tags: selectedTags
+        )
+        guard !finalName.isEmpty,
+              !newKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedTags.isEmpty else {
+            return
+        }
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            _ = try await client.saveQuickSearch(
+                name: finalName,
+                searchConfig: config
+            )
+            clearComposerState()
+            isCreating = false
+            await reload()
+        } catch {
+            client.showLocalToast(error.localizedDescription)
+        }
+    }
+
+    private func deleteItems(_ targets: [QuickSearchItem]) async {
+        let snapshot = items
+        let targetIds = Set(targets.map(\.id))
+        items.removeAll { targetIds.contains($0.id) }
+        var failed = false
+        for target in targets {
+            do {
+                _ = try await client.deleteQuickSearch(name: target.name)
+            } catch {
+                failed = true
+                client.showLocalToast("\(client.t("deleteQuickSearchFailed")): \(error.localizedDescription)")
+            }
+        }
+        if failed {
+            if let fresh = try? await client.getQuickSearches() {
+                items = fresh
+            } else {
+                items = snapshot
+            }
+        }
     }
 
     private func reload() async {

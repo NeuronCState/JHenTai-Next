@@ -46,19 +46,12 @@ class _DesktopTabLayer extends StatefulWidget {
 
 class _DesktopTabLayerState extends State<_DesktopTabLayer> {
   static const Duration _transitionDuration = Duration(milliseconds: 220);
-  bool _visible = false;
+  late bool _visible = widget.active;
   late bool _keepTicking = widget.active;
 
   @override
   void initState() {
     super.initState();
-    if (widget.active) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          setState(() => _visible = true);
-        }
-      });
-    }
   }
 
   @override
@@ -86,15 +79,21 @@ class _DesktopTabLayerState extends State<_DesktopTabLayer> {
     if (!ThemeConfig.isApple) {
       return Offstage(offstage: !widget.active, child: widget.child);
     }
-    return IgnorePointer(
-      ignoring: !widget.active,
-      child: TickerMode(
-        enabled: _keepTicking,
-        child: AnimatedOpacity(
-          duration: _transitionDuration,
-          curve: Curves.easeOutCubic,
-          opacity: _visible ? 1 : 0,
-          child: widget.child,
+    return ExcludeSemantics(
+      excluding: !widget.active,
+      child: ExcludeFocus(
+        excluding: !widget.active,
+        child: IgnorePointer(
+          ignoring: !widget.active,
+          child: TickerMode(
+            enabled: _keepTicking,
+            child: AnimatedOpacity(
+              duration: _transitionDuration,
+              curve: Curves.easeOutCubic,
+              opacity: _visible ? 1 : 0,
+              child: widget.child,
+            ),
+          ),
         ),
       ),
     );

@@ -8,13 +8,15 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jhentai/src/network/physical_network.dart';
 import 'package:jhentai/src/network/adaptive_concurrency.dart';
+import 'package:jhentai/src/network/eh_ip_provider.dart';
 import 'package:jhentai/src/network/fronted_certificate_verifier.dart';
+import 'package:jhentai/src/network/fronted_ip_resolver.dart';
 import 'package:jhentai/src/network/network_route.dart';
 import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/network/route_race.dart';
-import 'package:jhentai/src/service/image_route_service.dart';
 import 'package:jhentai/src/service/proxy_core/mihomo_core.dart';
 import 'package:jhentai/src/service/proxy_core/proxy_exit_checker.dart';
+import 'package:jhentai/src/service/proxy_core/proxy_subscription_service.dart';
 import 'package:jhentai/src/service/schedule_service.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
 
@@ -765,6 +767,217 @@ void main() {
       expect(service.isDemoted('node-a', now: afterCooldown), isFalse);
       expect(service.isDemoted('node-b', now: afterCooldown), isFalse);
       expect(service.isDemoted('node-c', now: afterCooldown), isFalse);
+    });
+
+    test('reportExitBanned demotes immediately for banCooldown', () {
+      final service = ImageRouteService();
+      final DateTime t0 = DateTime(2026, 12, 29, 23, 0);
+
+      expect(
+        service.reportExitBanned('🇭🇰 香港负载均衡', now: t0, replan: false),
+        isTrue,
+      );
+      expect(service.isDemoted('🇭🇰 香港负载均衡', now: t0), isTrue);
+      // Reporting an already-banned node returns false.
+      expect(
+        service.reportExitBanned('🇭🇰 香港负载均衡', now: t0, replan: false),
+        isFalse,
+      );
+      expect(
+        service.isDemoted(
+          '🇭🇰 香港负载均衡',
+          now: t0.add(ImageRouteService.banCooldown - const Duration(seconds: 1)),
+        ),
+        isTrue,
+      );
+      expect(
+        service.isDemoted(
+          '🇭🇰 香港负载均衡',
+          now: t0.add(ImageRouteService.banCooldown + const Duration(seconds: 1)),
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('load-balanced node deprioritization', () {
+    test('isLoadBalancedNodeName matches load-balanced and auto groups only', () {
+      expect(isLoadBalancedNodeName('🇭🇰 香港负载均衡'), isTrue);
+      expect(isLoadBalancedNodeName('🇸🇬 新加坡负载均衡'), isTrue);
+      expect(isLoadBalancedNodeName('HK-LB-01'), isTrue);
+      expect(isLoadBalancedNodeName('Auto Select'), isTrue);
+      expect(isLoadBalancedNodeName('URL-Test'), isTrue);
+
+      expect(isLoadBalancedNodeName('🇸🇬 新加坡原生'), isFalse);
+      expect(isLoadBalancedNodeName('🇯🇵 日本原生'), isFalse);
+      expect(isLoadBalancedNodeName('Albania'), isFalse);
+      expect(isLoadBalancedNodeName('🇨🇦 加拿大'), isFalse);
+    });
+
+    test('assignProxyLanes prefers non-LB node on lane-0 and swaps cleanly', () {
+      // Initial assignment puts fastest non-LB node on lane-0, keeping LB on lane-1.
+      final Map<int, String> initial = assignProxyLanes(
+        current: const <int, String>{},
+        wantedNames: const <String>[
+          '🇭🇰 香港负载均衡',
+          '🇸🇬 新加坡原生',
+          '🇯🇵 日本原生',
+        ],
+        maxLanes: 8,
+      );
+      expect(initial[0], '🇸🇬 新加坡原生');
+      expect(initial[1], '🇭🇰 香港负载均衡');
+      expect(initial[2], '🇯🇵 日本原生');
+
+      // When lane-0 is removed (banned), promotes next non-LB node to lane-0.
+      final Map<int, String> afterBan = assignProxyLanes(
+        current: initial,
+        wantedNames: const <String>['🇭🇰 香港负载均衡', '🇯🇵 日本原生'],
+        maxLanes: 8,
+      );
+      expect(afterBan[0], '🇯🇵 日本原生');
+      expect(afterBan[1], '🇭🇰 香港负载均衡');
+
+      // When lane-0 is banned and a reserve non-LB node enters, promotes it to lane-0.
+      final Map<int, String> afterBanWithReserve = assignProxyLanes(
+        current: const <int, String>{
+          0: '🇭🇰 香港负载均衡',
+          1: '🇸🇬 新加坡负载均衡',
+        },
+        wantedNames: const <String>[
+          '🇭🇰 香港负载均衡',
+          '🇸🇬 新加坡负载均衡',
+          '🇨🇦 加拿大',
+        ],
+        maxLanes: 8,
+      );
+      expect(afterBanWithReserve[0], '🇨🇦 加拿大');
+      expect(afterBanWithReserve[1], '🇸🇬 新加坡负载均衡');
+      expect(afterBanWithReserve[2], '🇭🇰 香港负载均衡');
+
+      // Does not churn lane-0 when it already holds a non-LB node.
+      final Map<int, String> stable = assignProxyLanes(
+        current: const <int, String>{
+          0: '🇯🇵 日本原生',
+          1: '🇭🇰 香港负载均衡',
+        },
+        wantedNames: const <String>[
+          '🇸🇬 新加坡原生',
+          '🇯🇵 日本原生',
+          '🇭🇰 香港负载均衡',
+        ],
+        maxLanes: 8,
+      );
+      expect(stable[0], '🇯🇵 日本原生');
+      expect(stable[1], '🇭🇰 香港负载均衡');
+      expect(stable[2], '🇸🇬 新加坡原生');
+
+      // Falls back gracefully when all nodes are LB.
+      final Map<int, String> allLb = assignProxyLanes(
+        current: const <int, String>{},
+        wantedNames: const <String>['🇭🇰 香港负载均衡', '🇸🇬 新加坡负载均衡'],
+        maxLanes: 8,
+      );
+      expect(allLb[0], '🇭🇰 香港负载均衡');
+      expect(allLb[1], '🇸🇬 新加坡负载均衡');
+    });
+  });
+
+  group('fronted IP auto-correction', () {
+    test('isValidPublicFrontingIpv4 rejects FakeIP, private, and invalid addresses', () {
+      expect(isValidPublicFrontingIpv4('95.211.142.153'), isTrue);
+      expect(isValidPublicFrontingIpv4('85.17.247.144'), isTrue);
+      expect(isValidPublicFrontingIpv4('172.66.132.196'), isTrue);
+
+      expect(isValidPublicFrontingIpv4('198.18.0.118'), isFalse);
+      expect(isValidPublicFrontingIpv4('198.19.255.1'), isFalse);
+      expect(isValidPublicFrontingIpv4('192.168.1.1'), isFalse);
+      expect(isValidPublicFrontingIpv4('10.0.0.1'), isFalse);
+      expect(isValidPublicFrontingIpv4('172.16.0.1'), isFalse);
+      expect(isValidPublicFrontingIpv4('127.0.0.1'), isFalse);
+      expect(isValidPublicFrontingIpv4('0.0.0.0'), isFalse);
+      expect(isValidPublicFrontingIpv4('224.0.0.1'), isFalse);
+      expect(isValidPublicFrontingIpv4('not-an-ip'), isFalse);
+      expect(isValidPublicFrontingIpv4('2606:4700::1'), isFalse);
+    });
+
+    test('parseDohJsonAddresses parses A records and filters invalid or duplicate IPs', () {
+      const String body = '''
+      {
+        "Status": 0,
+        "Answer": [
+          {"name": "upld.e-hentai.org.", "type": 5, "data": "alias.example."},
+          {"name": "upld.e-hentai.org.", "type": 1, "data": "198.18.0.118"},
+          {"name": "upld.e-hentai.org.", "type": 1, "data": "95.211.142.153"},
+          {"name": "upld.e-hentai.org.", "type": 1, "data": "95.211.142.153"},
+          {"name": "upld.e-hentai.org.", "type": 1, "data": "85.17.247.144"}
+        ]
+      }
+      ''';
+      expect(
+        parseDohJsonAddresses(body),
+        <String>['95.211.142.153', '85.17.247.144'],
+      );
+      expect(parseDohJsonAddresses('invalid json'), isEmpty);
+    });
+
+    test('FrontedIpAutoUpdater verifies TLS, persists, respects cooldown, and protects exhentai origins', () async {
+      final RoundRobinIpProvider provider = RoundRobinIpProvider(
+        NetworkSetting.host2IPs,
+      );
+      final FrontedCertificateVerifier verifier = FrontedCertificateVerifier(
+        <String, Set<String>>{},
+      );
+      String? persistedJson;
+      int queryCount = 0;
+      DateTime clock = DateTime(2026, 12, 30, 8, 0);
+
+      final FrontedIpAutoUpdater updater = FrontedIpAutoUpdater(
+        onHostIpsUpdated: (String host, List<String> ips) {
+          provider.updateHostIps(host, ips);
+          verifier.registerHostIps(host, ips);
+        },
+        queryIps: (String host) async {
+          queryCount++;
+          if (host == 'exhentai.org') {
+            return <String>['104.21.56.202', '172.67.187.219'];
+          }
+          return <String>['198.18.0.10', '95.211.142.153', '1.2.3.4'];
+        },
+        verifyIp: (String host, String ip) async => ip != '1.2.3.4',
+        readPersisted: () async => persistedJson,
+        writePersisted: (String json) async => persistedJson = json,
+        now: () => clock,
+      );
+
+      final List<String> updated = await updater.refreshHost('upld.e-hentai.org');
+      expect(updated, <String>['95.211.142.153']);
+      expect(provider.currentIps('upld.e-hentai.org'), <String>['95.211.142.153']);
+      expect(persistedJson, isNotNull);
+
+      // Cooldown prevents immediate re-query.
+      expect(await updater.refreshHost('upld.e-hentai.org'), isEmpty);
+      expect(queryCount, 1);
+
+      // exhentai.org preserves built-in direct origin IPs ahead of verified DoH IPs.
+      final List<String> exUpdated = await updater.refreshHost('exhentai.org');
+      final List<String> origin = NetworkSetting.host2IPs['exhentai.org']!;
+      expect(exUpdated.take(origin.length).toList(), origin);
+      expect(exUpdated, containsAll(<String>['104.21.56.202', '172.67.187.219']));
+
+      // Persisted overrides reload into a fresh provider.
+      final RoundRobinIpProvider reloadedProvider = RoundRobinIpProvider(
+        NetworkSetting.host2IPs,
+      );
+      final FrontedIpAutoUpdater reloadedUpdater = FrontedIpAutoUpdater(
+        onHostIpsUpdated: reloadedProvider.updateHostIps,
+        readPersisted: () async => persistedJson,
+      );
+      await reloadedUpdater.loadPersisted();
+      expect(
+        reloadedProvider.currentIps('upld.e-hentai.org'),
+        <String>['95.211.142.153'],
+      );
     });
   });
 }

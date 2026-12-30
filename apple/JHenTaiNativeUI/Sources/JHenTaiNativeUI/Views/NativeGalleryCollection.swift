@@ -77,6 +77,7 @@ struct NativeGalleryCollection: View {
                     ForEach(galleries) { gallery in
                         GalleryRowCard(gallery: gallery, mode: mode)
                             .galleryZoomSource(id: gallery.id, cornerRadius: mode.isFlat ? 0 : 16)
+                            .galleryCardInteractiveMotion()
                             .scrollTransition { [reduceMotion] content, phase in
                                 content
                                     .opacity(phase.isIdentity || reduceMotion ? 1 : 0.72)
@@ -98,6 +99,7 @@ struct NativeGalleryCollection: View {
                             ForEach(columns[index]) { gallery in
                                 GalleryGridCard(gallery: gallery)
                                     .galleryZoomSource(id: gallery.id, cornerRadius: 18)
+                                    .galleryCardInteractiveMotion()
                                     .scrollTransition { [reduceMotion] content, phase in
                                         content
                                             .opacity(phase.isIdentity || reduceMotion ? 1 : 0.72)

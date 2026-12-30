@@ -1409,9 +1409,9 @@ void main() {
         expect(events.first['payload']['ready'], isTrue);
 
         final Map<String, ListMode> originalPageModes =
-            Map<String, ListMode>.from(styleSetting.pageListMode);
+            Map<String, ListMode>.from(styleSetting.nativePageListMode);
         try {
-          styleSetting.pageListMode['/desktop_search'] =
+          styleSetting.nativePageListMode['/desktop_search'] =
               ListMode.listWithoutTags;
           await Future<void>.delayed(Duration.zero);
           expect(events.last['type'], NativeBridgeEvent.settingsChanged);
@@ -1421,7 +1421,7 @@ void main() {
                 .last['payload']['bootstrapState']['pageListMode']['/desktop_search'],
             'listWithoutTags',
           );
-          styleSetting.pageListMode.remove('/desktop_search');
+          styleSetting.nativePageListMode.remove('/desktop_search');
           await Future<void>.delayed(Duration.zero);
           expect(
             (events.last['payload']['bootstrapState']['pageListMode'] as Map)
@@ -1429,7 +1429,7 @@ void main() {
             isFalse,
           );
         } finally {
-          styleSetting.pageListMode.value = originalPageModes;
+          styleSetting.nativePageListMode.value = originalPageModes;
         }
 
         final Map<String, dynamic> modeResp = await service.dispatch(
@@ -2128,12 +2128,22 @@ void main() {
         });
         final StyleSetting reloaded =
             StyleSetting()..applyBeanConfig(setting.toConfigString());
-        expect(reloaded.pageListMode['/favorite'], ListMode.waterfallFlowSmall);
+        expect(
+          reloaded.nativePageListMode['/favorite'],
+          ListMode.waterfallFlowSmall,
+        );
+        expect(reloaded.pageListMode.containsKey('/favorite'), isFalse);
         await update(<String, dynamic>{'/desktop_search': 'global'});
-        expect(setting.pageListMode.containsKey('/desktop_search'), isFalse);
-        expect(setting.pageListMode['/favorite'], ListMode.waterfallFlowSmall);
+        expect(
+          setting.nativePageListMode.containsKey('/desktop_search'),
+          isFalse,
+        );
+        expect(
+          setting.nativePageListMode['/favorite'],
+          ListMode.waterfallFlowSmall,
+        );
         await update(<String, dynamic>{'/favorite': null});
-        expect(setting.pageListMode, isEmpty);
+        expect(setting.nativePageListMode, isEmpty);
       } finally {
         service.dispose();
         styleSetting = previous;

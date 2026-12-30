@@ -12,7 +12,9 @@ import 'package:jhentai/src/widget/eh_translated_text.dart';
 /// Displays local (non-JHenTai-downloaded) galleries inside the merged Gallery
 /// tab alongside downloaded and cached galleries.
 class LocalGallerySection extends StatefulWidget {
-  const LocalGallerySection({super.key});
+  const LocalGallerySection({super.key, this.bottomInset = 0});
+
+  final double bottomInset;
 
   @override
   State<LocalGallerySection> createState() => _LocalGallerySectionState();
@@ -55,6 +57,7 @@ class _LocalGallerySectionState extends State<LocalGallerySection> {
               ),
             ),
           ),
+          padding: EdgeInsets.only(bottom: widget.bottomInset),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [

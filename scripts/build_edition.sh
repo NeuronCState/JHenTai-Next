@@ -93,6 +93,9 @@ if "lib_llama_cpp:\n    path: third_party/lite_stubs/lib_llama_cpp_stub" not in 
         raise SystemExit("ERROR: Could not find dependency_overrides in pubspec.yaml")
     text = text.replace(anchor, anchor + stub_llama, 1)
 
+# 3. Exclude bundled Full-edition HDRTVNet++ ONNX asset from Lite builds.
+text = text.replace("    - assets/models/hdrtvnet-pp/hdrtvnetpp.onnx\n", "")
+
 with open(path, "w", encoding="utf-8") as f:
     f.write(text)
 PY

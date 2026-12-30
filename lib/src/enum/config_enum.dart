@@ -53,6 +53,7 @@ enum ConfigEnum {
 
   /// page config
   downloadPageBodyType('downloadPageGalleryType'),
+  cachedGallerySectionHeight('cachedGallerySectionHeight'),
   displayArchiveGroups('displayArchiveGroups'),
   displayGalleryGroups('displayGalleryGroups'),
   enableSearchHistoryTranslation('enableSearchHistoryTranslation'),

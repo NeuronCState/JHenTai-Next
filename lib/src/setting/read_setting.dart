@@ -23,6 +23,10 @@ class ReadSetting
   RxBool showStatusInfo = true.obs;
   RxBool enableTranslationFloatingBall = true.obs;
   RxBool enableBookmarkFloatingBall = false.obs;
+  RxBool enableSuperResolutionFloatingBall = false.obs;
+  RxBool enableSmartAutoSpread = false.obs;
+  RxBool enableAdaptive3DLUT = false.obs;
+  RxBool enableHDRTVNet = false.obs;
   RxBool enablePageTurnByVolumeKeys = (GetPlatform.isIOS ? false : true).obs;
   RxBool enablePageTurnAnime = true.obs;
   final RxBool enableSwipePageTurnAnimation = true.obs;
@@ -89,6 +93,22 @@ class ReadSetting
   RxBool enableMaxImageKilobyte = _isWideInitialView() ? false.obs : true.obs;
   RxInt maxImageKilobyte = (1024 * 5).obs;
   RxBool autoDetectWebtoon = false.obs;
+
+  static const List<ReadDirection> selectableReadDirections = <ReadDirection>[
+    ReadDirection.top2bottomList,
+    ReadDirection.left2rightSinglePage,
+    ReadDirection.left2rightSinglePageFitWidth,
+    ReadDirection.left2rightList,
+    ReadDirection.right2leftSinglePage,
+    ReadDirection.right2leftSinglePageFitWidth,
+    ReadDirection.right2leftList,
+  ];
+
+  static ReadDirection normalizeReadDirection(ReadDirection d) => switch (d) {
+    ReadDirection.left2rightDoubleColumn => ReadDirection.left2rightSinglePage,
+    ReadDirection.right2leftDoubleColumn => ReadDirection.right2leftSinglePage,
+    _ => d,
+  };
 
   static bool isListDirection(ReadDirection d) =>
       d == ReadDirection.top2bottomList ||
@@ -197,6 +217,14 @@ class ReadSetting
             enableTranslationFloatingBall.value;
     enableBookmarkFloatingBall.value =
         map['enableBookmarkFloatingBall'] ?? enableBookmarkFloatingBall.value;
+    enableSuperResolutionFloatingBall.value =
+        map['enableSuperResolutionFloatingBall'] ??
+            enableSuperResolutionFloatingBall.value;
+    enableSmartAutoSpread.value =
+        map['enableSmartAutoSpread'] ?? enableSmartAutoSpread.value;
+    enableAdaptive3DLUT.value =
+        map['enableAdaptive3DLUT'] ?? enableAdaptive3DLUT.value;
+    enableHDRTVNet.value = map['enableHDRTVNet'] ?? enableHDRTVNet.value;
     enablePageTurnByVolumeKeys.value =
         map['enablePageTurnByVolumeKeys'] ?? enablePageTurnByVolumeKeys.value;
     enablePageTurnAnime.value =
@@ -219,10 +247,12 @@ class ReadSetting
       map['deviceDirection'],
       deviceDirection.value,
     );
-    readDirection.value = _enumAt(
-      ReadDirection.values,
-      map['readDirection'],
-      readDirection.value,
+    readDirection.value = normalizeReadDirection(
+      _enumAt(
+        ReadDirection.values,
+        map['readDirection'],
+        readDirection.value,
+      ),
     );
     notchOptimization.value =
         map['notchOptimization'] ?? notchOptimization.value;
@@ -292,15 +322,19 @@ class ReadSetting
         map['autoDetectWebtoon'] ?? autoDetectWebtoon.value;
 
     /// On first load, migrate existing readDirection to both portrait and landscape
-    portraitReadDirection.value = _enumAt(
-      ReadDirection.values,
-      map['portraitReadDirection'] ?? map['readDirection'],
-      portraitReadDirection.value,
+    portraitReadDirection.value = normalizeReadDirection(
+      _enumAt(
+        ReadDirection.values,
+        map['portraitReadDirection'] ?? map['readDirection'],
+        portraitReadDirection.value,
+      ),
     );
-    landscapeReadDirection.value = _enumAt(
-      ReadDirection.values,
-      map['landscapeReadDirection'] ?? map['readDirection'],
-      landscapeReadDirection.value,
+    landscapeReadDirection.value = normalizeReadDirection(
+      _enumAt(
+        ReadDirection.values,
+        map['landscapeReadDirection'] ?? map['readDirection'],
+        landscapeReadDirection.value,
+      ),
     );
   }
 
@@ -325,6 +359,11 @@ class ReadSetting
       'showStatusInfo': showStatusInfo.value,
       'enableTranslationFloatingBall': enableTranslationFloatingBall.value,
       'enableBookmarkFloatingBall': enableBookmarkFloatingBall.value,
+      'enableSuperResolutionFloatingBall':
+          enableSuperResolutionFloatingBall.value,
+      'enableSmartAutoSpread': enableSmartAutoSpread.value,
+      'enableAdaptive3DLUT': enableAdaptive3DLUT.value,
+      'enableHDRTVNet': enableHDRTVNet.value,
       'enablePageTurnByVolumeKeys': enablePageTurnByVolumeKeys.value,
       'enablePageTurnAnime': enablePageTurnAnime.value,
       'enableSwipePageTurnAnimation': enableSwipePageTurnAnimation.value,
@@ -427,6 +466,30 @@ class ReadSetting
     await saveBeanConfig();
   }
 
+  Future<void> saveEnableSuperResolutionFloatingBall(bool value) async {
+    log.debug('saveEnableSuperResolutionFloatingBall:$value');
+    enableSuperResolutionFloatingBall.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveEnableSmartAutoSpread(bool value) async {
+    log.debug('saveEnableSmartAutoSpread:$value');
+    enableSmartAutoSpread.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveEnableAdaptive3DLUT(bool value) async {
+    log.debug('saveEnableAdaptive3DLUT:$value');
+    enableAdaptive3DLUT.value = value;
+    await saveBeanConfig();
+  }
+
+  Future<void> saveEnableHDRTVNet(bool value) async {
+    log.debug('saveEnableHDRTVNet:$value');
+    enableHDRTVNet.value = value;
+    await saveBeanConfig();
+  }
+
   Future<void> saveEnableTranslationFloatingBall(bool value) async {
     log.debug('saveEnableTranslationFloatingBall:$value');
     enableTranslationFloatingBall.value = value;
@@ -452,8 +515,9 @@ class ReadSetting
   }
 
   Future<void> saveReadDirection(ReadDirection value) async {
-    log.debug('saveReadDirection:${value.name}');
-    readDirection.value = value;
+    final ReadDirection normalized = normalizeReadDirection(value);
+    log.debug('saveReadDirection:${normalized.name}');
+    readDirection.value = normalized;
     await saveBeanConfig();
   }
 
@@ -699,14 +763,16 @@ class ReadSetting
   }
 
   Future<void> savePortraitReadDirection(ReadDirection value) async {
-    log.debug('savePortraitReadDirection:${value.name}');
-    portraitReadDirection.value = value;
+    final ReadDirection normalized = normalizeReadDirection(value);
+    log.debug('savePortraitReadDirection:${normalized.name}');
+    portraitReadDirection.value = normalized;
     await saveBeanConfig();
   }
 
   Future<void> saveLandscapeReadDirection(ReadDirection value) async {
-    log.debug('saveLandscapeReadDirection:${value.name}');
-    landscapeReadDirection.value = value;
+    final ReadDirection normalized = normalizeReadDirection(value);
+    log.debug('saveLandscapeReadDirection:${normalized.name}');
+    landscapeReadDirection.value = normalized;
     await saveBeanConfig();
   }
 }

@@ -79,7 +79,7 @@ class NetworkSetting
       '178.175.132.21',
       '178.175.132.22',
     ],
-    'upld.e-hentai.org': ['95.211.208.236', '89.149.221.236'],
+    'upld.e-hentai.org': ['95.211.142.153', '85.17.247.144'],
     'api.e-hentai.org': [
       '37.48.92.161',
       '212.7.202.51',
@@ -88,7 +88,13 @@ class NetworkSetting
       '212.7.200.104',
     ],
     'forums.e-hentai.org': ['172.66.132.196', '172.66.140.62'],
+    'ehgt.org': ['185.132.132.76', '62.112.8.152', '185.132.132.79'],
   };
+
+  /// Whether [host] is an E-Hentai/ExHentai site page or API host (excludes
+  /// thumbnail CDN `ehgt.org`, which may split across proxy lanes).
+  static bool isSiteHost(String host) =>
+      host != 'ehgt.org' && host2IPs.containsKey(host);
 
   Set<String> get allHostAndIPs => host2IPs.keys.toSet()..addAll(allIPs);
 

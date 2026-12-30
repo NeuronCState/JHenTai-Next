@@ -326,6 +326,28 @@ public struct Adaptive3DLUTPredictionDTO: Sendable, Equatable, Codable {
     }
 }
 
+public struct HDRTVNetEnhanceResultDTO: Sendable, Equatable, Codable {
+    public let ready: Bool
+    public let modelId: String?
+    public let enhancedPath: String?
+    public let expectedPath: String?
+    public let liteRestricted: Bool?
+
+    public init(
+        ready: Bool,
+        modelId: String? = nil,
+        enhancedPath: String? = nil,
+        expectedPath: String? = nil,
+        liteRestricted: Bool? = nil
+    ) {
+        self.ready = ready
+        self.modelId = modelId
+        self.enhancedPath = enhancedPath
+        self.expectedPath = expectedPath
+        self.liteRestricted = liteRestricted
+    }
+}
+
 // MARK: - Blocking Rules v3 DTOs
 
 public struct BlockingRuleDTO: Sendable, Equatable, Hashable, Codable, Identifiable {

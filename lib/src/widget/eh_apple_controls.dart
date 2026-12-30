@@ -661,6 +661,8 @@ class EHGlassMenu extends StatelessWidget {
                 ? (glassItems[index].icon as Icon).icon
                 : null,
             selected: glassItems[index].isSelected,
+            destructive: glassItems[index].isDestructive,
+            enabled: glassItems[index].enabled,
           ),
       ];
       return EHAppleNativeMenuOverlay(
@@ -675,18 +677,36 @@ class EHGlassMenu extends StatelessWidget {
       );
     }
 
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    final LiquidGlassSettings menuSettings = LiquidGlassSettings(
+      glassColor: isDark
+          ? const Color(0xD9242426)
+          : const Color(0xE8F5F5F7),
+      blur: 18,
+      refractiveIndex: 1.4,
+      lightIntensity: isDark ? 0.35 : 0.40,
+      ambientStrength: isDark ? 0.05 : 0.06,
+      chromaticAberration: 0,
+      saturation: 1.0,
+      fresnelStrength: 0,
+    );
+
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
       child: GlassMenu(
         trigger: trigger,
         triggerBuilder: triggerBuilder,
         items: items,
+        autoAdjustToScreen: true,
+        menuPadding: const EdgeInsets.all(8),
         menuWidth: menuWidth,
         menuAlignment: menuAlignment,
         menuBorderRadius: menuBorderRadius ?? 32.0,
         itemBorderRadius: itemBorderRadius ?? 24.0,
         menuHeight: menuHeight,
-        selectionColor: selectionColor ?? const Color(0x3DFFFFFF),
+        settings: menuSettings,
+        selectionColor: selectionColor ??
+            (isDark ? const Color(0x3DFFFFFF) : const Color(0x1F000000)),
         glowColor: glowColor,
         glowRadius: glowRadius ?? 0.6,
         glowIntensity: glowIntensity ?? 0.0,
@@ -848,18 +868,20 @@ class EHAppleIconButton extends StatelessWidget {
     }
 
     final double buttonSize = _glassSize;
+    final Widget effectiveIcon =
+        (isSelected == true && selectedIcon != null) ? selectedIcon! : icon;
     // GlassIconButton wraps the icon in its own IconTheme (label colour), so
     // the tint must be applied on the icon itself to win.
     final Widget tintedIcon = color == null
-        ? icon
+        ? effectiveIcon
         : IconTheme(
             data: IconThemeData(color: color, size: iconSize),
-            child: icon,
+            child: effectiveIcon,
           );
     // Fixed square box so an AppBar leading / Row with tight non-square
     // constraints cannot squash the glass circle into an oval.
     if (AppleNativeShellService.useNativeControls && onLongPress == null) {
-      final Widget unwrapped = icon;
+      final Widget unwrapped = effectiveIcon;
       final Icon? rawIcon = unwrapped is Icon ? unwrapped : null;
       final IconData? iconData = rawIcon?.icon;
       final String? symbol = sfSymbolForIconData(iconData);

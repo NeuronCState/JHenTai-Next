@@ -81,30 +81,6 @@ class SettingReadPage extends StatelessWidget {
                   _buildReadDirection().center(),
                 _buildAutoDetectWebtoon().center(),
                 if (GetPlatform.isMobile) _buildDeviceDirection().center(),
-                if (GetPlatform.isMobile &&
-                    readSetting
-                        .enableOrientationSpecificReadDirection.isTrue) ...[
-                  if (readSetting.portraitReadDirection.value ==
-                          ReadDirection.left2rightDoubleColumn ||
-                      readSetting.portraitReadDirection.value ==
-                          ReadDirection.right2leftDoubleColumn)
-                    _buildPortraitDisplayFirstPageAlone()
-                        .fadeIn(const Key('portraitDisplayFirstPageAlone'))
-                        .center(),
-                  if (readSetting.landscapeReadDirection.value ==
-                          ReadDirection.left2rightDoubleColumn ||
-                      readSetting.landscapeReadDirection.value ==
-                          ReadDirection.right2leftDoubleColumn)
-                    _buildLandscapeDisplayFirstPageAlone()
-                        .fadeIn(const Key('landscapeDisplayFirstPageAlone'))
-                        .center(),
-                ],
-                if (!GetPlatform.isMobile ||
-                    readSetting.enableOrientationSpecificReadDirection.isFalse)
-                  if (readSetting.isInDoubleColumnReadDirection)
-                    _buildDisplayFirstPageAlone()
-                        .fadeIn(const Key('displayFirstPageAloneGlobally'))
-                        .center(),
               ],
             ),
             EHAppleSettingsGroup(
@@ -534,11 +510,13 @@ class SettingReadPage extends StatelessWidget {
     return ListTile(
       title: Text('portraitReadDirection'.tr),
       trailing: EHCodexStyleDropdown<ReadDirection>(
-        value: readSetting.portraitReadDirection.value,
+        value: ReadSetting.normalizeReadDirection(
+          readSetting.portraitReadDirection.value,
+        ),
         elevation: 4,
         onChanged: (ReadDirection? newValue) =>
             readSetting.savePortraitReadDirection(newValue!),
-        items: ReadDirection.values
+        items: ReadSetting.selectableReadDirections
             .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
             .toList(),
       ).marginOnly(right: 12),
@@ -549,11 +527,13 @@ class SettingReadPage extends StatelessWidget {
     return ListTile(
       title: Text('landscapeReadDirection'.tr),
       trailing: EHCodexStyleDropdown<ReadDirection>(
-        value: readSetting.landscapeReadDirection.value,
+        value: ReadSetting.normalizeReadDirection(
+          readSetting.landscapeReadDirection.value,
+        ),
         elevation: 4,
         onChanged: (ReadDirection? newValue) =>
             readSetting.saveLandscapeReadDirection(newValue!),
-        items: ReadDirection.values
+        items: ReadSetting.selectableReadDirections
             .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
             .toList(),
       ).marginOnly(right: 12),
@@ -573,11 +553,13 @@ class SettingReadPage extends StatelessWidget {
     return ListTile(
       title: Text('readDirection'.tr),
       trailing: EHCodexStyleDropdown<ReadDirection>(
-        value: readSetting.readDirection.value,
+        value: ReadSetting.normalizeReadDirection(
+          readSetting.readDirection.value,
+        ),
         elevation: 4,
         onChanged: (ReadDirection? newValue) =>
             readSetting.saveReadDirection(newValue!),
-        items: ReadDirection.values
+        items: ReadSetting.selectableReadDirections
             .map((e) => DropdownMenuItem(child: Text(e.name.tr), value: e))
             .toList(),
       ).marginOnly(right: 12),
@@ -883,7 +865,7 @@ class SettingReadPage extends StatelessWidget {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          DropdownButton<int>(
+          EHCodexStyleDropdown<int>(
             value: readSetting.preloadDistance.value,
             elevation: 4,
             onChanged: (int? newValue) {
@@ -913,7 +895,7 @@ class SettingReadPage extends StatelessWidget {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          DropdownButton<int>(
+          EHCodexStyleDropdown<int>(
             value: readSetting.preloadDistanceLocal.value,
             elevation: 4,
             onChanged: (int? newValue) {

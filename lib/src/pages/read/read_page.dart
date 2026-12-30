@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -235,9 +236,11 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                       buildTopMenu(context),
                       buildTranslationProgress(context),
                       buildBottomMenu(context),
+                      buildRelatedGallerySidebar(context),
                       buildFloatingTranslationBall(context),
                       buildFloatingVoiceBall(context),
                       buildFloatingBookmarkBall(context),
+                      buildFloatingSuperResBall(context),
                     ],
                   ),
                 ),
@@ -258,6 +261,9 @@ class _ReadPageBodyState extends State<_ReadPageBody>
       },
     );
   }
+
+  @override
+  bool get macOSContentReservesTrafficLights => true;
 
   @override
   Widget buildWindow({required Widget child}) {
@@ -399,9 +405,10 @@ class _ReadPageBodyState extends State<_ReadPageBody>
 
   /// right-bottom info
   Widget buildRightBottomInfo(BuildContext context) {
+    final bool appleGlass = ThemeConfig.isApple;
     return Positioned(
-      bottom: 0,
-      right: 0,
+      bottom: appleGlass ? max(10, MediaQuery.paddingOf(context).bottom) : 0,
+      right: appleGlass ? max(12, MediaQuery.paddingOf(context).right) : 0,
       child: StreamBuilder<bool>(
         stream: readSetting.showStatusInfo.stream,
         initialData: readSetting.showStatusInfo.value,
@@ -410,6 +417,16 @@ class _ReadPageBodyState extends State<_ReadPageBody>
             return const SizedBox();
           }
 
+          final Widget row = Row(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              _buildPageNoInfo().marginOnly(right: 10),
+              _buildCurrentTime().marginOnly(right: 10),
+              if (!GetPlatform.isDesktop) _buildBatteryLevel(),
+            ],
+          );
+
           Widget child = DefaultTextStyle(
             style: DefaultTextStyle.of(context).style.copyWith(
                   color: UIConfig.readPageForeGroundColor,
@@ -417,31 +434,45 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   fontWeight: FontWeight.w500,
                   decoration: TextDecoration.none,
                 ),
-            child: Container(
-              decoration: BoxDecoration(
-                color: UIConfig.readPageRightBottomRegionColor,
-                borderRadius:
-                    const BorderRadius.only(topLeft: Radius.circular(8)),
-              ),
-              alignment: Alignment.center,
-              padding: EdgeInsets.only(
-                right: readSetting.enableImmersiveMode.isTrue
-                    ? 32
-                    : max(32, MediaQuery.paddingOf(context).right + 8),
-                bottom: 1,
-                top: 3,
-                left: 6,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  _buildPageNoInfo().marginOnly(right: 10),
-                  _buildCurrentTime().marginOnly(right: 10),
-                  if (!GetPlatform.isDesktop) _buildBatteryLevel(),
-                ],
-              ),
-            ),
+            child: appleGlass
+                ? ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0x991C1C1E),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.18),
+                            width: 0.6,
+                          ),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        child: row,
+                      ),
+                    ),
+                  )
+                : Container(
+                    decoration: BoxDecoration(
+                      color: UIConfig.readPageRightBottomRegionColor,
+                      borderRadius:
+                          const BorderRadius.only(topLeft: Radius.circular(8)),
+                    ),
+                    alignment: Alignment.center,
+                    padding: EdgeInsets.only(
+                      right: readSetting.enableImmersiveMode.isTrue
+                          ? 32
+                          : max(32, MediaQuery.paddingOf(context).right + 8),
+                      bottom: 1,
+                      top: 3,
+                      left: 6,
+                    ),
+                    child: row,
+                  ),
           );
 
           return GetBuilder<ReadPageLogic>(
@@ -526,16 +557,15 @@ class _ReadPageBodyState extends State<_ReadPageBody>
         // top instead of animating its height. Growing the height only animates
         // the middle/trailing slots; the leading is laid out at full toolbar
         // height and pops in place.
-        final double menuHeight =
-            UIConfig.appBarHeight + context.mediaQuery.padding.top;
-        return AnimatedPositioned(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.ease,
-          top: state.isMenuOpen ? 0 : -menuHeight,
-          height: menuHeight,
-          width: fullScreenWidth,
-          child: EHAppBar(
-            backgroundColor: UIConfig.readPageMenuColor,
+        final bool appleGlass = ThemeConfig.isApple;
+        final double topInset = context.mediaQuery.padding.top;
+        final double menuHeight = UIConfig.appBarHeight + (appleGlass ? 8 : topInset);
+        final double topOffset = appleGlass ? topInset + 8 : 0;
+        final double sideInset = appleGlass ? 12 : 0;
+        final Widget appBar = EHAppBar(
+            primary: !appleGlass,
+            toolbarHeight: appleGlass ? menuHeight : null,
+            backgroundColor: appleGlass ? Colors.transparent : UIConfig.readPageMenuColor,
             title: Text(
               state.readPageInfo.galleryTitle,
               style: const TextStyle(color: UIConfig.readPageButtonColor),
@@ -555,6 +585,27 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   )
                 : const BackButton(color: UIConfig.readPageButtonColor),
             actions: [
+              if (appleGlass &&
+                  GetPlatform.isDesktop &&
+                  state.readPageInfo.adjacentGalleryFinder != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: UIConfig.readPageTopMenuActionHPadding,
+                  ),
+                  child: Tooltip(
+                    message: 'readerAdjacentGalleries'.tr,
+                    child: IconButton(
+                      icon: Icon(
+                        Icons.view_sidebar_outlined,
+                        size: 22,
+                        color: state.isRelatedSidebarOpen
+                            ? UIConfig.readPageActiveButtonColor(context)
+                            : UIConfig.readPageButtonColor,
+                      ),
+                      onPressed: logic.toggleRelatedSidebar,
+                    ),
+                  ),
+                ),
               if (!isLiteEdition &&
                   GetPlatform.isDesktop &&
                   state.readPageInfo.gid != null &&
@@ -784,7 +835,45 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                   ),
                 ),
             ],
-          ),
+        );
+        return AnimatedPositioned(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.ease,
+          top: state.isMenuOpen ? topOffset : -(menuHeight + topOffset + 12),
+          left: sideInset,
+          right: sideInset,
+          height: menuHeight,
+          child: appleGlass
+              ? DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(22),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.28),
+                        blurRadius: 16,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(22),
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xB81C1C1E),
+                          borderRadius: BorderRadius.circular(22),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.18),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: appBar,
+                      ),
+                    ),
+                  ),
+                )
+              : appBar,
         );
       },
     );
@@ -1285,54 +1374,274 @@ class _ReadPageBodyState extends State<_ReadPageBody>
     }
   }
 
-  /// bottom menu
-  Widget buildBottomMenu(BuildContext context) {
-    return GetBuilder<ReadPageLogic>(
-      id: logic.bottomMenuId,
-      builder: (_) => Obx(
-        () => AnimatedPositioned(
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.ease,
-          bottom: state.isMenuOpen
-              ? 0
-              : (readSetting.showThumbnails.isTrue
-                      ? -UIConfig.readPageBottomThumbnailsRegionHeight
-                      : 0) -
-                  UIConfig.readPageBottomSliderHeight -
-                  (readSetting.enableBottomMenu.isTrue
-                      ? UIConfig.readPageBottomActionHeight
-                      : 0) -
-                  max(MediaQuery.of(context).viewPadding.bottom,
-                      UIConfig.readPageBottomSpacingHeight),
-          left: 0,
-          right: 0,
-          child: ColoredBox(
-            color: UIConfig.readPageMenuColor,
+  Widget buildFloatingSuperResBall(BuildContext context) {
+    if (isLiteEdition) return const SizedBox.shrink();
+    return Obx(
+      () => readSetting.enableSuperResolutionFloatingBall.isFalse
+          ? const SizedBox.shrink()
+          : GetBuilder<ReadPageLogic>(
+              id: logic.superResFloatingBallId,
+              builder: (_) => ReaderFloatingTranslationBall(
+                isTranslating: state.isSuperResolvingCurrentPage,
+                icon: Icons.auto_awesome,
+                semanticLabel: 'superResolutionFloatingBall'.tr,
+                defaultPosition: const ReaderFloatingBallPosition(x: 1, y: 0.50),
+                positionStore: logic.readerSuperResFloatingBallPositionStore,
+                onTap: logic.toggleOrRunCurrentPageSuperResolution,
+              ),
+            ),
+    );
+  }
 
-            /// menu background stays edge-to-edge, while its content avoids the left and right system insets,
-            /// except in immersive mode, where the status bar is hidden and the menu takes the full width
-            child: SafeArea(
-              top: false,
-              bottom: false,
-              left: readSetting.enableImmersiveMode.isFalse,
-              right: readSetting.enableImmersiveMode.isFalse,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (readSetting.showThumbnails.isTrue)
-                    Offstage(
-                        offstage: !state.isMenuOpen,
-                        child: _buildThumbnails(context)),
-                  _buildSlider(),
-                  if (readSetting.enableBottomMenu.isTrue) _buildBottomAction(),
-                  SizedBox(
-                      height: max(MediaQuery.of(context).viewPadding.bottom,
-                          UIConfig.readPageBottomSpacingHeight)),
-                ],
+  Widget buildRelatedGallerySidebar(BuildContext context) {
+    if (!ThemeConfig.isApple ||
+        !GetPlatform.isDesktop ||
+        state.readPageInfo.adjacentGalleryFinder == null) {
+      return const SizedBox.shrink();
+    }
+    return GetBuilder<ReadPageLogic>(
+      id: logic.relatedSidebarId,
+      builder: (_) {
+        final AdjacentGallery? prev =
+            state.readPageInfo.adjacentGalleryFinder?.call(false);
+        final AdjacentGallery? next =
+            state.readPageInfo.adjacentGalleryFinder?.call(true);
+        return AnimatedPositioned(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          left: state.isRelatedSidebarOpen ? 12 : -280,
+          top: UIConfig.appBarHeight + context.mediaQuery.padding.top + 24,
+          bottom: 24,
+          width: 260,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: const Color(0xCC1C1C1E),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    width: 0.7,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 8, 8),
+                      child: Row(
+                        children: [
+                          Text(
+                            'readerAdjacentGalleries'.tr,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const Spacer(),
+                          IconButton(
+                            iconSize: 16,
+                            color: Colors.white70,
+                            icon: const Icon(Icons.close),
+                            onPressed: logic.toggleRelatedSidebar,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1, color: Colors.white12),
+                    Expanded(
+                      child: ListView(
+                        padding: const EdgeInsets.all(8),
+                        children: [
+                          if (prev != null)
+                            ListTile(
+                              dense: true,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              leading: const Icon(
+                                Icons.arrow_upward,
+                                size: 16,
+                                color: Colors.white70,
+                              ),
+                              title: Text(
+                                'previousGallery'.tr,
+                                style: const TextStyle(
+                                  color: Colors.white60,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              subtitle: Text(
+                                prev.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              onTap: () => logic.switchToAdjacentGallery(false),
+                            ),
+                          Container(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'currentGallery'.tr,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  state.readPageInfo.galleryTitle,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (next != null)
+                            ListTile(
+                              dense: true,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              leading: const Icon(
+                                Icons.arrow_downward,
+                                size: 16,
+                                color: Colors.white70,
+                              ),
+                              title: Text(
+                                'nextGallery'.tr,
+                                style: const TextStyle(
+                                  color: Colors.white60,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              subtitle: Text(
+                                next.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              onTap: () => logic.switchToAdjacentGallery(true),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
+        );
+      },
+    );
+  }
+
+  /// bottom menu
+  Widget buildBottomMenu(BuildContext context) {
+    final bool appleGlass = ThemeConfig.isApple;
+    return GetBuilder<ReadPageLogic>(
+      id: logic.bottomMenuId,
+      builder: (_) => Obx(
+        () {
+          final double bottomPadding = appleGlass
+              ? 10
+              : max(MediaQuery.of(context).viewPadding.bottom,
+                  UIConfig.readPageBottomSpacingHeight);
+          final double hiddenOffset = (readSetting.showThumbnails.isTrue
+                  ? -UIConfig.readPageBottomThumbnailsRegionHeight
+                  : 0) -
+              UIConfig.readPageBottomSliderHeight -
+              (readSetting.enableBottomMenu.isTrue
+                  ? UIConfig.readPageBottomActionHeight
+                  : 0) -
+              bottomPadding -
+              (appleGlass ? MediaQuery.of(context).viewPadding.bottom + 24 : 0);
+          final Widget body = SafeArea(
+            top: false,
+            bottom: false,
+            left: readSetting.enableImmersiveMode.isFalse,
+            right: readSetting.enableImmersiveMode.isFalse,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (readSetting.showThumbnails.isTrue)
+                  Offstage(
+                      offstage: !state.isMenuOpen,
+                      child: _buildThumbnails(context)),
+                _buildSlider(),
+                if (readSetting.enableBottomMenu.isTrue) _buildBottomAction(),
+                SizedBox(height: bottomPadding),
+              ],
+            ),
+          );
+          return AnimatedPositioned(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.ease,
+            bottom: state.isMenuOpen
+                ? (appleGlass
+                    ? max(10, MediaQuery.of(context).viewPadding.bottom)
+                    : 0)
+                : hiddenOffset,
+            left: appleGlass ? 12 : 0,
+            right: appleGlass ? 12 : 0,
+            child: appleGlass
+                ? DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(24),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.30),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(24),
+                      child: BackdropFilter(
+                        filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: const Color(0xB81C1C1E),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.18),
+                              width: 0.7,
+                            ),
+                          ),
+                          child: body,
+                        ),
+                      ),
+                    ),
+                  )
+                : ColoredBox(
+                    color: UIConfig.readPageMenuColor,
+                    child: body,
+                  ),
+          );
+        },
       ),
     );
   }
@@ -1565,6 +1874,12 @@ class _ReadPageBodyState extends State<_ReadPageBody>
                                   child: GestureDetector(
                                     behavior: HitTestBehavior.opaque,
                                     onTap: () => logic.jumpToBookmark(
+                                      bookmark.pageIndex,
+                                    ),
+                                    onLongPress: () => logic.togglePageBookmark(
+                                      bookmark.pageIndex,
+                                    ),
+                                    onSecondaryTap: () => logic.togglePageBookmark(
                                       bookmark.pageIndex,
                                     ),
                                     child: const SizedBox(

@@ -14,26 +14,25 @@ mixin Scroll2TopPageMixin on Widget {
       id: scroll2TopLogic.scroll2TopButtonId,
       global: false,
       init: scroll2TopLogic,
-      builder: (_) {
-        final appContext = Get.context;
-        return Padding(
-          padding: EdgeInsets.only(
-            bottom: appContext == null
-                ? 0
-                : UIConfig.liquidGlassNavBarRaise(appContext),
-          ),
-          child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 200),
-            child: scroll2TopLogic.shouldDisplayFAB
-                ? FloatingActionButton(
-                    child: const Icon(Icons.arrow_upward),
-                    heroTag: null,
-                    onPressed: scroll2TopLogic.scroll2Top,
-                  )
-                : null,
-          ),
-        );
-      },
+      builder: (_) => Builder(
+        builder: (BuildContext context) {
+          return Padding(
+            padding: EdgeInsets.only(
+              bottom: UIConfig.liquidGlassNavBarRaise(context),
+            ),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 200),
+              child: scroll2TopLogic.shouldDisplayFAB
+                  ? FloatingActionButton(
+                      child: const Icon(Icons.arrow_upward),
+                      heroTag: null,
+                      onPressed: scroll2TopLogic.scroll2Top,
+                    )
+                  : null,
+            ),
+          );
+        },
+      ),
     );
   }
 }

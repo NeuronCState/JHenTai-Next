@@ -59,8 +59,10 @@ public struct ZoomableReaderPageView: View {
     public let onExternalDoubleTapZoom: (() -> Void)?
     public let viewportWidth: CGFloat?
     public let enableAdaptive3DLUT: Bool
+    public let enableHDRTVNet: Bool
     public let enableCoreImageEDR: Bool
     public let predictColorLut: ((String) async -> Adaptive3DLUTPredictionDTO?)?
+    public let enhanceHdrtvnet: ((String) async -> HDRTVNetEnhanceResultDTO?)?
 
     @Environment(\.nativeImageLoader) private var imageLoader
     @State private var cgImage: CGImage?
@@ -114,8 +116,10 @@ public struct ZoomableReaderPageView: View {
         onExternalDoubleTapZoom: (() -> Void)? = nil,
         viewportWidth: CGFloat? = nil,
         enableAdaptive3DLUT: Bool = false,
+        enableHDRTVNet: Bool = false,
         enableCoreImageEDR: Bool = false,
-        predictColorLut: ((String) async -> Adaptive3DLUTPredictionDTO?)? = nil
+        predictColorLut: ((String) async -> Adaptive3DLUTPredictionDTO?)? = nil,
+        enhanceHdrtvnet: ((String) async -> HDRTVNetEnhanceResultDTO?)? = nil
     ) {
         let fallback = JHL10n()
         self.pageIndex = pageIndex
@@ -145,8 +149,10 @@ public struct ZoomableReaderPageView: View {
         self.onExternalDoubleTapZoom = onExternalDoubleTapZoom
         self.viewportWidth = viewportWidth
         self.enableAdaptive3DLUT = enableAdaptive3DLUT
+        self.enableHDRTVNet = enableHDRTVNet
         self.enableCoreImageEDR = enableCoreImageEDR
         self.predictColorLut = predictColorLut
+        self.enhanceHdrtvnet = enhanceHdrtvnet
     }
 
     public var body: some View {
@@ -176,6 +182,16 @@ public struct ZoomableReaderPageView: View {
                 return
             }
             let pixelLimit = Self.decodePixelLimit(for: dto)
+            if !path.isEmpty,
+               let warm = imageLoader.cachedImage(url: nil, localPath: path, maxPixelSize: pixelLimit) {
+                cgImage = warm
+                decodedPath = path
+                decodeFailed = false
+                if warm.width > 0, warm.height > 0 {
+                    onAspectRatioResolved?(CGFloat(warm.width) / CGFloat(warm.height))
+                }
+                return
+            }
             var decoded = path.isEmpty
                 ? nil
                 : await imageLoader.loadImage(url: nil, localPath: path, maxPixelSize: pixelLimit)
@@ -193,27 +209,44 @@ public struct ZoomableReaderPageView: View {
             }
         }
         .task(id: enhancementTaskKey) {
-            guard enableAdaptive3DLUT || enableCoreImageEDR,
+            guard enableAdaptive3DLUT || enableHDRTVNet || enableCoreImageEDR,
                   let sourceImage = cgImage,
                   let activePath = decodedPath else {
                 enhancedImage = nil
                 enhancedKey = nil
                 return
             }
-            let key = "\(activePath)|\(sourceImage.width)x\(sourceImage.height)|lut=\(enableAdaptive3DLUT)|edr=\(enableCoreImageEDR)"
+            let key = "\(activePath)|\(sourceImage.width)x\(sourceImage.height)|lut=\(enableAdaptive3DLUT)|hdr=\(enableHDRTVNet)|edr=\(enableCoreImageEDR)"
             if enhancedKey == key, enhancedImage != nil { return }
+
+            var workingImage = sourceImage
+            if enableHDRTVNet, let enhanceHdrtvnet,
+               let result = await enhanceHdrtvnet(activePath),
+               result.ready,
+               let enhancedPath = result.enhancedPath,
+               let loader = imageLoader,
+               let hdrCG = await loader.loadImage(
+                   url: nil,
+                   localPath: enhancedPath,
+                   maxPixelSize: max(sourceImage.width, sourceImage.height)
+               ) {
+                workingImage = hdrCG
+            }
+            guard !Task.isCancelled else { return }
+
+            let useLut = !enableHDRTVNet && enableAdaptive3DLUT
             let pred: Adaptive3DLUTPredictionDTO?
-            if enableAdaptive3DLUT, let predictColorLut {
+            if useLut, let predictColorLut {
                 pred = await predictColorLut(activePath)
             } else {
                 pred = nil
             }
             guard !Task.isCancelled else { return }
-            let useLut = enableAdaptive3DLUT
             let useEdr = enableCoreImageEDR
+            let baseImage = workingImage
             let output = await Task.detached(priority: .userInitiated) {
                 ReaderColorEnhancer.shared.enhance(
-                    cgImage: sourceImage,
+                    cgImage: baseImage,
                     cacheKey: key,
                     apply3DLUT: useLut,
                     lutPrediction: pred,
@@ -227,12 +260,12 @@ public struct ZoomableReaderPageView: View {
     }
 
     private var enhancementTaskKey: String {
-        guard enableAdaptive3DLUT || enableCoreImageEDR, let decodedPath else { return "none" }
-        return "\(decodedPath)|\(enableAdaptive3DLUT)|\(enableCoreImageEDR)"
+        guard enableAdaptive3DLUT || enableHDRTVNet || enableCoreImageEDR, let decodedPath else { return "none" }
+        return "\(decodedPath)|\(enableAdaptive3DLUT)|\(enableHDRTVNet)|\(enableCoreImageEDR)"
     }
 
     private func displayCGImage(for raw: CGImage) -> CGImage {
-        if (enableAdaptive3DLUT || enableCoreImageEDR), let enhancedImage {
+        if (enableAdaptive3DLUT || enableHDRTVNet || enableCoreImageEDR), let enhancedImage {
             return enhancedImage
         }
         return raw
@@ -255,20 +288,20 @@ public struct ZoomableReaderPageView: View {
                 case .loaded(let dto):
                     if decodeFailed {
                         errorPlaceholder(message: imageLoadFailedLabel)
-                    } else if let cgImage, showsDecodedImage(for: dto) {
+                    } else if let resolved = resolvedCachedImage(for: dto) {
                         let fittedRect = Self.aspectFitRect(
-                            imageSize: CGSize(width: cgImage.width, height: cgImage.height),
+                            imageSize: CGSize(width: resolved.image.width, height: resolved.image.height),
                             in: proxy.size,
                             horizontalAlignment: horizontalAlignment
                         )
                         ZStack(alignment: .topLeading) {
-                            Image(decorative: displayCGImage(for: cgImage), scale: 1.0)
+                            Image(decorative: displayCGImage(for: resolved.image), scale: 1.0)
                                 .resizable()
                                 .allowedDynamicRange(enableCoreImageEDR ? .high : .standard)
                                 .frame(width: fittedRect.width, height: fittedRect.height)
                                 .position(x: fittedRect.midX, y: fittedRect.midY)
 
-                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: decodedPath), let blocks = dto.translatedBlocks, !blocks.isEmpty {
+                            if dto.showsTranslationBlocks(showTranslation: showTranslationOverlay, decodedPath: resolved.path), let blocks = dto.translatedBlocks, !blocks.isEmpty {
                                 translatedBlocksOverlay(blocks: blocks, imageRect: fittedRect)
                             }
                         }
@@ -286,7 +319,7 @@ public struct ZoomableReaderPageView: View {
                             aiStatusBadges(for: dto)
                         }
                         .contextMenu {
-                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? decodedPath ?? dto.filePath : dto.filePath)
+                            imageContextMenu(filePath: dto.translationImageEmbedded == true ? resolved.path : dto.filePath)
                         }
                     } else {
                         loadingPlaceholder

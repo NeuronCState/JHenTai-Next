@@ -80,6 +80,66 @@ public actor NativeImageLoader {
     public nonisolated let cacheGeneration = NativeImageCacheGeneration()
     private var resolving: [String: (task: Task<ResolvedImageSource?, Never>, forceRefresh: Bool)] = [:]
     private var inFlight: [String: (task: Task<CGImage?, Never>, forceRefresh: Bool)] = [:]
+    private var failedUrlCooldowns: [String: Date] = [:]
+
+    private func isUrlInCooldown(_ url: String) -> Bool {
+        guard let until = failedUrlCooldowns[url] else { return false }
+        if until > Date() {
+            return true
+        }
+        failedUrlCooldowns.removeValue(forKey: url)
+        return false
+    }
+
+    private static let maxConcurrentBridgeResolves = 6
+    private var activeBridgeResolves = 0
+    private var bridgeResolveWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private static let maxConcurrentDecodes = 4
+    private var activeDecodes = 0
+    private var decodeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func recordUrlCooldown(_ url: String, duration: TimeInterval) {
+        failedUrlCooldowns[url] = Date().addingTimeInterval(duration)
+    }
+
+    private func acquireBridgeResolveSlot() async {
+        if activeBridgeResolves < Self.maxConcurrentBridgeResolves {
+            activeBridgeResolves += 1
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            bridgeResolveWaiters.append(continuation)
+        }
+    }
+
+    private func releaseBridgeResolveSlot() {
+        if let next = bridgeResolveWaiters.first {
+            bridgeResolveWaiters.removeFirst()
+            next.resume()
+        } else if activeBridgeResolves > 0 {
+            activeBridgeResolves -= 1
+        }
+    }
+
+    private func acquireDecodeSlot() async {
+        if activeDecodes < Self.maxConcurrentDecodes {
+            activeDecodes += 1
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            decodeWaiters.append(continuation)
+        }
+    }
+
+    private func releaseDecodeSlot() {
+        if let next = decodeWaiters.first {
+            decodeWaiters.removeFirst()
+            next.resume()
+        } else if activeDecodes > 0 {
+            activeDecodes -= 1
+        }
+    }
 
     private enum ResolvedImageSource: Sendable {
         case filePath(String)
@@ -126,6 +186,7 @@ public actor NativeImageLoader {
         memoryCache.thumbnails.removeAllObjects()
         spriteSheets.removeAllObjects()
         resolvedPaths.removeAll()
+        failedUrlCooldowns.removeAll()
         memoryImageStore.removeAll()
         memoryImageOrder.removeAll()
         memoryImageTotalBytes = 0
@@ -199,7 +260,7 @@ public actor NativeImageLoader {
                                         maxPixelSize: maxPixelSize, spriteCropRect: spriteCropRect,
                                         cacheKey: cacheKey, epoch: epoch, forceRefresh: forceRefresh)
         guard !Task.isCancelled, epoch == cacheEpoch else { return nil }
-        guard decoded == nil, url?.isEmpty == false else { return decoded }
+        guard decoded == nil, let url, !url.isEmpty, !isUrlInCooldown(url) else { return decoded }
         if retryDelayNanoseconds > 0 {
             do {
                 try await Task.sleep(nanoseconds: retryDelayNanoseconds)
@@ -262,11 +323,16 @@ public actor NativeImageLoader {
                 diskURL = shouldStoreDerivative && !isTransientLanPage
                     ? self.thumbnailDiskURL(key: cacheKey, sourcePath: filePath) : nil
             }
-            if !forceRefresh, let diskURL, FileManager.default.fileExists(atPath: diskURL.path), let cached = await Task.detached(operation: {
-                Self.decodeFullImage(atPath: diskURL.path)
-            }).value {
-                decoded = cached
-                return decoded
+            if !forceRefresh, let diskURL, FileManager.default.fileExists(atPath: diskURL.path) {
+                await self.acquireDecodeSlot()
+                let cached = await Task.detached(operation: {
+                    Self.decodeFullImage(atPath: diskURL.path)
+                }).value
+                self.releaseDecodeSlot()
+                if let cached {
+                    decoded = cached
+                    return decoded
+                }
             }
 
             if let spriteCropRect {
@@ -278,12 +344,14 @@ public actor NativeImageLoader {
                 let full: CGImage?
                 if forceRefresh {
                     if let pending = self.sheetTasks[sheetKey] { _ = await pending.value }
+                    await self.acquireDecodeSlot()
                     full = await Task.detached {
                         switch source {
                         case .filePath(let p): return Self.decodeFullImage(atPath: p)
                         case .memoryData(let d, _): return Self.decodeFullImage(data: d)
                         }
                     }.value
+                    self.releaseDecodeSlot()
                     if let full, epoch == self.cacheEpoch {
                         let entry = CachedCGImage(cgImage: full)
                         self.spriteSheets.setObject(entry, forKey: sheetKey as NSString, cost: entry.cost)
@@ -294,11 +362,15 @@ public actor NativeImageLoader {
                     if let pending = self.sheetTasks[sheetKey] {
                         full = await pending.value
                     } else {
-                        let task = Task.detached {
-                            switch source {
-                            case .filePath(let p): return Self.decodeFullImage(atPath: p)
-                            case .memoryData(let d, _): return Self.decodeFullImage(data: d)
-                            }
+                        let task = Task<CGImage?, Never> {
+                            await self.acquireDecodeSlot()
+                            defer { self.releaseDecodeSlot() }
+                            return await Task.detached {
+                                switch source {
+                                case .filePath(let p): return Self.decodeFullImage(atPath: p)
+                                case .memoryData(let d, _): return Self.decodeFullImage(data: d)
+                                }
+                            }.value
                         }
                         self.sheetTasks[sheetKey] = task
                         full = await task.value
@@ -311,12 +383,14 @@ public actor NativeImageLoader {
                 }
                 decoded = await Task.detached { full.flatMap { Self.cropThumbnail($0, rect: spriteCropRect, maxPixelSize: maxPixelSize) } }.value
             } else {
+                await self.acquireDecodeSlot()
                 decoded = await Task.detached {
                     switch source {
                     case .filePath(let p): return Self.decodeImage(atPath: p, maxPixelSize: maxPixelSize)
                     case .memoryData(let d, _): return Self.decodeImage(data: d, maxPixelSize: maxPixelSize)
                     }
                 }.value
+                self.releaseDecodeSlot()
             }
             if let decoded, let diskURL, epoch == self.cacheEpoch {
                 self.scheduleThumbnailWrite(decoded, to: diskURL, epoch: epoch)
@@ -377,6 +451,7 @@ public actor NativeImageLoader {
             }
         }
         guard let url, !url.isEmpty else { return nil }
+        if !forceRefresh, isUrlInCooldown(url) { return nil }
         let key = Self.lookupKey(url: url, localPath: nil, galleryId: galleryId,
                                  pageIndex: pageIndex, urlOnly: false)
         let epoch = cacheEpoch
@@ -388,13 +463,25 @@ public actor NativeImageLoader {
         let transport = transport
         let task = Task<ResolvedImageSource?, Never> {
             if let pending { _ = await pending.task.value }
-            guard epoch == self.cacheEpoch else { return nil }
+            guard epoch == self.cacheEpoch, !Task.isCancelled else { return nil }
+            await self.acquireBridgeResolveSlot()
+            defer { self.releaseBridgeResolveSlot() }
+            guard epoch == self.cacheEpoch, !Task.isCancelled else { return nil }
             var args: [String: any Sendable] = ["url": url]
             if let galleryId { args["galleryId"] = galleryId }
             if let pageIndex { args["pageIndex"] = pageIndex }
             if forceRefresh { args["forceRefresh"] = true }
-            guard let box = try? await transport.invoke(method: "image.resolveImagePath", arguments: args),
-                  let result = try? box.decode(ResolvedImageResult.self) else { return nil }
+            let box: BridgeBox
+            do {
+                box = try await transport.invoke(method: "image.resolveImagePath", arguments: args)
+            } catch {
+                let desc = error.localizedDescription
+                if desc.contains("status code of 404") || desc.contains("404") {
+                    await self.recordUrlCooldown(url, duration: 300)
+                }
+                return nil
+            }
+            guard let result = try? box.decode(ResolvedImageResult.self) else { return nil }
             if let b64 = result.imageBase64, !b64.isEmpty, let data = Data(base64Encoded: b64) {
                 return .memoryData(data, identity: "mem://url/\(key)")
             }
@@ -516,7 +603,11 @@ public actor NativeImageLoader {
         if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             return thumbnail
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return CGImageSourceCreateImageAtIndex(
+            source,
+            0,
+            [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        )
     }
 
     private nonisolated static func cropThumbnail(_ full: CGImage, rect: CGRect, maxPixelSize: Int) -> CGImage? {
@@ -555,7 +646,11 @@ public actor NativeImageLoader {
         if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             return thumbnail
         }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        return CGImageSourceCreateImageAtIndex(
+            source,
+            0,
+            [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        )
     }
 }
 

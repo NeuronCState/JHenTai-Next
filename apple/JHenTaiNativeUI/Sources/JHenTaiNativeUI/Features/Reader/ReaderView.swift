@@ -42,6 +42,8 @@ public struct ReaderView: View {
     @State private var loadedThumbnailRanges: Set<Int> = []
     @State private var loadingThumbnailRanges: Set<Int> = []
     @State private var pageWarmingTask: Task<Void, Never>?
+    @State private var saveProgressTask: Task<Void, Never>?
+    @State private var thumbnailStripVisibleRange: ClosedRange<Int>?
     @State private var thumbnailWarmingTask: Task<Void, Never>?
     /// Previews from the LAN device, as in-memory image keys.
     @State private var lanThumbnails: [Int: String] = [:]
@@ -90,6 +92,7 @@ public struct ReaderView: View {
     @StateObject private var performanceGovernor = ReaderPerformanceGovernor()
     @State private var preferSuperResolution: Bool = false
     @AppStorage("jhentai.reader.adaptive3DLUT") private var enableAdaptive3DLUT: Bool = false
+    @AppStorage("jhentai.reader.hdrtvnet") private var enableHDRTVNet: Bool = false
     @AppStorage("jhentai.reader.coreImageEDR") private var enableCoreImageEDR: Bool = false
     @State private var isDownloadingAdaptive3DLUT: Bool = false
     /// True only while a page or batch translation request is in flight.
@@ -748,6 +751,8 @@ public struct ReaderView: View {
             scrollTracker.reset()
             pageWarmingTask?.cancel()
             pageWarmingTask = nil
+            saveProgressTask?.cancel()
+            saveProgressTask = nil
             thumbnailWarmingTask?.cancel()
             thumbnailWarmingTask = nil
             lanThumbnailTask?.cancel()
@@ -1400,10 +1405,14 @@ public struct ReaderView: View {
                 toggleViewportDoubleTapZoom()
             },
             viewportWidth: viewportWidth,
-            enableAdaptive3DLUT: enableAdaptive3DLUT,
+            enableAdaptive3DLUT: !client.isLiteEdition && enableAdaptive3DLUT,
+            enableHDRTVNet: !client.isLiteEdition && enableHDRTVNet,
             enableCoreImageEDR: enableCoreImageEDR,
             predictColorLut: client.isLiteEdition ? nil : { path in
                 try? await client.predictColorLut(imagePath: path)
+            },
+            enhanceHdrtvnet: client.isLiteEdition ? nil : { path in
+                try? await client.enhanceHdrtvnet(imagePath: path)
             }
         )
     }
@@ -1442,6 +1451,15 @@ public struct ReaderView: View {
                 .onChange(of: enableAdaptive3DLUT) { _, enabled in
                     if enabled {
                         Task { await ensureAdaptive3DLUTModelInstalled() }
+                    }
+                }
+
+                Toggle(isOn: $enableHDRTVNet) {
+                    Label(client.t("hdrtvnetEnhancement"), systemImage: "sparkles.tv")
+                }
+                .onChange(of: enableHDRTVNet) { _, enabled in
+                    if enabled {
+                        Task { await ensureHDRTVNetModelPresent() }
                     }
                 }
             }
@@ -1733,12 +1751,30 @@ public struct ReaderView: View {
                 .padding(.horizontal, 4)
             }
             .frame(height: 62)
+            .onScrollGeometryChange(for: ClosedRange<Int>?.self) { geo in
+                ReaderThumbnailStripScroll.visibleIndexRange(
+                    contentOffsetX: geo.contentOffset.x,
+                    viewportWidth: geo.containerSize.width,
+                    totalPages: totalPages
+                )
+            } action: { _, newRange in
+                thumbnailStripVisibleRange = newRange
+            }
             .onAppear { stripProxy.scrollTo(currentPage, anchor: .center) }
             .onChange(of: session?.sessionId) { _, _ in
+                thumbnailStripVisibleRange = nil
                 stripProxy.scrollTo(currentPage, anchor: .center)
             }
             .onChange(of: currentPage) { _, page in
-                withAnimation(reduceMotion ? nil : .snappy) { stripProxy.scrollTo(page, anchor: .center) }
+                guard let anchor = ReaderThumbnailStripScroll.scrollAnchor(
+                    for: page,
+                    visibleRange: thumbnailStripVisibleRange
+                ) else {
+                    return
+                }
+                withAnimation(reduceMotion ? nil : .snappy) {
+                    stripProxy.scrollTo(page, anchor: anchor)
+                }
             }
         }
     }
@@ -1823,15 +1859,11 @@ public struct ReaderView: View {
         return JHSettingsForm {
             Section(l10n.t("readingMode")) {
                 Picker(l10n.t("readingMode"), selection: $baseMode) {
-                    ForEach(ReaderMode.allCases) { mode in
+                    ForEach(ReaderMode.selectableCases) { mode in
                         Label(l10n.readerModeTitle(mode), systemImage: mode.systemImage).tag(mode)
                     }
                 }
 
-                if baseMode.isSinglePageHorizontal {
-                    Toggle(l10n.t("smartAutoSpread"), isOn: $smartAutoSpread)
-                }
-                Toggle(l10n.t("displayFirstPageAlone"), isOn: $displayFirstPageAlone)
                 Toggle(l10n.t("showStatusInfo"), isOn: $showStatusInfo)
 
                 Picker(l10n.t("translateBatchCount"), selection: $translateBatchCount) {
@@ -1920,25 +1952,38 @@ public struct ReaderView: View {
                     Text(client.t("noBookmarks")).foregroundStyle(.secondary)
                 }
                 ForEach(ReaderBookmarkNavigation.sortedPages(bookmarks, totalPages: totalPages), id: \.self) { index in
-                    Button {
-                        jumpToBookmark(index)
-                        isBookmarkListPresented = false
-                    } label: {
-                        HStack(spacing: 12) {
-                            readerThumbnail(index)
-                                .frame(width: 44, height: 60)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(client.l10n.pageLabel(index)).foregroundStyle(.primary)
-                                if let note = bookmarkNotes[index], !note.isEmpty {
-                                    Text(note).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Button {
+                            jumpToBookmark(index)
+                            isBookmarkListPresented = false
+                        } label: {
+                            HStack(spacing: 12) {
+                                readerThumbnail(index)
+                                    .frame(width: 44, height: 60)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(client.l10n.pageLabel(index)).foregroundStyle(.primary)
+                                    if let note = bookmarkNotes[index], !note.isEmpty {
+                                        Text(note).font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
+                                Spacer()
+                                if index == currentPage { Image(systemName: "checkmark") }
                             }
-                            Spacer()
-                            if index == currentPage { Image(systemName: "checkmark") }
                         }
+                        .buttonStyle(.plain)
+
+                        Button(role: .destructive) {
+                            Task { await removeBookmark(index) }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.body)
+                                .foregroundStyle(.red)
+                                .padding(6)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(client.t("delete"))
                     }
-                    .buttonStyle(.plain)
                     .task { await prefetchThumbnails(around: index) }
                     .swipeActions {
                         Button(role: .destructive) {
@@ -2078,14 +2123,16 @@ public struct ReaderView: View {
 
         scrollTracker.resizeSettleTask?.cancel()
         scrollTracker.resizeSettleTask = Task { @MainActor in
-            await Task.yield()
+            // Wait for animated sidebar/window resize frames to settle before re-anchoring
+            // so 240Hz animation frames do not trigger repeated scroll-offset jumps.
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, scrollTracker.isViewportResizing else { return }
             restoreContinuousResizeAnchor(
                 proxy: proxy,
                 isVertical: isVertical,
                 allowProxyFallbackOnStaleFrame: false
             )
-            try? await Task.sleep(for: .milliseconds(320))
+            try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
             restoreContinuousResizeAnchor(
                 proxy: proxy,
@@ -2470,7 +2517,11 @@ public struct ReaderView: View {
         syncLanThumbnails(around: page)
         Task {
             await loadVisibleAndPrefetch(for: page)
-            guard session?.sessionId == sessionId, page == currentPage else { return }
+        }
+        saveProgressTask?.cancel()
+        saveProgressTask = Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, session?.sessionId == sessionId, page == currentPage else { return }
             _ = try? await client.saveReaderProgress(sessionId: sessionId, pageIndex: page)
         }
         if aiVoiceConfig["autoSpeakOnPageTurn"]?.boolValue == true {
@@ -3397,6 +3448,16 @@ public struct ReaderView: View {
         // "already loaded" short-circuit would make this a no-op. Force a fresh
         // translation request for the new configuration.
         startBatchTranslation(targets: targets, retranslate: true)
+    }
+
+    private func ensureHDRTVNetModelPresent() async {
+        guard !client.isLiteEdition else { return }
+        if let result = try? await client.enhanceHdrtvnet(imagePath: ""),
+           !result.ready,
+           let expectedPath = result.expectedPath,
+           !expectedPath.isEmpty {
+            client.showLocalToast("\(client.t("hdrtvnetModelMissing")) \(expectedPath)")
+        }
     }
 
     private func ensureAdaptive3DLUTModelInstalled() async {
@@ -4682,5 +4743,43 @@ private struct ReaderVoiceConfigSheetView: View {
                 )
             }
         )
+    }
+}
+
+/// Computes which thumbnail strip indices are fully visible and decides whether
+/// selecting a target page should scroll the strip at all.
+public enum ReaderThumbnailStripScroll {
+    public static func visibleIndexRange(
+        contentOffsetX: CGFloat,
+        viewportWidth: CGFloat,
+        totalPages: Int,
+        itemWidth: CGFloat = 44,
+        spacing: CGFloat = 8,
+        leadingPadding: CGFloat = 4
+    ) -> ClosedRange<Int>? {
+        let stride = itemWidth + spacing
+        guard totalPages > 0, viewportWidth > 0, stride > 0 else { return nil }
+        let startX = max(0, contentOffsetX)
+        let firstVisible = max(0, Int(ceil((startX - leadingPadding) / stride)))
+        let lastVisible = min(
+            totalPages - 1,
+            Int(floor((startX + viewportWidth - leadingPadding - itemWidth) / stride))
+        )
+        guard firstVisible <= lastVisible else { return nil }
+        return firstVisible...lastVisible
+    }
+
+    public static func scrollAnchor(
+        for targetPage: Int,
+        visibleRange: ClosedRange<Int>?
+    ) -> UnitPoint? {
+        guard let visibleRange else { return .center }
+        if visibleRange.contains(targetPage) {
+            return nil
+        }
+        if targetPage < visibleRange.lowerBound {
+            return (visibleRange.lowerBound - targetPage <= 2) ? .leading : .center
+        }
+        return (targetPage - visibleRange.upperBound <= 2) ? .trailing : .center
     }
 }

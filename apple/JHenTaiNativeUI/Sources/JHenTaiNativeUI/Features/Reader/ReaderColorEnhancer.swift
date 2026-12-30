@@ -39,6 +39,86 @@ public final class ReaderColorEnhancer: @unchecked Sendable {
         imageCache.countLimit = 12
     }
 
+    private static let lutHeaderMagic = Data("IAD3DLUT".utf8)
+    private static let lutHeaderSize = 24
+
+    /// Parses basis 3D LUT float payload from `data`.
+    /// Supports both the 24-byte `IAD3DLUT` headered binary format
+    /// (`magic[8], version u32, dimension u32, basisCount u32, reserved u32`)
+    /// and headerless raw little-endian Float32 payloads.
+    public static func parseBasisLuts(
+        from data: Data,
+        expectedDimension: Int = lutDimension,
+        expectedBasisCount: Int = basisCount
+    ) -> [Float]? {
+        guard expectedDimension >= 2, expectedBasisCount >= 1 else { return nil }
+        let entries = expectedDimension * expectedDimension * expectedDimension
+        let expectedFloatCount = expectedBasisCount * 3 * entries
+        let expectedPayloadBytes = expectedFloatCount * MemoryLayout<Float>.stride
+
+        let payloadOffset: Int
+        if data.count >= lutHeaderSize, data.prefix(lutHeaderMagic.count) == lutHeaderMagic {
+            func readLEUint32(at offset: Int) -> UInt32 {
+                var value: UInt32 = 0
+                _ = withUnsafeMutableBytes(of: &value) { dest in
+                    data.copyBytes(to: dest, from: (data.startIndex + offset)..<(data.startIndex + offset + 4))
+                }
+                return UInt32(littleEndian: value)
+            }
+            let dimension = Int(readLEUint32(at: 12))
+            let basisCount = Int(readLEUint32(at: 16))
+            guard dimension == expectedDimension, basisCount == expectedBasisCount else {
+                return nil
+            }
+            payloadOffset = lutHeaderSize
+        } else {
+            payloadOffset = 0
+        }
+
+        guard data.count >= payloadOffset + expectedPayloadBytes else { return nil }
+        var floats = [Float](repeating: 0, count: expectedFloatCount)
+        let start = data.startIndex + payloadOffset
+        let end = start + expectedPayloadBytes
+        floats.withUnsafeMutableBytes { dest in
+            _ = data.copyBytes(to: dest, from: start..<end)
+        }
+        return floats
+    }
+
+    private static let edrKernel: CIColorKernel? = CIColorKernel(source: """
+        kernel vec4 luminanceLockedEDR(__sample s) {
+            vec3 rgb = max(s.rgb, vec3(0.0));
+            float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            if (y <= 1e-5) {
+                return vec4(rgb, s.a);
+            }
+            // Gentle shadow toe lift without raising pure black.
+            float shadowWeight = smoothstep(0.14, 0.0, y) * smoothstep(0.0, 0.02, y);
+            float yShadow = y + 0.035 * shadowWeight;
+            // Smooth specular highlight expansion into EDR headroom (1.0 -> ~1.75).
+            float t = clamp((y - 0.75) / 0.25, 0.0, 1.0);
+            float highlightSmooth = t * t * (3.0 - 2.0 * t);
+            float yHdr = yShadow + 0.75 * highlightSmooth * y;
+            float scale = yHdr / y;
+            return vec4(rgb * scale, s.a);
+        }
+    """)
+
+    /// Pure CPU mirror of `edrKernel` for deterministic unit testing.
+    public static func luminanceLockedEDRScale(luminance y: Float) -> Float {
+        guard y.isFinite, y > 1e-5 else { return 1.0 }
+        func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+            let t = min(1.0, max(0.0, (x - edge0) / (edge1 - edge0)))
+            return t * t * (3.0 - 2.0 * t)
+        }
+        let shadowWeight = smoothstep(0.14, 0.0, y) * smoothstep(0.0, 0.02, y)
+        let yShadow = y + 0.035 * shadowWeight
+        let t = min(1.0, max(0.0, (y - 0.75) / 0.25))
+        let highlightSmooth = t * t * (3.0 - 2.0 * t)
+        let yHdr = yShadow + 0.75 * highlightSmooth * y
+        return yHdr / y
+    }
+
     /// Blends 3 basis 33³ LUTs (`[basis][channel][b][g][r]`) using classifier weights,
     /// mixes with an identity LUT by `strength`, and outputs RGBA Float32 cube data
     /// compatible with `CIColorCubeWithColorSpace` (R fastest, B slowest).
@@ -46,9 +126,13 @@ public final class ReaderColorEnhancer: @unchecked Sendable {
         basisLuts: [Float],
         weights: [Double],
         dimension: Int = lutDimension,
-        strength: Float = 0.85
+        strength: Float = 0.45
     ) -> Data? {
-        guard dimension >= 2, weights.count >= basisCount else { return nil }
+        guard dimension >= 2,
+              weights.count >= basisCount,
+              weights.prefix(basisCount).allSatisfy(\.isFinite) else {
+            return nil
+        }
         let entries = dimension * dimension * dimension
         let expectedBasisCount = basisCount * 3 * entries
         guard basisLuts.count >= expectedBasisCount else { return nil }
@@ -127,30 +211,10 @@ public final class ReaderColorEnhancer: @unchecked Sendable {
             }
         }
 
-        if applyCoreImageEDR {
-            if let highlightShadow = CIFilter(name: "CIHighlightShadowAdjust") {
-                highlightShadow.setValue(ci, forKey: kCIInputImageKey)
-                highlightShadow.setValue(0.92, forKey: "inputHighlightAmount")
-                highlightShadow.setValue(0.14, forKey: "inputShadowAmount")
-                if let output = highlightShadow.outputImage {
-                    ci = output
-                }
-            }
-            if let vibrance = CIFilter(name: "CIVibrance") {
-                vibrance.setValue(ci, forKey: kCIInputImageKey)
-                vibrance.setValue(0.15, forKey: "inputAmount")
-                if let output = vibrance.outputImage {
-                    ci = output
-                }
-            }
-            // Push peak highlights gently above 1.0 in extended linear sRGB for EDR displays.
-            if let exposure = CIFilter(name: "CIExposureAdjust") {
-                exposure.setValue(ci, forKey: kCIInputImageKey)
-                exposure.setValue(0.32, forKey: kCIInputEVKey)
-                if let output = exposure.outputImage {
-                    ci = output
-                }
-            }
+        if applyCoreImageEDR,
+           let kernel = Self.edrKernel,
+           let output = kernel.apply(extent: ci.extent, arguments: [ci]) {
+            ci = output
         }
 
         let targetColorSpace: CGColorSpace?
@@ -182,15 +246,9 @@ public final class ReaderColorEnhancer: @unchecked Sendable {
         if cachedLutsPath == path, let cachedBasisLuts {
             return cachedBasisLuts
         }
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let floats = Self.parseBasisLuts(from: data) else {
             return nil
-        }
-        let floatCount = data.count / MemoryLayout<Float>.stride
-        let expected = Self.basisCount * 3 * Self.lutDimension * Self.lutDimension * Self.lutDimension
-        guard floatCount >= expected else { return nil }
-        let floats: [Float] = data.withUnsafeBytes { raw in
-            let buffer = raw.bindMemory(to: Float.self)
-            return Array(buffer.prefix(expected))
         }
         cachedLutsPath = path
         cachedBasisLuts = floats

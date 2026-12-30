@@ -165,13 +165,15 @@ class MobileLayoutPageV2 extends StatelessWidget {
                 ),
               ),
             ),
+            const Divider(height: 12, indent: 12, endIndent: 12),
+            _buildDrawerLanStatusTile(context),
+            const SizedBox(height: 4),
             ListTile(
               dense: true,
               leading: Icon(dark ? Icons.light_mode : Icons.dark_mode),
               title: Text((dark ? 'switchToLightTheme' : 'switchToDarkTheme').tr),
               onTap: () => styleSetting.saveThemeMode(dark ? ThemeMode.light : ThemeMode.dark),
             ),
-            _buildDrawerLanStatusTile(context),
           ],
         ),
       ),
@@ -202,31 +204,106 @@ class MobileLayoutPageV2 extends StatelessWidget {
               : (connected.isNotEmpty
                   ? connected.map((d) => d.displayName).join('、')
                   : 'lanWaitingConnection'.tr);
-          return ListTile(
-            dense: true,
-            leading: Container(
-              width: 10,
-              height: 10,
-              margin: const EdgeInsets.symmetric(horizontal: 7),
-              decoration: BoxDecoration(
-                color: dotColor,
-                shape: BoxShape.circle,
+          final ColorScheme colorScheme = Theme.of(context).colorScheme;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: Material(
+              color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(
+                  color: Theme.of(context).dividerColor.withValues(alpha: 0.65),
+                  width: 0.5,
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () {
+                  if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
+                    Navigator.of(context).pop();
+                  } else {
+                    _drawerKey.currentState?.close();
+                  }
+                  toRoute(Routes.lanSharing);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Container(
+                            width: 32,
+                            height: 32,
+                            decoration: BoxDecoration(
+                              color: colorScheme.surface.withValues(alpha: 0.75),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              enabled ? Icons.wifi : Icons.wifi_off,
+                              size: 18,
+                              color: colorScheme.onSurface,
+                            ),
+                          ),
+                          Positioned(
+                            right: -1,
+                            bottom: -1,
+                            child: Container(
+                              width: 9,
+                              height: 9,
+                              decoration: BoxDecoration(
+                                color: dotColor,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: colorScheme.surface,
+                                  width: 1.5,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'lanSharing'.tr,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        AppIcons.chevronRight,
+                        size: 16,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
-            title: Text('lanSharing'.tr),
-            subtitle: Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            onTap: () {
-              if (Scaffold.maybeOf(context)?.isDrawerOpen == true) {
-                Navigator.of(context).pop();
-              } else {
-                _drawerKey.currentState?.close();
-              }
-              toRoute(Routes.lanSharing);
-            },
           );
         },
       );
@@ -267,7 +344,11 @@ class MobileLayoutPageV2 extends StatelessWidget {
       content: Stack(
         fit: StackFit.expand,
         children: [
-          HorizontalSafeArea(child: buildBody()),
+          EHGlassBottomBarScope(
+            hasFloatingBottomBar:
+                !preferenceSetting.effectiveHideBottomBar && !keyboardVisible,
+            child: HorizontalSafeArea(child: buildBody()),
+          ),
           // On iOS runtime, the real UIKit UITabBarController owns the floating
           // bar so it natively tracks iOS 26 Liquid Glass and iPhone Duo
           // placement; keep the Flutter fallback on other platforms & tests.

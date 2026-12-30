@@ -904,11 +904,15 @@ private final class AppleNativeMenuButtonView: NSObject, FlutterPlatformView {
       let symbol = spec["symbol"] as? String
       let selected = (spec["selected"] as? Bool) ?? false
       let destructive = (spec["destructive"] as? Bool) ?? false
+      let itemEnabled = (spec["enabled"] as? Bool) ?? true
 
       let image = symbol.flatMap { UIImage(systemName: $0) }
       var attributes: UIMenuElement.Attributes = []
       if destructive {
         attributes.insert(.destructive)
+      }
+      if !itemEnabled {
+        attributes.insert(.disabled)
       }
       return UIAction(
         title: title,

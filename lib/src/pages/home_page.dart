@@ -136,6 +136,9 @@ class _HomePageState extends State<HomePage> with LoginRequiredMixin, WindowList
     }
   }
 
+  @override
+  bool get macOSContentReservesTrafficLights => styleSetting.isInDesktopLayout;
+
   /// Window resized or rotated, which may change the layout to apply. Called before rebuilding, when the old layout is still alive.
   @override
   void didChangeMetrics() {

@@ -111,6 +111,7 @@ class NativeBridgeMethod {
       'reader.setContinuousTranslation';
   static const String readerPrepareTranslation = 'reader.prepareTranslation';
   static const String readerPredictColorLut = 'reader.predictColorLut';
+  static const String readerEnhanceHdrtvnet = 'reader.enhanceHdrtvnet';
   static const String readerExtractPageSpeechText =
       'reader.extractPageSpeechText';
 

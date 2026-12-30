@@ -31,6 +31,7 @@ public struct DownloadsView: View {
 
     @ObservedObject var client: JHenTaiBridgeClient
     @ObservedObject var navModel: JHenTaiNavigationModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var bookmarkGalleries: [BookmarkGalleryDTO] = []
     @State private var bookmarkError = false
@@ -103,6 +104,8 @@ public struct DownloadsView: View {
                     }
                 } else {
                     segmentContent
+                        .transition(.opacity)
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.20), value: segment)
                 }
             }
         }

@@ -62,6 +62,7 @@ class OnnxModelStore extends GetxController {
   static const String miganInpaintManifestId = 'migan-pipeline-v2';
   static const String bigLamaInt8InpaintManifestId = 'biglama-int8';
   static const String adaptive3dLutManifestId = 'image-adaptive-3dlut';
+  static const String hdrtvnetManifestId = 'hdrtvnet-pp';
   static const String ctdDetectionManifestId = 'comic-text-detector-beta-0.3';
   static const String ppocrDetDetectionManifestId =
       'ppocr-v6-det-small-detection';
@@ -921,6 +922,11 @@ class OnnxModelStore extends GetxController {
       return false;
     }
   }
+
+  /// Expected local ONNX file path for user-supplied HDRTVNet / HDRTVNet++
+  /// weights (Full edition only).
+  String hdrtvnetModelFilePath() =>
+      join(manifestDir(hdrtvnetManifestId).path, 'hdrtvnetpp.onnx');
 
   Map<String, String>? manifestFilePaths(String manifestId) {
     final OnnxModelManifest? manifest = manifestOf(manifestId);

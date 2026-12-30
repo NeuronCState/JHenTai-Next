@@ -29,7 +29,35 @@ extension View {
         self
         #endif
     }
+
+    /// Subtle macOS hover scale for gallery cards (no-op on iOS or when Reduce Motion is enabled).
+    @available(iOS 26.0, macOS 26.0, *)
+    @ViewBuilder
+    func galleryCardInteractiveMotion() -> some View {
+        #if os(macOS)
+        modifier(GalleryCardHoverMotion())
+        #else
+        self
+        #endif
+    }
 }
+
+#if os(macOS)
+@available(macOS 26.0, *)
+private struct GalleryCardHoverMotion: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isHovered && !reduceMotion ? 1.015 : 1.0)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isHovered)
+            .onHover { hovering in
+                isHovered = hovering
+            }
+    }
+}
+#endif
 
 @available(iOS 26.0, macOS 26.0, *)
 private struct GalleryZoomSource: ViewModifier {

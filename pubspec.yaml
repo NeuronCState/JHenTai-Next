@@ -204,4 +204,5 @@ flutter:
   assets:
     # Tray icon; Windows only accepts .ico.
     - assets/icon/JHenTai_512.png
+    - assets/models/hdrtvnet-pp/hdrtvnetpp.onnx
     - windows/runner/resources/app_icon.ico

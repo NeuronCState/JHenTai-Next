@@ -128,6 +128,14 @@ public extension JHenTaiBridgeClient {
         return try box.decode(Adaptive3DLUTPredictionDTO.self)
     }
 
+    func enhanceHdrtvnet(imagePath: String) async throws -> HDRTVNetEnhanceResultDTO {
+        let box = try await transport.invoke(
+            method: "reader.enhanceHdrtvnet",
+            arguments: ["imagePath": imagePath]
+        )
+        return try box.decode(HDRTVNetEnhanceResultDTO.self)
+    }
+
     // MARK: - Blocking Rules v3 RPCs
 
     func getBlockingRules() async throws -> [BlockingRuleGroupDTO] {
@@ -580,31 +588,45 @@ public extension JHenTaiBridgeClient {
         if let cached = galleryTextTranslations[text] {
             return cached
         }
-        guard !isGalleryTextTranslationInFlight(text) else {
-            return text
+        if let existing = inFlightGalleryTextTask(text) {
+            return await existing.value
         }
-        setGalleryTextTranslationInFlight(text, inFlight: true)
-        defer { setGalleryTextTranslationInFlight(text, inFlight: false) }
 
-        do {
-            let box = try await transport.invoke(
-                method: "ai.translateGalleryText",
-                arguments: ["text": text]
-            )
-            let response = try box.decode(TranslateGalleryTextResponse.self)
-            if !response.enabled {
-                updateAutoTranslateGalleryTextEnabled(false, clearCache: true)
+        let task = Task<String, Never> { @MainActor [weak self] in
+            guard let self else { return text }
+            await self.acquireGalleryTextTranslationSlot()
+            defer {
+                self.releaseGalleryTextTranslationSlot()
+                self.setInFlightGalleryTextTask(text, task: nil)
+            }
+            guard !Task.isCancelled, self.isGalleryTextAutoTranslateEnabled else {
                 return text
             }
-            let cleaned = response.translated.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty, response.translated != text {
-                storeGalleryTextTranslation(text, translated: response.translated)
-                return response.translated
+            if let cached = self.galleryTextTranslations[text] {
+                return cached
             }
-        } catch {
-            // Fall back silently to original text on transient translation errors.
+            do {
+                let box = try await self.transport.invoke(
+                    method: "ai.translateGalleryText",
+                    arguments: ["text": text]
+                )
+                let response = try box.decode(TranslateGalleryTextResponse.self)
+                if !response.enabled {
+                    self.updateAutoTranslateGalleryTextEnabled(false, clearCache: true)
+                    return text
+                }
+                let cleaned = response.translated.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty, response.translated != text {
+                    self.storeGalleryTextTranslation(text, translated: response.translated)
+                    return response.translated
+                }
+            } catch {
+                // Fall back silently to original text on transient translation errors.
+            }
+            return text
         }
-        return text
+        setInFlightGalleryTextTask(text, task: task)
+        return await task.value
     }
 
     // MARK: - Cloud Sync, Logs, Detailed Settings & Deep Links v3 RPCs

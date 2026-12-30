@@ -61,10 +61,10 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState>
             showFilterButton || showJumpButton || showMenuButton || showTitle
                 ? buildAppBar(context)
                 : null,
-        // Let Apple mobile content continue behind the floating bar instead
-        // of leaving a separately colored bottom safe-area strip.
+        // Let Apple mobile/tablet content continue behind the floating bar
+        // instead of leaving a separately colored bottom safe-area strip.
         body: SafeArea(
-          bottom: !(ThemeConfig.isApple && styleSetting.isInMobileLayout),
+          bottom: !UIConfig.hasFloatingLiquidGlassNavBar(context),
           child: buildBody(context),
         ),
         floatingActionButton:
@@ -204,33 +204,25 @@ abstract class BasePage<L extends BasePageLogic, S extends BasePageState>
       stream: styleSetting.listMode.stream,
       initialData: styleSetting.listMode.value,
       builder: (context, globalSnapshot) {
-        return StreamBuilder<Map<String, ListMode>>(
-          stream: styleSetting.pageListMode.stream,
-          initialData: Map<String, ListMode>.from(styleSetting.pageListMode),
-          builder: (context, pageSnapshot) {
-            final ListMode listMode =
-                pageSnapshot.data?[state.route] ??
-                    globalSnapshot.data ??
-                    ListMode.listWithTags;
-            return EHGalleryCollection(
-              key: state.galleryCollectionKey,
-              context: context,
-              galleries: state.galleries,
-              listMode: listMode,
-              loadingState: state.loadingState,
-              handleTapCard: logic.handleTapGalleryCard,
-              handleLongPressCard: (gallery, position) =>
-                  logic.handleLongPressCard(context, gallery, position: position),
-              handleSecondaryTapCard: (gallery, position) =>
-                  logic.handleSecondaryTapCard(context, gallery, position: position),
-              handleLoadMore: () {
-                if (!logic.isClosed &&
-                    state.loadingState == LoadingState.idle &&
-                    state.refreshState != LoadingState.loading) {
-                  logic.loadMore();
-                }
-              },
-            );
+        final ListMode listMode =
+            globalSnapshot.data ?? ListMode.listWithTags;
+        return EHGalleryCollection(
+          key: state.galleryCollectionKey,
+          context: context,
+          galleries: state.galleries,
+          listMode: listMode,
+          loadingState: state.loadingState,
+          handleTapCard: logic.handleTapGalleryCard,
+          handleLongPressCard: (gallery, position) =>
+              logic.handleLongPressCard(context, gallery, position: position),
+          handleSecondaryTapCard: (gallery, position) =>
+              logic.handleSecondaryTapCard(context, gallery, position: position),
+          handleLoadMore: () {
+            if (!logic.isClosed &&
+                state.loadingState == LoadingState.idle &&
+                state.refreshState != LoadingState.loading) {
+              logic.loadMore();
+            }
           },
         );
       },

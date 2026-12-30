@@ -111,6 +111,9 @@ class DesktopLayoutPage extends StatelessWidget {
                         ),
                       ),
                     ),
+                    const Divider(height: 16, indent: 12, endIndent: 12),
+                    _lanDevicesFooter(context),
+                    const SizedBox(height: 10),
                     EHAppleIconButton(
                       icon: Icon(brightness == Brightness.dark ? Icons.light_mode : Icons.dark_mode),
                       tooltip: (brightness == Brightness.dark ? 'switchToLightTheme' : 'switchToDarkTheme').tr,
@@ -118,7 +121,7 @@ class DesktopLayoutPage extends StatelessWidget {
                         brightness == Brightness.dark ? ThemeMode.light : ThemeMode.dark,
                       ),
                     ),
-                    _lanDevicesFooter(context),
+                    const SizedBox(height: 10),
                   ],
                 ),
               ),
@@ -180,64 +183,62 @@ class DesktopLayoutPage extends StatelessWidget {
           final Color dotColor = !enabled
               ? Colors.red
               : (connected.isNotEmpty ? Colors.green : Colors.blue);
-          final String tooltip = !enabled
+          final String statusText = !enabled
               ? 'lanOff'.tr
               : (connected.isNotEmpty
                   ? '${'lanConnectedDevices'.tr}: ${connected.map((d) => d.displayName).join(', ')}'
                   : 'lanWaitingConnection'.tr);
-          final Color iconColor =
-              Theme.of(context).colorScheme.onSurfaceVariant;
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Tooltip(
-              message: tooltip,
-              child: InkWell(
-                onTap: () => toRoute(Routes.lanSharing),
-                borderRadius: BorderRadius.circular(8),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              color: dotColor,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Icon(
-                            enabled ? Icons.wifi : Icons.wifi_off,
-                            size: 16,
-                            color: iconColor,
-                          ),
-                        ],
-                      ),
-                      if (connected.isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        ...connected.take(2).map(
-                          (device) => SizedBox(
-                            width: 56,
-                            child: Text(
-                              device.displayName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(fontSize: 9),
-                            ),
+          final String tooltip = '${'lanSharing'.tr} · $statusText';
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  EHAppleIconButton(
+                    icon: Icon(
+                      enabled ? Icons.wifi : Icons.wifi_off,
+                      size: 20,
+                    ),
+                    tooltip: tooltip,
+                    onPressed: () => toRoute(Routes.lanSharing),
+                  ),
+                  Positioned(
+                    top: 2,
+                    right: 2,
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: dotColor,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: Theme.of(context).colorScheme.surface,
+                            width: 1.5,
                           ),
                         ),
-                      ],
-                    ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (connected.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                ...connected.take(2).map(
+                  (device) => SizedBox(
+                    width: 56,
+                    child: Text(
+                      device.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 9),
+                    ),
                   ),
                 ),
-              ),
-            ),
+              ],
+            ],
           );
         },
       );

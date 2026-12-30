@@ -90,6 +90,8 @@ class ReadPageState with ScrollStatusListerState {
   bool useSuperResolution = false;
   final Map<int, String> readerSuperResolutionPaths = <int, String>{};
   bool showReaderSuperResolution = true;
+  bool isSuperResolvingCurrentPage = false;
+  bool isRelatedSidebarOpen = false;
   List<ReaderBookmark> readerBookmarks = <ReaderBookmark>[];
   bool displayFirstPageAlone = readSetting.displayFirstPageAlone.value;
   FocusNode focusNode = FocusNode();

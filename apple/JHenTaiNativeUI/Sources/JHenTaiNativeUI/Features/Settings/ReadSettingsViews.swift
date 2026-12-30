@@ -46,9 +46,32 @@ public struct ReadSettingsView: View {
             Section(l10n.t("readingMode")) {
                 Picker(
                     l10n.t("readDirection"),
-                    selection: stringBinding("readDirection", defaultValue: defaultDirection)
+                    selection: Binding<String>(
+                        get: {
+                            let raw = values["readDirection"]?.stringValue ?? defaultDirection
+                            if raw == NativeReadDirection.left2rightDoubleColumn.rawValue {
+                                return NativeReadDirection.left2rightSinglePage.rawValue
+                            }
+                            if raw == NativeReadDirection.right2leftDoubleColumn.rawValue {
+                                return NativeReadDirection.right2leftSinglePage.rawValue
+                            }
+                            return raw
+                        },
+                        set: { next in
+                            let previous = values["readDirection"]
+                            SettingsWrite.commit(
+                                id: "read.readDirection",
+                                client: client,
+                                apply: { values["readDirection"] = .string(next) },
+                                restore: { values["readDirection"] = previous },
+                                save: { try await client.updateDetailedSettingsSection("read", values: ["readDirection": .string(next)]) }
+                            )
+                        }
+                    )
                 ) {
-                    ForEach(NativeReadDirection.allCases) { direction in
+                    ForEach(NativeReadDirection.allCases.filter {
+                        $0 != .left2rightDoubleColumn && $0 != .right2leftDoubleColumn
+                    }) { direction in
                         Text(l10n.t(direction.rawValue)).tag(direction.rawValue)
                     }
                 }
@@ -61,11 +84,6 @@ public struct ReadSettingsView: View {
                         Text("\(count)").tag(count)
                     }
                 }
-
-                Toggle(
-                    l10n.t("displayFirstPageAlone"),
-                    isOn: boolBinding("displayFirstPageAlone", defaultValue: true)
-                )
 
                 Toggle(
                     l10n.t("enableImmersiveMode"),

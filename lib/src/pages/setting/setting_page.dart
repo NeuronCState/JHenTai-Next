@@ -137,7 +137,13 @@ class SettingPage extends StatelessWidget {
               width: 0.5,
             ),
           ),
-          child: _buildAppleGroup(context, groups[index]),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: Material(
+              type: MaterialType.transparency,
+              child: _buildAppleGroup(context, groups[index]),
+            ),
+          ),
         );
       },
     );

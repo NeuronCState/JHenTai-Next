@@ -18,6 +18,7 @@ import '../../config/ui_config.dart';
 import 'grid/archive/archive_grid_download_page.dart';
 import 'grid/gallery/gallery_grid_download_page.dart';
 import 'list/archive/archive_list_download_page.dart';
+import 'list/bookmark/bookmark_download_page.dart';
 import 'list/gallery/gallery_list_download_page.dart';
 import 'list/local/local_gallery_list_page.dart';
 
@@ -75,7 +76,9 @@ class _DownloadPageState extends State<DownloadPage> {
                       ? bodyType == DownloadPageBodyType.list
                           ? ArchiveListDownloadPage(key: const PageStorageKey('ArchiveListDownloadBody'))
                           : ArchiveGridDownloadPage(key: const PageStorageKey('ArchiveGridDownloadBody'))
-                      : Obx(
+                      : galleryType == DownloadPageGalleryType.bookmarks
+                          ? const BookmarkDownloadPage(key: PageStorageKey('BookmarkDownloadBody'))
+                          : Obx(
                           () => advancedSetting.lanLocalTabAsLan.value
                               ? const LanGalleryListPage(
                                   key: PageStorageKey('LanGalleryListBody'),
@@ -98,7 +101,7 @@ class _DownloadPageState extends State<DownloadPage> {
   }
 }
 
-enum DownloadPageGalleryType { download, archive, local }
+enum DownloadPageGalleryType { download, archive, local, bookmarks }
 
 enum DownloadPageBodyType { list, grid }
 
@@ -125,6 +128,7 @@ class DownloadPageSegmentControl extends StatelessWidget {
       final List<DownloadPageGalleryType> visibleTypes = [
         DownloadPageGalleryType.download,
         DownloadPageGalleryType.archive,
+        DownloadPageGalleryType.bookmarks,
         if (showLanTab) DownloadPageGalleryType.local,
       ];
       final DownloadPageGalleryType effectiveType =
@@ -136,6 +140,7 @@ class DownloadPageSegmentControl extends StatelessWidget {
       String labelFor(DownloadPageGalleryType type) => switch (type) {
         DownloadPageGalleryType.download => 'gallery'.tr,
         DownloadPageGalleryType.archive => 'archive'.tr,
+        DownloadPageGalleryType.bookmarks => 'bookmarks'.tr,
         DownloadPageGalleryType.local => 'lanGallery'.tr,
       };
 
@@ -143,10 +148,10 @@ class DownloadPageSegmentControl extends StatelessWidget {
           ? Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth:
-                    visibleTypes.length *
-                        UIConfig.downloadPageSegmentedControlWidth +
-                    40,
+                maxWidth: (visibleTypes.length * 80.0 + 32.0).clamp(
+                  144.0,
+                  (MediaQuery.sizeOf(context).width - 120.0).clamp(144.0, 420.0),
+                ),
               ),
               child: GlassSegmentedControl(
                 selectedIndex: selectedIndex,

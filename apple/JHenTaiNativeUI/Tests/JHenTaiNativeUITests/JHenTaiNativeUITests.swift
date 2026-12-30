@@ -503,8 +503,8 @@ struct ReaderLayoutEngineTests {
         #expect(ReaderMode.from(readDirection: "left2rightList") == .horizontalContinuousLTR)
         #expect(ReaderMode.from(readDirection: "right2leftList") == .horizontalContinuousRTL)
         #expect(ReaderMode.from(readDirection: "top2bottomList") == .vertical)
-        #expect(ReaderMode.from(readDirection: "left2rightDoubleColumn") == .doublePageLTR)
-        #expect(ReaderMode.from(readDirection: "right2leftDoubleColumn") == .doublePageRTL)
+        #expect(ReaderMode.from(readDirection: "left2rightDoubleColumn") == .horizontalLTR)
+        #expect(ReaderMode.from(readDirection: "right2leftDoubleColumn") == .horizontalRTL)
         #expect(ReaderMode.horizontalContinuousLTR.dartReadDirection == "left2rightList")
         #expect(ReaderMode.horizontalContinuousRTL.dartReadDirection == "right2leftList")
         #expect(ReaderMode.horizontalLTR.isSinglePageHorizontal)
@@ -516,7 +516,7 @@ struct ReaderLayoutEngineTests {
         #expect(!ReaderMode.horizontalContinuousRTL.isSinglePageHorizontal)
     }
 
-    @Test("Smart auto-spread activates on iPhone Duo unfolded and regular split, not compact")
+    @Test("Dual-page mode is removed; wide screens stay single-page and normalize legacy modes")
     func smartAutoSpread() {
         let duo = DuoLayoutMetrics.evaluate(
             viewportSize: CGSize(width: 780, height: 640),
@@ -527,8 +527,10 @@ struct ReaderLayoutEngineTests {
             isCompactHorizontalSizeClass: true,
             isMacOS: false
         )
-        #expect(ReaderMode.horizontalRTL.effectiveMode(for: duo, smartAutoSpread: true) == .doublePageRTL)
-        #expect(ReaderMode.horizontalLTR.effectiveMode(for: duo, smartAutoSpread: true) == .doublePageLTR)
+        #expect(ReaderMode.horizontalRTL.effectiveMode(for: duo, smartAutoSpread: true) == .horizontalRTL)
+        #expect(ReaderMode.horizontalLTR.effectiveMode(for: duo, smartAutoSpread: true) == .horizontalLTR)
+        #expect(ReaderMode.doublePageLTR.effectiveMode(for: duo, smartAutoSpread: true) == .horizontalLTR)
+        #expect(ReaderMode.doublePageRTL.effectiveMode(for: duo, smartAutoSpread: true) == .horizontalRTL)
         #expect(ReaderMode.horizontalContinuousLTR.effectiveMode(for: duo, smartAutoSpread: true) == .horizontalContinuousLTR)
         #expect(ReaderMode.horizontalContinuousRTL.effectiveMode(for: duo, smartAutoSpread: true) == .horizontalContinuousRTL)
         #expect(ReaderMode.vertical.effectiveMode(for: duo, smartAutoSpread: true) == .vertical)

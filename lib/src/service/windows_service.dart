@@ -9,7 +9,6 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/bridge/native_bridge_models.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
-import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/gallery_image_page_url.dart';
 import 'package:jhentai/src/model/gallery_url.dart';
@@ -141,7 +140,7 @@ class WindowService
         title: 'JHenTai-Next',
         titleBarStyle: GetPlatform.isMacOS
             ? null
-            : GetPlatform.isWindows || ThemeConfig.isApple
+            : GetPlatform.isWindows
                 ? TitleBarStyle.hidden
                 : TitleBarStyle.normal,
       ));

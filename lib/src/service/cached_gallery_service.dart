@@ -6,6 +6,7 @@ import 'package:extended_image/extended_image.dart'
     show extendedImageDiskCacheDirectory;
 import 'package:get/get.dart';
 import 'package:jhentai/src/database/dao/gallery_history_dao.dart';
+import 'package:jhentai/src/database/dao/smart_cache_stat_dao.dart';
 import 'package:jhentai/src/database/database.dart';
 import 'package:jhentai/src/model/gallery_history_model.dart';
 import 'package:jhentai/src/model/gallery_image.dart';
@@ -15,8 +16,10 @@ import 'package:jhentai/src/service/jh_service.dart';
 import 'package:jhentai/src/service/lan_device_trust_service.dart';
 import 'package:jhentai/src/service/lan_sharing_runtime.dart';
 import 'package:jhentai/src/service/log.dart';
+import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/utils/image_cache_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
+import 'package:path/path.dart' as p;
 
 CachedGalleryService cachedGalleryService = CachedGalleryService();
 
@@ -73,7 +76,7 @@ class CachedGalleryPage {
   required Duration retention,
   DateTime? now,
 }) {
-  if (cachedAt == null) {
+  if (cachedAt == null || retention <= Duration.zero) {
     return null;
   }
   final DateTime current = now ?? DateTime.now();
@@ -242,10 +245,13 @@ Future<Map<int, Map<int, CachedGalleryPage>>> collectLocalCachedPagesByGid({
   required String? cacheDirectory,
   String? deviceId,
   String? deviceName,
+  Duration? expireRetention,
+  Map<String, int> lastReadByKey = const <String, int>{},
 }) async {
   if (cacheDirectory == null || cacheDirectory.isEmpty || manifest.isEmpty) {
     return const {};
   }
+  final DateTime now = DateTime.now();
   final Map<int, Map<int, CachedGalleryPage>> byGid = {};
   for (final MapEntry<String, GalleryImage> entry in manifest.entries) {
     final ParsedCachedImagePage? parsed = parseCachedImagePagePath(entry.key);
@@ -267,8 +273,26 @@ Future<Map<int, Map<int, CachedGalleryPage>>> collectLocalCachedPagesByGid({
     final DateTime rawModified = await file.lastModified().catchError(
       (_) => DateTime.fromMillisecondsSinceEpoch(0),
     );
+    final String fileName = p.basename(file.path);
+    final int statReadMs =
+        lastReadByKey[fileName] ?? lastReadByKey[effectiveUrl] ?? 0;
+    final int fileModifiedMs =
+        rawModified.millisecondsSinceEpoch > 0
+            ? rawModified.millisecondsSinceEpoch
+            : 0;
+    final int effectiveMs =
+        statReadMs > fileModifiedMs ? statReadMs : fileModifiedMs;
     final DateTime? cachedAt =
-        rawModified.millisecondsSinceEpoch > 0 ? rawModified : null;
+        effectiveMs > 0
+            ? DateTime.fromMillisecondsSinceEpoch(effectiveMs)
+            : null;
+    if (expireRetention != null &&
+        expireRetention > Duration.zero &&
+        cachedAt != null &&
+        now.difference(cachedAt) > expireRetention) {
+      await file.delete().catchError((_) => file);
+      continue;
+    }
     final Map<int, CachedGalleryPage> pages = byGid.putIfAbsent(
       parsed.gid,
       () => <int, CachedGalleryPage>{},
@@ -374,10 +398,26 @@ class CachedGalleryService extends GetxController
     isLoading = true;
     update([cachedGalleriesChangedId]);
     try {
+      final Map<String, int> lastReadByKey = <String, int>{};
+      try {
+        for (final SmartCacheStatData stat in await SmartCacheStatDao.selectAll()) {
+          if (stat.kind == 'image') {
+            lastReadByKey[stat.cacheKey] = stat.lastAccessAt.millisecondsSinceEpoch;
+          }
+        }
+      } on Object {
+        // Fallback to file mtime when SmartCacheStatDao is unavailable.
+      }
+      final Duration? expireRetention =
+          networkSetting.isSmartCacheRetentionUnlimited
+              ? null
+              : networkSetting.effectiveCacheImageExpireDuration;
       final Map<int, Map<int, CachedGalleryPage>> localByGid =
           await collectLocalCachedPagesByGid(
             manifest: lanSharingRuntime.imagePageManifestSnapshot,
             cacheDirectory: extendedImageDiskCacheDirectory,
+            expireRetention: expireRetention,
+            lastReadByKey: lastReadByKey,
           );
       List<LanSharedGallerySummary> lanSummaries = const [];
       try {

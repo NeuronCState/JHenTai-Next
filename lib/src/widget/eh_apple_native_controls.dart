@@ -182,6 +182,14 @@ final Map<int, String> _materialCodePointSymbols = <int, String>{
   Icons.door_front_door_outlined.codePoint: 'sidebar.right',
   Icons.comment_outlined.codePoint: 'bubble.left',
   Icons.thumb_up_outlined.codePoint: 'hand.thumbsup',
+  Icons.archive.codePoint: 'archivebox',
+  Icons.play_circle_outline.codePoint: 'play.circle',
+  Icons.pause_circle_outline.codePoint: 'pause.circle',
+  Icons.auto_awesome.codePoint: 'sparkles',
+  Icons.lock_open.codePoint: 'lock.open',
+  Icons.paste.codePoint: 'doc.on.clipboard',
+  Icons.timeline.codePoint: 'timeline.selection',
+  Icons.view_list_outlined.codePoint: 'list.bullet',
 };
 
 /// Real UIKit [UISwitch] embedded via a Flutter PlatformView on iOS.
@@ -206,6 +214,7 @@ class EHAppleNativeSwitch extends StatefulWidget {
 class _EHAppleNativeSwitchState extends State<EHAppleNativeSwitch> {
   static const String _viewType = 'jhentai/apple_native_switch';
   MethodChannel? _channel;
+  late String _lastThemeModeKey = AppleNativeShellService.instance.themeModeKey;
 
   Map<String, Object?> _creationParams() => <String, Object?>{
         'value': widget.value,
@@ -214,12 +223,29 @@ class _EHAppleNativeSwitchState extends State<EHAppleNativeSwitch> {
         'tintArgb': widget.tintColor?.toARGB32(),
       };
 
+  void _syncIfThemeChanged() {
+    final String nextTheme = AppleNativeShellService.instance.themeModeKey;
+    if (nextTheme != _lastThemeModeKey) {
+      _lastThemeModeKey = nextTheme;
+      _channel?.invokeMethod('update', _creationParams());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncIfThemeChanged();
+  }
+
   @override
   void didUpdateWidget(covariant EHAppleNativeSwitch oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final String nextTheme = AppleNativeShellService.instance.themeModeKey;
     if (oldWidget.value != widget.value ||
         oldWidget.onChanged != widget.onChanged ||
-        oldWidget.tintColor != widget.tintColor) {
+        oldWidget.tintColor != widget.tintColor ||
+        nextTheme != _lastThemeModeKey) {
+      _lastThemeModeKey = nextTheme;
       _channel?.invokeMethod('update', _creationParams());
     }
   }
@@ -294,6 +320,7 @@ class EHAppleNativeSlider extends StatefulWidget {
 class _EHAppleNativeSliderState extends State<EHAppleNativeSlider> {
   static const String _viewType = 'jhentai/apple_native_slider';
   MethodChannel? _channel;
+  late String _lastThemeModeKey = AppleNativeShellService.instance.themeModeKey;
 
   Map<String, Object?> _creationParams() => <String, Object?>{
         'value': widget.value,
@@ -305,15 +332,32 @@ class _EHAppleNativeSliderState extends State<EHAppleNativeSlider> {
         'tintArgb': widget.tintColor?.toARGB32(),
       };
 
+  void _syncIfThemeChanged() {
+    final String nextTheme = AppleNativeShellService.instance.themeModeKey;
+    if (nextTheme != _lastThemeModeKey) {
+      _lastThemeModeKey = nextTheme;
+      _channel?.invokeMethod('update', _creationParams());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncIfThemeChanged();
+  }
+
   @override
   void didUpdateWidget(covariant EHAppleNativeSlider oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final String nextTheme = AppleNativeShellService.instance.themeModeKey;
     if (oldWidget.value != widget.value ||
         oldWidget.min != widget.min ||
         oldWidget.max != widget.max ||
         oldWidget.divisions != widget.divisions ||
         oldWidget.onChanged != widget.onChanged ||
-        oldWidget.tintColor != widget.tintColor) {
+        oldWidget.tintColor != widget.tintColor ||
+        nextTheme != _lastThemeModeKey) {
+      _lastThemeModeKey = nextTheme;
       _channel?.invokeMethod('update', _creationParams());
     }
   }
@@ -410,6 +454,7 @@ class EHAppleNativeButton extends StatefulWidget {
 class _EHAppleNativeButtonState extends State<EHAppleNativeButton> {
   static const String _viewType = 'jhentai/apple_native_button';
   MethodChannel? _channel;
+  late String _lastThemeModeKey = AppleNativeShellService.instance.themeModeKey;
 
   Map<String, Object?> _creationParams() => <String, Object?>{
         'kind': widget.kind.name,
@@ -423,9 +468,24 @@ class _EHAppleNativeButtonState extends State<EHAppleNativeButton> {
         'foregroundArgb': widget.foregroundColor?.toARGB32(),
       };
 
+  void _syncIfThemeChanged() {
+    final String nextTheme = AppleNativeShellService.instance.themeModeKey;
+    if (nextTheme != _lastThemeModeKey) {
+      _lastThemeModeKey = nextTheme;
+      _channel?.invokeMethod('update', _creationParams());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncIfThemeChanged();
+  }
+
   @override
   void didUpdateWidget(covariant EHAppleNativeButton oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final String nextTheme = AppleNativeShellService.instance.themeModeKey;
     if (oldWidget.kind != widget.kind ||
         oldWidget.title != widget.title ||
         oldWidget.icon != widget.icon ||
@@ -433,7 +493,9 @@ class _EHAppleNativeButtonState extends State<EHAppleNativeButton> {
         oldWidget.compact != widget.compact ||
         oldWidget.onPressed != widget.onPressed ||
         oldWidget.tintColor != widget.tintColor ||
-        oldWidget.foregroundColor != widget.foregroundColor) {
+        oldWidget.foregroundColor != widget.foregroundColor ||
+        nextTheme != _lastThemeModeKey) {
+      _lastThemeModeKey = nextTheme;
       _channel?.invokeMethod('update', _creationParams());
     }
   }
@@ -510,6 +572,7 @@ class EHAppleNativeMenuEntry {
   final IconData? icon;
   final bool selected;
   final bool destructive;
+  final bool enabled;
 
   const EHAppleNativeMenuEntry({
     required this.index,
@@ -517,6 +580,7 @@ class EHAppleNativeMenuEntry {
     this.icon,
     this.selected = false,
     this.destructive = false,
+    this.enabled = true,
   });
 
   Map<String, Object?> toMap() => <String, Object?>{
@@ -525,6 +589,7 @@ class EHAppleNativeMenuEntry {
         'symbol': sfSymbolForIconData(icon),
         'selected': selected,
         'destructive': destructive,
+        'enabled': enabled,
       };
 }
 
@@ -555,7 +620,7 @@ class _EHAppleNativeMenuOverlayState extends State<EHAppleNativeMenuOverlay> {
 
   String get _itemsSignature =>
       '${widget.enabled}|${AppleNativeShellService.instance.themeModeKey}|'
-      '${widget.items.map((EHAppleNativeMenuEntry e) => '${e.index}:${e.title}:${e.selected}:${e.destructive}:${e.icon?.codePoint}').join(';')}';
+      '${widget.items.map((EHAppleNativeMenuEntry e) => '${e.index}:${e.title}:${e.selected}:${e.destructive}:${e.enabled}:${e.icon?.codePoint}').join(';')}';
 
   late String _lastSignature = _itemsSignature;
 

@@ -26,13 +26,23 @@ public struct NativeTranslatedText: View {
 
 @available(iOS 26.0, macOS 26.0, *)
 private struct NativeTranslatedTextContent: View {
-    @ObservedObject var client: JHenTaiBridgeClient
+    let client: JHenTaiBridgeClient
     let text: String
+    @State private var autoTranslateEnabled: Bool
+    @State private var translatedText: String?
+
+    init(client: JHenTaiBridgeClient, text: String) {
+        self.client = client
+        self.text = text
+        let enabled = client.isGalleryTextAutoTranslateEnabled
+        _autoTranslateEnabled = State(initialValue: enabled)
+        _translatedText = State(initialValue: enabled ? client.galleryTextTranslations[text] : nil)
+    }
 
     var body: some View {
         let displayed: String = {
-            if client.isGalleryTextAutoTranslateEnabled,
-               let cached = client.galleryTextTranslations[text],
+            if autoTranslateEnabled,
+               let cached = translatedText ?? client.galleryTextTranslations[text],
                !cached.isEmpty {
                 return cached
             }
@@ -40,9 +50,23 @@ private struct NativeTranslatedTextContent: View {
         }()
 
         Text(displayed)
-            .task(id: "\(client.isGalleryTextAutoTranslateEnabled)|\(text)") {
-                guard client.isGalleryTextAutoTranslateEnabled else { return }
-                _ = await client.translateGalleryText(text)
+            .onReceive(client.$isGalleryTextAutoTranslateEnabled) { enabled in
+                autoTranslateEnabled = enabled
+                if !enabled {
+                    translatedText = nil
+                }
+            }
+            .task(id: "\(autoTranslateEnabled)|\(text)") {
+                guard autoTranslateEnabled else { return }
+                if let cached = client.galleryTextTranslations[text], !cached.isEmpty {
+                    translatedText = cached
+                    return
+                }
+                let result = await client.translateGalleryText(text)
+                guard !Task.isCancelled, autoTranslateEnabled else { return }
+                if !result.isEmpty, result != text {
+                    translatedText = result
+                }
             }
     }
 }

@@ -22,6 +22,7 @@ import 'package:jhentai/src/widget/eh_apple_controls.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:loading_animation_widget/loading_animation_widget.dart';
 
+import 'package:jhentai/src/service/cached_gallery_service.dart';
 import 'package:jhentai/src/widget/cached_gallery_section.dart';
 import 'package:jhentai/src/widget/local_gallery_section.dart';
 import '../../../../config/ui_config.dart';
@@ -62,9 +63,21 @@ class GalleryGridDownloadPage extends StatelessWidget with Scroll2TopPageMixin, 
           builder: (_) => super.buildBody(context),
         ),
       ),
-      const LocalGallerySection(),
-      CachedGallerySection(
-        bottomInset: UIConfig.liquidGlassNavContentInset(context),
+      GetBuilder<CachedGalleryService>(
+        id: CachedGalleryService.cachedGalleriesChangedId,
+        builder: (cachedService) {
+          final double navInset =
+              UIConfig.liquidGlassNavContentInset(context);
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LocalGallerySection(
+                bottomInset: cachedService.entries.isEmpty ? navInset : 0,
+              ),
+              CachedGallerySection(bottomInset: navInset),
+            ],
+          );
+        },
       ),
     ],
   );

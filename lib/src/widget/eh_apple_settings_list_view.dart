@@ -19,14 +19,14 @@ class EHAppleSettingsListView extends StatelessWidget {
   const EHAppleSettingsListView({
     super.key,
     required this.groups,
-    this.padding = const EdgeInsets.only(top: 16),
+    this.padding,
     this.controller,
     this.safeArea = false,
     this.showMaterialSections = false,
   });
 
   final List<EHAppleSettingsGroup> groups;
-  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry? padding;
   final ScrollController? controller;
   final bool safeArea;
 
@@ -41,7 +41,7 @@ class EHAppleSettingsListView extends StatelessWidget {
     if (ThemeConfig.isApple) {
       list = ListView(
         controller: controller,
-        padding: const EdgeInsets.fromLTRB(14, 16, 14, 24),
+        padding: padding ?? const EdgeInsets.fromLTRB(14, 16, 14, 24),
         children: [
           for (var index = 0; index < groups.length; index++) ...[
             if (groups[index].title != null)
@@ -63,7 +63,7 @@ class EHAppleSettingsListView extends StatelessWidget {
     } else {
       list = ListView(
         controller: controller,
-        padding: padding,
+        padding: padding ?? const EdgeInsets.only(top: 16),
         children: [
           for (final (int index, EHAppleSettingsGroup group)
               in groups.indexed) ...[

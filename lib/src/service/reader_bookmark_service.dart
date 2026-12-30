@@ -289,33 +289,73 @@ class ReaderBookmarkService {
   }) {
     final key = _key(galleryKey);
     return _mutate(key, () async {
-      final existing = _latest(await _rows(key, galleryKey), pageIndex);
+      final List<ReaderBookmark> matchedRows = await _rows(key, galleryKey);
+      final List<ReaderBookmark> pageRows =
+          matchedRows.where((ReaderBookmark r) => r.pageIndex == pageIndex).toList();
+      final existing = _latest(pageRows, pageIndex);
       final adding = existing == null || existing.isDeleted;
       if (removeOnly && adding) {
         await load(galleryKey);
         return false;
       }
       final clock = DateTime.now().toUtc();
-      final now =
-          existing != null && !clock.isAfter(existing.updatedAt)
-              ? existing.updatedAt.add(const Duration(microseconds: 1))
-              : clock;
-      await _repository.save(
-        ReaderBookmark(
-          galleryKey:
-              existing == null &&
-                      key.startsWith('gid:') &&
-                      galleryKey.startsWith('http')
-                  ? galleryKey
-                  : key,
-          pageIndex: pageIndex,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-          note: existing?.note,
-          sourceDeviceId: sourceDeviceId ?? existing?.sourceDeviceId,
-          deletedAt: adding ? null : now,
-        ),
-      );
+      DateTime nextTimestamp = clock;
+      for (final ReaderBookmark row in pageRows) {
+        if (!nextTimestamp.isAfter(row.updatedAt)) {
+          nextTimestamp = row.updatedAt.add(const Duration(microseconds: 1));
+        }
+      }
+      if (!adding) {
+        // Tombstone every matching alias row (e.g. legacy URL-keyed or
+        // path-keyed rows) so no active duplicate survives deletion.
+        bool wroteCanonical = false;
+        for (final ReaderBookmark row in pageRows) {
+          if (row.galleryKey == key) {
+            wroteCanonical = true;
+          }
+          await _repository.save(
+            ReaderBookmark(
+              galleryKey: row.galleryKey,
+              pageIndex: pageIndex,
+              createdAt: row.createdAt,
+              updatedAt: nextTimestamp,
+              note: row.note,
+              sourceDeviceId: sourceDeviceId ?? row.sourceDeviceId,
+              deletedAt: nextTimestamp,
+            ),
+          );
+        }
+        if (!wroteCanonical) {
+          await _repository.save(
+            ReaderBookmark(
+              galleryKey: key,
+              pageIndex: pageIndex,
+              createdAt: existing.createdAt,
+              updatedAt: nextTimestamp,
+              note: existing.note,
+              sourceDeviceId: sourceDeviceId ?? existing.sourceDeviceId,
+              deletedAt: nextTimestamp,
+            ),
+          );
+        }
+      } else {
+        await _repository.save(
+          ReaderBookmark(
+            galleryKey:
+                existing == null &&
+                        key.startsWith('gid:') &&
+                        galleryKey.startsWith('http')
+                    ? galleryKey
+                    : (existing?.galleryKey ?? key),
+            pageIndex: pageIndex,
+            createdAt: existing?.createdAt ?? nextTimestamp,
+            updatedAt: nextTimestamp,
+            note: existing?.note,
+            sourceDeviceId: sourceDeviceId ?? existing?.sourceDeviceId,
+            deletedAt: null,
+          ),
+        );
+      }
       await load(galleryKey);
       return adding;
     });

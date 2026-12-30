@@ -1,10 +1,49 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+
+/// Curated Apple accent color presets matching SwiftUI's `JHAccentColorPreset`,
+/// plus [monochrome] as the default to preserve the existing black/white look.
+enum AppleAccentPreset {
+  monochrome,
+  system,
+  indigo,
+  purple,
+  pink,
+  orange,
+  green,
+}
 
 class ThemeConfig {
   /// The Apple visual overhaul is opt-in on every platform.
   static bool appleVisualStyleEnabled = true;
+
+  /// Active accent color preset used when [isApple] is enabled.
+  static AppleAccentPreset appleAccentPreset = AppleAccentPreset.monochrome;
+
+  /// Resolves the active Apple accent color for [brightness].
+  static Color appleAccentColor(Brightness brightness, {AppleAccentPreset? preset}) {
+    final bool isDark = brightness == Brightness.dark;
+    return switch (preset ?? appleAccentPreset) {
+      AppleAccentPreset.monochrome => isDark ? Colors.white : Colors.black,
+      AppleAccentPreset.system => isDark ? const Color(0xFF0A84FF) : const Color(0xFF007AFF),
+      AppleAccentPreset.indigo => isDark ? const Color(0xFF5E5CE6) : const Color(0xFF5856D6),
+      AppleAccentPreset.purple => isDark ? const Color(0xFFBF5AF2) : const Color(0xFFAF52DE),
+      AppleAccentPreset.pink => isDark ? const Color(0xFFFF375F) : const Color(0xFFFF2D55),
+      AppleAccentPreset.orange => isDark ? const Color(0xFFFF9F0A) : const Color(0xFFFF9500),
+      AppleAccentPreset.green => isDark ? const Color(0xFF30D158) : const Color(0xFF34C759),
+    };
+  }
+
+  /// Foreground color rendered on top of [appleAccentColor].
+  static Color appleOnAccentColor(Brightness brightness, {AppleAccentPreset? preset}) {
+    final AppleAccentPreset active = preset ?? appleAccentPreset;
+    if (active == AppleAccentPreset.monochrome) {
+      return brightness == Brightness.dark ? Colors.black : Colors.white;
+    }
+    return Colors.white;
+  }
 
   /// Since Flutter 3.35, Material buttons default to the basic arrow cursor on desktop; restore the hand cursor.
   static const WidgetStatePropertyAll<MouseCursor> clickableMouseCursor =
@@ -93,7 +132,8 @@ class ThemeConfig {
   /// automatically when the Apple visual style is turned off.
   static ThemeData _buildAppleTheme(Brightness brightness) {
     final bool isDark = brightness == Brightness.dark;
-    final Color appleAccent = isDark ? Colors.white : Colors.black;
+    final Color appleAccent = appleAccentColor(brightness);
+    final Color appleOnAccent = appleOnAccentColor(brightness);
 
     final Color window =
         isDark
@@ -153,7 +193,7 @@ class ThemeConfig {
       brightness: brightness,
     ).copyWith(
       primary: appleAccent,
-      onPrimary: isDark ? Colors.black : Colors.white,
+      onPrimary: appleOnAccent,
       primaryContainer: appleAccent.withValues(alpha: 0.2),
       onPrimaryContainer: onSurface,
       secondary: secondary,
@@ -186,7 +226,9 @@ class ThemeConfig {
       useMaterial3: true,
       brightness: brightness,
       colorScheme: scheme,
-      platform: GetPlatform.isMacOS ? TargetPlatform.macOS : TargetPlatform.iOS,
+      platform: GetPlatform.isMacOS
+          ? TargetPlatform.macOS
+          : (GetPlatform.isIOS ? TargetPlatform.iOS : defaultTargetPlatform),
       textTheme: const TextTheme(
         titleMedium: TextStyle(fontWeight: FontWeight.w400),
       ),
@@ -213,7 +255,7 @@ class ThemeConfig {
         // Translucent glass panel for the imperative context menus
         // (showEHContextMenu / showMenu) that can't be rebuilt as GlassMenu
         // widgets — download/favorite item actions, history, tag sets, etc.
-        color: window.withValues(alpha: isDark ? 0.88 : 0.94),
+        color: window.withValues(alpha: isDark ? 0.94 : 0.97),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
           side: BorderSide(
@@ -229,7 +271,7 @@ class ThemeConfig {
         // Translucent panel + hairline edge so the rich form dialogs read as
         // frosted glass even though they keep the AlertDialog structure (they
         // carry custom content GlassDialog can't hold).
-        backgroundColor: window.withValues(alpha: 0.85),
+        backgroundColor: window.withValues(alpha: 0.97),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
@@ -291,11 +333,9 @@ class ThemeConfig {
             }
             return appleAccent;
           }),
-          foregroundColor: WidgetStatePropertyAll(
-            isDark ? Colors.black : Colors.white,
-          ),
+          foregroundColor: WidgetStatePropertyAll(appleOnAccent),
           overlayColor: WidgetStatePropertyAll(
-            (isDark ? Colors.black : Colors.white).withValues(alpha: 0.14),
+            appleOnAccent.withValues(alpha: 0.14),
           ),
           elevation: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.pressed) ? 1 : 5,
@@ -316,11 +356,9 @@ class ThemeConfig {
             }
             return appleAccent;
           }),
-          foregroundColor: WidgetStatePropertyAll(
-            isDark ? Colors.black : Colors.white,
-          ),
+          foregroundColor: WidgetStatePropertyAll(appleOnAccent),
           overlayColor: WidgetStatePropertyAll(
-            (isDark ? Colors.black : Colors.white).withValues(alpha: 0.14),
+            appleOnAccent.withValues(alpha: 0.14),
           ),
           elevation: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.pressed) ? 1 : 5,
@@ -375,7 +413,8 @@ class ThemeConfig {
 
   static CupertinoThemeData _buildAppleCupertinoTheme(Brightness brightness) {
     final bool isDark = brightness == Brightness.dark;
-    final Color appleAccent = isDark ? Colors.white : Colors.black;
+    final Color appleAccent = appleAccentColor(brightness);
+    final Color appleOnAccent = appleOnAccentColor(brightness);
     final Color window =
         isDark ? const Color(0xFF1E1E1E) : const Color(0xFFF5F5F7);
     final Color onSurface =
@@ -389,7 +428,7 @@ class ThemeConfig {
     return CupertinoThemeData(
       brightness: brightness,
       primaryColor: appleAccent,
-      primaryContrastingColor: isDark ? Colors.black : Colors.white,
+      primaryContrastingColor: appleOnAccent,
       applyThemeToAll: true,
       textTheme: defaults.copyWith(
         textStyle: defaults.textStyle.copyWith(color: onSurface),

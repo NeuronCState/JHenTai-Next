@@ -220,11 +220,11 @@ class NativeBridgeService {
           'bootstrapState': buildBootstrapState(),
         });
       }),
-      ever(styleSetting.pageListMode, (_) {
+      ever(styleSetting.nativePageListMode, (_) {
         emitEvent(NativeBridgeEvent.settingsChanged, <String, dynamic>{
           'section': 'style',
           'key': 'pageListMode',
-          'value': styleSetting.pageListMode
+          'value': styleSetting.nativePageListMode
               .map((String route, ListMode mode) => MapEntry(route, mode.name)),
           'bootstrapState': buildBootstrapState(),
         });
@@ -524,7 +524,7 @@ class NativeBridgeService {
       'logDirPath': log.logDirPath,
       'site': ehSetting.site.value,
       'listMode': styleSetting.listMode.value.name,
-      'pageListMode': styleSetting.pageListMode
+      'pageListMode': styleSetting.nativePageListMode
           .map((String route, ListMode mode) => MapEntry(route, mode.name)),
       'favoriteTagNames': List<String>.from(favoriteSetting.favoriteTagNames),
       'autoTranslateGalleryText':
@@ -666,6 +666,8 @@ class NativeBridgeService {
         return readerSessionManager.prepareTranslation(args);
       case NativeBridgeMethod.readerPredictColorLut:
         return v3Handlers.handleReaderPredictColorLut(args);
+      case NativeBridgeMethod.readerEnhanceHdrtvnet:
+        return v3Handlers.handleReaderEnhanceHdrtvnet(args);
       case NativeBridgeMethod.readerCancelPageLoad:
         return readerSessionManager.cancelPageLoad(args);
       case NativeBridgeMethod.readerExtractPageSpeechText:

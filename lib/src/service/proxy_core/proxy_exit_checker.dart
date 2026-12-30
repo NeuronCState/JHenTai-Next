@@ -138,6 +138,16 @@ List<ProxyNodeResult> distinctExits(Iterable<ProxyNodeResult> results) {
       .toList();
 }
 
+final RegExp _loadBalancedNamePattern = RegExp(
+  r'负载均衡|负载|自动选择|故障转移|load[\s_-]*balanc|\blb\b|round[\s_-]*robin|url[\s_-]*test|auto[\s_-]*select',
+  caseSensitive: false,
+);
+
+/// Whether [name] looks like a multi-exit / load-balanced proxy group whose
+/// outbound IP can change between connections (unsuitable as a pinned site IP).
+bool isLoadBalancedNodeName(String name) =>
+    _loadBalancedNamePattern.hasMatch(name);
+
 typedef ProxySelectFn = Future<void> Function(ProxyLane lane, ProxyNode node);
 typedef ProxyClientFactory = HttpClient Function(ProxyLane lane);
 

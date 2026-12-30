@@ -306,6 +306,15 @@ class FrontedCertificateVerifier {
   final Map<String, ({bool valid, DateTime until})> _verdicts =
       <String, ({bool valid, DateTime until})>{};
 
+  /// Registers runtime-verified [ips] for [host] and invalidates any cached
+  /// verdicts for those addresses.
+  void registerHostIps(String host, Iterable<String> ips) {
+    for (final String ip in ips) {
+      (_hostsByIp[ip] ??= <String>{}).add(host);
+      _verdicts.removeWhere((String key, _) => key.startsWith('$ip '));
+    }
+  }
+
   /// [address] is the IP address the client connected to.
   bool accepts(Uint8List der, String address) {
     final Set<String>? hosts = _hostsByIp[address];

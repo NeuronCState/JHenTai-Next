@@ -168,8 +168,18 @@ class _PasswordTabBody extends StatelessWidget {
             useCupertinoIndicator: true,
             loadingState: state.loginState,
             indicatorRadius: 10,
-            indicatorColor: UIConfig.loginPageIndicatorColor(context),
-            idleWidgetBuilder: () => Text('login'.tr, style: TextStyle(color: UIConfig.loginPageBackgroundColor(context), fontSize: 16)),
+            indicatorColor: ThemeConfig.isApple
+                ? Theme.of(context).colorScheme.onSurface
+                : UIConfig.loginPageIndicatorColor(context),
+            idleWidgetBuilder: () => Text(
+              'login'.tr,
+              style: TextStyle(
+                color: ThemeConfig.isApple
+                    ? Theme.of(context).colorScheme.onSurface
+                    : UIConfig.loginPageBackgroundColor(context),
+                fontSize: 16,
+              ),
+            ),
             successWidgetBuilder: () => const Icon(Icons.check),
             errorWidgetSameWithIdle: true,
           ),
@@ -350,8 +360,18 @@ class _CookieTabBody extends StatelessWidget {
             useCupertinoIndicator: true,
             loadingState: state.loginState,
             indicatorRadius: 10,
-            indicatorColor: UIConfig.loginPageIndicatorColor(context),
-            idleWidgetBuilder: () => Text('verifyAndLogin'.tr, style: TextStyle(color: UIConfig.loginPageBackgroundColor(context), fontSize: 16)),
+            indicatorColor: ThemeConfig.isApple
+                ? Theme.of(context).colorScheme.onSurface
+                : UIConfig.loginPageIndicatorColor(context),
+            idleWidgetBuilder: () => Text(
+              'verifyAndLogin'.tr,
+              style: TextStyle(
+                color: ThemeConfig.isApple
+                    ? Theme.of(context).colorScheme.onSurface
+                    : UIConfig.loginPageBackgroundColor(context),
+                fontSize: 16,
+              ),
+            ),
             successWidgetBuilder: () => const Icon(Icons.check),
             errorWidgetSameWithIdle: true,
           ),
@@ -401,7 +421,15 @@ class _WebTabBody extends StatelessWidget {
                     foregroundColor: UIConfig.loginPageBackgroundColor(context),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(40)),
                   ),
-                  child: Text('launchWebLogin'.tr, style: TextStyle(color: UIConfig.loginPageBackgroundColor(context), fontSize: 16)),
+                  child: Text(
+                    'launchWebLogin'.tr,
+                    style: TextStyle(
+                      color: ThemeConfig.isApple
+                          ? Theme.of(context).colorScheme.onSurface
+                          : UIConfig.loginPageBackgroundColor(context),
+                      fontSize: 16,
+                    ),
+                  ),
                 ),
               ),
             ],

@@ -26,6 +26,65 @@ import 'proxy_exit_checker.dart';
 final ProxySubscriptionService proxySubscriptionService =
     ProxySubscriptionService();
 
+/// Computes the next `laneIndex -> nodeName` assignment while keeping stable
+/// existing lanes where possible and preferring a non-load-balanced node on
+/// `lane-0` (the pinned site lane).
+@visibleForTesting
+Map<int, String> assignProxyLanes({
+  required Map<int, String> current,
+  required List<String> wantedNames,
+  required int maxLanes,
+}) {
+  final Set<String> wantedSet = wantedNames.toSet();
+  final Map<int, String> assigned = <int, String>{
+    for (final MapEntry<int, String> entry in current.entries)
+      if (entry.key >= 0 &&
+          entry.key < maxLanes &&
+          wantedSet.contains(entry.value))
+        entry.key: entry.value,
+  };
+  final String? preferredSiteNode =
+      wantedNames.where((String n) => !isLoadBalancedNodeName(n)).firstOrNull;
+  if (preferredSiteNode != null &&
+      (assigned[0] == null || isLoadBalancedNodeName(assigned[0]!))) {
+    int? existingLane;
+    for (final MapEntry<int, String> entry in assigned.entries) {
+      if (entry.value == preferredSiteNode) {
+        existingLane = entry.key;
+        break;
+      }
+    }
+    final String? previousLane0 = assigned[0];
+    if (existingLane != null) {
+      if (previousLane0 != null) {
+        assigned[existingLane] = previousLane0;
+      } else {
+        assigned.remove(existingLane);
+      }
+    }
+    assigned[0] = preferredSiteNode;
+  }
+  final Set<String> usedNames = assigned.values.toSet();
+  for (final String name in wantedNames) {
+    if (usedNames.contains(name)) {
+      continue;
+    }
+    int? freeLane;
+    for (int i = 0; i < maxLanes; i++) {
+      if (!assigned.containsKey(i)) {
+        freeLane = i;
+        break;
+      }
+    }
+    if (freeLane == null) {
+      break;
+    }
+    assigned[freeLane] = name;
+    usedNames.add(name);
+  }
+  return assigned;
+}
+
 enum ProxySubscriptionPhase { idle, importing, downloadingCore, starting, checking }
 
 /// The names double as translation keys: `proxySubError_<name>`.
@@ -464,6 +523,7 @@ class ProxySubscriptionService extends ChangeNotifier
           );
         }
       };
+      ehRequest.onLaneBanned = _handleLaneBanned;
       _offerExits(core);
       await _applyLanes(core);
     } on Object {
@@ -489,6 +549,18 @@ class ProxySubscriptionService extends ChangeNotifier
     );
   }
 
+  Future<bool> _handleLaneBanned(int laneIndex, String reason) async {
+    final MihomoCore? core = _laneCore;
+    final String? nodeName = _laneNodes[laneIndex];
+    if (core == null || nodeName == null) {
+      return false;
+    }
+    imageRouteService.reportExitBanned(nodeName, replan: false);
+    imageRouteService.update();
+    await _applyLanes(core);
+    return _laneNodes[laneIndex] != nodeName;
+  }
+
   /// Puts the planned exits on the lanes.
   /// A lane whose node is still among them is left alone.
   Future<void> _applyLanes(MihomoCore core) {
@@ -504,24 +576,18 @@ class ProxySubscriptionService extends ChangeNotifier
         for (final ProxyNodeResult exit in imageRouteService.plan.exits)
           if (nodes.containsKey(exit.node.name)) exit.node.name: exit,
       };
-      final Map<int, String> assigned = <int, String>{
-        for (final MapEntry<int, String> entry in _laneNodes.entries)
-          if (entry.key < count && wanted.containsKey(entry.value))
-            entry.key: entry.value,
-      };
-      for (final String name in wanted.keys) {
-        if (assigned.containsValue(name)) {
-          continue;
-        }
-        final int lane = List<int>.generate(
-          count,
-          (int i) => i,
-        ).firstWhere((int i) => !assigned.containsKey(i));
-        await core.select(core.lanes[lane], nodes[name]!);
-        assigned[lane] = name;
-      }
+      final Map<int, String> assigned = assignProxyLanes(
+        current: _laneNodes,
+        wantedNames: wanted.keys.toList(),
+        maxLanes: count,
+      );
       if (!identical(_laneCore, core) || mapEquals(assigned, _laneNodes)) {
         return;
+      }
+      for (final MapEntry<int, String> entry in assigned.entries) {
+        if (_laneNodes[entry.key] != entry.value) {
+          await core.select(core.lanes[entry.key], nodes[entry.value]!);
+        }
       }
       _laneNodes
         ..clear()
@@ -648,6 +714,7 @@ class ProxySubscriptionService extends ChangeNotifier
     }
     _laneCore = null;
     ehRequest.onLaneOutcome = null;
+    ehRequest.onLaneBanned = null;
     _retestChecker?.cancel();
     _laneNodes.clear();
     imageRouteService.setExits(const <ProxyNodeResult>[]);

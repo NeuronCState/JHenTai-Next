@@ -5,10 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/model/gallery_image.dart';
 import 'package:jhentai/src/model/read_page_info.dart';
 import 'package:jhentai/src/routes/routes.dart';
 import 'package:jhentai/src/service/cached_gallery_service.dart';
+import 'package:jhentai/src/service/local_config_service.dart';
 import 'package:jhentai/src/setting/network_setting.dart';
 import 'package:jhentai/src/utils/route_util.dart';
 import 'package:jhentai/src/utils/toast_util.dart';
@@ -34,12 +36,41 @@ class CachedGallerySection extends StatefulWidget {
 }
 
 class _CachedGallerySectionState extends State<CachedGallerySection> {
+  static const double _minListHeight = 96.0;
+
   bool _expanded = true;
+  double? _listHeight;
 
   @override
   void initState() {
     super.initState();
+    _restoreHeight();
     cachedGalleryService.refresh();
+  }
+
+  Future<void> _restoreHeight() async {
+    try {
+      final String? raw = await localConfigService.read(
+        configKey: ConfigEnum.cachedGallerySectionHeight,
+      );
+      final double? parsed = raw == null ? null : double.tryParse(raw);
+      if (parsed != null && parsed >= _minListHeight && mounted) {
+        setState(() => _listHeight = parsed);
+      }
+    } on Object {
+      // Safe fallback when config service is unavailable in isolated tests.
+    }
+  }
+
+  void _persistHeight() {
+    final double? height = _listHeight;
+    if (height == null) {
+      return;
+    }
+    localConfigService.write(
+      configKey: ConfigEnum.cachedGallerySectionHeight,
+      value: height.toStringAsFixed(1),
+    );
   }
 
   void _openEntry(CachedGalleryEntry entry) {
@@ -73,8 +104,17 @@ class _CachedGallerySectionState extends State<CachedGallerySection> {
         if (entries.isEmpty) {
           return const SizedBox.shrink();
         }
-        final double maxListHeight =
-            (MediaQuery.sizeOf(context).height * 0.36).clamp(140.0, 320.0);
+        final double screenHeight = MediaQuery.sizeOf(context).height;
+        final double defaultListHeight = (screenHeight * 0.36).clamp(
+          140.0,
+          320.0,
+        );
+        final double maxAllowedHeight = (screenHeight * 0.72).clamp(
+          240.0,
+          720.0,
+        );
+        final double effectiveListHeight = (_listHeight ?? defaultListHeight)
+            .clamp(_minListHeight, maxAllowedHeight);
         return Container(
           decoration: BoxDecoration(
             color: Theme.of(context).colorScheme.surface,
@@ -89,12 +129,46 @@ class _CachedGallerySectionState extends State<CachedGallerySection> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              MouseRegion(
+                cursor: SystemMouseCursors.resizeRow,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragUpdate: (DragUpdateDetails details) {
+                    setState(() {
+                      if (!_expanded && details.delta.dy < 0) {
+                        _expanded = true;
+                      }
+                      final double base = _listHeight ?? defaultListHeight;
+                      _listHeight = (base - details.delta.dy).clamp(
+                        _minListHeight,
+                        maxAllowedHeight,
+                      );
+                    });
+                  },
+                  onVerticalDragEnd: (_) => _persistHeight(),
+                  child: SizedBox(
+                    height: 10,
+                    width: double.infinity,
+                    child: Center(
+                      child: Container(
+                        width: 36,
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: Theme.of(
+                            context,
+                          ).colorScheme.outline.withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
               _buildHeader(context, service, entries.length),
               if (_expanded)
-                ConstrainedBox(
-                  constraints: BoxConstraints(maxHeight: maxListHeight),
+                SizedBox(
+                  height: effectiveListHeight,
                   child: ListView.builder(
-                    shrinkWrap: true,
                     padding: const EdgeInsets.only(bottom: 4),
                     itemCount: entries.length,
                     itemBuilder:

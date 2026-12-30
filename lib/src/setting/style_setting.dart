@@ -37,8 +37,10 @@ class StyleSetting
   RxnInt crossAxisCountInGridDownloadPageForGallery = RxnInt(null);
   RxnInt crossAxisCountInDetailPage = RxnInt(null);
   RxMap<String, ListMode> pageListMode = <String, ListMode>{}.obs;
+  RxMap<String, ListMode> nativePageListMode = <String, ListMode>{}.obs;
   RxBool moveCover2RightSide = false.obs;
   RxBool appleVisualStyle = true.obs;
+  Rx<AppleAccentPreset> appleAccentPreset = AppleAccentPreset.monochrome.obs;
   RxBool preferNativeAppleUI = isAppleOS26Plus.obs;
 
   bool get shouldUseNativeAppleUI =>
@@ -200,11 +202,32 @@ class StyleSetting
         }
       });
       pageListMode.value = nextPageListMode;
+      if (map['nativePageListMode'] is! Map) {
+        nativePageListMode.value = Map<String, ListMode>.from(nextPageListMode);
+      }
+    }
+    if (map['nativePageListMode'] is Map) {
+      final Map<String, ListMode> nextNativePageListMode = <String, ListMode>{};
+      (map['nativePageListMode'] as Map).forEach((dynamic route, dynamic idx) {
+        final int? i = (idx as num?)?.toInt();
+        if (route is String && i != null && i >= 0 && i < ListMode.values.length) {
+          nextNativePageListMode[route] = ListMode.values[i];
+        }
+      });
+      nativePageListMode.value = nextNativePageListMode;
     }
     moveCover2RightSide.value =
         map['moveCover2RightSide'] ?? moveCover2RightSide.value;
     appleVisualStyle.value =
         map['appleVisualStyle'] ?? appleVisualStyle.value;
+    final String? rawPreset = map['appleAccentPreset'] as String?;
+    if (rawPreset != null) {
+      appleAccentPreset.value = AppleAccentPreset.values.firstWhere(
+        (AppleAccentPreset preset) => preset.name == rawPreset,
+        orElse: () => AppleAccentPreset.monochrome,
+      );
+    }
+    ThemeConfig.appleAccentPreset = appleAccentPreset.value;
     preferNativeAppleUI.value =
         map['preferNativeAppleUI'] ??
         (isAppleOS26Plus && appleVisualStyle.value);
@@ -263,8 +286,11 @@ class StyleSetting
       'crossAxisCountInDetailPage': crossAxisCountInDetailPage.value,
       'pageListMode': pageListMode
           .map((route, listMode) => MapEntry(route, listMode.index)),
+      'nativePageListMode': nativePageListMode
+          .map((route, listMode) => MapEntry(route, listMode.index)),
       'moveCover2RightSide': moveCover2RightSide.value,
       'appleVisualStyle': appleVisualStyle.value,
+      'appleAccentPreset': appleAccentPreset.value.name,
       'preferNativeAppleUI': preferNativeAppleUI.value,
       'layout': layout.value.index,
       'layoutFollowOrientation': layoutFollowOrientation.value,
@@ -351,6 +377,7 @@ class StyleSetting
     appleVisualStyle.value = true;
     preferNativeAppleUI.value = isAppleOS26Plus;
     ThemeConfig.appleVisualStyleEnabled = true;
+    ThemeConfig.appleAccentPreset = appleAccentPreset.value;
   }
 
   @override
@@ -374,6 +401,16 @@ class StyleSetting
             ThemeConfig.theme(darkThemeColor.value, Brightness.dark);
         await Get.forceAppUpdate();
         AppleNativeShellService.instance.scheduleSync();
+      }
+    });
+    ever(appleAccentPreset, (AppleAccentPreset preset) async {
+      ThemeConfig.appleAccentPreset = preset;
+      if (Get.context != null && !nativeBridgeService.isNativeMode) {
+        Get.rootController.theme =
+            ThemeConfig.theme(lightThemeColor.value, Brightness.light);
+        Get.rootController.darkTheme =
+            ThemeConfig.theme(darkThemeColor.value, Brightness.dark);
+        await Get.forceAppUpdate();
       }
     });
     ever(preferenceSetting.locale, (_) {
@@ -458,6 +495,19 @@ class StyleSetting
     await saveBeanConfig();
   }
 
+  Future<void> saveNativePageListMode(
+    String routeName,
+    ListMode? listMode,
+  ) async {
+    log.debug('saveNativePageListMode:$routeName, $listMode');
+    if (listMode == null) {
+      this.nativePageListMode.remove(routeName);
+    } else {
+      this.nativePageListMode[routeName] = listMode;
+    }
+    await saveBeanConfig();
+  }
+
   Future<void> saveMoveCover2RightSide(bool moveCover2RightSide) async {
     log.debug('saveMoveCover2RightSide:$moveCover2RightSide');
     this.moveCover2RightSide.value = moveCover2RightSide;
@@ -472,6 +522,13 @@ class StyleSetting
     if (!kIsWeb && !Platform.isIOS) {
       preferNativeAppleUI.value = enabled;
     }
+    await saveBeanConfig();
+  }
+
+  Future<void> saveAppleAccentPreset(AppleAccentPreset preset) async {
+    log.debug('saveAppleAccentPreset:${preset.name}');
+    ThemeConfig.appleAccentPreset = preset;
+    appleAccentPreset.value = preset;
     await saveBeanConfig();
   }
 

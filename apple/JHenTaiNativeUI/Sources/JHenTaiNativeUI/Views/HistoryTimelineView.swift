@@ -113,6 +113,11 @@ public enum HistoryTimelineGrouping {
             return nil
         }
 
+        // Fast zero-allocation ASCII parser for standard ISO-8601 / Dart timestamps.
+        if let fastDate = parseISO8601Fast(trimmed) {
+            return fastDate
+        }
+
         let isoWithFractional = ISO8601DateFormatter()
         isoWithFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = isoWithFractional.date(from: trimmed) {
@@ -125,7 +130,6 @@ public enum HistoryTimelineGrouping {
             return date
         }
 
-        // Local ISO-8601 without timezone (Dart `DateTime.toIso8601String()` for local DateTime)
         let localFormats = [
             "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
             "yyyy-MM-dd'T'HH:mm:ss.SSS",
@@ -144,6 +148,102 @@ public enum HistoryTimelineGrouping {
             }
         }
         return nil
+    }
+
+    private static func parseISO8601Fast(_ s: String) -> Date? {
+        let bytes = Array(s.utf8)
+        guard bytes.count >= 19,
+              bytes[4] == 45, // '-'
+              bytes[7] == 45, // '-'
+              bytes[10] == 84 || bytes[10] == 32, // 'T' or ' '
+              bytes[13] == 58, // ':'
+              bytes[16] == 58  // ':'
+        else { return nil }
+
+        func parseDigits(_ start: Int, _ count: Int) -> Int? {
+            guard start + count <= bytes.count else { return nil }
+            var value = 0
+            for i in start..<(start + count) {
+                let d = Int(bytes[i]) - 48
+                guard d >= 0 && d <= 9 else { return nil }
+                value = value * 10 + d
+            }
+            return value
+        }
+
+        guard let year = parseDigits(0, 4),
+              let month = parseDigits(5, 2),
+              let day = parseDigits(8, 2),
+              let hour = parseDigits(11, 2),
+              let minute = parseDigits(14, 2),
+              let second = parseDigits(17, 2),
+              month >= 1 && month <= 12,
+              day >= 1 && day <= 31,
+              hour >= 0 && hour <= 23,
+              minute >= 0 && minute <= 59,
+              second >= 0 && second <= 59
+        else { return nil }
+
+        var idx = 19
+        var nanosecond = 0
+        if idx < bytes.count, bytes[idx] == 46 { // '.'
+            idx += 1
+            let fracStart = idx
+            var scale = 100_000_000
+            while idx < bytes.count {
+                let d = Int(bytes[idx]) - 48
+                guard d >= 0 && d <= 9 else { break }
+                if scale > 0 {
+                    nanosecond += d * scale
+                    scale /= 10
+                }
+                idx += 1
+            }
+            if idx == fracStart { return nil }
+        }
+
+        var timeZone: TimeZone = .current
+        if idx < bytes.count {
+            let tzByte = bytes[idx]
+            if tzByte == 90 || tzByte == 122 { // 'Z' or 'z'
+                idx += 1
+                guard idx == bytes.count, let utc = TimeZone(secondsFromGMT: 0) else { return nil }
+                timeZone = utc
+            } else if tzByte == 43 || tzByte == 45 { // '+' or '-'
+                let sign = tzByte == 43 ? 1 : -1
+                idx += 1
+                guard let tzHour = parseDigits(idx, 2) else { return nil }
+                idx += 2
+                var tzMin = 0
+                if idx < bytes.count {
+                    if bytes[idx] == 58 { idx += 1 }
+                    guard let parsedMin = parseDigits(idx, 2) else { return nil }
+                    tzMin = parsedMin
+                    idx += 2
+                }
+                guard idx == bytes.count, tzHour <= 23, tzMin <= 59,
+                      let tz = TimeZone(secondsFromGMT: sign * (tzHour * 3600 + tzMin * 60)) else {
+                    return nil
+                }
+                timeZone = tz
+            } else {
+                return nil
+            }
+        }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = timeZone
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = second
+        comps.nanosecond = nanosecond
+        return calendar.date(from: comps)
     }
 
     private static func resolvedDayKey(for gallery: GalleryDTO, calendar: Calendar) -> String {
@@ -201,10 +301,28 @@ struct HistoryTimelineView: View {
     var onDelete: ((HistoryTimelineItem) -> Void)? = nil
 
     @State private var availableWidth: CGFloat = 0
+    @State private var cachedGroups: [HistoryTimelineDayGroup]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    init(
+        galleries: [GalleryDTO],
+        l10n: JHL10n,
+        onOpen: @escaping (GalleryDTO) -> Void,
+        onAppear: @escaping (GalleryDTO) -> Void,
+        onDelete: ((HistoryTimelineItem) -> Void)? = nil
+    ) {
+        self.galleries = galleries
+        self.l10n = l10n
+        self.onOpen = onOpen
+        self.onAppear = onAppear
+        self.onDelete = onDelete
+        _cachedGroups = State(
+            initialValue: HistoryTimelineGrouping.group(galleries: galleries, l10n: l10n)
+        )
+    }
+
     var body: some View {
-        let groups = HistoryTimelineGrouping.group(galleries: galleries, l10n: l10n)
+        let groups = cachedGroups
         let isWide = availableWidth >= 560
 
         Group {
@@ -225,6 +343,12 @@ struct HistoryTimelineView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: galleries) { _, newGalleries in
+            cachedGroups = HistoryTimelineGrouping.group(galleries: newGalleries, l10n: l10n)
+        }
+        .onChange(of: l10n.language) { _, _ in
+            cachedGroups = HistoryTimelineGrouping.group(galleries: galleries, l10n: l10n)
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
             guard width > 0 else { return }
             let wasWide = availableWidth >= 560
@@ -300,6 +424,7 @@ struct HistoryTimelineView: View {
             ForEach(items) { item in
                 HistoryTimelineCard(item: item)
                     .galleryZoomSource(id: item.gallery.id, cornerRadius: 14)
+                    .galleryCardInteractiveMotion()
                     .scrollTransition { [reduceMotion] content, phase in
                         content
                             .opacity(phase.isIdentity || reduceMotion ? 1 : 0.78)

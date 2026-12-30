@@ -3,8 +3,10 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/bridge/native_bridge_service.dart';
+import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:jhentai/src/utils/screen_size_util.dart';
+import 'package:jhentai/src/widget/eh_apple_toast_snack.dart';
 
 import '../config/ui_config.dart';
 
@@ -21,6 +23,16 @@ void snack(
       isShort: isShort,
       onPressed: onPressed,
     );
+    return;
+  }
+  if (ThemeConfig.isApple &&
+      showAppleGlassSnack(
+        Get.context!,
+        title: title,
+        message: message,
+        isShort: isShort,
+        onPressed: onPressed,
+      )) {
     return;
   }
   ScaffoldMessenger.of(Get.context!).hideCurrentSnackBar();

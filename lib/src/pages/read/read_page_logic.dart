@@ -80,6 +80,7 @@ import '../../widget/eh_alert_dialog.dart';
 import '../../widget/eh_image.dart';
 import '../../widget/gguf_model_manager.dart';
 import '../../widget/image_translation_config_sheet.dart';
+import '../../widget/reader_quick_settings_sheet.dart';
 import '../../widget/reader_voice_config_sheet.dart';
 import '../../widget/loading_state_indicator.dart';
 import '../home_page.dart';
@@ -112,6 +113,8 @@ class ReadPageLogic extends GetxController
   final String sliderId = 'sliderId';
   final String readerFloatingBallId = 'readerFloatingBallId';
   final String readerBookmarkFloatingBallId = 'readerBookmarkFloatingBallId';
+  final String superResFloatingBallId = 'superResFloatingBallId';
+  final String relatedSidebarId = 'relatedSidebarId';
   final String readerBookmarkId = 'readerBookmarkId';
   final String tapZoneId = 'tapZoneId';
   final String guideOverlayId = 'guideOverlayId';
@@ -158,6 +161,7 @@ class ReadPageLogic extends GetxController
   late Worker readDirectionLister;
   late Worker imageSpaceLister;
   late Worker displayFirstPageAloneListener;
+  late Worker smartAutoSpreadListener;
   late Worker enableCustomBrightnessListener;
   late Worker customBrightnessListener;
   late Worker preloadListener;
@@ -223,6 +227,8 @@ class ReadPageLogic extends GetxController
   late final ReaderFloatingBallPositionStore readerFloatingBallPositionStore;
   late final ReaderFloatingBallPositionStore
       readerBookmarkFloatingBallPositionStore;
+  late final ReaderFloatingBallPositionStore
+      readerSuperResFloatingBallPositionStore;
   late final ReaderFloatingBallPositionStore
       readerVoiceFloatingBallPositionStore;
 
@@ -309,6 +315,9 @@ class ReadPageLogic extends GetxController
     readerFloatingBallPositionStore = ReaderFloatingBallPositionStore();
     readerBookmarkFloatingBallPositionStore = ReaderFloatingBallPositionStore(
       storagePrefix: 'bookmark',
+    );
+    readerSuperResFloatingBallPositionStore = ReaderFloatingBallPositionStore(
+      storagePrefix: 'superRes',
     );
     readerVoiceFloatingBallPositionStore = ReaderFloatingBallPositionStore(
       storagePrefix: 'voice',
@@ -535,6 +544,9 @@ class ReadPageLogic extends GetxController
       readSetting.displayFirstPageAlone,
       (_) => _syncDisplayFirstPageAloneToState(),
     );
+    smartAutoSpreadListener = ever(readSetting.enableSmartAutoSpread, (_) {
+      updateSafely([layoutId, topMenuId]);
+    });
     portraitDisplayFirstPageAloneListener = ever(
       readSetting.portraitDisplayFirstPageAlone,
       (_) {
@@ -767,6 +779,7 @@ class ReadPageLogic extends GetxController
     imageSpaceLister.dispose();
     flushReadProgressTimer.cancel();
     displayFirstPageAloneListener.dispose();
+    smartAutoSpreadListener.dispose();
     enableCustomBrightnessListener.dispose();
     customBrightnessListener.dispose();
     preloadListener.dispose();
@@ -1599,6 +1612,9 @@ class ReadPageLogic extends GetxController
 
   @override
   void didChangeMetrics() {
+    if (readSetting.enableSmartAutoSpread.isTrue) {
+      updateSafely([layoutId, topMenuId]);
+    }
     if (!GetPlatform.isMobile) {
       return;
     }
@@ -1667,18 +1683,20 @@ class ReadPageLogic extends GetxController
   }
 
   ReadDirection get effectiveReadDirection {
+    ReadDirection base;
     if (readSetting.autoDetectWebtoon.isTrue &&
         state.readPageInfo.readDirection != null) {
-      return state.readPageInfo.readDirection!;
-    }
-    if (readSetting.enableOrientationSpecificReadDirection.isFalse ||
+      base = state.readPageInfo.readDirection!;
+    } else if (readSetting.enableOrientationSpecificReadDirection.isFalse ||
         !GetPlatform.isMobile) {
-      return readSetting.readDirection.value;
+      base = readSetting.readDirection.value;
+    } else if (isPortrait) {
+      base = readSetting.portraitReadDirection.value;
+    } else {
+      base = readSetting.landscapeReadDirection.value;
     }
-    if (isPortrait) {
-      return readSetting.portraitReadDirection.value;
-    }
-    return readSetting.landscapeReadDirection.value;
+
+    return ReadSetting.normalizeReadDirection(base);
   }
 
   void saveReadDirection(ReadDirection value) {
@@ -1930,8 +1948,47 @@ class ReadPageLogic extends GetxController
 
   void toggleReaderSuperResolutionDisplay() {
     state.showReaderSuperResolution = !state.showReaderSuperResolution;
-    updateSafely([readerBookmarkId]);
+    updateSafely([readerBookmarkId, superResFloatingBallId]);
     layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
+  }
+
+  Future<void> toggleOrRunCurrentPageSuperResolution() async {
+    final int pageIndex = state.readPageInfo.currentImageIndex;
+    if (state.readerSuperResolutionPaths.containsKey(pageIndex)) {
+      toggleReaderSuperResolutionDisplay();
+      return;
+    }
+    if (state.isSuperResolvingCurrentPage) {
+      return;
+    }
+    state.isSuperResolvingCurrentPage = true;
+    updateSafely([superResFloatingBallId]);
+    try {
+      await superResolveCurrentImage(pageIndex);
+    } finally {
+      state.isSuperResolvingCurrentPage = false;
+      if (!isClosed) {
+        updateSafely([superResFloatingBallId]);
+      }
+    }
+  }
+
+  void toggleRelatedSidebar() {
+    state.isRelatedSidebarOpen = !state.isRelatedSidebarOpen;
+    updateSafely([relatedSidebarId, topMenuId]);
+  }
+
+  Future<void> switchToAdjacentGallery(bool next) async {
+    final AdjacentGallery? adjacent =
+        state.readPageInfo.adjacentGalleryFinder?.call(next);
+    if (adjacent == null || switchGalleryHandler == null) {
+      return;
+    }
+    final ReadPageInfo? nextInfo = await adjacent.loadReadPageInfo();
+    if (nextInfo != null && !isClosed) {
+      state.isRelatedSidebarOpen = false;
+      switchGalleryHandler!(nextInfo);
+    }
   }
 
   Future<void> superResolveCurrentImage([int? requestedPageIndex]) async {
@@ -1953,7 +2010,7 @@ class ReadPageLogic extends GetxController
     state.readerSuperResolutionPaths[pageIndex] = outputPath;
     state.showReaderSuperResolution = true;
     layoutLogic.updateSafely([BaseLayoutLogic.pageId]);
-    updateSafely([readerBookmarkId]);
+    updateSafely([readerBookmarkId, superResFloatingBallId]);
   }
 
   void _updateTranslationControls() {
@@ -2423,6 +2480,14 @@ class ReadPageLogic extends GetxController
   }
 
   Future<void> openReadSetting(BuildContext context) async {
+    if (ThemeConfig.isApple) {
+      await showReaderQuickSettingsSheet(context, this);
+      return;
+    }
+    await openFullReadSetting(context);
+  }
+
+  Future<void> openFullReadSetting(BuildContext context) async {
     if (styleSetting.isInDesktopLayout || styleSetting.isInTabletLayout) {
       await _showReadSettingDrawer(context);
     } else {

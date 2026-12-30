@@ -11,6 +11,15 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
     case doublePageLTR
     case doublePageRTL
 
+    /// User-selectable reading modes (dual-page modes have been removed).
+    public static let selectableCases: [ReaderMode] = [
+        .horizontalLTR,
+        .horizontalRTL,
+        .horizontalContinuousLTR,
+        .horizontalContinuousRTL,
+        .vertical,
+    ]
+
     public var id: String { rawValue }
 
     public var displayTitle: String {
@@ -76,7 +85,7 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
             return lower.contains("right2left") ? .horizontalContinuousRTL : .horizontalContinuousLTR
         }
         if lower.contains("double") {
-            return lower.contains("right2left") ? .doublePageRTL : .doublePageLTR
+            return lower.contains("right2left") ? .horizontalRTL : .horizontalLTR
         }
         if lower.contains("right2left") {
             return .horizontalRTL
@@ -84,15 +93,12 @@ public enum ReaderMode: String, Sendable, CaseIterable, Identifiable, Equatable 
         return .horizontalLTR
     }
 
-    /// Smart automatic spread upgrade when running on iPhone Duo unfolded, iPadOS, or macOS.
+    /// Dual-page mode has been removed; normalize any legacy double-page mode to single-page.
     public func effectiveMode(for duo: DuoLayoutMetrics, smartAutoSpread: Bool) -> ReaderMode {
-        guard smartAutoSpread else { return self }
-        let isWide = duo.layoutMode == .duoSplit || duo.layoutMode == .regularSplit
-        guard isWide else { return self }
         switch self {
-        case .horizontalLTR: return .doublePageLTR
-        case .horizontalRTL: return .doublePageRTL
-        case .vertical, .horizontalContinuousLTR, .horizontalContinuousRTL, .doublePageLTR, .doublePageRTL:
+        case .doublePageLTR: return .horizontalLTR
+        case .doublePageRTL: return .horizontalRTL
+        case .horizontalLTR, .horizontalRTL, .vertical, .horizontalContinuousLTR, .horizontalContinuousRTL:
             return self
         }
     }

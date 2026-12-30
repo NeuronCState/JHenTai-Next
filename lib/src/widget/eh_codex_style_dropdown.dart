@@ -70,6 +70,13 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
       }
     }
 
+    final double estimatedNaturalHeight = widget.items.length * 46.0 + 24.0;
+    final double? effectiveMenuHeight =
+        (widget.menuMaxHeight != null &&
+                estimatedNaturalHeight > widget.menuMaxHeight!)
+            ? widget.menuMaxHeight
+            : null;
+
     return EHGlassMenu(
       // GlassMenu performs arithmetic on menuWidth (SizedBox width), so a
       // finite value is required even when the trigger is full width. For the
@@ -77,6 +84,7 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
       // fixed 220px that truncates long labels.
       menuAlignment: widget.menuAlignment ?? GlassMenuAlignment.topRight,
       menuWidth: _menuWidth(),
+      menuHeight: effectiveMenuHeight,
       trigger: IgnorePointer(
         ignoring: !widget.enabled,
         child: InkWell(
@@ -90,11 +98,16 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
                     child: Row(
                       children: [
                         if (selectedItem != null)
-                          DefaultTextStyle.merge(
-                            style: const TextStyle(fontSize: 15),
-                            child: selectedItem.child,
-                          ),
-                        const Spacer(),
+                          Expanded(
+                            child: DefaultTextStyle.merge(
+                              style: const TextStyle(fontSize: 15),
+                              overflow: TextOverflow.ellipsis,
+                              maxLines: 1,
+                              child: selectedItem.child,
+                            ),
+                          )
+                        else
+                          const Spacer(),
                         Icon(
                           CupertinoIcons.chevron_down,
                           size: 16,
@@ -135,7 +148,9 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
   /// text, bounded to a sane range and the screen width.
   double _menuWidth() {
     if (widget.isExpanded) {
-      return 480;
+      final double maxWidth =
+          (MediaQuery.sizeOf(context).width - 40).clamp(220.0, 480.0);
+      return math.min(480.0, maxWidth);
     }
     double widest = 0;
     bool hasIcon = false;
@@ -172,10 +187,18 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
   GlassMenuItem _buildGlassMenuItem(DropdownMenuItem<T> item) {
     final ({String title, Widget? icon}) extracted =
         _extractFromChild(item.child);
+    final bool selected = item.value == widget.value;
     return GlassMenuItem(
       title: extracted.title,
       icon: extracted.icon,
-      isSelected: item.value == widget.value,
+      isSelected: selected,
+      trailing: selected
+          ? Icon(
+              CupertinoIcons.check_mark,
+              size: 16,
+              color: Theme.of(context).colorScheme.onSurface,
+            )
+          : null,
       enabled: item.enabled,
       onTap: () => widget.onChanged?.call(item.value),
     );
@@ -193,7 +216,7 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
         return;
       }
       if (w is Text) {
-        title ??= w.data ?? '';
+        title ??= w.data ?? w.textSpan?.toPlainText() ?? '';
         return;
       }
       if (w is Icon) {
@@ -201,16 +224,25 @@ class _EHCodexStyleDropdownState<T> extends State<EHCodexStyleDropdown<T>> {
         return;
       }
       // [Widget.visitChildren] is a no-op for render-object widgets, so descend
-      // through the common `child` / `children` container fields directly.
-      final Widget? single = (w as dynamic).child;
-      if (single != null) {
-        walk(single);
-      }
-      final Object? multiple = (w as dynamic).children;
-      if (multiple is List<Widget>) {
-        for (final Widget c in multiple) {
-          walk(c);
+      // through common single-child / multi-child container fields safely.
+      try {
+        final Object? single = (w as dynamic).child;
+        if (single is Widget) {
+          walk(single);
+          return;
         }
+      } on NoSuchMethodError {
+        // Not a single-child container widget.
+      }
+      try {
+        final Object? multiple = (w as dynamic).children;
+        if (multiple is List<Widget>) {
+          for (final Widget c in multiple) {
+            walk(c);
+          }
+        }
+      } on NoSuchMethodError {
+        // Not a multi-child container widget.
       }
     }
 

@@ -5,6 +5,8 @@ import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
+import 'package:jhentai/src/service/cached_gallery_service.dart';
+import 'package:jhentai/src/service/local_gallery_service.dart';
 import 'package:jhentai/src/widget/cached_gallery_section.dart';
 import 'package:jhentai/src/widget/local_gallery_section.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
@@ -279,9 +281,17 @@ class GalleryListDownloadPage extends StatelessWidget
                                               controller:
                                                   state.groupedListController,
                                               bottomPadding:
-                                                  UIConfig.liquidGlassNavContentInset(
-                                                    context,
-                                                  ),
+                                                  (localGalleryService
+                                                              .allGalleries
+                                                              .isEmpty &&
+                                                          cachedGalleryService
+                                                              .entries
+                                                              .isEmpty)
+                                                      ? UIConfig
+                                                          .liquidGlassNavContentInset(
+                                                            context,
+                                                          )
+                                                      : 0,
                                               groups: Map.fromEntries(
                                                 logic.downloadService.allGroups
                                                     .map(
@@ -337,9 +347,21 @@ class GalleryListDownloadPage extends StatelessWidget
                 ),
           ),
         ),
-        const LocalGallerySection(),
-        CachedGallerySection(
-          bottomInset: UIConfig.liquidGlassNavContentInset(context),
+        GetBuilder<CachedGalleryService>(
+          id: CachedGalleryService.cachedGalleriesChangedId,
+          builder: (cachedService) {
+            final double navInset =
+                UIConfig.liquidGlassNavContentInset(context);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                LocalGallerySection(
+                  bottomInset: cachedService.entries.isEmpty ? navInset : 0,
+                ),
+                CachedGallerySection(bottomInset: navInset),
+              ],
+            );
+          },
         ),
       ],
     );
@@ -374,12 +396,13 @@ class GalleryListDownloadPage extends StatelessWidget
             const SizedBox(
                 width: UIConfig.downloadPageGroupHeaderWidth,
                 child: Center(child: Icon(Icons.folder_open))),
-            Text(
-              '$groupName${'(' + logic.filterByReadProgress(logic.downloadService.galleriesWithGroup(groupName)).length.toString() + ')'}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            Expanded(
+              child: Text(
+                '$groupName${'(' + logic.filterByReadProgress(logic.downloadService.galleriesWithGroup(groupName)).length.toString() + ')'}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-            const Expanded(child: SizedBox()),
             GroupOpenIndicator(isOpen: isOpen).marginOnly(right: 8),
           ],
         ),

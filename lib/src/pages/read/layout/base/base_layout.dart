@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:extended_image/extended_image.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/edition_config.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/extension/get_logic_extension.dart';
 import 'package:jhentai/src/model/image_translation.dart';
@@ -668,16 +669,50 @@ abstract class BaseLayout extends StatelessWidget {
     );
   }
 
+  Widget _wrapWithColorEnhancement(Widget child) {
+    if (isLiteEdition) {
+      return child;
+    }
+    return Obx(() {
+      final bool useHdr = readSetting.enableHDRTVNet.isTrue;
+      final bool useLut = !useHdr && readSetting.enableAdaptive3DLUT.isTrue;
+      if (!useHdr && !useLut) {
+        return child;
+      }
+      // Lightweight cross-platform tone/saturation curve matrices mirroring
+      // Adaptive 3D LUT (balanced punch) and HDRTVNet++ (vivid HDR lift).
+      final List<double> matrix = useHdr
+          ? const <double>[
+              1.18, -0.06, -0.06, 0, -10,
+              -0.06, 1.18, -0.06, 0, -10,
+              -0.06, -0.06, 1.18, 0, -10,
+              0, 0, 0, 1, 0,
+            ]
+          : const <double>[
+              1.09, -0.03, -0.03, 0, -4,
+              -0.03, 1.09, -0.03, 0, -4,
+              -0.03, -0.03, 1.09, 0, -4,
+              0, 0, 0, 1, 0,
+            ];
+      return ColorFiltered(
+        colorFilter: ColorFilter.matrix(matrix),
+        child: child,
+      );
+    });
+  }
+
   Widget _wrapWithTranslationOverlay(
     BuildContext context,
     Widget child,
     int index,
   ) {
+    final Widget enhanced = _wrapWithColorEnhancement(child);
     final ImageTranslationRequest? request =
         readPageState.imageTranslationRequests[index];
     if (request == null || !readPageState.showImageTranslationOverlay) {
-      return child;
+      return enhanced;
     }
+    child = enhanced;
     return GetBuilder<ImageInpaintingService>(
       id: request.cacheKey,
       builder: (ImageInpaintingService inpainting) {

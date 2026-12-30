@@ -95,6 +95,7 @@ class ImageRouteService extends ChangeNotifier
     implements JHLifeCircleBean {
   static const Duration retestInterval = Duration(hours: 2);
   static const Duration demoteCooldown = Duration(minutes: 5);
+  static const Duration banCooldown = Duration(hours: 2);
   static const Duration slowImageThreshold = Duration(milliseconds: 3500);
   static const Duration severeStallThreshold = Duration(seconds: 10);
 
@@ -221,6 +222,30 @@ class ImageRouteService extends ChangeNotifier
     if (replan) {
       update();
     }
+  }
+
+  /// Immediately demotes [nodeName] after an E-Hentai IP-ban response so it is
+  /// removed from the active proxy lane plan and replaced by a healthy exit.
+  bool reportExitBanned(
+    String nodeName, {
+    DateTime? now,
+    Duration? cooldown,
+    bool replan = true,
+  }) {
+    final DateTime current = now ?? DateTime.now();
+    _demotedExits.removeWhere((_, DateTime until) => !until.isAfter(current));
+    final bool wasDemoted = isDemoted(nodeName, now: current);
+    final Duration effectiveCooldown = cooldown ?? banCooldown;
+    _demotedExits[nodeName] = current.add(effectiveCooldown);
+    _slowOrFailStreak.remove(nodeName);
+    log.warning(
+      '[Route] banning exit $nodeName for ${effectiveCooldown.inMinutes}m '
+      'after E-Hentai IP ban',
+    );
+    if (replan) {
+      update();
+    }
+    return !wasDemoted;
   }
 
   void refresh() {

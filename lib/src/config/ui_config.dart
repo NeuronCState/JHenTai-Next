@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:jhentai/src/config/theme_config.dart';
+import 'package:jhentai/src/service/apple_native_shell_service.dart';
 import 'package:jhentai/src/setting/preference_setting.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -64,22 +65,45 @@ class UIConfig {
     MediaQuery.paddingOf(context).bottom - _liquidGlassNavBarInnerPadding + 4,
   );
 
-  /// The floating glass capsule's footprint above the safe-area inset
-  /// (bar height + bottom margin). 0 on desktop and non-Apple platforms.
+  /// Whether the floating Liquid Glass bottom navigation bar is actually
+  /// visible around [context]. False on desktop, when hidden, when the
+  /// keyboard is open, on full-screen pushed routes (e.g. DetailsPage), and in
+  /// Tablet V2's right column where no bar is rendered.
+  static bool hasFloatingLiquidGlassNavBar(BuildContext context) {
+    return ThemeConfig.isApple &&
+        !styleSetting.isInDesktopLayout &&
+        !preferenceSetting.effectiveHideBottomBar &&
+        EHGlassBottomBarScope.of(context);
+  }
+
+  /// The floating glass capsule's footprint above the bottom edge. 0 on desktop,
+  /// non-Apple platforms, and pages without a floating bar ancestor.
   static double liquidGlassNavBarRaise(BuildContext context) {
-    if (!ThemeConfig.isApple ||
-        styleSetting.isInDesktopLayout ||
-        preferenceSetting.effectiveHideBottomBar) {
+    if (!hasFloatingLiquidGlassNavBar(context)) {
       return 0;
     }
-    return liquidGlassNavBarHeight + liquidGlassNavBarMarginBottom;
+    if (AppleNativeShellService.useNativeTabShell) {
+      return liquidGlassNavBarHeight + liquidGlassNavBarMarginBottom;
+    }
+    return liquidGlassNavBarHeight +
+        _liquidGlassNavBarInnerPadding +
+        liquidGlassNavBarBottomMargin(context);
   }
 
   /// Bottom content inset so a scrollable's last row clears the floating Liquid Glass
   /// bar. Non-zero only on Apple mobile/tablet layouts where the bar overlays content;
-  /// 0 on desktop and non-Apple platforms.
-  static double liquidGlassNavContentInset(BuildContext context) =>
-      liquidGlassNavBarRaise(context) + MediaQuery.of(context).padding.bottom;
+  /// 0 on desktop, non-Apple platforms, and pages without a floating bar ancestor.
+  static double liquidGlassNavContentInset(BuildContext context) {
+    if (!hasFloatingLiquidGlassNavBar(context)) {
+      return 0;
+    }
+    final double raise = liquidGlassNavBarRaise(context);
+    final double bottomPadding = MediaQuery.paddingOf(context).bottom;
+    if (AppleNativeShellService.useNativeTabShell) {
+      return raise + bottomPadding;
+    }
+    return max(raise, bottomPadding);
+  }
 
   /// Glass settings shared by the app's dialogs. [GlassDialog] defaults to a
   /// fully transparent glass with strong chromatic aberration and
@@ -570,7 +594,9 @@ class UIConfig {
   static const Color readPageButtonColor = Colors.white;
 
   static Color readPageActiveButtonColor(BuildContext context) =>
-      Theme.of(context).colorScheme.primary;
+      ThemeConfig.isApple
+          ? const Color(0xFF0A84FF)
+          : Theme.of(context).colorScheme.primary;
 
   /// Per-button horizontal padding of the read-page top-right action buttons.
   /// Each button carries half of the gap, so two adjacent buttons are spaced
@@ -583,11 +609,17 @@ class UIConfig {
 
   static Color readPageBottomCurrentImageHighlightBackgroundColor(
     BuildContext context,
-  ) => Theme.of(context).colorScheme.primary;
+  ) =>
+      ThemeConfig.isApple
+          ? Colors.white
+          : Theme.of(context).colorScheme.primary;
 
   static Color readPageBottomCurrentImageHighlightForegroundColor(
     BuildContext context,
-  ) => Theme.of(context).colorScheme.onPrimary;
+  ) =>
+      ThemeConfig.isApple
+          ? Colors.black
+          : Theme.of(context).colorScheme.onPrimary;
 
   static const double readPageBottomSliderHeight = 54;
   static const double readPageBottomSpacingHeight = 36;
@@ -888,6 +920,29 @@ class UIConfig {
   /// blocking rule page
   static Color blockingRulePageHelpTextColor(BuildContext context) =>
       Colors.grey.shade600;
+}
+
+/// Marks subtrees that are rendered behind the floating Apple Liquid Glass
+/// bottom navigation bar inside [MobileLayoutPageV2].
+class EHGlassBottomBarScope extends InheritedWidget {
+  const EHGlassBottomBarScope({
+    super.key,
+    required this.hasFloatingBottomBar,
+    required super.child,
+  });
+
+  final bool hasFloatingBottomBar;
+
+  static bool of(BuildContext context) {
+    return context
+            .dependOnInheritedWidgetOfExactType<EHGlassBottomBarScope>()
+            ?.hasFloatingBottomBar ??
+        false;
+  }
+
+  @override
+  bool updateShouldNotify(EHGlassBottomBarScope oldWidget) =>
+      hasFloatingBottomBar != oldWidget.hasFloatingBottomBar;
 }
 
 /// Positions the [FloatingActionButton] above the floating Liquid Glass bar

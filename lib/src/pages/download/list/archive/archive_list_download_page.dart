@@ -294,12 +294,13 @@ class ArchiveListDownloadPage extends StatelessWidget
             const SizedBox(
                 width: UIConfig.downloadPageGroupHeaderWidth,
                 child: Center(child: Icon(Icons.folder_open))),
-            Text(
-              '$groupName${'(' + archiveDownloadService.archivesWithGroup(groupName).length.toString() + ')'}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            Expanded(
+              child: Text(
+                '$groupName${'(' + archiveDownloadService.archivesWithGroup(groupName).length.toString() + ')'}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-            const Expanded(child: SizedBox()),
             GroupOpenIndicator(isOpen: isOpen).marginOnly(right: 8),
           ],
         ),

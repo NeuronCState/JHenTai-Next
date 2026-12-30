@@ -757,4 +757,167 @@ struct ReaderSessionBugfixTests {
         #expect(controller.viewportSize == CGSize(width: 400, height: 600))
         #expect(controller.offset == CGSize(width: 200, height: 300))
     }
+
+    @Test("ReaderColorEnhancer parses IAD3DLUT header and preserves color channels")
+    func readerColorEnhancerParsesHeaderAndPreservesColors() throws {
+        // 1. Test header parsing with known floats.
+        let dim = 2
+        let basisCount = 3
+        let entries = dim * dim * dim
+        let floatCount = basisCount * 3 * entries
+        let payload = (0..<floatCount).map { Float($0) * 0.01 }
+
+        var headered = Data("IAD3DLUT".utf8)
+        for field: UInt32 in [1, UInt32(dim), UInt32(basisCount), 0] {
+            var le = field.littleEndian
+            withUnsafeBytes(of: &le) { headered.append(contentsOf: $0) }
+        }
+        payload.withUnsafeBytes { headered.append(contentsOf: $0) }
+
+        let parsedHeadered = ReaderColorEnhancer.parseBasisLuts(
+            from: headered,
+            expectedDimension: dim,
+            expectedBasisCount: basisCount
+        )
+        #expect(parsedHeadered == payload)
+
+        // Headerless fallback
+        let rawOnly = payload.withUnsafeBytes { Data($0) }
+        let parsedRaw = ReaderColorEnhancer.parseBasisLuts(
+            from: rawOnly,
+            expectedDimension: dim,
+            expectedBasisCount: basisCount
+        )
+        #expect(parsedRaw == payload)
+
+        // Bad dimension rejection
+        let rejected = ReaderColorEnhancer.parseBasisLuts(
+            from: headered,
+            expectedDimension: 33,
+            expectedBasisCount: basisCount
+        )
+        #expect(rejected == nil)
+
+        // Non-finite weights rejection
+        #expect(ReaderColorEnhancer.buildColorCubeData(
+            basisLuts: payload,
+            weights: [Double.nan, 0.0, 0.0],
+            dimension: dim
+        ) == nil)
+
+        // 2. Test enhance() with an IAD3DLUT-headered 33^3 identity LUT on a 5x1 image.
+        let fullDim = ReaderColorEnhancer.lutDimension
+        let fullEntries = fullDim * fullDim * fullDim
+        let lutStride = 3 * fullEntries
+        var identityBasis = [Float](repeating: 0, count: basisCount * lutStride)
+        let denom = Float(fullDim - 1)
+        for b in 0..<fullDim {
+            let fb = Float(b) / denom
+            let bOffset = b * fullDim * fullDim
+            for g in 0..<fullDim {
+                let fg = Float(g) / denom
+                let gOffset = bOffset + g * fullDim
+                for r in 0..<fullDim {
+                    let fr = Float(r) / denom
+                    let idx = gOffset + r
+                    identityBasis[idx] = fr
+                    identityBasis[fullEntries + idx] = fg
+                    identityBasis[fullEntries * 2 + idx] = fb
+                }
+            }
+        }
+        var idFileData = Data("IAD3DLUT".utf8)
+        for field: UInt32 in [1, UInt32(fullDim), UInt32(basisCount), 0] {
+            var le = field.littleEndian
+            withUnsafeBytes(of: &le) { idFileData.append(contentsOf: $0) }
+        }
+        identityBasis.withUnsafeBytes { idFileData.append(contentsOf: $0) }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_identity_\(UUID().uuidString).bin")
+        try idFileData.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        // Create 5x1 sRGB image: black, white, red, green, blue
+        let pixels: [UInt8] = [
+            0, 0, 0, 255,
+            255, 255, 255, 255,
+            255, 0, 0, 255,
+            0, 255, 0, 255,
+            0, 0, 255, 255,
+        ]
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        let inputContext = CGContext(
+            data: nil,
+            width: 5,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 5 * 4,
+            space: sRGB,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        inputContext.data!.copyMemory(from: pixels, byteCount: pixels.count)
+        let inputImage = inputContext.makeImage()!
+
+        func readPixels(_ image: CGImage) -> [UInt8] {
+            var out = [UInt8](repeating: 0, count: 5 * 4)
+            let ctx = CGContext(
+                data: &out,
+                width: 5,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 5 * 4,
+                space: sRGB,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 5, height: 1))
+            return out
+        }
+
+        let idPred = Adaptive3DLUTPredictionDTO(
+            ready: true,
+            weights: [1.0, 0.0, 0.0],
+            lutsPath: tempURL.path,
+            modelId: "test-identity"
+        )
+        let idOut = ReaderColorEnhancer.shared.enhance(
+            cgImage: inputImage,
+            cacheKey: "test-id-\(UUID().uuidString)",
+            apply3DLUT: true,
+            lutPrediction: idPred,
+            applyCoreImageEDR: false
+        )
+        let idPx = readPixels(idOut)
+        // Black stays dark, white stays bright, primaries stay dominant.
+        #expect(idPx[0] <= 2 && idPx[1] <= 2 && idPx[2] <= 2)
+        #expect(idPx[4] >= 253 && idPx[5] >= 253 && idPx[6] >= 253)
+        #expect(idPx[8] >= 250 && idPx[9] <= 5 && idPx[10] <= 5)
+        #expect(idPx[12] <= 5 && idPx[13] >= 250 && idPx[14] <= 5)
+        #expect(idPx[16] <= 5 && idPx[17] <= 5 && idPx[18] >= 250)
+
+        // 3. If the real downloaded LUT exists on disk, verify no inversion/swap.
+        let realPath = "/Users/zhangxuanning/Documents/JHTData/OCRmodel/onnx/image-adaptive-3dlut/image_adaptive_3dlut_luts_srgb.bin"
+        if FileManager.default.fileExists(atPath: realPath) {
+            let realPred = Adaptive3DLUTPredictionDTO(
+                ready: true,
+                weights: [1.0, 0.0, 0.0],
+                lutsPath: realPath,
+                modelId: "image-adaptive-3dlut"
+            )
+            let realOut = ReaderColorEnhancer.shared.enhance(
+                cgImage: inputImage,
+                cacheKey: "test-real-\(UUID().uuidString)",
+                apply3DLUT: true,
+                lutPrediction: realPred,
+                applyCoreImageEDR: false
+            )
+            let rp = readPixels(realOut)
+            // Black must stay darker than white; each primary must remain dominant.
+            #expect(rp[0] < 40 && rp[1] < 40 && rp[2] < 40)
+            #expect(rp[4] > 180 && rp[5] > 180 && rp[6] > 180)
+            #expect(rp[8] > rp[9] + 80 && rp[8] > rp[10] + 80)
+            #expect(rp[13] > rp[12] + 80 && rp[13] > rp[14] + 80)
+            #expect(rp[18] > rp[16] + 80 && rp[18] > rp[17] + 80)
+        }
+    }
 }

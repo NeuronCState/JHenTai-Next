@@ -1484,15 +1484,12 @@ public struct CommentsSheetView: View {
                     .accessibilityLabel(client.t("voteDown"))
                 }
             }
-            if client.isGalleryTextAutoTranslateEnabled,
-               let translated = client.galleryTextTranslations[commentSourceText],
-               !translated.isEmpty {
-                Text(translated)
-                    .font(.body)
-            } else {
-                Text(renderedCommentAttributedString(for: comment))
-                    .font(.body)
-            }
+            CommentTranslatedBodyView(
+                client: client,
+                commentId: comment.id,
+                sourceText: commentSourceText,
+                fallbackAttributed: { renderedCommentAttributedString(for: comment) }
+            )
             HStack(spacing: 8) {
                 Text(comment.time)
                     .font(.caption2)
@@ -1505,9 +1502,63 @@ public struct CommentsSheetView: View {
             }
         }
         .padding(.vertical, 4)
-        .task(id: "\(client.isGalleryTextAutoTranslateEnabled)|\(comment.id)|\(commentSourceText)") {
-            guard client.isGalleryTextAutoTranslateEnabled, !commentSourceText.isEmpty else { return }
-            _ = await client.translateGalleryText(commentSourceText)
+    }
+
+    private struct CommentTranslatedBodyView: View {
+        let client: JHenTaiBridgeClient
+        let commentId: Int
+        let sourceText: String
+        let fallbackAttributed: () -> AttributedString
+        @State private var autoTranslateEnabled: Bool
+        @State private var translatedText: String?
+
+        init(
+            client: JHenTaiBridgeClient,
+            commentId: Int,
+            sourceText: String,
+            fallbackAttributed: @escaping () -> AttributedString
+        ) {
+            self.client = client
+            self.commentId = commentId
+            self.sourceText = sourceText
+            self.fallbackAttributed = fallbackAttributed
+            let enabled = client.isGalleryTextAutoTranslateEnabled
+            _autoTranslateEnabled = State(initialValue: enabled)
+            _translatedText = State(
+                initialValue: enabled ? client.galleryTextTranslations[sourceText] : nil
+            )
+        }
+
+        var body: some View {
+            Group {
+                if autoTranslateEnabled,
+                   let translated = translatedText ?? client.galleryTextTranslations[sourceText],
+                   !translated.isEmpty {
+                    Text(translated)
+                        .font(.body)
+                } else {
+                    Text(fallbackAttributed())
+                        .font(.body)
+                }
+            }
+            .onReceive(client.$isGalleryTextAutoTranslateEnabled) { enabled in
+                autoTranslateEnabled = enabled
+                if !enabled {
+                    translatedText = nil
+                }
+            }
+            .task(id: "\(autoTranslateEnabled)|\(commentId)|\(sourceText)") {
+                guard autoTranslateEnabled, !sourceText.isEmpty else { return }
+                if let cached = client.galleryTextTranslations[sourceText], !cached.isEmpty {
+                    translatedText = cached
+                    return
+                }
+                let result = await client.translateGalleryText(sourceText)
+                guard !Task.isCancelled, autoTranslateEnabled else { return }
+                if !result.isEmpty, result != sourceText {
+                    translatedText = result
+                }
+            }
         }
     }
 

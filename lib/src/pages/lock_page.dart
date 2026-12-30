@@ -103,7 +103,12 @@ class _LockPageState extends State<LockPage> with WindowListener, WindowWidgetMi
                   child: Text(hintText),
                 ),
                 if (securitySetting.enableBiometricAuth.isTrue)
-                  EHAppleIconButton(onPressed: biometricAuth, icon: const Icon(Icons.fingerprint, size: 40)).marginOnly(top: 24),
+                  EHAppleIconButton(
+                    onPressed: biometricAuth,
+                    size: 56,
+                    iconSize: 32,
+                    icon: const Icon(Icons.fingerprint),
+                  ).marginOnly(top: 24),
                 if (widget.verifyOnly)
                   TextButton(
                     onPressed: () => Get.back(result: false),

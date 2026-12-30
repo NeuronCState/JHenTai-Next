@@ -755,6 +755,160 @@ struct ReaderDownloadsRegressionTests {
         #expect(!client.isGalleryTextAutoTranslateEnabled)
         #expect(client.galleryTextTranslations.isEmpty)
     }
+
+    @MainActor
+    @Test("translateGalleryText deduplicates concurrent calls and avoids objectWillChange broadcasts")
+    func translateGalleryTextDeduplicatesWithoutRedrawStorm() async {
+        let transport = DelayedTranslateTransport()
+        let client = JHenTaiBridgeClient(
+            transport: transport,
+            initialBootstrap: NativeBootstrapState(ready: true, autoTranslateGalleryText: true)
+        )
+        var changeEvents = 0
+        let cancellable = client.objectWillChange.sink { _ in
+            changeEvents += 1
+        }
+        defer { cancellable.cancel() }
+
+        async let a = client.translateGalleryText("同じタイトル")
+        async let b = client.translateGalleryText("同じタイトル")
+        let (ra, rb) = await (a, b)
+
+        let calls = await transport.callCount
+        #expect(ra == "译:同じタイトル")
+        #expect(rb == "译:同じタイトル")
+        #expect(calls == 1)
+        #expect(changeEvents == 0)
+    }
+
+    @Test("NativeImageLoader bounds concurrent image.resolveImagePath RPCs to 6")
+    func nativeImageLoaderBoundsBridgeResolveConcurrency() async {
+        let transport = ConcurrencyCountingImageTransport()
+        let loader = NativeImageLoader(transport: transport, thumbnailDirectory: nil, retryDelayNanoseconds: 0)
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<20 {
+                group.addTask {
+                    _ = await loader.loadImage(
+                        url: "https://example.test/img_\(i).jpg",
+                        maxPixelSize: 220
+                    )
+                }
+            }
+        }
+
+        let peak = await transport.peakConcurrent
+        let total = await transport.totalCalls
+        // 20 initial resolves + 20 automatic forceRefresh retries on empty path.
+        #expect(total == 40)
+        #expect(peak <= 6)
+    }
+
+    @Test("HistoryTimelineGrouping.parseReadTime fast parser handles ISO-8601 and local timestamps")
+    func historyTimelineFastDateParser() throws {
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+
+        let utcFrac = try #require(HistoryTimelineGrouping.parseReadTime("2026-12-29T08:15:30.123Z"))
+        let c1 = utcCal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: utcFrac)
+        #expect(c1.year == 2026 && c1.month == 12 && c1.day == 29)
+        #expect(c1.hour == 8 && c1.minute == 15 && c1.second == 30)
+
+        let offset = try #require(HistoryTimelineGrouping.parseReadTime("2026-12-29T16:15:30+08:00"))
+        let c2 = utcCal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: offset)
+        #expect(c2.year == 2026 && c2.month == 12 && c2.day == 29)
+        #expect(c2.hour == 8 && c2.minute == 15 && c2.second == 30)
+
+        let localIso = try #require(HistoryTimelineGrouping.parseReadTime("2026-12-29T16:15:30.123456"))
+        let c3 = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: localIso)
+        #expect(c3.year == 2026 && c3.month == 12 && c3.day == 29)
+        #expect(c3.hour == 16 && c3.minute == 15 && c3.second == 30)
+
+        let localSpace = try #require(HistoryTimelineGrouping.parseReadTime("2026-12-29 16:15:30"))
+        let c4 = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: localSpace)
+        #expect(c4.year == 2026 && c4.month == 12 && c4.day == 29)
+        #expect(c4.hour == 16 && c4.minute == 15 && c4.second == 30)
+    }
+
+    @Test("ReaderThumbnailStripScroll keeps strip still when target thumbnail is already visible")
+    func thumbnailStripScrollBehavior() {
+        // itemWidth=44, spacing=8 -> stride=52, leadingPadding=4
+        // Page 10 starts at x = 4 + 10*52 = 524; page 20 ends at x = 4 + 20*52 + 44 = 1088.
+        let visible = ReaderThumbnailStripScroll.visibleIndexRange(
+            contentOffsetX: 524,
+            viewportWidth: 564,
+            totalPages: 60
+        )
+        #expect(visible == 10...20)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 10, visibleRange: 10...20) == nil)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 15, visibleRange: 10...20) == nil)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 20, visibleRange: 10...20) == nil)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 9, visibleRange: 10...20) == .leading)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 21, visibleRange: 10...20) == .trailing)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 50, visibleRange: 10...20) == .center)
+        #expect(ReaderThumbnailStripScroll.scrollAnchor(for: 12, visibleRange: nil) == .center)
+    }
+
+    @Test("ReaderColorEnhancer luminance-locked EDR preserves midtones and expands highlights")
+    func luminanceLockedEDRScaleBehavior() {
+        let black = ReaderColorEnhancer.luminanceLockedEDRScale(luminance: 0.0)
+        #expect(black == 1.0)
+        let midtone = ReaderColorEnhancer.luminanceLockedEDRScale(luminance: 0.45)
+        #expect(abs(midtone - 1.0) < 0.001)
+        let highlight = ReaderColorEnhancer.luminanceLockedEDRScale(luminance: 0.95)
+        #expect(highlight > 1.2)
+        let peak = ReaderColorEnhancer.luminanceLockedEDRScale(luminance: 1.0)
+        #expect(abs(peak - 1.75) < 0.01)
+    }
+
+    @Test("HDRTVNetEnhanceResultDTO decodes ready and missing-model payloads")
+    func hdrtvnetResultDTODecoding() throws {
+        let missing = Data(#"{"ready":false,"modelId":"hdrtvnet-pp","expectedPath":"/tmp/hdrtvnetpp.onnx"}"#.utf8)
+        let decodedMissing = try JSONDecoder().decode(HDRTVNetEnhanceResultDTO.self, from: missing)
+        #expect(!decodedMissing.ready)
+        #expect(decodedMissing.expectedPath == "/tmp/hdrtvnetpp.onnx")
+
+        let ready = Data(#"{"ready":true,"modelId":"hdrtvnet-pp","enhancedPath":"/tmp/out.png"}"#.utf8)
+        let decodedReady = try JSONDecoder().decode(HDRTVNetEnhanceResultDTO.self, from: ready)
+        #expect(decodedReady.ready)
+        #expect(decodedReady.enhancedPath == "/tmp/out.png")
+    }
+}
+
+private actor DelayedTranslateTransport: NativeBridgeTransport {
+    nonisolated let events = AsyncStream<BridgeBox> { $0.finish() }
+    private(set) var callCount = 0
+
+    func invoke(method: String, arguments: [String: any Sendable]?) async throws -> BridgeBox {
+        if method == "ai.translateGalleryText" {
+            callCount += 1
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            let source = arguments?["text"] as? String ?? ""
+            return BridgeBox(["text": source, "translated": "译:\(source)", "enabled": true])
+        }
+        return BridgeBox([:])
+    }
+}
+
+private actor ConcurrencyCountingImageTransport: NativeBridgeTransport {
+    nonisolated let events = AsyncStream<BridgeBox> { $0.finish() }
+    private(set) var currentConcurrent = 0
+    private(set) var peakConcurrent = 0
+    private(set) var totalCalls = 0
+
+    func invoke(method: String, arguments: [String: any Sendable]?) async throws -> BridgeBox {
+        guard method == "image.resolveImagePath" else {
+            return BridgeBox([:])
+        }
+        totalCalls += 1
+        currentConcurrent += 1
+        if currentConcurrent > peakConcurrent {
+            peakConcurrent = currentConcurrent
+        }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        currentConcurrent -= 1
+        return BridgeBox(["filePath": "", "cached": false])
+    }
 }
 
 private extension ReaderSourceKind {

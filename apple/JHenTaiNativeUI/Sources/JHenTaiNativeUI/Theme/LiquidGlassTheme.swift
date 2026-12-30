@@ -49,6 +49,23 @@ public enum JHAccentColorPreset: String, CaseIterable, Identifiable, Sendable {
     public static func resolve(_ raw: String) -> Color? {
         (JHAccentColorPreset(rawValue: raw) ?? .system).tintColor
     }
+
+    /// Concrete accent color for custom views (such as macOS sidebar rows)
+    /// where AppKit ignores SwiftUI's `.tint(_:)`.
+    public static func effectiveColor(_ raw: String) -> Color {
+        (JHAccentColorPreset(rawValue: raw) ?? .system).tintColor ?? .accentColor
+    }
+}
+
+private struct JHAccentColorEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Color = .accentColor
+}
+
+public extension EnvironmentValues {
+    var jhAccentColor: Color {
+        get { self[JHAccentColorEnvironmentKey.self] }
+        set { self[JHAccentColorEnvironmentKey.self] = newValue }
+    }
 }
 
 /// E-Hentai / ExHentai category badge colors matching JHenTai's visual identity.

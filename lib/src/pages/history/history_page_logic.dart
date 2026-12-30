@@ -21,11 +21,11 @@ class HistoryPageLogic extends OldBasePageLogic {
   bool get useSearchConfig => false;
 
   ListMode get currentListMode {
-    final ListMode? configured = styleSetting.pageListMode[state.route];
-    if (configured != null) {
-      return configured;
+    if (state.isTimelineMode ||
+        styleSetting.pageListMode[state.route] == ListMode.timeline) {
+      return ListMode.timeline;
     }
-    return state.isTimelineMode ? ListMode.timeline : styleSetting.listMode.value;
+    return styleSetting.listMode.value;
   }
 
   bool get isTimelineActive => currentListMode == ListMode.timeline;

@@ -27,6 +27,7 @@ class IconTextButton extends StatelessWidget {
     final Widget button = ThemeConfig.isApple
         ? EHAppleIconButton(
             onPressed: onPressed,
+            onLongPress: onLongPress,
             icon: icon,
             splashColor: Colors.transparent,
             highlightColor: Colors.transparent,

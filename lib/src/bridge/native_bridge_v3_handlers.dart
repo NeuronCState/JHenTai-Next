@@ -58,6 +58,7 @@ import 'package:jhentai/src/service/fish_audio_speech_service.dart';
 import 'package:jhentai/src/setting/fish_audio_setting.dart';
 import 'package:jhentai/src/service/history_service.dart';
 import 'package:jhentai/src/service/inference/native_image_decoder.dart';
+import 'package:jhentai/src/service/inference/hdrtvnet_color.dart';
 import 'package:jhentai/src/service/inference/onnx_model_store.dart';
 import 'package:jhentai/src/service/inference/onnx_runtime.dart';
 import 'package:jhentai/src/service/lan_compute_protocol.dart';
@@ -1158,6 +1159,13 @@ class NativeBridgeV3Handlers {
   Future<Map<String, dynamic>> handleReaderPredictColorLut(
     Map<String, dynamic> args,
   ) async {
+    if (isLiteEdition) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.adaptive3dLutManifestId,
+        'liteRestricted': true,
+      };
+    }
     final String imagePath = args['imagePath']?.toString() ?? '';
     if (imagePath.isEmpty) {
       return const <String, dynamic>{
@@ -1210,9 +1218,9 @@ class NativeBridgeV3Handlers {
       for (int x = 0; x < 256; x++) {
         final img.Pixel pixel = resized.getPixel(x, y);
         final int idx = y * 256 + x;
-        input[idx] = pixel.r / 255.0;
-        input[plane + idx] = pixel.g / 255.0;
-        input[plane * 2 + idx] = pixel.b / 255.0;
+        input[idx] = pixel.rNormalized.toDouble();
+        input[plane + idx] = pixel.gNormalized.toDouble();
+        input[plane * 2 + idx] = pixel.bNormalized.toDouble();
       }
     }
 
@@ -1280,6 +1288,299 @@ class NativeBridgeV3Handlers {
       }
       await inputTensor.dispose();
     }
+  }
+
+  Future<String?>? _hdrtvnetExtractInFlight;
+  Future<void> _hdrtvnetInferenceTail = Future<void>.value();
+
+  Future<T> _runHdrtvnetSerialized<T>(Future<T> Function() task) {
+    final Completer<T> completer = Completer<T>();
+    final Future<void> next = _hdrtvnetInferenceTail.then((_) async {
+      try {
+        completer.complete(await task());
+      } on Object catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    _hdrtvnetInferenceTail = next;
+    return completer.future;
+  }
+
+  Future<String?> _ensureHdrtvnetModelPath(String expectedPath) async {
+    // Automatically replace the legacy bundled 2.46 MB Ensemble model, which
+    // spikes >2.5 GB RAM on CPU fallback and triggers iOS Jetsam OOM kills.
+    const int legacyBundledEnsembleBytes = 2461040;
+    final File preferred = File(expectedPath);
+    if (await preferred.exists()) {
+      final int existingSize = await preferred.length();
+      if (existingSize > 0 && existingSize != legacyBundledEnsembleBytes) {
+        return preferred.path;
+      }
+    }
+    final Directory modelDir = preferred.parent;
+    if (await modelDir.exists()) {
+      await for (final FileSystemEntity entity in modelDir.list()) {
+        if (entity is File && entity.path.toLowerCase().endsWith('.onnx')) {
+          final int size = await entity.length();
+          if (size > 0 && size != legacyBundledEnsembleBytes) {
+            return entity.path;
+          }
+        }
+      }
+    }
+    final Future<String?>? inFlight = _hdrtvnetExtractInFlight;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final Future<String?> task = () async {
+      try {
+        final ByteData bundled = await rootBundle.load(
+          'assets/models/hdrtvnet-pp/hdrtvnetpp.onnx',
+        );
+        final File target = File(expectedPath);
+        await target.parent.create(recursive: true);
+        if (await target.exists()) {
+          final int targetSize = await target.length();
+          if (targetSize > 0 && targetSize != legacyBundledEnsembleBytes) {
+            return target.path;
+          }
+        }
+        final File tmp = File(
+          '$expectedPath.${DateTime.now().microsecondsSinceEpoch}.tmp',
+        );
+        await tmp.writeAsBytes(
+          bundled.buffer.asUint8List(
+            bundled.offsetInBytes,
+            bundled.lengthInBytes,
+          ),
+          flush: true,
+        );
+        await tmp.rename(target.path);
+        return target.path;
+      } on Object catch (e) {
+        log.warning('[HDRTVNet++] bundled asset extract failed: $e');
+        return null;
+      }
+    }();
+    _hdrtvnetExtractInFlight = task;
+    return task.whenComplete(() {
+      if (identical(_hdrtvnetExtractInFlight, task)) {
+        _hdrtvnetExtractInFlight = null;
+      }
+    });
+  }
+
+  /// Runs bundled lightweight HDRTVNet++ AGCM (or user-supplied ONNX)
+  /// SDR-to-HDR tone mapping (Full edition only) with single-flight extraction
+  /// and global serial inference.
+  Future<Map<String, dynamic>> handleReaderEnhanceHdrtvnet(
+    Map<String, dynamic> args,
+  ) async {
+    if (isLiteEdition) {
+      return const <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.hdrtvnetManifestId,
+        'liteRestricted': true,
+      };
+    }
+    final String imagePath = args['imagePath']?.toString() ?? '';
+    final OnnxModelStore store = OnnxModelStore.instance;
+    final String expectedPath = store.hdrtvnetModelFilePath();
+    final String? modelPath = await _ensureHdrtvnetModelPath(expectedPath);
+    if (modelPath == null) {
+      return <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.hdrtvnetManifestId,
+        'expectedPath': expectedPath,
+      };
+    }
+    if (imagePath.isEmpty) {
+      return <String, dynamic>{
+        'ready': true,
+        'modelId': OnnxModelStore.hdrtvnetManifestId,
+        'expectedPath': expectedPath,
+      };
+    }
+
+    final File imageFile = File(imagePath);
+    if (!await imageFile.exists()) {
+      return <String, dynamic>{
+        'ready': false,
+        'modelId': OnnxModelStore.hdrtvnetManifestId,
+        'expectedPath': expectedPath,
+      };
+    }
+
+    final FileStat srcStat = await imageFile.stat();
+    final String cacheKey =
+        sha256
+            .convert(
+              utf8.encode(
+                '$imagePath|${srcStat.modified.millisecondsSinceEpoch}|${srcStat.size}|$modelPath|agcm-pq-fullres-v4',
+              ),
+            )
+            .toString();
+    final Directory cacheDir = Directory(
+      p.join(pathService.tempDir.path, 'hdrtvnet_cache'),
+    );
+    final File outFile = File(p.join(cacheDir.path, '$cacheKey.jpg'));
+    if (await outFile.exists() && await outFile.length() > 0) {
+      return <String, dynamic>{
+        'ready': true,
+        'modelId': OnnxModelStore.hdrtvnetManifestId,
+        'enhancedPath': outFile.path,
+      };
+    }
+
+    return _runHdrtvnetSerialized<Map<String, dynamic>>(() async {
+      if (await outFile.exists() && await outFile.length() > 0) {
+        return <String, dynamic>{
+          'ready': true,
+          'modelId': OnnxModelStore.hdrtvnetManifestId,
+          'enhancedPath': outFile.path,
+        };
+      }
+
+      final Uint8List bytes = await imageFile.readAsBytes();
+      final img.Image? decodedRaw = await decodeImageFast(bytes);
+      if (decodedRaw == null) {
+        return <String, dynamic>{
+          'ready': false,
+          'modelId': OnnxModelStore.hdrtvnetManifestId,
+          'expectedPath': expectedPath,
+        };
+      }
+
+      final img.Image origFull = img.bakeOrientation(decodedRaw);
+      img.Image working = origFull;
+      final int maxSide = (Platform.isIOS || Platform.isAndroid) ? 1024 : 1600;
+      if (origFull.width > maxSide || origFull.height > maxSide) {
+        if (origFull.width >= origFull.height) {
+          working = img.copyResize(
+            origFull,
+            width: maxSide,
+            interpolation: img.Interpolation.linear,
+          );
+        } else {
+          working = img.copyResize(
+            origFull,
+            height: maxSide,
+            interpolation: img.Interpolation.linear,
+          );
+        }
+      }
+
+      final OnnxRuntime runtime = OnnxRuntime.instance;
+      if (!runtime.isAvailable) {
+        await runtime.initialize();
+      }
+      final ort.OrtSession? session = await runtime.session(
+        modelPath,
+        modelFingerprint: '${OnnxModelStore.hdrtvnetManifestId}:$modelPath',
+        providers: const <ort.OrtProvider>[
+          ort.OrtProvider.CORE_ML,
+          ort.OrtProvider.CPU,
+        ],
+        intraOpNumThreads: 2,
+        interOpNumThreads: 1,
+      );
+      if (session == null) {
+        return <String, dynamic>{
+          'ready': false,
+          'modelId': OnnxModelStore.hdrtvnetManifestId,
+          'expectedPath': expectedPath,
+        };
+      }
+
+      final int w = working.width;
+      final int h = working.height;
+      final int plane = w * h;
+      final Float32List input = Float32List(plane * 3);
+      for (int y = 0; y < h; y++) {
+        final int rowOffset = y * w;
+        for (int x = 0; x < w; x++) {
+          final img.Pixel pixel = working.getPixel(x, y);
+          final int idx = rowOffset + x;
+          input[idx] = pixel.rNormalized.toDouble();
+          input[plane + idx] = pixel.gNormalized.toDouble();
+          input[plane * 2 + idx] = pixel.bNormalized.toDouble();
+        }
+      }
+
+      final String inputName =
+          session.inputNames.isNotEmpty ? session.inputNames.first : 'input';
+      final ort.OrtValue inputTensor = await ort.OrtValue.fromList(
+        input,
+        <int>[1, 3, h, w],
+      );
+      Map<String, ort.OrtValue>? outputs;
+      try {
+        outputs = await runtime.run(session, <String, ort.OrtValue>{
+          inputName: inputTensor,
+        });
+        final ort.OrtValue? result =
+            outputs.isNotEmpty ? outputs.values.first : null;
+        if (result == null) {
+          return <String, dynamic>{
+            'ready': false,
+            'modelId': OnnxModelStore.hdrtvnetManifestId,
+            'expectedPath': expectedPath,
+          };
+        }
+        final List<dynamic> flat = await result.asFlattenedList();
+        if (flat.length < plane * 3) {
+          return <String, dynamic>{
+            'ready': false,
+            'modelId': OnnxModelStore.hdrtvnetManifestId,
+            'expectedPath': expectedPath,
+          };
+        }
+        final img.Image enhSmall = img.Image(width: w, height: h);
+        for (int y = 0; y < h; y++) {
+          final int rowOffset = y * w;
+          for (int x = 0; x < w; x++) {
+            final int idx = rowOffset + x;
+            final ({int r, int g, int b}) rgb = decodeHdrtvnetPqBt2020Pixel(
+              (flat[idx] as num).toDouble(),
+              (flat[plane + idx] as num).toDouble(),
+              (flat[plane * 2 + idx] as num).toDouble(),
+            );
+            enhSmall.setPixelRgb(x, y, rgb.r, rgb.g, rgb.b);
+          }
+        }
+        final img.Image finalImage =
+            (w != origFull.width || h != origFull.height)
+                ? applyHdrtvnetGainToFullRes(
+                  origFull: origFull,
+                  origSmall: working,
+                  enhSmall: enhSmall,
+                )
+                : enhSmall;
+        if (!await cacheDir.exists()) {
+          await cacheDir.create(recursive: true);
+        }
+        final File tmpOut = File(
+          '${outFile.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
+        );
+        await tmpOut.writeAsBytes(
+          img.encodeJpg(finalImage, quality: 92),
+          flush: true,
+        );
+        await tmpOut.rename(outFile.path);
+        return <String, dynamic>{
+          'ready': true,
+          'modelId': OnnxModelStore.hdrtvnetManifestId,
+          'enhancedPath': outFile.path,
+        };
+      } finally {
+        if (outputs != null) {
+          for (final ort.OrtValue output in outputs.values) {
+            await output.dispose();
+          }
+        }
+        await inputTensor.dispose();
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -4643,7 +4944,7 @@ class NativeBridgeV3Handlers {
         values['lightThemeColor'] =
             styleSetting.lightThemeColor.value.toARGB32();
         values['darkThemeColor'] = styleSetting.darkThemeColor.value.toARGB32();
-        values['pageListMode'] = styleSetting.pageListMode.map(
+        values['pageListMode'] = styleSetting.nativePageListMode.map(
           (String route, ListMode mode) => MapEntry(route, mode.name),
         );
         break;
@@ -4823,14 +5124,14 @@ class NativeBridgeV3Handlers {
             // Native JSON transport strips nulls; 'global' explicitly clears
             // an override while retaining compatibility with null callers.
             if (entry.value == null || entry.value == 'global') {
-              await styleSetting.savePageListMode(entry.key, null);
+              await styleSetting.saveNativePageListMode(entry.key, null);
             } else {
               final ListMode mode = _parseEnumByName(
                 ListMode.values,
                 entry.value.toString(),
                 styleSetting.listMode.value,
               );
-              await styleSetting.savePageListMode(entry.key, mode);
+              await styleSetting.saveNativePageListMode(entry.key, mode);
             }
           }
           updatedKeys.add('pageListMode');

@@ -16,6 +16,12 @@ mixin WindowWidgetMixin<T extends StatefulWidget> on State<T>, WindowListener {
 
   double? get fullScreenTopPadding => null;
 
+  /// Whether the page itself reserves space for the macOS traffic-light window
+  /// buttons when Apple visual style is active (e.g. Desktop sidebar layout or
+  /// the reader's inset back button). When false, [buildMaxOSTitle] keeps a
+  /// 32px drag bar so AppBar leading widgets never sit under the traffic lights.
+  bool get macOSContentReservesTrafficLights => false;
+
   @override
   void initState() {
     super.initState();
@@ -139,8 +145,9 @@ mixin WindowWidgetMixin<T extends StatefulWidget> on State<T>, WindowListener {
 
   Widget buildMaxOSTitle(Widget child) {
     return Obx(() {
-      // The Apple-style sidebar reserves its own traffic-light area.
-      if (styleSetting.appleVisualStyle.value || windowService.isFullScreen) {
+      if ((styleSetting.appleVisualStyle.value &&
+              macOSContentReservesTrafficLights) ||
+          windowService.isFullScreen) {
         return child;
       }
       return Column(

@@ -1,5 +1,7 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
 import 'package:jhentai/src/extension/widget_extension.dart';
 import 'package:jhentai/src/setting/style_setting.dart';
@@ -28,7 +30,10 @@ class SettingStylePage extends StatelessWidget {
               title: 'settingSecTheme'.tr,
               children: [
                 _buildBrightness(),
-                _buildThemeColor(),
+                if (ThemeConfig.isApple)
+                  _buildAppleAccentPreset(context)
+                else
+                  _buildThemeColor(),
                 _buildUiStyleMode(),
                 _buildLayout(context),
               ],
@@ -82,6 +87,59 @@ class SettingStylePage extends StatelessWidget {
       title: Text('themeColor'.tr),
       trailing: Icon(AppIcons.chevronRight),
       onTap: () => toRoute(Routes.themeColor),
+    );
+  }
+
+  Widget _buildAppleAccentPreset(BuildContext context) {
+    final Brightness brightness = Theme.of(context).brightness;
+    final AppleAccentPreset active = styleSetting.appleAccentPreset.value;
+    final Map<AppleAccentPreset, String> labels = <AppleAccentPreset, String>{
+      AppleAccentPreset.monochrome: 'colorMono'.tr,
+      AppleAccentPreset.system: 'colorSystem'.tr,
+      AppleAccentPreset.indigo: 'colorIndigo'.tr,
+      AppleAccentPreset.purple: 'colorPurple'.tr,
+      AppleAccentPreset.pink: 'colorPink'.tr,
+      AppleAccentPreset.orange: 'colorOrange'.tr,
+      AppleAccentPreset.green: 'colorGreen'.tr,
+    };
+
+    return ListTile(
+      title: Text('appleAccentColor'.tr),
+      subtitle: Text(labels[active] ?? ''),
+      trailing: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: AppleAccentPreset.values.map((AppleAccentPreset preset) {
+          final bool selected = preset == active;
+          final Color swatch =
+              ThemeConfig.appleAccentColor(brightness, preset: preset);
+          final Color checkColor =
+              ThemeConfig.appleOnAccentColor(brightness, preset: preset);
+          return Tooltip(
+            message: labels[preset] ?? preset.name,
+            child: GestureDetector(
+              onTap: () => styleSetting.saveAppleAccentPreset(preset),
+              child: Container(
+                width: 22,
+                height: 22,
+                decoration: BoxDecoration(
+                  color: swatch,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: selected
+                        ? Theme.of(context).colorScheme.onSurface
+                        : Theme.of(context).dividerColor,
+                    width: selected ? 2 : 0.75,
+                  ),
+                ),
+                child: selected
+                    ? Icon(CupertinoIcons.check_mark, size: 12, color: checkColor)
+                    : null,
+              ),
+            ),
+          );
+        }).toList(),
+      ),
     );
   }
 

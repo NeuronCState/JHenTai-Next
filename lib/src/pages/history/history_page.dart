@@ -1,5 +1,7 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:get/get.dart';
 import 'package:jhentai/src/config/theme_config.dart';
 import 'package:jhentai/src/config/ui_config.dart';
@@ -55,28 +57,81 @@ class HistoryPage extends BasePage {
   List<Widget> buildAppBarActions() {
     final ListMode activeMode = logic.currentListMode;
     return [
-      PopupMenuButton<ListMode>(
-        tooltip: 'pageListStyle'.tr,
-        initialValue: activeMode,
-        onSelected: logic.selectListMode,
-        itemBuilder: (BuildContext context) => [
-          _buildModeMenuItem(ListMode.timeline, 'historyTimelineMode'.tr, activeMode),
-          _buildModeMenuItem(ListMode.flat, 'flat'.tr, activeMode),
-          _buildModeMenuItem(ListMode.flatWithoutTags, 'flatWithoutTags'.tr, activeMode),
-          _buildModeMenuItem(ListMode.listWithTags, 'listWithTags'.tr, activeMode),
-          _buildModeMenuItem(ListMode.listWithoutTags, 'listWithoutTags'.tr, activeMode),
-          _buildModeMenuItem(ListMode.waterfallFlowSmall, 'waterfallFlowSmall'.tr, activeMode),
-          _buildModeMenuItem(ListMode.waterfallFlowMedium, 'waterfallFlowMedium'.tr, activeMode),
-          _buildModeMenuItem(ListMode.waterfallFlowBig, 'waterfallFlowBig'.tr, activeMode),
-        ],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-          child: Icon(
-            activeMode == ListMode.timeline ? Icons.timeline : Icons.view_list_outlined,
-            size: 25,
+      if (ThemeConfig.isApple)
+        EHGlassMenu(
+          triggerBuilder: (BuildContext context, VoidCallback toggle) =>
+              EHAppleIconButton(
+            tooltip: 'pageListStyle'.tr,
+            icon: Icon(
+              activeMode == ListMode.timeline
+                  ? Icons.timeline
+                  : Icons.view_list_outlined,
+              size: 22,
+            ),
+            onPressed: toggle,
+          ),
+          items: [
+            _buildGlassModeMenuItem(
+              ListMode.timeline,
+              'historyTimelineMode'.tr,
+              activeMode,
+            ),
+            _buildGlassModeMenuItem(ListMode.flat, 'flat'.tr, activeMode),
+            _buildGlassModeMenuItem(
+              ListMode.flatWithoutTags,
+              'flatWithoutTags'.tr,
+              activeMode,
+            ),
+            _buildGlassModeMenuItem(
+              ListMode.listWithTags,
+              'listWithTags'.tr,
+              activeMode,
+            ),
+            _buildGlassModeMenuItem(
+              ListMode.listWithoutTags,
+              'listWithoutTags'.tr,
+              activeMode,
+            ),
+            _buildGlassModeMenuItem(
+              ListMode.waterfallFlowSmall,
+              'waterfallFlowSmall'.tr,
+              activeMode,
+            ),
+            _buildGlassModeMenuItem(
+              ListMode.waterfallFlowMedium,
+              'waterfallFlowMedium'.tr,
+              activeMode,
+            ),
+            _buildGlassModeMenuItem(
+              ListMode.waterfallFlowBig,
+              'waterfallFlowBig'.tr,
+              activeMode,
+            ),
+          ],
+        )
+      else
+        PopupMenuButton<ListMode>(
+          tooltip: 'pageListStyle'.tr,
+          initialValue: activeMode,
+          onSelected: logic.selectListMode,
+          itemBuilder: (BuildContext context) => [
+            _buildModeMenuItem(ListMode.timeline, 'historyTimelineMode'.tr, activeMode),
+            _buildModeMenuItem(ListMode.flat, 'flat'.tr, activeMode),
+            _buildModeMenuItem(ListMode.flatWithoutTags, 'flatWithoutTags'.tr, activeMode),
+            _buildModeMenuItem(ListMode.listWithTags, 'listWithTags'.tr, activeMode),
+            _buildModeMenuItem(ListMode.listWithoutTags, 'listWithoutTags'.tr, activeMode),
+            _buildModeMenuItem(ListMode.waterfallFlowSmall, 'waterfallFlowSmall'.tr, activeMode),
+            _buildModeMenuItem(ListMode.waterfallFlowMedium, 'waterfallFlowMedium'.tr, activeMode),
+            _buildModeMenuItem(ListMode.waterfallFlowBig, 'waterfallFlowBig'.tr, activeMode),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+            child: Icon(
+              activeMode == ListMode.timeline ? Icons.timeline : Icons.view_list_outlined,
+              size: 25,
+            ),
           ),
         ),
-      ),
       const SizedBox(width: 4),
       EHAppleIconButton(
         icon: const Icon(Icons.delete_outline_outlined, size: 27),
@@ -85,6 +140,20 @@ class HistoryPage extends BasePage {
       if (state.galleries.isNotEmpty) const SizedBox(width: 8),
       ...super.buildAppBarActions(),
     ];
+  }
+
+  GlassMenuItem _buildGlassModeMenuItem(
+    ListMode mode,
+    String label,
+    ListMode activeMode,
+  ) {
+    final bool selected = mode == activeMode;
+    return GlassMenuItem(
+      title: label,
+      isSelected: selected,
+      trailing: selected ? const Icon(CupertinoIcons.check_mark, size: 16) : null,
+      onTap: () => logic.selectListMode(mode),
+    );
   }
 
   PopupMenuItem<ListMode> _buildModeMenuItem(

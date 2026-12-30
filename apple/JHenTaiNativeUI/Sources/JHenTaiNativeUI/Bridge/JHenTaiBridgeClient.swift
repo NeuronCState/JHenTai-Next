@@ -25,7 +25,9 @@ public final class JHenTaiBridgeClient: ObservableObject {
     @Published public internal(set) var cachedLanStatus: LanStatusDTO?
     @Published public var isLanSilentModeActive: Bool = false
     @Published public private(set) var isGalleryTextAutoTranslateEnabled: Bool
-    @Published public private(set) var galleryTextTranslations: [String: String] = [:]
+    /// Non-@Published cache so per-card translations never broadcast
+    /// `objectWillChange` to the entire root view hierarchy.
+    public private(set) var galleryTextTranslations: [String: String] = [:]
     @Published public private(set) var favoriteRevision: Int = 0
     @Published public private(set) var historyRevision: Int = 0
 
@@ -36,7 +38,10 @@ public final class JHenTaiBridgeClient: ObservableObject {
     private var eventTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var snackDismissTask: Task<Void, Never>?
-    private var inFlightGalleryTextTranslations: Set<String> = []
+    private var inFlightGalleryTextTasks: [String: Task<String, Never>] = [:]
+    private static let maxConcurrentGalleryTextTranslations = 3
+    private var activeGalleryTextTranslations = 0
+    private var galleryTextTranslationWaiters: [CheckedContinuation<Void, Never>] = []
     private let decoder = JSONDecoder()
     /// Bumped whenever bootstrapState can have been updated from newer info.
     /// The initial bootstrap RPC response is dropped if this changed in flight.
@@ -293,19 +298,37 @@ public final class JHenTaiBridgeClient: ObservableObject {
         isGalleryTextAutoTranslateEnabled = enabled
         if clearCache || !enabled {
             galleryTextTranslations.removeAll()
-            inFlightGalleryTextTranslations.removeAll()
+            for task in inFlightGalleryTextTasks.values {
+                task.cancel()
+            }
+            inFlightGalleryTextTasks.removeAll()
         }
     }
 
-    internal func isGalleryTextTranslationInFlight(_ text: String) -> Bool {
-        inFlightGalleryTextTranslations.contains(text)
+    internal func inFlightGalleryTextTask(_ text: String) -> Task<String, Never>? {
+        inFlightGalleryTextTasks[text]
     }
 
-    internal func setGalleryTextTranslationInFlight(_ text: String, inFlight: Bool) {
-        if inFlight {
-            inFlightGalleryTextTranslations.insert(text)
-        } else {
-            inFlightGalleryTextTranslations.remove(text)
+    internal func setInFlightGalleryTextTask(_ text: String, task: Task<String, Never>?) {
+        inFlightGalleryTextTasks[text] = task
+    }
+
+    internal func acquireGalleryTextTranslationSlot() async {
+        if activeGalleryTextTranslations < Self.maxConcurrentGalleryTextTranslations {
+            activeGalleryTextTranslations += 1
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            galleryTextTranslationWaiters.append(continuation)
+        }
+    }
+
+    internal func releaseGalleryTextTranslationSlot() {
+        if let next = galleryTextTranslationWaiters.first {
+            galleryTextTranslationWaiters.removeFirst()
+            next.resume()
+        } else if activeGalleryTextTranslations > 0 {
+            activeGalleryTextTranslations -= 1
         }
     }
 

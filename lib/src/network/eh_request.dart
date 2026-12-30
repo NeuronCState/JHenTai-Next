@@ -15,6 +15,7 @@ import 'package:intl/intl.dart';
 import 'package:j_downloader/j_downloader.dart';
 import 'package:jhentai/src/consts/eh_consts.dart';
 import 'package:jhentai/src/database/database.dart';
+import 'package:jhentai/src/enum/config_enum.dart';
 import 'package:jhentai/src/exception/eh_site_exception.dart';
 import 'package:jhentai/src/model/gallery_page.dart';
 import 'package:jhentai/src/model/search_config.dart';
@@ -43,6 +44,7 @@ import '../setting/network_setting.dart';
 import 'eh_cache_manager.dart';
 import 'eh_cookie_manager.dart';
 import 'fronted_certificate_verifier.dart';
+import 'fronted_ip_resolver.dart';
 import 'gallery_network_health.dart';
 import 'network_route.dart';
 import 'route_race.dart';
@@ -56,6 +58,7 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   late final EHCookieManager _cookieManager;
   late final EHCacheManager _cacheManager;
   late final EHIpProvider _ehIpProvider;
+  late final FrontedIpAutoUpdater _frontedIpUpdater;
   late final SystemProxyMonitor systemProxyMonitor;
   final ValueNotifier<int> networkRouteGeneration = ValueNotifier<int>(0);
   Timer? _routePoll;
@@ -82,11 +85,13 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   /// Exits of the built-in proxy core. They only carry images, which need no
   /// account; site pages keep to one address.
   List<ProxyLane> _proxyLanes = const <ProxyLane>[];
+  int _proxyLaneGeneration = 0;
   final Map<String, DateTime> _frontingPausedUntil = <String, DateTime>{};
 
   /// The values are measured speeds in bytes per second, if known.
   void setProxyLanes(Map<ProxyLane, double?> lanes) {
     _proxyLanes = List<ProxyLane>.unmodifiable(lanes.keys);
+    _proxyLaneGeneration++;
     _resetRoutes();
     lanes.forEach((ProxyLane lane, double? speed) {
       if (speed != null) {
@@ -236,6 +241,19 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
     _initCertificateForAndroidWithOldVersion();
 
     _ehIpProvider = RoundRobinIpProvider(NetworkSetting.host2IPs);
+    _frontedIpUpdater = FrontedIpAutoUpdater(
+      onHostIpsUpdated: _applyFrontedHostIps,
+      readPersisted: () => localConfigService.read(
+        configKey: ConfigEnum.networkSetting,
+        subConfigKey: 'frontedIpOverrides',
+      ),
+      writePersisted: (String json) => localConfigService.write(
+        configKey: ConfigEnum.networkSetting,
+        subConfigKey: 'frontedIpOverrides',
+        value: json,
+      ),
+    );
+    await _frontedIpUpdater.loadPersisted();
 
     _initTimeOutTranslator();
 
@@ -288,7 +306,7 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   List<NetworkRoute> _routesFor(Uri uri, bool split) {
     // It shows the device's own address, so only when the user asked for it.
     final bool hasDirect = networkSetting.routeConcurrency.value > 1 && _hasSecondRoute(uri);
-    final bool isSiteHost = NetworkSetting.host2IPs.containsKey(uri.host);
+    final bool isSiteHost = NetworkSetting.isSiteHost(uri.host);
     // Never through the exit of another account.
     if (isSiteHost) {
       if (accountPoolService.primarySiteRoutes case final List<NetworkRoute> own) {
@@ -378,6 +396,11 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
   void Function(int laneIndex, {required bool ok, required Duration elapsed})?
   onLaneOutcome;
 
+  /// Optional handler invoked when a site request on a proxy lane receives an
+  /// E-Hentai IP-ban response. Returns true if the lane was rotated to a
+  /// different exit node and the request can be retried.
+  Future<bool> Function(int laneIndex, String reason)? onLaneBanned;
+
   void _startRoutePolling() {
     _routePoll?.cancel();
     final interval = Platform.isWindows || Platform.isLinux ? 8 : 3;
@@ -425,6 +448,14 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
 
   bool _isFrontingPaused(String host) => _frontingPausedUntil[host]?.isAfter(DateTime.now()) ?? false;
 
+  void _applyFrontedHostIps(String host, List<String> ips) {
+    _ehIpProvider.updateHostIps(host, ips);
+    _certificateVerifier.registerHostIps(host, ips);
+    cachedAllHostAndIPs.addAll(ips);
+    _frontingPausedUntil.remove(host);
+    log.info('[Fronting] updated IPs for $host: ${ips.join(', ')}');
+  }
+
   /// Fronting is on by default, so a host whose built-in addresses or CA are
   /// out of date must stay reachable: it is contacted normally for a while,
   /// which reveals its name to the network but is still fully verified.
@@ -456,7 +487,7 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
       onRequest: (RequestOptions options, RequestInterceptorHandler handler) {
         options.extra['_logStartMs'] = DateTime.now().millisecondsSinceEpoch;
         if (!options.extra.containsKey(networkRouteExtraKey) &&
-            NetworkSetting.host2IPs.containsKey(options.uri.host)) {
+            NetworkSetting.isSiteHost(options.uri.host)) {
           // For example posts, which do not choose a route themselves.
           final NetworkRoute? own = accountPoolService.primarySiteRoutes?.first;
           if (own != null) {
@@ -544,6 +575,10 @@ class EHRequest with JHLifeCircleBeanErrorCatch implements JHLifeCircleBean {
           String ip = e.requestOptions.extra[domainFrontingExtraKey]['ip'];
           _ehIpProvider.addUnavailableIp(host, ip);
           log.info('Add unavailable host-ip: $host-$ip');
+          if (e.type == DioExceptionType.connectionError ||
+              _ehIpProvider.allIpsUnavailable(host)) {
+            unawaited(_frontedIpUpdater.refreshHost(host));
+          }
 
           // Retry exactly once with the next healthy IP, only for plain GET
           // requests. POSTs and downloads (stream responses) are skipped, and
@@ -1082,7 +1117,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     final Uri? uri = Uri.tryParse(href);
     final bool isImagePageOnSite =
         uri != null &&
-        NetworkSetting.host2IPs.containsKey(uri.host) &&
+        NetworkSetting.isSiteHost(uri.host) &&
         uri.path.startsWith('/s/');
 
     Future<Response> sendAsPrimary() => _getWithErrorHandler(
@@ -1493,7 +1528,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     }
 
     final Uri uri = Uri.parse(url);
-    final bool isSiteHost = NetworkSetting.host2IPs.containsKey(uri.host);
+    final bool isSiteHost = NetworkSetting.isSiteHost(uri.host);
     final Response response;
     // Site hosts need the account's cookies and redirects; route through the
     // account pool (pinned 1-to-1 to the slot's bound route) when available.
@@ -1689,30 +1724,58 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     required String imageName,
     required HtmlParser<T> parser,
   }) async {
-    try {
-      await _postWithErrorHandler(
-        EHConsts.ELookup,
-        options: Options(followRedirects: false),
-        data: FormData.fromMap({
-          'sfile': MultipartFile.fromFileSync(
-            imagePath,
-            filename: imageName,
-            contentType: MediaType.parse('application/octet-stream'),
-          ),
-          'f_sfile': "File Search",
-          'fs_similar': 'on',
-          'fs_exp': 'on',
-        }),
-      );
-    } on DioException catch (e) {
-      if (e.response?.statusCode != 302) {
+    FormData buildFormData() => FormData.fromMap({
+      'sfile': MultipartFile.fromFileSync(
+        imagePath,
+        filename: imageName,
+        contentType: MediaType.parse('application/octet-stream'),
+      ),
+      'f_sfile': "File Search",
+      'fs_similar': 'on',
+      'fs_exp': 'on',
+    });
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        await _postWithErrorHandler(
+          EHConsts.ELookup,
+          options: Options(followRedirects: false),
+          data: buildFormData(),
+        );
+      } on DioException catch (e) {
+        if (e.response?.statusCode == 302) {
+          return _parseResponse(e.response!, parser);
+        }
+        if (attempt == 0 &&
+            e.requestOptions.extra.containsKey(domainFrontingExtraKey) &&
+            isRouteFailure(e)) {
+          final String? host =
+              (e.requestOptions.extra[domainFrontingExtraKey] as Map?)?['host']
+                  as String?;
+          if (host != null) {
+            _frontingPausedUntil[host] =
+                DateTime.now().add(const Duration(minutes: 10));
+            unawaited(_frontedIpUpdater.refreshHost(host));
+          }
+          log.warning(
+            'Domain fronting failed for file search, retrying via normal '
+            'connection: ${host ?? EHConsts.ELookup}',
+          );
+          continue;
+        }
         rethrow;
       }
 
-      return _parseResponse(e.response!, parser);
+      throw EHSiteException(
+        message: 'Look up response error',
+        type: EHSiteExceptionType.internalError,
+      );
     }
 
-    throw EHSiteException(message: 'Look up response error', type: EHSiteExceptionType.internalError);
+    throw EHSiteException(
+      message: 'Look up response error',
+      type: EHSiteExceptionType.internalError,
+    );
   }
 
   Future<T> requestUnlockArchive<T>({
@@ -1958,53 +2021,82 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
     CancelToken? cancelToken,
     ProgressCallback? onReceiveProgress,
   }) async {
-    Response response;
+    const int maxBanRetries = 2;
+    final Uri? uri = Uri.tryParse(url);
+    final bool hasPinnedRoute =
+        options?.extra?.containsKey(networkRouteExtraKey) == true;
 
-    try {
-      Future<Response> send(Options? options) => _dio.get(
-        url,
-        queryParameters: queryParameters,
-        options: options,
-        cancelToken: cancelToken,
-        onReceiveProgress: onReceiveProgress,
-      );
+    for (int banAttempt = 0; ; banAttempt++) {
+      Response response;
+      NetworkRoute? usedRoute;
+      int laneGenBefore = _proxyLaneGeneration;
 
-      final Uri? uri = Uri.tryParse(url);
-      final bool hasPinnedRoute =
-          options?.extra?.containsKey(networkRouteExtraKey) == true;
-      if (!hasPinnedRoute &&
-          uri != null &&
-          NetworkSetting.host2IPs.containsKey(uri.host)) {
-        response = await sendWithRouteFallback<Response>(
-          selector: _routeSelector,
-          uri: uri,
-          split: false,
-          send: (NetworkRoute route, _) async {
-            final Response result = await send(
-              (options ?? Options()).copyWith(
-                extra: {...?options?.extra, networkRouteExtraKey: route},
-              ),
-            );
-            _routeSelector.succeeded(uri, route);
-            return result;
-          },
+      try {
+        Future<Response> send(Options? options) => _dio.get(
+          url,
+          queryParameters: queryParameters,
+          options: options,
+          cancelToken: cancelToken,
+          onReceiveProgress: onReceiveProgress,
         );
-      } else {
-        response = await send(options);
+
+        if (!hasPinnedRoute &&
+            uri != null &&
+            NetworkSetting.isSiteHost(uri.host)) {
+          response = await sendWithRouteFallback<Response>(
+            selector: _routeSelector,
+            uri: uri,
+            split: false,
+            send: (NetworkRoute route, _) async {
+              usedRoute = route;
+              laneGenBefore = _proxyLaneGeneration;
+              return send(
+                (options ?? Options()).copyWith(
+                  extra: {...?options?.extra, networkRouteExtraKey: route},
+                ),
+              );
+            },
+          );
+        } else {
+          response = await send(options);
+        }
+      } on DioException catch (e) {
+        throw _convertExceptionIfGalleryDeleted(e);
       }
-    } on DioException catch (e) {
-      throw _convertExceptionIfGalleryDeleted(e);
-    }
 
-    try {
-      _emitEHExceptionIfFailed(response);
-    } on EHSiteException catch (_) {
-      // Otherwise another account could read the same refusal from the cache.
-      await _forgetResponse(response);
-      rethrow;
-    }
+      try {
+        _emitEHExceptionIfFailed(response);
+      } on EHSiteException catch (e) {
+        // Otherwise another account could read the same refusal from the cache.
+        await _forgetResponse(response);
+        if (e.type == EHSiteExceptionType.banned &&
+            !hasPinnedRoute &&
+            banAttempt < maxBanRetries &&
+            usedRoute != null &&
+            usedRoute!.id.startsWith('lane-')) {
+          final int? laneIndex = int.tryParse(usedRoute!.id.substring(5));
+          if (laneIndex != null) {
+            final bool rotated = _proxyLaneGeneration != laneGenBefore
+                ? true
+                : await onLaneBanned?.call(laneIndex, e.message) ?? false;
+            if (rotated) {
+              log.warning(
+                '[Route] retrying ${_sanitizeLogUri(uri!)} after IP ban on '
+                '${usedRoute!.id} (${banAttempt + 1}/$maxBanRetries)',
+              );
+              continue;
+            }
+          }
+        }
+        rethrow;
+      }
 
-    return response;
+      if (usedRoute != null && uri != null) {
+        _routeSelector.succeeded(uri, usedRoute!);
+      }
+
+      return response;
+    }
   }
 
   Future<Response> _postWithErrorHandler<T>(

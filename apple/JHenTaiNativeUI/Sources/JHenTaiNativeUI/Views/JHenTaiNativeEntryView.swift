@@ -53,6 +53,8 @@ public struct JHenTaiNativeEntryView: View {
                 .environment(\.nativeBridgeClient, bridgeClient)
                 .environment(\.nativeReaderHostHooks, readerHooks)
                 .tint(JHAccentColorPreset.resolve(accentColorKey))
+                .accentColor(JHAccentColorPreset.resolve(accentColorKey))
+                .environment(\.jhAccentColor, JHAccentColorPreset.effectiveColor(accentColorKey))
                 .preferredColorScheme(bridgeClient.preferredColorScheme)
                 .onReceive(bridgeClient.$lastSettingsChange) { change in
                     guard change?.section == "cache", change?.key == "imagesCleared" else { return }
@@ -182,6 +184,8 @@ public struct JHenTaiRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dynamicTypeSize) private var userTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(JHAccentColorPreset.storageKey) private var accentColorKey: String = JHAccentColorPreset.system.rawValue
     @AppStorage("jhentai.lanFirstRunUnauthPromptShown") private var hasShownUnauthLanPrompt = false
     #if os(iOS)
     @State private var inactiveSince: Date?
@@ -343,7 +347,7 @@ public struct JHenTaiRootView: View {
         }
         .animation(.easeInOut(duration: 0.22), value: client.isEngineReady)
         .animation(.easeInOut(duration: 0.20), value: client.isLocked)
-        .animation(.easeInOut(duration: 0.24), value: navModel.activeReaderRequest?.id)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.06), value: navModel.activeReaderRequest?.id)
         .onChange(of: scenePhase) { _, newPhase in
             NativePerfMonitor.shared.setActive(newPhase == .active)
             #if os(iOS)
@@ -500,6 +504,16 @@ public struct JHenTaiRootView: View {
 
     @ViewBuilder
     private func rootSheet(_ sheet: RootSheet) -> some View {
+        let resolvedTint = JHAccentColorPreset.resolve(accentColorKey)
+        let effectiveAccent = JHAccentColorPreset.effectiveColor(accentColorKey)
+        rootSheetContent(sheet)
+            .tint(resolvedTint)
+            .accentColor(resolvedTint)
+            .environment(\.jhAccentColor, effectiveAccent)
+    }
+
+    @ViewBuilder
+    private func rootSheetContent(_ sheet: RootSheet) -> some View {
         switch sheet {
         case .quickSearch:
             QuickSearchSheet(client: client) { item in
@@ -817,6 +831,7 @@ public struct JHenTaiRootView: View {
 
     private var appearanceToggle: some View {
         let dark = (client.preferredColorScheme ?? systemColorScheme) == .dark
+        let effectiveAccent = JHAccentColorPreset.effectiveColor(accentColorKey)
         return Button {
             Task {
                 do {
@@ -826,8 +841,12 @@ public struct JHenTaiRootView: View {
                 }
             }
         } label: {
-            Label(client.t(dark ? "switchToLightTheme" : "switchToDarkTheme"),
-                  systemImage: dark ? "sun.max" : "moon")
+            Label {
+                Text(client.t(dark ? "switchToLightTheme" : "switchToDarkTheme"))
+            } icon: {
+                Image(systemName: dark ? "sun.max" : "moon")
+                    .foregroundStyle(effectiveAccent.opacity(0.85))
+            }
         }
         .buttonStyle(.plain)
     }
@@ -911,7 +930,8 @@ public struct JHenTaiRootView: View {
         galleries: [GalleryDTO],
         l10n: JHL10n
     ) -> some View {
-        VStack(spacing: 0) {
+        let effectiveAccent = JHAccentColorPreset.effectiveColor(accentColorKey)
+        return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Label(l10n.destinationTitle(source), systemImage: source.systemImage)
                     .font(.subheadline.weight(.semibold))
@@ -951,7 +971,7 @@ public struct JHenTaiRootView: View {
                                 url: gallery.coverUrl,
                                 localPath: gallery.coverPath,
                                 galleryId: gallery.gid,
-                                maxPixelSize: 240
+                                maxPixelSize: 220
                             )
                             .frame(width: 44, height: 62)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -959,7 +979,7 @@ public struct JHenTaiRootView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(gallery.title)
                                     .font(.caption.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                    .foregroundStyle(isCurrent ? effectiveAccent : Color.primary)
                                     .lineLimit(3)
                                     .multilineTextAlignment(.leading)
 
@@ -985,7 +1005,7 @@ public struct JHenTaiRootView: View {
                         .padding(.horizontal, 6)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isCurrent ? Color.accentColor.opacity(0.14) : Color.clear)
+                                .fill(isCurrent ? effectiveAccent.opacity(0.14) : Color.clear)
                         )
                         .contentShape(Rectangle())
                     }
@@ -1012,35 +1032,50 @@ public struct JHenTaiRootView: View {
     }
 
     private func defaultChannelSidebar(l10n: JHL10n) -> some View {
-        VStack(spacing: 0) {
+        let effectiveAccent = JHAccentColorPreset.effectiveColor(accentColorKey)
+        return VStack(spacing: 0) {
             List(selection: sidebarSelection) {
                 Section(l10n.t("browse")) {
                     ForEach(JHenTaiDestination.browseDestinations) { destination in
-                        Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
-                            .contentShape(Rectangle())
-                            .simultaneousGesture(TapGesture().onEnded {
-                                if navModel.selectedDestination == destination {
-                                    Task { @MainActor in
-                                        navModel.selectSidebarDestination(destination)
-                                    }
+                        let isSelected = navModel.selectedDestination == destination
+                        Label {
+                            Text(l10n.destinationTitle(destination))
+                                .fontWeight(isSelected ? .semibold : .regular)
+                        } icon: {
+                            Image(systemName: destination.systemImage)
+                                .foregroundStyle(isSelected ? effectiveAccent : effectiveAccent.opacity(0.75))
+                        }
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded {
+                            if navModel.selectedDestination == destination {
+                                Task { @MainActor in
+                                    navModel.selectSidebarDestination(destination)
                                 }
-                            })
-                            .tag(destination)
+                            }
+                        })
+                        .tag(destination)
                     }
                 }
 
                 Section(l10n.t("library")) {
                     ForEach(JHenTaiDestination.libraryDestinations) { destination in
-                        Label(l10n.destinationTitle(destination), systemImage: destination.systemImage)
-                            .contentShape(Rectangle())
-                            .simultaneousGesture(TapGesture().onEnded {
-                                if navModel.selectedDestination == destination {
-                                    Task { @MainActor in
-                                        navModel.selectSidebarDestination(destination)
-                                    }
+                        let isSelected = navModel.selectedDestination == destination
+                        Label {
+                            Text(l10n.destinationTitle(destination))
+                                .fontWeight(isSelected ? .semibold : .regular)
+                        } icon: {
+                            Image(systemName: destination.systemImage)
+                                .foregroundStyle(isSelected ? effectiveAccent : effectiveAccent.opacity(0.75))
+                        }
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded {
+                            if navModel.selectedDestination == destination {
+                                Task { @MainActor in
+                                    navModel.selectSidebarDestination(destination)
                                 }
-                            })
-                            .tag(destination)
+                            }
+                        })
+                        .tag(destination)
                     }
                 }
 
@@ -1048,7 +1083,12 @@ public struct JHenTaiRootView: View {
                     Button {
                         navModel.isQuickSearchPresented = true
                     } label: {
-                        Label(l10n.t("quickSearch"), systemImage: "sparkle.magnifyingglass")
+                        Label {
+                            Text(l10n.t("quickSearch"))
+                        } icon: {
+                            Image(systemName: "sparkle.magnifyingglass")
+                                .foregroundStyle(effectiveAccent.opacity(0.85))
+                        }
                     }
                     .buttonStyle(.plain)
                     appearanceToggle
@@ -1063,7 +1103,7 @@ public struct JHenTaiRootView: View {
             } label: {
                 HStack(spacing: 10) {
                     Circle()
-                        .fill(Color.accentColor.opacity(0.16))
+                        .fill(effectiveAccent.opacity(0.16))
                         .frame(
                             width: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width),
                             height: 32 * JHAdaptiveChrome.scale(for: duo.viewportSize.width)
@@ -1072,11 +1112,11 @@ public struct JHenTaiRootView: View {
                             if let user = client.bootstrapState.userName, let first = user.first {
                                 Text(String(first).uppercased())
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(effectiveAccent)
                             } else {
                                 Image(systemName: "person.fill")
                                     .font(.caption)
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(effectiveAccent)
                             }
                         }
 
@@ -1148,7 +1188,14 @@ public struct JHenTaiRootView: View {
             )
             .id(readerRequest.id)
             .zIndex(50)
-            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+            .transition(
+                reduceMotion
+                    ? .opacity
+                    : .asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.93)),
+                        removal: .opacity.combined(with: .scale(scale: 0.96))
+                    )
+            )
         }
     }
 
@@ -1193,10 +1240,15 @@ public struct JHenTaiRootView: View {
         let hidesBaseStack = activeGallery != nil || navModel.activeReaderRequest != nil
         NavigationStack {
             destinationRootContent(for: destination)
+                .id(destination)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
         }
         .id(navModel.splitDetailStackID)
         .opacity(hidesBaseStack ? 0 : 1)
+        .scaleEffect(hidesBaseStack && !reduceMotion ? 0.985 : 1.0)
         .allowsHitTesting(!hidesBaseStack)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: navModel.selectedDestination)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.08), value: activeGallery?.id)
         .overlay {
             if let gallery = activeGallery, navModel.activeReaderRequest == nil {
                 GalleryDetailView(
@@ -1215,6 +1267,14 @@ public struct JHenTaiRootView: View {
                 .id(gallery.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .opacity.combined(with: .scale(scale: 0.94)),
+                            removal: .opacity.combined(with: .scale(scale: 0.96))
+                        )
+                )
                 .toolbar {
                     ToolbarItem(placement: .navigation) {
                         Button {

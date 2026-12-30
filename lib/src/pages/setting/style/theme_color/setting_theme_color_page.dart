@@ -30,10 +30,16 @@ class _SettingThemeColorPageState extends State<SettingThemeColorPage> {
 
     return Theme(
       data: previewThemeData,
-      child: Scaffold(
-        appBar: EHAppBar(centerTitle: true, title: Text('preview'.tr)),
-        body: DetailPreviewPage(),
-        bottomNavigationBar: _buildBottomAppBar(),
+      child: Builder(
+        builder: (BuildContext previewContext) =>
+            ThemeConfig.wrapWithAppleCupertinoTheme(
+          previewContext,
+          Scaffold(
+            appBar: EHAppBar(centerTitle: true, title: Text('preview'.tr)),
+            body: DetailPreviewPage(),
+            bottomNavigationBar: _buildBottomAppBar(),
+          ),
+        ),
       ),
     );
   }
